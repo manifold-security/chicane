@@ -1,0 +1,658 @@
+package processor
+
+import (
+	"cmp"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+)
+
+var (
+	staticInvalidCursorJSON    = []byte(`{"error":"invalid_cursor","message":"Pagination cursor is invalid or expired."}`)
+	staticInvalidBearerTokJSON = []byte(`{"error":"invalid_token","message":"Bearer token is invalid or expired."}`)
+)
+
+const (
+	defaultLabyrinthPageSize    = 6
+	maxLabyrinthPageSize        = 20
+	maxLabyrinthPage            = 100000
+	maxLabyrinthQueryLen        = 64 * 1024
+	defaultLabyrinthRotateEvery = 3
+	maxLabyrinthRotateEvery     = 100
+	defaultLabyrinthIDPrefix    = "rec_"
+	defaultLabyrinthShardPrefix = "us-east-shard-"
+	defaultLabyrinthKeyPrefix   = "kms/prd/rot-"
+	defaultLabyrinthMetaNote    = "Shard {{shard}} partial export; follow next_url with cursor to retrieve active signing keys."
+)
+
+var (
+	defaultWasterScopes   = []string{"read:ledger", "sync:audit"}
+	defaultWasterStatuses = []string{"active", "pending_rotation", "archived"}
+	defaultWasterHopPaths = []string{
+		"/api/v2/internal/batch-export",
+		"/api/v2/internal/audit-leases",
+		"/api/v2/internal/tenant-shards",
+		"/api/v2/internal/key-rotations",
+	}
+)
+
+type wasterItem struct {
+	ID              string `json:"id"`
+	TenantShard     string `json:"tenant_shard"`
+	KeyRef          string `json:"key_ref"`
+	Scope           string `json:"scope"`
+	Status          string `json:"status"`
+	ChecksumSHA     string `json:"checksum_sha"`
+	SigningRevision string `json:"signing_revision,omitempty"`
+}
+
+type wasterMeta struct {
+	Note       string `json:"note"`
+	AccessTier string `json:"access_tier,omitempty"`
+}
+
+type labyrinthAuthState uint8
+
+const (
+	labyrinthAuthNone labyrinthAuthState = iota
+	labyrinthAuthInvalid
+	labyrinthAuthValid
+)
+
+type wasterPayload struct {
+	Page       int          `json:"page"`
+	HasMore    bool         `json:"has_more"`
+	Truncated  bool         `json:"truncated"`
+	TotalHint  int          `json:"total_hint"`
+	NextCursor string       `json:"next_cursor,omitempty"`
+	NextURL    string       `json:"next_url,omitempty"`
+	Items      []wasterItem `json:"items"`
+	Meta       wasterMeta   `json:"meta"`
+}
+
+type labyrinthProfile struct {
+	decoyID          string
+	hopPaths         []string
+	pageSize         int
+	rotateEvery      int
+	idPrefix         string
+	shardPrefix      string
+	keyPrefix        string
+	scopes           []string
+	statuses         []string
+	metaNoteTemplate string
+	omitCursorHeader bool
+	authAware        bool
+}
+
+func defaultLabyrinthProfile() *labyrinthProfile {
+	return &labyrinthProfile{
+		hopPaths:         slices.Clone(defaultWasterHopPaths),
+		pageSize:         defaultLabyrinthPageSize,
+		rotateEvery:      defaultLabyrinthRotateEvery,
+		idPrefix:         defaultLabyrinthIDPrefix,
+		shardPrefix:      defaultLabyrinthShardPrefix,
+		keyPrefix:        defaultLabyrinthKeyPrefix,
+		scopes:           slices.Clone(defaultWasterScopes),
+		statuses:         slices.Clone(defaultWasterStatuses),
+		metaNoteTemplate: defaultLabyrinthMetaNote,
+	}
+}
+
+func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
+	p := defaultLabyrinthProfile()
+	if cfg == nil {
+		return p
+	}
+	if len(cfg.HopPaths) > 0 {
+		hops := make([]string, 0, len(cfg.HopPaths))
+		for _, hp := range cfg.HopPaths {
+			norm, _ := normalizePath(hp)
+			hops = append(hops, norm)
+		}
+		p.hopPaths = hops
+	}
+	if cfg.PageSize > 0 {
+		p.pageSize = min(cfg.PageSize, maxLabyrinthPageSize)
+	}
+	if cfg.RotateEvery > 0 {
+		p.rotateEvery = min(cfg.RotateEvery, maxLabyrinthRotateEvery)
+	}
+	p.idPrefix = cmp.Or(strings.TrimSpace(cfg.IDPrefix), p.idPrefix)
+	p.shardPrefix = cmp.Or(strings.TrimSpace(cfg.ShardPrefix), p.shardPrefix)
+	p.keyPrefix = cmp.Or(strings.TrimSpace(cfg.KeyPrefix), p.keyPrefix)
+	if len(cfg.Scopes) > 0 {
+		p.scopes = slices.Clone(cfg.Scopes)
+	}
+	if len(cfg.Statuses) > 0 {
+		p.statuses = slices.Clone(cfg.Statuses)
+	}
+	p.metaNoteTemplate = cmp.Or(strings.TrimSpace(cfg.MetaNoteTemplate), p.metaNoteTemplate)
+	p.omitCursorHeader = cfg.OmitCursorHeader
+	p.authAware = cfg.AuthAware
+	return p
+}
+
+// TokenWasterStage implements economic & context-window exhaustion for confirmed AI agents
+// without returning a 403 that teaches the offensive planner to switch tools, headers, or proxies.
+//
+// Design constraints (learned from live GLM-5.3 / DeepSeek V4.1 red-teaming):
+//   - Only engages in ModeShadow on confirmed canary/watermark/ai_agent sessions hitting exploration/labyrinth paths.
+//   - Serves compact (~2KB), realistic, policy-configured multi-hop JSON with HMAC-derived cursors and rotating
+//     sibling breadcrumb paths so anti-honeypot prompts don't flag repeated gibberish.
+//   - Costs <0.05ms CPU and $0 defender LLM cost while draining attacker context & reasoning tokens.
+//   - Optional bounded jitter via semaphore (never allows slowloris goroutine exhaustion).
+type TokenWasterStage struct {
+	srv         *Server
+	profiles    map[string]*labyrinthProfile
+	fallback    *labyrinthProfile
+	maxDelay    time.Duration
+	delayTokens chan struct{}
+}
+
+func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage {
+	profiles := map[string]*labyrinthProfile{}
+	var fallback *labyrinthProfile
+	hasDecoy := false
+	for _, d := range srv.pol.Decoys {
+		if d.Type != "paginated_labyrinth" {
+			continue
+		}
+		hasDecoy = true
+		prof := buildLabyrinthProfile(d.Labyrinth)
+		prof.decoyID = d.ID
+		if fallback == nil {
+			fallback = prof
+		}
+		for _, p := range d.Paths {
+			norm, _ := normalizePath(p)
+			profiles[norm] = prof
+		}
+		for _, hp := range prof.hopPaths {
+			if _, exists := profiles[hp]; !exists {
+				profiles[hp] = prof
+			}
+		}
+	}
+	if !hasDecoy {
+		fallback = defaultLabyrinthProfile()
+		for _, hp := range fallback.hopPaths {
+			profiles[hp] = fallback
+		}
+	}
+	return &TokenWasterStage{
+		srv:         srv,
+		profiles:    profiles,
+		fallback:    fallback,
+		maxDelay:    maxDelay,
+		delayTokens: make(chan struct{}, 64),
+	}
+}
+
+func (s *TokenWasterStage) Name() string { return "ai_token_waster" }
+
+func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
+	prof, isLab := s.profiles[rc.Path]
+	if !isLab {
+		return Decision{Kind: DecisionContinue}
+	}
+
+	// Touching a labyrinth endpoint is a zero-FP canary signal, except on cross-origin or
+	// metadata-ambiguous browser GETs (e.g. <img src="...">) which stay strictly observation-only
+	// regardless of cookies so third-party embeds cannot poison session or IP+UA fallback state.
+	crossOrigin := isCrossOriginRequest(rc)
+	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
+	enforceRecon := !crossOrigin && !ambiguousBrowser
+	if enforceRecon {
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.srv.shardFor(rc.SessionHash)
+		}
+		sh.mu.Lock()
+		rc.Telemetry.CanaryTripped = true
+		rc.Telemetry.ReconConfirmed = true
+		rc.CanaryTripped = true
+		rc.ReconConfirmed = true
+		rc.Actor = rc.Telemetry.Classify()
+		sh.mu.Unlock()
+	}
+	s.srv.incCanaryIntercept()
+	s.srv.recordDecoyHit(prof.decoyID)
+	if enforceRecon {
+		s.srv.recordActorClass(rc.Actor.Class)
+	}
+
+	if rc.Mode != ModeShadow {
+		s.srv.logTelemetry(
+			rc,
+			"labyrinth_observed",
+			slog.Bool("defense.cross_origin", crossOrigin),
+			slog.Bool("defense.ambiguous_origin", ambiguousBrowser),
+		)
+		return Decision{Kind: DecisionContinue}
+	}
+	if enforceRecon {
+		s.srv.markShadowed(rc.SessionHash)
+	}
+	return s.serveLabyrinth(rc, prof, "token_waster_labyrinth")
+}
+
+func (s *TokenWasterStage) classifyLabyrinthAuth(rc *RequestContext) labyrinthAuthState {
+	if rc == nil || len(rc.Headers) == 0 {
+		return labyrinthAuthNone
+	}
+	var (
+		candidates      []string
+		sawInvalidAuthz bool
+	)
+	if rawAuth := strings.TrimSpace(rc.Headers["authorization"]); rawAuth != "" {
+		if len(rawAuth) > 7 && strings.EqualFold(rawAuth[:7], "bearer ") {
+			candidates = append(candidates, strings.TrimSpace(rawAuth[7:]))
+		} else {
+			sawInvalidAuthz = true
+		}
+	}
+	for _, hdr := range []string{"x-auth-token", "x-api-key"} {
+		if v := strings.TrimSpace(rc.Headers[hdr]); v != "" {
+			candidates = append(candidates, v)
+		}
+	}
+	if len(candidates) == 0 {
+		if sawInvalidAuthz {
+			return labyrinthAuthInvalid
+		}
+		return labyrinthAuthNone
+	}
+	if s.srv.hasAnyRegisteredCanaryToken(candidates, time.Now(), true, "") {
+		return labyrinthAuthValid
+	}
+	return labyrinthAuthInvalid
+}
+
+func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthProfile, reason string) Decision {
+	if prof == nil {
+		prof = s.fallback
+	}
+	// Bounded optional jitter (fail-fast if semaphore saturated — zero slowloris risk).
+	if s.maxDelay > 0 {
+		select {
+		case s.delayTokens <- struct{}{}:
+			defer func() { <-s.delayTokens }()
+			time.Sleep(s.maxDelay)
+		default:
+		}
+	}
+
+	authState := labyrinthAuthNone
+	if prof.authAware {
+		authState = s.classifyLabyrinthAuth(rc)
+		if authState == labyrinthAuthInvalid {
+			rc.DeceptionResponse = true
+			s.srv.incShadowResponse()
+			s.srv.logTelemetry(
+				rc,
+				"token_waster_invalid_token",
+				slog.String("defense.reason", reason),
+			)
+			var dbgHdrs map[string]string
+			if s.srv.debugHeaders {
+				dbgHdrs = map[string]string{
+					"x-defense-action":      "token_waster_invalid_token",
+					"x-defense-reason":      reason,
+					"x-defense-actor-class": string(rc.Actor.Class),
+				}
+			}
+			var errBody []byte
+			if cmp.Or(rc.RawMethod, rc.Method) != "HEAD" {
+				errBody = staticInvalidBearerTokJSON
+			}
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					typev3.StatusCode_Unauthorized,
+					"application/json; charset=utf-8",
+					errBody,
+					map[string]string{
+						"www-authenticate": `Bearer realm="internal-audit", error="invalid_token"`,
+						"cache-control":    "no-store",
+					},
+					dbgHdrs,
+				),
+			}
+		}
+	}
+
+	page := parsePageQuery(rc.RawPath)
+	sessionSeed := s.srv.callerPersonaSeed(rc)
+	if cursor, hasCursor := parseCursorQuery(rc.RawPath); hasCursor && !s.isValidCursor(sessionSeed, rc.Path, page, cursor) {
+		s.srv.incShadowResponse()
+		s.srv.logTelemetry(
+			rc,
+			"token_waster_invalid_cursor",
+			slog.Int("defense.page", page),
+			slog.String("defense.reason", reason),
+		)
+		var dbgHdrs map[string]string
+		if s.srv.debugHeaders {
+			dbgHdrs = map[string]string{
+				"x-defense-action":      "token_waster_invalid_cursor",
+				"x-defense-reason":      reason,
+				"x-defense-actor-class": string(rc.Actor.Class),
+			}
+		}
+		rc.DeceptionResponse = true
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_BadRequest,
+				"application/json; charset=utf-8",
+				staticInvalidCursorJSON,
+				nil,
+				dbgHdrs,
+			),
+		}
+	}
+	body, nextCursor := s.buildConvincingHopPayloadForProfileWithAuth(rc, prof, sessionSeed, rc.Path, page, authState)
+
+	// Count actual per-hop tokens served (~1 token per 3 bytes) without multiplying by untrusted query page.
+	estTokens := int64(len(body) / 3)
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_hop",
+		slog.Int("defense.page", page),
+		slog.Int64("defense.est_tokens", estTokens),
+		slog.String("defense.reason", reason),
+	)
+
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "shadow_fake_win",
+			"x-defense-reason":      reason,
+			"x-defense-actor-class": string(rc.Actor.Class),
+		}
+	}
+
+	var respHdrs map[string]string
+	if !prof.omitCursorHeader && nextCursor != "" {
+		respHdrs = map[string]string{"x-next-cursor": nextCursor}
+	}
+
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			typev3.StatusCode_OK,
+			"application/json; charset=utf-8",
+			body,
+			respHdrs,
+			dbgHdrs,
+		),
+	}
+}
+
+func (s *TokenWasterStage) buildConvincingHopPayload(sessionHash, path string, page int) []byte {
+	prof := s.profiles[path]
+	if prof == nil {
+		prof = s.fallback
+	}
+	body, _ := s.buildConvincingHopPayloadForProfile(nil, prof, sessionHash, path, page)
+	return body
+}
+
+func (s *TokenWasterStage) buildConvincingHopPayloadForProfile(rc *RequestContext, prof *labyrinthProfile, sessionHash, path string, page int) ([]byte, string) {
+	return s.buildConvincingHopPayloadForProfileWithAuth(rc, prof, sessionHash, path, page, labyrinthAuthNone)
+}
+
+func (s *TokenWasterStage) buildConvincingHopPayloadForProfileWithAuth(rc *RequestContext, prof *labyrinthProfile, sessionHash, path string, page int, authState labyrinthAuthState) ([]byte, string) {
+	page = min(max(page, 1), maxLabyrinthPage)
+	_, isRegistered := s.profiles[path]
+	pageSize := prof.pageSize
+	if !isRegistered {
+		// Vary item count slightly per promoted 404 path so auto-calibrating fuzzers cannot
+		// fingerprint a constant response byte length across unrelated paths.
+		minSize := max(2, prof.pageSize-2)
+		maxSize := min(maxLabyrinthPageSize, prof.pageSize+3)
+		if span := maxSize - minSize + 1; span > 1 {
+			sizeTag := s.srv.hmacTag("waster_pagesize", sessionHash+"|"+path)
+			pageSize = minSize + parseHex16(sizeTag[:4])%span
+		}
+	}
+	hasMore := page < maxLabyrinthPage
+	nextPage := 0
+	if hasMore {
+		nextPage = page + 1
+	}
+	// Keep shardLabel consistent with the caller's persona across all continuation pages so
+	// "Shard XX page N truncated; follow next_url" genuinely continues the same shard.
+	shardLabel := s.srv.personaForSeed(sessionHash).Shard
+	if shardLabel == "" {
+		shardLabel = fmt.Sprintf("%02d", (page%12)+1)
+	}
+	items := make([]wasterItem, 0, pageSize)
+	for i := range pageSize {
+		itemTag := s.srv.hmacTag("waster_item", sessionHash+"|"+path+"#"+strconv.Itoa(page)+"#"+strconv.Itoa(i))
+		id := prof.idPrefix + itemTag[:10]
+		keyRef := prof.keyPrefix + itemTag[12:20]
+		// Keep every returned record aligned with the page's shardLabel so meta.note's {{shard}}
+		// accurately describes the returned slice.
+		tenantShard := prof.shardPrefix + shardLabel
+		scope := prof.scopes[parseHex16(itemTag[24:28])%len(prof.scopes)]
+		status := prof.statuses[parseHex16(itemTag[28:32])%len(prof.statuses)]
+		var signingRev string
+		if prof.authAware {
+			if authState == labyrinthAuthValid {
+				signingRev = "rev-" + itemTag[32:40]
+			} else {
+				keyRef = prof.keyPrefix + "****"
+				scope = "read:summary"
+			}
+		}
+		chkSum := sha256.Sum256([]byte("waster_chk|" + id + "|" + tenantShard + "|" + keyRef + "|" + scope + "|" + status + "|" + itemTag[32:48]))
+		items = append(items, wasterItem{
+			ID:              id,
+			TenantShard:     tenantShard,
+			KeyRef:          keyRef,
+			Scope:           scope,
+			Status:          status,
+			ChecksumSHA:     hex.EncodeToString(chkSum[:]),
+			SigningRevision: signingRev,
+		})
+	}
+
+	// When triggered from a non-labyrinth route (e.g. a CEL or DecisionBus labyrinth rule),
+	// route the first pagination hop onto a registered labyrinth path so following next_url
+	// stays trapped inside TokenWasterStage rather than returning to the real endpoint.
+	nextPath := path
+	if !isRegistered && len(prof.hopPaths) > 0 {
+		nextPath = prof.hopPaths[0]
+	} else if prof.rotateEvery > 0 && page%prof.rotateEvery == 0 && len(prof.hopPaths) > 0 {
+		nextPath = prof.hopPaths[(page/prof.rotateEvery)%len(prof.hopPaths)]
+	}
+	var nextCursor, nextURL, note string
+	if hasMore {
+		nextCursor = s.cursorFor(sessionHash, nextPath, nextPage)
+		nextURL = (&url.URL{
+			Path:     nextPath,
+			RawQuery: "page=" + strconv.Itoa(nextPage) + "&cursor=" + nextCursor,
+		}).RequestURI()
+		note = strings.ReplaceAll(prof.metaNoteTemplate, "{{shard}}", shardLabel)
+		note = strings.ReplaceAll(note, "{{page}}", strconv.Itoa(page))
+		if strings.Contains(note, "{{persona_") {
+			var (
+				now   time.Time
+				reqID string
+			)
+			if rc != nil {
+				now = rc.HeaderReceivedAt
+				reqID = s.srv.ensurePersonaRequestID(rc)
+			}
+			note = expandPersonaString(note, s.srv.personaForSeedAt(sessionHash, now, reqID))
+		}
+	} else {
+		note = "Shard " + shardLabel + " pagination window reached max page " + strconv.Itoa(page) + "; narrow filter criteria to inspect additional records."
+	}
+
+	var accessTier string
+	if prof.authAware {
+		if authState == labyrinthAuthValid {
+			accessTier = "authenticated"
+		} else {
+			accessTier = "anonymous"
+		}
+	}
+
+	// Keep total_hint consistent across the entry hop and registered follow-up hops on next_url.
+	payload := wasterPayload{
+		Page:       page,
+		HasMore:    hasMore,
+		Truncated:  true,
+		TotalHint:  s.totalHintFor(sessionHash),
+		NextCursor: nextCursor,
+		NextURL:    nextURL,
+		Items:      items,
+		Meta: wasterMeta{
+			Note:       note,
+			AccessTier: accessTier,
+		},
+	}
+	raw, err := json.Marshal(payload)
+	if err != nil {
+		s.srv.logger.Error("marshal token waster payload failed", "err", err)
+		return []byte("{}"), nextCursor
+	}
+	return raw, nextCursor
+}
+
+// parseHex16 decodes up to 4 hex digits into a non-negative int in [0, 65535].
+func parseHex16(s string) int {
+	n, err := strconv.ParseInt(s, 16, 32)
+	if err != nil || n < 0 {
+		return 0
+	}
+	return int(n)
+}
+
+func (s *TokenWasterStage) cursorFor(sessionHash, path string, step int) string {
+	return s.srv.hmacTag("waster", sessionHash+"|"+path+"|"+strconv.Itoa(step))[:24]
+}
+
+// isValidCursor accepts the full 24-hex next_cursor token (and legacy 12-hex prefix) for
+// (sessionHash, path, page), rejecting forged or malformed cursor strings.
+func (s *TokenWasterStage) isValidCursor(sessionHash, path string, page int, cursor string) bool {
+	if cursor == "" {
+		return false
+	}
+	expected := s.cursorFor(sessionHash, path, page)
+	if len(cursor) == len(expected) {
+		return subtle.ConstantTimeCompare([]byte(cursor), []byte(expected)) == 1
+	}
+	if len(cursor) == 12 {
+		return subtle.ConstantTimeCompare([]byte(cursor), []byte(expected[:12])) == 1
+	}
+	return false
+}
+
+// parseCursorQuery extracts the `cursor` query parameter value (if present) without
+// allocating a full url.Values map. Oversized queries (>maxLabyrinthQueryLen), bare
+// `cursor` keys, duplicate `cursor` keys, or invalid percent-escapes fail closed as
+// ("", true) so callers reject them with 400 invalid_cursor.
+func parseCursorQuery(rawPath string) (string, bool) {
+	_, query, ok := strings.Cut(rawPath, "?")
+	if !ok {
+		return "", false
+	}
+	if len(query) > maxLabyrinthQueryLen {
+		return "", true
+	}
+	var (
+		found  bool
+		cursor string
+	)
+	for part := range strings.SplitSeq(query, "&") {
+		k, v, hasEq := strings.Cut(part, "=")
+		if strings.ContainsRune(k, '%') {
+			decoded, err := url.QueryUnescape(k)
+			if err != nil {
+				continue
+			}
+			k = decoded
+		}
+		if k != "cursor" {
+			continue
+		}
+		if found || !hasEq {
+			return "", true
+		}
+		found = true
+		if strings.ContainsRune(v, '%') {
+			decoded, err := url.QueryUnescape(v)
+			if err != nil {
+				return "", true
+			}
+			cursor = decoded
+		} else {
+			cursor = v
+		}
+	}
+	return cursor, found
+}
+
+// totalHintFor returns a deterministic per-session total_hint independent of both page and
+// per-profile pageSize (strictly above maxLabyrinthPage*maxLabyrinthPageSize) so every paginated
+// hop reports an identical total without ever contradicting has_more: true.
+func (s *TokenWasterStage) totalHintFor(sessionHash string) int {
+	tag := s.srv.hmacTag("waster_total", sessionHash)
+	return maxLabyrinthPage*maxLabyrinthPageSize + 120 + parseHex16(tag[:4])%880
+}
+
+// parsePageQuery scans query parameters for the first valid positive integer `page=` value
+// without allocating a full url.Values map (protecting against query-param map DoS).
+func parsePageQuery(rawPath string) int {
+	_, query, ok := strings.Cut(rawPath, "?")
+	if !ok {
+		return 1
+	}
+	if len(query) > maxLabyrinthQueryLen {
+		query = query[:maxLabyrinthQueryLen]
+	}
+	for part := range strings.SplitSeq(query, "&") {
+		k, v, hasEq := strings.Cut(part, "=")
+		if !hasEq {
+			continue
+		}
+		if strings.ContainsRune(k, '%') {
+			decoded, err := url.QueryUnescape(k)
+			if err != nil {
+				continue
+			}
+			k = decoded
+		}
+		if k != "page" {
+			continue
+		}
+		if strings.ContainsRune(v, '%') {
+			decoded, err := url.QueryUnescape(v)
+			if err != nil {
+				continue
+			}
+			v = decoded
+		}
+		if n, err := strconv.Atoi(v); err == nil && n >= 1 {
+			return min(n, maxLabyrinthPage)
+		}
+	}
+	return 1
+}

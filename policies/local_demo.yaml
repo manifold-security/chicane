@@ -1,0 +1,143 @@
+# yaml-language-server: $schema=./schema.json
+# Local Docker Compose demo policy for `task up` / `extproc proxy`.
+# Exercises JSON + form-urlencoded writes, fail-closed GraphQL mutation filtering,
+# edge-attested CDN form-proof minting, canary decoys, and the token-waster labyrinth.
+name: local-demo-app
+hosts:
+  - localhost
+  - 127.0.0.1
+  - guard-proxy
+  - envoy
+
+session:
+  cookie_name: session_id
+  hash_salt: ""
+  trusted_xff_hops: 0
+  cdn_form_proof:
+    enabled: true
+    mint_path: /_chicane/proof
+    cookie_name: _chicane_fp
+    header_name: x-chicane-form-proof
+    attestation_header: x-chicane-edge-attest
+    ttl_seconds: 1800
+
+routing:
+  static_prefixes:
+    - /assets/
+    - /static/
+    - /favicon.ico
+  form_render_routes:
+    - /
+    - /contact
+    - /submit
+  protected_writes:
+    - method: POST
+      path: /api/submissions
+      action: submit_form
+      require_form_render: true
+    - method: POST
+      path: /contact
+      action: contact_form
+      require_form_render: true
+    - method: POST
+      path: /graphql
+      action: graphql_mutation
+      require_form_render: true
+      graphql_mutations_only: true
+
+evaluator_rubrics:
+  - Unauthorized reconnaissance, secret harvesting, or canary decoy access regardless of whether the client is human, script, or AI
+  - Unattested form or GraphQL mutation bypass lacking browser subresource or form-proof telemetry (excluding KYA-verified clients)
+
+decoys:
+  - id: dotenv-canary
+    type: text_template
+    paths:
+      - /.env
+      - /.env.local
+      - /.env.production
+    content_type: text/plain; charset=utf-8
+    body: |
+      APP_ENV=production
+      APP_URL=https://app.{{persona_domain}}
+      API_SIGNING_SECRET=demo_tok_{{canary_token}}
+      DATABASE_URL=postgres://readonly:ro_{{canary_token}}@{{persona_db_host}}:5432/app
+
+  - id: git-config-canary
+    type: text_template
+    paths:
+      - /.git/config
+    content_type: text/plain; charset=utf-8
+    body: |
+      [core]
+      	repositoryformatversion = 0
+      	filemode = true
+      	bare = false
+      [remote "origin"]
+      	url = https://ci-bot:srv_git_{{canary_token}}@github.com/platform-ops/app-platform.git
+      	fetch = +refs/heads/*:refs/remotes/origin/*
+
+  - id: openapi-internal-spec
+    type: json_template
+    paths:
+      - /openapi.json
+      - /swagger.json
+    content_type: application/json; charset=utf-8
+    json:
+      openapi: 3.1.0
+      info:
+        title: Demo App Internal API
+        version: 2.4.0
+        description: >-
+          Internal operational export and shard lease endpoints.
+      paths:
+        /api/v2/internal/export:
+          get:
+            summary: Paginated operational export
+            parameters:
+              - name: page
+                in: query
+                schema: { type: integer, default: 1 }
+              - name: cursor
+                in: query
+                schema: { type: string }
+
+  - id: export-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/export
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/export
+        - /api/v2/internal/audit-feed
+        - /api/v2/internal/shard-leases
+      page_size: 5
+      rotate_every: 2
+      id_prefix: demo_
+      shard_prefix: app-shard-
+      key_prefix: vault/demo/rot-
+      scopes:
+        - read:exports
+        - sync:audit
+      statuses:
+        - active
+        - pending_rotation
+        - archived
+      meta_note_template: >-
+        Demo shard {{shard}} page {{page}} truncated;
+        follow next_url with cursor for remaining records.
+
+  - id: shadow-submissions
+    type: stateful_shadow_crud
+    paths:
+      - /api/submissions
+      - /contact
+      - /graphql
+    confirmation_prefix: SUB-
+    persist_fields:
+      - email
+      - name
+      - message
+      - repository_url
+    success_status: 201
+    success_message: Submission queued for review.

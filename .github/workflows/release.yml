@@ -1,0 +1,631 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Optional SemVer tag override (e.g. v0.3.0 or v0.3.0-rc.1). Leave blank to compute from Conventional Commits."
+        required: false
+        default: ""
+        type: string
+      dry_run:
+        description: "Preview computed version, tests, and Conventional Commits notes without publishing."
+        required: false
+        default: false
+        type: boolean
+
+permissions: {}
+
+concurrency:
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && format('release-dry-run-{0}', github.run_id)
+    || github.event_name == 'workflow_dispatch' && 'release-dispatch'
+    || format('release-{0}', github.ref_name) }}
+  cancel-in-progress: false
+
+# Actions pinned to full commit SHA (immutable).
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    outputs:
+      tag: ${{ steps.stamp.outputs.tag }}
+      version: ${{ steps.stamp.outputs.version }}
+      commit: ${{ steps.stamp.outputs.commit }}
+      ldflags: ${{ steps.stamp.outputs.ldflags }}
+      dry_run: ${{ steps.stamp.outputs.dry_run }}
+      is_dispatch: ${{ steps.stamp.outputs.is_dispatch }}
+      changelog: ${{ steps.stamp.outputs.changelog }}
+    steps:
+      - name: Refuse manual dispatch from non-main branch or stale tip
+        if: github.event_name == 'workflow_dispatch'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_REF: ${{ github.ref }}
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_REF" != "refs/heads/main" ]; then
+            echo "::error::Manual releases must be dispatched from refs/heads/main (got '$EVENT_REF')."
+            exit 1
+          fi
+          live_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/heads/main" --jq '.sha')"
+          if [ "$RUN_SHA" != "$live_main" ]; then
+            echo "::error::Commit $RUN_SHA is no longer the live tip of main ($live_main); refusing stale release run."
+            exit 1
+          fi
+
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Detect unfinished previous release on automatic dispatch
+        if: github.event_name == 'workflow_dispatch' && inputs.version == ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          latest_tag="$(git tag --merged HEAD --list 'v*.*.*' --sort=-v:refname | head -n 1 || true)"
+          if [ -z "$latest_tag" ]; then
+            exit 0
+          fi
+          if out="$(gh release view "$latest_tag" --repo "$GITHUB_REPOSITORY" 2>&1)"; then
+            exit 0
+          fi
+          if [ "$out" = "release not found" ]; then
+            echo "::error::Latest tag ${latest_tag} has no GitHub Release (previous publish may have failed mid-run). Resolve ${latest_tag} with release-team permissions before cutting a new automatic version."
+            exit 1
+          fi
+          echo "::error::Cannot verify GitHub Release for latest tag ${latest_tag}: ${out}"
+          exit 1
+
+      # Install the conventionalcommits preset into an isolated temp directory with
+      # lifecycle scripts disabled so the bundled changelog action can resolve it.
+      # Skipped when an explicit version override is supplied so overrides always use
+      # GitHub's native PR notes instead of notes headed with an auto-computed version.
+      - name: Install Conventional Commits changelog preset
+        if: github.event_name == 'workflow_dispatch' && inputs.version == ''
+        run: npm install --prefix "$RUNNER_TEMP/changelog-preset" --no-save --no-audit --no-fund --ignore-scripts conventional-changelog-conventionalcommits@7.0.2
+
+      - name: Compute version and release notes from Conventional Commits
+        id: changelog
+        if: github.event_name == 'workflow_dispatch' && inputs.version == ''
+        uses: TriPSs/conventional-changelog-action@ee43def3241429afddab215ba89090cbf64fb45c # v6
+        env:
+          NODE_PATH: ${{ runner.temp }}/changelog-preset/node_modules
+        with:
+          skip-commit: true
+          skip-git-pull: true
+          skip-tag: true
+          skip-version-file: true
+          git-push: false
+          tag-prefix: v
+          release-count: 1
+          skip-on-empty: true
+          output-file: ${{ runner.temp }}/changelog.md
+          config-file-path: .github/changelog.config.cjs
+
+      - name: Resolve and validate SemVer tag, commit, and ldflags
+        id: stamp
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          AUTO_TAG: ${{ steps.changelog.outputs.tag }}
+          AUTO_SKIPPED: ${{ steps.changelog.outputs.skipped }}
+          CHANGELOG_FILE: ${{ runner.temp }}/changelog.md
+          RUN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            IS_DISPATCH="true"
+            DRY_RUN="${INPUT_DRY_RUN:-false}"
+            if [ -n "$INPUT_VERSION" ]; then
+              TAG="$INPUT_VERSION"
+            else
+              if [ "$AUTO_SKIPPED" = "true" ] || [ -z "$AUTO_TAG" ]; then
+                echo "::error::No releasable Conventional Commits (feat/fix/perf/revert/breaking) found since the last v* tag."
+                exit 1
+              fi
+              TAG="$AUTO_TAG"
+            fi
+          else
+            IS_DISPATCH="false"
+            DRY_RUN="false"
+            TAG="$REF_NAME"
+          fi
+
+          num='(0|[1-9][0-9]*)'
+          id="(${num}|[0-9]*[A-Za-z-][0-9A-Za-z-]*)"
+          re="^v${num}\.${num}\.${num}(-${id}(\.${id})*)?$"
+          if [[ ! "$TAG" =~ $re ]]; then
+            echo "::error::tag '$TAG' is not vMAJOR.MINOR.PATCH[-PRERELEASE]"
+            exit 1
+          fi
+          if [ "${#TAG}" -gt 128 ]; then
+            echo "::error::tag '$TAG' exceeds Docker's 128-character tag limit (${#TAG} chars)"
+            exit 1
+          fi
+
+          VERSION="${TAG#v}"
+          COMMIT="$(git rev-parse "${RUN_SHA}^{commit}")"
+          if ! git merge-base --is-ancestor "$COMMIT" refs/remotes/origin/main; then
+            echo "::error::tag $TAG points at $COMMIT, which is not on main"
+            exit 1
+          fi
+
+          # Enforce monotonic SemVer on manual dispatches so an override cannot roll
+          # :latest or the release timeline backwards below an existing v*.*.* tag.
+          if [ "$IS_DISPATCH" = "true" ]; then
+            python3 - "$TAG" <<'PYEOF'
+          import re, subprocess, sys
+
+          semver_re = re.compile(
+              r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)"
+              r"(?:-((?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?$"
+          )
+
+          def parse(tag: str):
+              m = semver_re.match(tag)
+              if not m:
+                  return None
+              major, minor, patch = int(m.group(1)), int(m.group(2)), int(m.group(3))
+              pre = m.group(4)
+              if pre is None:
+                  return (major, minor, patch, 1, ())
+              parts = []
+              for ident in pre.split("."):
+                  if ident.isdigit():
+                      parts.append((0, int(ident), ""))
+                  else:
+                      parts.append((1, 0, ident))
+              return (major, minor, patch, 0, tuple(parts))
+
+          candidate_tag = sys.argv[1]
+          candidate = parse(candidate_tag)
+          if candidate is None:
+              sys.exit(f"::error::invalid SemVer tag: {candidate_tag}")
+
+          raw_tags = subprocess.check_output(["git", "tag", "--list", "v*.*.*"], text=True).splitlines()
+          existing = [(parse(t), t) for t in raw_tags if parse(t) is not None]
+          if existing:
+              highest_key, highest_tag = max(existing, key=lambda x: x[0])
+              if candidate <= highest_key:
+                  print(f"::error::tag {candidate_tag} must be strictly greater than highest existing tag {highest_tag}")
+                  sys.exit(1)
+          PYEOF
+
+            status="$(gh api -i "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>&1 || true)"
+            if grep -qE '^HTTP/[0-9.]+ 200' <<<"$status"; then
+              echo "::error::tag $TAG already exists on GitHub"
+              exit 1
+            elif ! grep -qE '^HTTP/[0-9.]+ 404' <<<"$status"; then
+              echo "::error::cannot verify whether tag $TAG exists on GitHub: $status"
+              exit 1
+            fi
+          fi
+
+          # Use Conventional Commits notes only when the tag matches the auto-computed bump;
+          # explicit version overrides fall back to GitHub's native --generate-notes so
+          # release notes never carry a mismatched version heading.
+          notes_body=""
+          if [ "$IS_DISPATCH" = "true" ] && [ -z "$INPUT_VERSION" ] && [ "$AUTO_TAG" = "$TAG" ] && [ -s "$CHANGELOG_FILE" ]; then
+            notes_body="$(python3 - "$CHANGELOG_FILE" <<'PYEOF'
+          import pathlib, sys
+          raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
+          if not raw:
+              sys.exit(0)
+          max_bytes = 100_000
+          encoded = raw.encode("utf-8")
+          if len(encoded) > max_bytes:
+              raw = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip() + "\n\n_(Changelog truncated to fit GitHub Release body limits.)_"
+          sys.stdout.write(raw)
+          PYEOF
+            )"
+          fi
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "commit=${COMMIT}"
+            echo "ldflags=-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}"
+            echo "dry_run=${DRY_RUN}"
+            echo "is_dispatch=${IS_DISPATCH}"
+          } >> "$GITHUB_OUTPUT"
+
+          delim="CHANGELOG_$(openssl rand -hex 16)"
+          {
+            echo "changelog<<${delim}"
+            printf '%s\n' "$notes_body"
+            echo "${delim}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Refuse a tag that already has a release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ steps.stamp.outputs.tag }}
+        run: |
+          if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1)"; then
+            echo "::error::release $TAG already exists"
+            exit 1
+          fi
+          if [ "$out" != "release not found" ]; then
+            echo "::error::cannot tell whether release $TAG exists: $out"
+            exit 1
+          fi
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Download modules and run vet + race tests
+        run: |
+          go mod download
+          go vet ./...
+          go test -race ./...
+
+      - name: Check that --version reports the tag and commit
+        env:
+          VERSION: ${{ steps.stamp.outputs.version }}
+          COMMIT: ${{ steps.stamp.outputs.commit }}
+          LDFLAGS: ${{ steps.stamp.outputs.ldflags }}
+        run: |
+          CGO_ENABLED=0 go build -trimpath -ldflags "$LDFLAGS" \
+            -o "$RUNNER_TEMP/chicane" ./cmd/chicane
+          got="$("$RUNNER_TEMP/chicane" --version)"
+          want="chicane ${VERSION} (commit: ${COMMIT})"
+          if [ "$got" != "$want" ]; then
+            echo "::error::--version printed '$got', want '$want'"
+            exit 1
+          fi
+
+      - name: Write dry-run preview summary
+        if: steps.stamp.outputs.dry_run == 'true'
+        env:
+          TAG: ${{ steps.stamp.outputs.tag }}
+          VERSION: ${{ steps.stamp.outputs.version }}
+          COMMIT: ${{ steps.stamp.outputs.commit }}
+          CHANGELOG: ${{ steps.stamp.outputs.changelog }}
+        run: |
+          {
+            echo "### Release Dry Run"
+            echo ""
+            echo "- **Tag:** \`${TAG}\` (Helm chart version \`${VERSION}\`)"
+            echo "- **Commit:** \`${COMMIT}\`"
+            echo ""
+            if [ -n "$CHANGELOG" ]; then
+              echo "#### Generated Conventional Commits Notes"
+              echo ""
+              printf '%s\n' "$CHANGELOG"
+            else
+              echo "_No Conventional Commits notes generated; publishing would use GitHub auto-generated PR notes plus the container/Helm/SLSA verification footer._"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    needs: check
+    if: needs.check.outputs.dry_run != 'true'
+    environment: release
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    concurrency:
+      group: release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      packages: write
+      id-token: write
+      attestations: write
+    env:
+      TAG: ${{ needs.check.outputs.tag }}
+      VERSION: ${{ needs.check.outputs.version }}
+      COMMIT: ${{ needs.check.outputs.commit }}
+      LDFLAGS: ${{ needs.check.outputs.ldflags }}
+      IS_DISPATCH: ${{ needs.check.outputs.is_dispatch }}
+      CHANGELOG: ${{ needs.check.outputs.changelog }}
+    steps:
+      - name: Preflight verify release state under publishing lock
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Re-check release existence and live main tip under the per-tag publishing lock
+          # before building or pushing any container images or Helm charts.
+          if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1)"; then
+            echo "::error::release $TAG already exists"
+            exit 1
+          fi
+          if [ "$out" != "release not found" ]; then
+            echo "::error::cannot tell whether release $TAG exists: $out"
+            exit 1
+          fi
+
+          if [ "$IS_DISPATCH" = "true" ]; then
+            live_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/heads/main" --jq '.sha')"
+            if [ "$COMMIT" != "$live_main" ]; then
+              echo "::error::Commit $COMMIT is no longer the live tip of main ($live_main); refusing stale release publish."
+              exit 1
+            fi
+            tag_status="$(gh api -i "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>&1 || true)"
+            if grep -qE '^HTTP/[0-9.]+ 200' <<<"$tag_status"; then
+              echo "::error::tag ${TAG} already exists on GitHub; refusing to overwrite."
+              exit 1
+            elif ! grep -qE '^HTTP/[0-9.]+ 404' <<<"$tag_status"; then
+              echo "::error::cannot verify whether tag ${TAG} exists: ${tag_status}"
+              exit 1
+            fi
+          fi
+
+      - name: Checkout verified commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.check.outputs.commit }}
+          persist-credentials: false
+
+      - name: Compute lowercase GHCR coordinates and tags
+        id: meta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          repo_lower="$(tr '[:upper:]' '[:lower:]' <<<"$GITHUB_REPOSITORY")"
+          owner_lower="${repo_lower%%/*}"
+          # Push only immutable version tags during the build; :latest is promoted only
+          # after refs/tags/${TAG} and the GitHub Release both succeed.
+          tags="ghcr.io/${repo_lower}:${TAG},ghcr.io/${repo_lower}:${VERSION}"
+          advance_latest="$(python3 - "$TAG" "$GITHUB_REPOSITORY" <<'PYEOF'
+          import re, subprocess, sys
+
+          tag, repo = sys.argv[1], sys.argv[2]
+          stable_re = re.compile(r"^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
+          m = stable_re.match(tag)
+          if not m:
+              print("false")
+              sys.exit(0)
+          cand = tuple(int(x) for x in m.groups())
+          lines = subprocess.check_output(
+              ["gh", "api", "--paginate", f"repos/{repo}/git/matching-refs/tags/v", "--jq", ".[].ref"],
+              text=True,
+          ).splitlines()
+          highest = None
+          for line in lines:
+              name = line.strip().removeprefix("refs/tags/")
+              rm = stable_re.match(name)
+              if rm:
+                  ver = tuple(int(x) for x in rm.groups())
+                  if highest is None or ver > highest:
+                      highest = ver
+          print("true" if highest is None or cand >= highest else "false")
+          PYEOF
+          )"
+          {
+            echo "image=ghcr.io/${repo_lower}"
+            echo "owner=${owner_lower}"
+            echo "tags=${tags}"
+            echo "advance_latest=${advance_latest}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Configure Docker Hub pull-through mirror (mirror.gcr.io)
+        run: |
+          sudo python3 -c '
+          import json, pathlib
+          p = pathlib.Path("/etc/docker/daemon.json")
+          cfg = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+          mirrors = list(cfg.get("registry-mirrors") or [])
+          if "https://mirror.gcr.io" not in mirrors:
+              mirrors.insert(0, "https://mirror.gcr.io")
+          cfg["registry-mirrors"] = mirrors
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          '
+          sudo systemctl restart docker
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Build and push multi-arch GHCR container image
+        id: docker_push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          build-args: |
+            VERSION=${{ needs.check.outputs.version }}
+            COMMIT=${{ needs.check.outputs.commit }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.version=${{ needs.check.outputs.version }}
+            org.opencontainers.image.revision=${{ needs.check.outputs.commit }}
+            org.opencontainers.image.licenses=Apache-2.0
+
+      - name: Attest container image build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.meta.outputs.image }}
+          subject-digest: ${{ steps.docker_push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+
+      - name: Package and push OCI Helm chart to GHCR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHART_OCI: oci://ghcr.io/${{ steps.meta.outputs.owner }}/charts
+        run: |
+          printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          cp LICENSE NOTICE charts/chicane/
+          mkdir -p "$RUNNER_TEMP/charts"
+          helm package charts/chicane \
+            --version "$VERSION" \
+            --app-version "$TAG" \
+            --destination "$RUNNER_TEMP/charts"
+          rm -f charts/chicane/LICENSE charts/chicane/NOTICE
+          helm push "$RUNNER_TEMP/charts/chicane-${VERSION}.tgz" "$CHART_OCI"
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: false
+
+      - name: Build cross-platform archives and SHA256SUMS
+        run: |
+          : "${LDFLAGS:?check produced no ldflags}"
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64; do
+            goos="${target%/*}"
+            goarch="${target#*/}"
+            stage="$(mktemp -d -p "$RUNNER_TEMP")"
+            CGO_ENABLED=0 GOOS="$goos" GOARCH="$goarch" go build -trimpath \
+              -ldflags "$LDFLAGS" -o "$stage/chicane" ./cmd/chicane
+            cp LICENSE NOTICE README.md "$stage/"
+            tar --owner=0 --group=0 --numeric-owner \
+              -czf "dist/chicane_${goos}_${goarch}.tar.gz" \
+              -C "$stage" chicane LICENSE NOTICE README.md
+          done
+          (cd dist && sha256sum chicane_*) > dist/SHA256SUMS
+
+      - name: Attest archive build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-checksums: dist/SHA256SUMS
+
+      - name: Create tag and publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          IMAGE: ${{ steps.meta.outputs.image }}
+          OWNER: ${{ steps.meta.outputs.owner }}
+        run: |
+          set -euo pipefail
+          fence='```'
+          notes_file="${RUNNER_TEMP}/release-notes.md"
+          footer="$(cat <<EOF
+          ## Container Image & Helm Chart
+
+          ${fence}bash
+          docker pull ${IMAGE}:${TAG}
+          helm upgrade --install chicane oci://ghcr.io/${OWNER}/charts/chicane --version ${VERSION}
+          ${fence}
+
+          ## Verify Checksums & SLSA Provenance
+
+          ${fence}bash
+          shasum -a 256 --ignore-missing -c SHA256SUMS
+          gh attestation verify <archive> --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml
+          gh attestation verify oci://${IMAGE}:${TAG} --repo ${GITHUB_REPOSITORY} --signer-workflow ${GITHUB_REPOSITORY}/.github/workflows/release.yml
+          ${fence}
+          EOF
+          )"
+
+          prerelease=()
+          case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
+
+          notes_args=()
+          if [ "$IS_DISPATCH" = "true" ] && [ -n "$CHANGELOG" ]; then
+            printf '%s\n\n%s\n' "$CHANGELOG" "$footer" > "$notes_file"
+            notes_args=(--notes-file "$notes_file")
+          else
+            printf '%s\n' "$footer" > "$notes_file"
+            notes_args=(--generate-notes --notes-file "$notes_file")
+          fi
+
+          # Create the tag only after all image, chart, archive, and attestation steps succeed
+          # so a mid-publish failure never strands an unreleased tag.
+          created_tag=false
+          if [ "$IS_DISPATCH" = "true" ]; then
+            live_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/heads/main" --jq '.sha')"
+            if [ "$COMMIT" != "$live_main" ]; then
+              echo "::error::Commit $COMMIT is no longer the live tip of main ($live_main); refusing to tag stale commit."
+              exit 1
+            fi
+            if create_err="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
+              -f "ref=refs/tags/${TAG}" \
+              -f "sha=${COMMIT}" 2>&1)"; then
+              created_tag=true
+            else
+              # Resolve strictly from refs/tags/${TAG} (peeling annotated tag objects) so a
+              # branch sharing the tag name can never satisfy this check.
+              existing_sha="$(python3 - "$GITHUB_REPOSITORY" "$TAG" <<'PYEOF'
+          import json, subprocess, sys
+
+          repo, tag = sys.argv[1], sys.argv[2]
+          try:
+              ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True))
+          except subprocess.CalledProcessError:
+              sys.exit(0)
+          obj = ref.get("object") or {}
+          sha = obj.get("sha", "")
+          obj_type = obj.get("type", "")
+          for _ in range(4):
+              if obj_type != "tag" or not sha:
+                  break
+              try:
+                  tag_obj = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{sha}"], text=True))
+              except subprocess.CalledProcessError:
+                  sha = ""
+                  break
+              inner = tag_obj.get("object") or {}
+              sha = inner.get("sha", "")
+              obj_type = inner.get("type", "")
+          if obj_type == "commit" and sha:
+              print(sha)
+          PYEOF
+              )"
+              if [ "$existing_sha" != "$COMMIT" ]; then
+                echo "::error::Failed to create tag ${TAG} at ${COMMIT}: ${create_err}"
+                exit 1
+              fi
+            fi
+          fi
+
+          if ! gh release create "$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --verify-tag \
+            --title "$TAG" \
+            "${notes_args[@]}" \
+            "${prerelease[@]}"; then
+            if [ "$created_tag" = "true" ]; then
+              rel_check="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1 || true)"
+              if grep -qE '"status"[[:space:]]*:[[:space:]]*"404"|HTTP 404' <<<"$rel_check"; then
+                echo "::warning::gh release create failed before publishing ${TAG}; rolling back newly created tag."
+                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" || true
+              fi
+            fi
+            exit 1
+          fi
+
+      - name: Promote GHCR :latest after tag and release succeed
+        if: steps.meta.outputs.advance_latest == 'true'
+        env:
+          IMAGE: ${{ steps.meta.outputs.image }}
+          DIGEST: ${{ steps.docker_push.outputs.digest }}
+        run: |
+          set -euo pipefail
+          docker buildx imagetools create -t "${IMAGE}:latest" "${IMAGE}@${DIGEST}"

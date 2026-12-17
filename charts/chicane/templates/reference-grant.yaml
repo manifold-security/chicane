@@ -1,0 +1,19 @@
+{{- if and .Values.referenceGrant.enabled .Values.referenceGrant.fromNamespaces }}
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: {{ include "chicane.fullname" . }}-extproc
+  labels:
+    {{- include "chicane.labels" . | nindent 4 }}
+spec:
+  from:
+    {{- range .Values.referenceGrant.fromNamespaces }}
+    - group: gateway.envoyproxy.io
+      kind: EnvoyExtensionPolicy
+      namespace: {{ . }}
+    {{- end }}
+  to:
+    - group: ""
+      kind: Service
+      name: {{ include "chicane.fullname" . }}
+{{- end }}

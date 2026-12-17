@@ -1,0 +1,23 @@
+# Build artifacts
+/bin/
+/dist/
+*.test
+*.out
+coverage.txt
+
+# Python / local lab
+__pycache__/
+*.pyc
+.venv/
+.ruff_cache/
+
+# Local secrets
+.env
+.env.*
+!.env.example
+.envrc.local
+
+# OS / IDE
+.DS_Store
+.idea/
+.vscode/

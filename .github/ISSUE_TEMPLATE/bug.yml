@@ -1,0 +1,41 @@
+name: Bug report
+description: Report a non-security crash, incorrect decision, or integration problem (report security vulnerabilities privately via the Security tab)
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > **Security vulnerabilities:** Do **not** file security issues here. Use [GitHub Private Vulnerability Reporting](https://github.com/manifold-security/chicane/security/advisories/new) instead.
+        > Remove all secrets (`EXTPROC_*`, `EVALUATOR_API_KEY`, `Authorization`, `Cookie`, session tokens) before pasting configuration or requests.
+  - type: input
+    id: version
+    attributes:
+      label: chicane version
+      description: Output of `chicane --version` or container image tag/digest
+      placeholder: "chicane 0.1.0 (commit: ...)"
+    validations:
+      required: true
+  - type: dropdown
+    id: mode
+    attributes:
+      label: Deployment mode
+      options:
+        - serve (Envoy ext_proc gRPC)
+        - proxy (Standalone HTTP reverse proxy)
+        - forward-auth (NGINX / Traefik / Caddy / HAProxy)
+        - CLI subcommand
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal reproduction
+      description: Sanitized YAML policy snippet, non-secret env vars, and curl/request (strip Authorization, Cookie, and EXTPROC_* secret values)
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected vs actual behavior
+    validations:
+      required: true

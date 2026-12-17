@@ -1,0 +1,131 @@
+# golangci-lint v2 configuration for chicane
+# Documentation: https://golangci-lint.run/docs/configuration/
+
+version: "2"
+
+run:
+  timeout: 10m
+  tests: true
+
+linters:
+  default: none
+  enable:
+    # Error handling
+    - errcheck
+    - errorlint
+    - nilerr
+
+    # Bugs & Security
+    - govet
+    - staticcheck
+    - gosec
+    - bodyclose
+    - sqlclosecheck
+
+    # Code Quality & Test Discipline
+    - ineffassign
+    - unused
+    - gocritic
+    - nolintlint
+    - testifylint
+
+    # Performance
+    - prealloc
+    - durationcheck
+
+    # Style, Logging & Go 1.24-1.27 Modernization
+    - misspell
+    - unconvert
+    - sloglint
+    - modernize
+    - forbidigo
+
+  settings:
+    errcheck:
+      check-type-assertions: true
+      check-blank: false
+
+    govet:
+      enable-all: true
+      disable:
+        - fieldalignment
+        - shadow
+
+    staticcheck:
+      checks:
+        - all
+        - -ST1000
+
+    gosec:
+      excludes:
+        # Decoy/canary token constants and header names carry "token"/"secret" in identifiers by design.
+        - G101
+
+    gocritic:
+      disabled-checks:
+        - ifElseChain
+        - exitAfterDefer
+
+    modernize:
+      disable:
+        # Keep embedded struct literals explicit rather than flattening promoted fields.
+        - embedlit
+
+    misspell:
+      locale: US
+
+    prealloc:
+      simple: true
+      range-loops: true
+      for-loops: false
+
+    sloglint:
+      msg-style: lowercased
+      no-global: default
+
+    nolintlint:
+      require-explanation: true
+      require-specific: true
+
+    forbidigo:
+      analyze-types: true
+      forbid:
+        - pattern: ^slog\.Default$
+          pkg: ^log/slog$
+          msg: inject a *slog.Logger instead of reading slog.Default()
+        - pattern: ^os\.(Setenv|Unsetenv|Clearenv)$
+          pkg: ^os$
+          msg: use t.Setenv in tests and read-only envconfig in production
+
+  exclusions:
+    generated: lax
+    presets:
+      - std-error-handling
+      - common-false-positives
+
+    rules:
+      # Test fixtures intentionally exercise insecure TLS/HTTP, weak hashes, and mock credentials.
+      - path: "_test\\.go$"
+        linters:
+          - gosec
+          - errcheck
+
+    paths:
+      - ".*\\.gen\\.go$"
+      - ".*_gen\\.go$"
+      - ".*\\.pb\\.go$"
+
+formatters:
+  enable:
+    - gofmt
+    - goimports
+
+issues:
+  max-issues-per-linter: 50
+  max-same-issues: 5
+
+output:
+  formats:
+    text:
+      path: stdout
+      print-linter-name: true

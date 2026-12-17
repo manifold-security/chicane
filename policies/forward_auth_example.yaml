@@ -1,0 +1,65 @@
+# yaml-language-server: $schema=./schema.json
+$schema: ./schema.json
+name: forward-auth-example
+description: >
+  Headers-only ForwardAuth example policy for NGINX auth_request, Traefik ForwardAuth,
+  Caddy forward_auth, and HAProxy. Uses reusable YAML packs, compiled CEL predicates,
+  and deterministic decoy/labyrinth traps without body-phase protected_writes or
+  response-phase form_render_routes.
+hosts:
+  - app.example.com
+imports:
+  - packs/nextjs_static.yaml
+  - packs/common_scanner_traps.yaml
+session:
+  cookie_name: session_id
+  trusted_xff_hops: 0
+routing:
+  api_prefixes:
+    - /api/
+rules:
+  # Scope allow rules narrowly (both CIDR and path) and rely on mandatory fronting-proxy header
+  # stripping for client_ip trustworthiness (never key allow on spoofable headers like user_agent).
+  # Zero-FP canary paths (e.g. /.env) still fire even if an allow rule matches the caller.
+  - id: allow-internal-monitors
+    action: allow
+    when: 'path == "/api/health" && (inCIDR(client_ip, "10.0.0.0/8") || inCIDR(client_ip, "172.16.0.0/12"))'
+  - id: labyrinth-webdav-and-headless-api
+    action: labyrinth
+    actor_type: classic_script
+    when: 'method == "PROPFIND" || (method == "GET" && path.startsWith("/api/") && header(headers, "sec-fetch-site") == "" && !user_agent.contains("Mozilla/"))'
+  - id: observe-nonstandard-methods
+    action: observe
+    when: '!(method in ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"])'
+decoys:
+  - id: dotenv-canary
+    type: text_template
+    paths:
+      - /.env
+      - /.env.production
+    content_type: text/plain; charset=utf-8
+    body: |
+      APP_ENV=production
+      DATABASE_URL=postgres://readonly:tok_{{canary_token}}@10.24.0.18:5432/app
+      INTERNAL_API_TOKEN=app_live_{{canary_token}}
+  - id: export-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/batch-export
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/batch-export
+        - /api/v2/internal/audit-leases
+        - /api/v2/internal/tenant-shards
+      page_size: 6
+      rotate_every: 3
+      id_prefix: rec_
+      shard_prefix: us-east-shard-
+      key_prefix: kms/prod/rot-
+      scopes:
+        - read:ledger
+        - sync:audit
+      statuses:
+        - active
+        - pending_rotation
+      meta_note_template: "Shard {{shard}} partial export (page {{page}}); follow next_url with cursor."

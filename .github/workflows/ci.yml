@@ -1,0 +1,313 @@
+name: CI
+
+on:
+  pull_request:
+    branches: [main]
+  merge_group:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  go:
+    name: Go Lint and Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: go vet (default + integration)
+        run: |
+          go vet ./...
+          go vet -tags=integration ./processor ./envoytest
+
+      - name: golangci-lint (default)
+        uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9.3.0
+        with:
+          version: v2.16.0
+
+      - name: golangci-lint (integration)
+        run: golangci-lint run --build-tags=integration ./processor ./envoytest
+
+      - name: Validate declarative policies and kill-chain coverage
+        run: |
+          shopt -s nullglob
+          go run ./cmd/chicane validate-policy policies/saas_scanner_site.yaml policies/marketing_site.yaml
+          for f in policies/*.yaml policies/*.yml; do
+            case "$f" in
+              policies/saas_scanner_site.yaml|policies/marketing_site.yaml) continue ;;
+            esac
+            go run ./cmd/chicane validate-policy "$f"
+          done
+          go run ./cmd/chicane audit-coverage --min-percent 100 policies/saas_scanner_site.yaml
+          go run ./cmd/chicane audit-coverage --min-percent 100 policies/marketing_site.yaml
+          go run ./cmd/chicane audit-coverage --min-percent 100 policies/attacker_lab.yaml
+
+      - name: Test with race detector
+        run: go test -race -v ./...
+
+  govulncheck:
+    name: Go Vulnerability Check
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Run govulncheck
+        run: go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  integration:
+    name: Integration Tests (Valkey + Envoy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Configure Docker Hub pull-through mirror (mirror.gcr.io)
+        run: |
+          sudo python3 -c '
+          import json, pathlib
+          p = pathlib.Path("/etc/docker/daemon.json")
+          cfg = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+          mirrors = list(cfg.get("registry-mirrors") or [])
+          if "https://mirror.gcr.io" not in mirrors:
+              mirrors.insert(0, "https://mirror.gcr.io")
+          cfg["registry-mirrors"] = mirrors
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          '
+          sudo systemctl restart docker
+
+      - name: Run testcontainers-go integration tests
+        run: go test -tags=integration -race -count=1 -timeout 5m -v ./processor/... ./envoytest/...
+
+  python-and-compose:
+    name: Lab Runner, Compose & Policy Schemas
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+
+      - name: Ruff check and local lab unit tests
+        run: |
+          uv tool run ruff check deploy/local/
+          python3 -m unittest discover -s deploy/local -p 'test_*.py' -v
+
+      - name: Configure Docker Hub pull-through mirror (mirror.gcr.io)
+        run: |
+          sudo python3 -c '
+          import json, pathlib
+          p = pathlib.Path("/etc/docker/daemon.json")
+          cfg = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+          mirrors = list(cfg.get("registry-mirrors") or [])
+          if "https://mirror.gcr.io" not in mirrors:
+              mirrors.insert(0, "https://mirror.gcr.io")
+          cfg["registry-mirrors"] = mirrors
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          '
+          sudo systemctl restart docker
+
+      - name: Validate Docker Compose stacks and Envoy bootstrap configs
+        run: |
+          docker compose -f docker-compose.yml config >/dev/null
+          REDIS_ADDR=redis://valkey:6379 docker compose -f docker-compose.yml --profile valkey config >/dev/null
+          docker compose -f deploy/envoy/docker-compose.yml config >/dev/null
+          REDIS_ADDR=redis://valkey:6379 docker compose -f deploy/envoy/docker-compose.yml --profile valkey config >/dev/null
+          docker compose -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml config >/dev/null
+          docker run --rm -v "$PWD/deploy/envoy/envoy.compose.yaml:/etc/envoy/envoy.yaml:ro" envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb --mode validate -c /etc/envoy/envoy.yaml
+          docker run --rm -v "$PWD/deploy/envoy/envoy.yaml:/etc/envoy/envoy.yaml:ro" envoyproxy/envoy:v1.40.2@sha256:8de97e654644827d62afdbf7e1d3dc9fee01a8690d410dd1c63a30dc6b6cecbb --mode validate -c /etc/envoy/envoy.yaml
+
+      - name: Validate YAML policies and packs against JSON Schema
+        run: |
+          shopt -s nullglob
+          policies=(policies/*.yaml policies/*.yml)
+          pack_list="$(find policies -mindepth 2 -type f \( -name '*.yaml' -o -name '*.yml' \))"
+          mapfile -t packs <<< "$pack_list"
+          test "${#policies[@]}" -gt 0
+          test -n "$pack_list"
+          uv tool run check-jsonschema --schemafile policies/schema.json "${policies[@]}"
+          uv tool run check-jsonschema --schemafile policies/pack.schema.json "${packs[@]}"
+
+  helm:
+    name: Helm & Kubernetes Manifest Validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Set up Helm
+        uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5
+        with:
+          version: v4.3.3
+
+      - name: Lint, template, kubeconform, and startup smoke check
+        run: |
+          set -euo pipefail
+          dir="$(mktemp -d "$RUNNER_TEMP/kubeconform.XXXXXX")"
+          curl -fsSL -o "$dir/kubeconform.tar.gz" \
+            https://github.com/yannh/kubeconform/releases/download/v0.7.0/kubeconform-linux-amd64.tar.gz
+          echo "c31518ddd122663b3f3aa874cfe8178cb0988de944f29c74a0b9260920d115d3  $dir/kubeconform.tar.gz" | sha256sum -c -
+          tar -xzf "$dir/kubeconform.tar.gz" -C "$dir" kubeconform
+          helm lint charts/chicane
+          SCHEMA_ARGS=(
+            -strict
+            -schema-location default
+            -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/d2e317b7e8745be8edec578f8fab731be1a4a345/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+            -summary
+          )
+          helm template chicane charts/chicane > "$dir/default.yaml"
+          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$dir/default.yaml"
+          helm template chicane charts/chicane \
+            --set deploymentMode=proxy \
+            --set extproc.mode=shadow \
+            --set proxy.upstreamUrl=http://my-app.default.svc.cluster.local:3000 \
+            --set secret.create=true \
+            --set secret.data.EXTPROC_HASH_SALT=0123456789abcdef0123456789abcdef \
+            > "$dir/proxy.yaml"
+          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$dir/proxy.yaml"
+          helm template chicane charts/chicane \
+            --set deploymentMode=forward-auth \
+            --set valkey.addr=redis://127.0.0.1:6379 \
+            > "$dir/forward-auth.yaml"
+          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$dir/forward-auth.yaml"
+          helm template chicane charts/chicane \
+            --set 'monitoring.podMonitor.enabled=true' \
+            --set 'referenceGrant.enabled=true' \
+            --set 'referenceGrant.fromNamespaces={app}' \
+            --set 'externalSecret.enabled=true' \
+            --set 'extensionPolicies[0].name=app-chicane' \
+            --set 'extensionPolicies[0].enabled=true' \
+            --set 'extensionPolicies[0].namespace=default' \
+            --set 'extensionPolicies[0].targetRouteName=app-route' \
+            | "$dir/kubeconform" "${SCHEMA_ARGS[@]}"
+          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" deploy/envoy/kubernetes-envoy-gateway.yaml
+          CHICANE_HELM_SMOKE=1 \
+            CHICANE_RENDERED_DEFAULT="$dir/default.yaml" \
+            CHICANE_RENDERED_PROXY="$dir/proxy.yaml" \
+            CHICANE_RENDERED_FORWARD_AUTH="$dir/forward-auth.yaml" \
+            go test -count=1 -v -run '^TestHelmChartRenderedModesAndForwardAuthStartupSmoke$' ./guardapp
+
+  docker:
+    name: Docker Multi-Arch Build Verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Configure Docker Hub pull-through mirror (mirror.gcr.io)
+        run: |
+          sudo python3 -c '
+          import json, pathlib
+          p = pathlib.Path("/etc/docker/daemon.json")
+          cfg = json.loads(p.read_text()) if p.exists() and p.read_text().strip() else {}
+          mirrors = list(cfg.get("registry-mirrors") or [])
+          if "https://mirror.gcr.io" not in mirrors:
+              mirrors.insert(0, "https://mirror.gcr.io")
+          cfg["registry-mirrors"] = mirrors
+          p.write_text(json.dumps(cfg, indent=2) + "\n")
+          '
+          sudo systemctl restart docker
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4
+        with:
+          driver-opts: image=moby/buildkit:buildx-stable-1@sha256:806a47f64ca083ba5729962932a9a5221cce2caf09948e20e671161835091f0c
+          buildkitd-config-inline: |
+            [registry."docker.io"]
+              mirrors = ["mirror.gcr.io"]
+
+      - name: Build multi-arch container image and export for ELF verification
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7
+        with:
+          context: .
+          file: ./Dockerfile
+          platforms: linux/amd64,linux/arm64
+          push: false
+          outputs: type=local,dest=${{ runner.temp }}/chicane-multi
+          build-args: |
+            VERSION=ci
+            COMMIT=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Verify amd64 and arm64 binary ELF architectures
+        run: |
+          set -euo pipefail
+          file -b "${RUNNER_TEMP}/chicane-multi/linux_amd64/usr/local/bin/chicane" | tee /dev/stderr | grep -qE '^ELF 64-bit .*[, ]x86-64,'
+          file -b "${RUNNER_TEMP}/chicane-multi/linux_arm64/usr/local/bin/chicane" | tee /dev/stderr | grep -qiE '^ELF 64-bit .*[, ](ARM aarch64|ARM64)(,|[[:space:]]|$)'
+
+  ci-complete:
+    name: CI Complete
+    if: always()
+    needs: [go, govulncheck, integration, python-and-compose, helm, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Assert all jobs passed
+        uses: re-actors/alls-green@b5b5b37504aa4183270bd3d855c52a67f212be35 # v1.3.0
+        with:
+          jobs: ${{ toJSON(needs) }}

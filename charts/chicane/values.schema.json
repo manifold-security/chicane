@@ -1,0 +1,58 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "properties": {
+    "deploymentMode": {
+      "type": "string",
+      "enum": ["extproc", "proxy", "forward-auth"]
+    },
+    "replicaCount": {
+      "type": "integer",
+      "minimum": 1
+    },
+    "extproc": {
+      "type": "object",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["observe", "challenge", "shadow"]
+        },
+        "entityHoldAction": {
+          "type": "string",
+          "enum": ["", "observe", "header", "shadow", "block"]
+        }
+      }
+    },
+    "evaluator": {
+      "type": "object",
+      "properties": {
+        "provider": {
+          "type": "string",
+          "minLength": 1
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["", "observe", "enforce"]
+        }
+      }
+    },
+    "forwardAuth": {
+      "type": "object",
+      "properties": {
+        "blockStatus": {
+          "type": "integer",
+          "minimum": 400,
+          "maximum": 499
+        },
+        "trustedXffHops": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "policyPath": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    }
+  }
+}

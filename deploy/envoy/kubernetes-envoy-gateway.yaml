@@ -1,0 +1,128 @@
+# Minimal Kubernetes + Envoy Gateway (`EnvoyExtensionPolicy`) deployment manifest.
+# Runs zero-Redis by default (`REDIS_ADDR: ""`); for multi-replica HPA + Valkey + PodMonitor +
+# NetworkPolicy templating, use the Helm chart in `charts/chicane/`.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chicane
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: chicane
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: chicane
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: chicane
+          # Pin to a release tag or @sha256:... digest in production.
+          image: ghcr.io/manifold-security/chicane:v0.1.0
+          securityContext:
+            allowPrivilegeEscalation: false
+            privileged: false
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          args:
+            - "serve"
+          env:
+            - name: EXTPROC_GRPC_ADDR
+              value: ":50051"
+            - name: EXTPROC_ADMIN_ADDR
+              value: ":9090"
+            - name: EXTPROC_HEALTH_ADDR
+              value: ":8081"
+            - name: POLICY_PATH
+              value: "/etc/chicane/policies/local_demo.yaml"
+            # Start in `observe` for zero-risk telemetry burn-in, then graduate to `shadow`.
+            - name: EXTPROC_MODE
+              value: "observe"
+            # Optional: set REDIS_ADDR (e.g. rediss://valkey:6379) when scaling replicas > 1.
+            - name: REDIS_ADDR
+              value: ""
+            - name: EXTPROC_HASH_SALT
+              valueFrom:
+                secretKeyRef:
+                  name: chicane-secrets
+                  key: EXTPROC_HASH_SALT
+            - name: EXTPROC_CDN_ATTESTATION_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: chicane-secrets
+                  key: EXTPROC_CDN_ATTESTATION_SECRET
+          ports:
+            - name: grpc
+              containerPort: 50051
+            - name: admin
+              containerPort: 9090
+            - name: health
+              containerPort: 8081
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            periodSeconds: 10
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              cpu: 500m
+              memory: 256Mi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chicane
+  namespace: default
+spec:
+  selector:
+    app.kubernetes.io/name: chicane
+  ports:
+    - name: grpc
+      port: 50051
+      targetPort: grpc
+      appProtocol: kubernetes.io/h2c
+    - name: metrics
+      port: 9090
+      targetPort: admin
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: app-chicane
+  namespace: default
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: app-public-route
+  extProc:
+    - failOpen: true
+      messageTimeout: 50ms
+      processingMode:
+        allowModeOverride: true
+        # Headers-only by default; ext_proc dynamically upgrades only matched protected writes to BUFFERED.
+        request: {}
+        response: {}
+      backendRefs:
+        - name: chicane
+          namespace: default
+          port: 50051

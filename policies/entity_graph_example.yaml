@@ -1,0 +1,73 @@
+# yaml-language-server: $schema=./schema.json
+# Universal zero-connector Envoy ext_proc entity-graph example policy.
+# Deploy in EXTPROC_MODE=observe first to emit pseudonymized entity_graph_audit JSON logs
+# that feed directly into offline Cedar counterfactual replay with zero custom app connectors.
+name: universal-entity-graph-example
+description: Universal HTTP entity extraction, rolling cross-session entity graph, and Cedar hold evaluation inside Envoy ext_proc
+
+session:
+  cookie_name: app_session
+  hash_salt: ""
+
+routing:
+  static_prefixes:
+    - /static/
+    - /assets/
+  tracked_actions:
+    - method: POST
+      path: /api/account/email
+      action: email_change
+      extract:
+        account: { from: header, name: x-user-id }
+    - method: POST
+      path: /api/account/mfa
+      action: mfa_swap
+      extract:
+        account: { from: header, name: x-user-id }
+    - method: POST
+      path: /api/tokens
+      action: token_create
+      extract:
+        account: { from: jwt_claim, name: sub }
+        credential: { from: json, path: token_id, exclusivity: exclusive }
+  protected_writes:
+    - method: POST
+      path: /api/payout
+      action: payout_update
+      require_form_render: false
+      extract:
+        account: { from: header, name: x-user-id }
+        destination: { from: json, path: payout.iban, exclusivity: exclusive }
+        credential: { from: header, name: authorization, exclusivity: exclusive }
+        transaction_id: { from: header, name: idempotency-key }
+    - method: POST
+      path: /api/packages/{pkg}/publish
+      action: package_publish
+      require_form_render: false
+      extract:
+        account: { from: jwt_claim, name: sub }
+        credential: { from: header, name: authorization, exclusivity: exclusive }
+        resource: { from: path_segment, index: 3, exclusivity: shared }
+        slsa_verified: { from: header, name: x-slsa-verified }
+        ci_trusted: { from: header, name: x-ci-trusted }
+
+entity_graph:
+  enabled: true
+  window_seconds: 600
+  max_entities: 50000
+  cedar_policies:
+    - impact/account_history.cedar
+    - impact/shared_destination.cedar
+    - impact/registry_publish_hardened.cedar
+  hold_action: header
+  hold_status: 403
+  header_prefix: x-guard-entity
+  emit_audit_logs: true
+  # Set true when Envoy jwt_authn / trusted edge ingress verifies JWT signatures and strips/populates
+  # internal identity and SLSA/CI attestation headers before ext_proc runs.
+  trusted_ingress: true
+  # Fail closed by default on Cedar evaluation errors or ambiguous/failed entity extractions
+  # (e.g. duplicate query/form keys, unparseable/oversized bodies) on enforcing protected writes.
+  # Concurrent bursts on a single replica are serialized via short-lived atomic in-flight
+  # reservations rolled back on non-2xx; cross-replica bursts remain bounded by async Valkey lag.
+  fail_open_on_error: false

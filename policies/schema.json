@@ -1,0 +1,1193 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/manifold-security/chicane/blob/main/policies/schema.json",
+  "title": "Chicane Site Policy",
+  "description": "Declarative site policy consumed by Envoy ext_proc (`chicane serve`), the standalone HTTP reverse proxy (`chicane proxy`), and ForwardAuth (`chicane forward-auth`).",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["name", "session"],
+  "anyOf": [
+    {
+      "properties": {
+        "routing": {
+          "required": ["protected_writes"],
+          "properties": {
+            "protected_writes": { "minItems": 1 }
+          }
+        }
+      },
+      "required": ["routing"]
+    },
+    {
+      "properties": {
+        "decoys": { "minItems": 1 }
+      },
+      "required": ["decoys"]
+    },
+    {
+      "properties": {
+        "imports": { "minItems": 1 }
+      },
+      "required": ["imports"]
+    },
+    {
+      "properties": {
+        "rules": { "minItems": 1 }
+      },
+      "required": ["rules"]
+    },
+    {
+      "properties": {
+        "decoy_vhost": {
+          "properties": { "enabled": { "const": true } },
+          "required": ["enabled"]
+        }
+      },
+      "required": ["decoy_vhost"]
+    },
+    {
+      "properties": {
+        "entity_graph": {
+          "properties": { "enabled": { "const": true } },
+          "required": ["enabled"]
+        },
+        "routing": {
+          "required": ["tracked_actions"],
+          "properties": {
+            "tracked_actions": { "minItems": 1 }
+          }
+        }
+      },
+      "required": ["entity_graph", "routing"]
+    }
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "description": "Optional JSON Schema URI for editor autocomplete and validation."
+    },
+    "imports": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Optional relative YAML pack paths (e.g. packs/nextjs_static.yaml) merged in order before site decoys.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "pattern": "^(?!/)(?!.*\\\\)(?!.*\\.\\.).+\\.ya?ml$"
+      }
+    },
+    "name": {
+      "type": "string",
+      "minLength": 1,
+      "description": "Unique policy identifier used for Prometheus labels, KYA v2 audience binding, and multi-policy Valkey namespacing."
+    },
+    "description": {
+      "type": "string",
+      "description": "Human-readable description of the protected application or vertical."
+    },
+    "hosts": {
+      "type": "array",
+      "uniqueItems": true,
+      "description": "Exact RFC 1123 hostnames (lowercase, no wildcards, scheme, or port) dispatched to this policy by Router.",
+      "items": {
+        "type": "string",
+        "minLength": 1,
+        "maxLength": 253,
+        "pattern": "^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?)*\\.?$"
+      }
+    },
+    "session": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cookie_name"],
+      "properties": {
+        "cookie_name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Primary session cookie hashed with EXTPROC_HASH_SALT to derive per-session keys."
+        },
+        "hash_salt": {
+          "type": "string",
+          "description": "Leave empty in committed policies; supply >=32-char EXTPROC_HASH_SALT via environment / ExternalSecret."
+        },
+        "trusted_xff_hops": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10,
+          "default": 0,
+          "description": "Number of trusted right-hand X-Forwarded-For proxy hops (0 prefers Envoy's x-envoy-external-address)."
+        },
+        "trust_cloudfront_ja4": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in flag to trust CloudFront-Viewer-JA4-Fingerprint as a JA4 lookup alias when origin ingress is strictly locked to CloudFront."
+        },
+        "trust_ingress_ja4": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in flag to treat X-JA4 / X-TLS-JA4 as ingress-attested fingerprints for IP+JA4 swarm breadth tracking. Enable only when the reverse proxy strips and overwrites both headers on every inbound request."
+        },
+        "emit_schema_contract_header": {
+          "type": "boolean",
+          "default": true,
+          "description": "Whether WatermarkStage emits the X-Schema-Contract response header on form_render_routes. Set false on stealth deployments whose frontend does not consume X-Schema-Contract."
+        },
+        "emit_shibboleth_hint": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in flag to inject the X-Agent-Model / X-Agent-Harness telemetry hint into json_template decoys. Defaults to false to avoid overt monitor-probe tells."
+        },
+        "cloudfront_origin_verify_header": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "Optional distribution-scoped CloudFront custom origin header (e.g. x-origin-verify) verified in constant time against EXTPROC_ORIGIN_VERIFY_SECRET (and optional EXTPROC_ORIGIN_VERIFY_SECRET_PREVIOUS) before trusting CloudFront-Viewer-JA4-Fingerprint, and stripped before forwarding upstream."
+        },
+        "monitor_paths": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "description": "Explicit canonical GET/HEAD health/synthetic-check paths eligible for stripped x-chicane-monitor-token operational bypass (must not overlap decoys, protected_writes, tracked_actions, cdn_form_proof.mint_path, or .map routes).",
+          "items": {
+            "type": "string",
+            "pattern": "^/[^?#\\s]*$"
+          }
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "description": "Optional evaluation session window in seconds."
+        },
+        "cdn_form_proof": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional uncached signed form-proof mint endpoint for full-page CDN-cached sites.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "mint_path": {
+              "type": "string",
+              "pattern": "^/[^?\\s]*$",
+              "default": "/_chicane/proof"
+            },
+            "cookie_name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "default": "_chicane_fp",
+              "description": "Must differ from session.cookie_name."
+            },
+            "header_name": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "default": "x-chicane-form-proof"
+            },
+            "attestation_header": {
+              "type": "string",
+              "pattern": "^[A-Za-z0-9_-]{1,64}$",
+              "description": "Optional trusted CDN/edge header matched against EXTPROC_CDN_ATTESTATION_SECRET before minting."
+            },
+            "ttl_seconds": {
+              "type": "integer",
+              "minimum": 30,
+              "maximum": 86400,
+              "default": 1800
+            },
+            "allow_any_same_origin_referer": {
+              "type": "boolean",
+              "default": false,
+              "description": "Allow minting from any non-API, non-static, non-decoy same-origin page Referer (for CMS sites with global footer forms)."
+            },
+            "require_fetch_metadata": {
+              "type": "boolean",
+              "default": false,
+              "description": "Require full W3C Fetch Metadata browser fetch headers (Sec-Fetch-Mode in {same-origin, cors} and Sec-Fetch-Dest: empty) alongside Sec-Fetch-Site: same-origin."
+            },
+            "allow_unverified_origin": {
+              "type": "boolean",
+              "default": false,
+              "description": "Explicit non-production opt-out allowing /_chicane/proof minting when session.cloudfront_origin_verify_header is configured without an active EXTPROC_ORIGIN_VERIFY_SECRET."
+            },
+            "viewer_scheme": {
+              "type": "string",
+              "enum": ["http", "https"],
+              "description": "Optional canonical external viewer scheme when TLS terminates upstream of Envoy (e.g. AWS NLB + CloudFront redirect-to-https)."
+            }
+          }
+        }
+      }
+    },
+    "routing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "static_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+        },
+        "api_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+        },
+        "form_render_routes": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+        },
+        "form_render_prefixes": {
+          "type": "array",
+          "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+        },
+        "tracked_actions": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["method", "path", "action"],
+            "properties": {
+              "method": {
+                "type": "string",
+                "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+              },
+              "path": {
+                "type": "string",
+                "pattern": "^/[^?\\s]*$"
+              },
+              "action": {
+                "type": "string",
+                "minLength": 1
+              },
+              "extract": {
+                "$ref": "#/$defs/entityExtractSpec"
+              }
+            }
+          }
+        },
+        "protected_writes": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["method", "path"],
+            "properties": {
+              "method": {
+                "type": "string",
+                "enum": ["GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"]
+              },
+              "path": {
+                "type": "string",
+                "pattern": "^/[^?\\s]*$"
+              },
+              "action": { "type": "string" },
+              "require_form_render": { "type": "boolean", "default": true },
+              "graphql_mutations_only": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, positively classified read-only GraphQL queries bypass write stages while mutations and unknown/malformed payloads fail closed."
+              },
+              "precursor_actions": {
+                "type": "array",
+                "items": { "type": "string" }
+              },
+              "precursor_window_seconds": {
+                "type": "integer",
+                "minimum": 1
+              },
+              "extract": {
+                "$ref": "#/$defs/entityExtractSpec"
+              }
+            }
+          }
+        }
+      }
+    },
+    "evaluator_model": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 256,
+      "pattern": "^[^\\u0000-\\u0020\\u007f]([^\\u0000-\\u001f\\u007f]*[^\\u0000-\\u0020\\u007f])?$",
+      "description": "Optional per-policy primary evaluator model identifier overriding cluster EVALUATOR_MODEL for this site."
+    },
+    "evaluator_rubrics": {
+      "type": "array",
+      "description": "Policy-scoped natural-language rubrics passed to the optional async evaluator.",
+      "items": { "type": "string", "minLength": 1 }
+    },
+    "structured_rubrics": {
+      "type": "object",
+      "description": "Optional structured async evaluator rubric overrides (`mutation_chain_risk`, `automated_repair_or_probe`, `cross_account_campaign`, `actor_archetype`).",
+      "additionalProperties": false,
+      "minProperties": 3,
+      "required": ["mutation_chain_risk", "automated_repair_or_probe", "cross_account_campaign"],
+      "properties": {
+        "mutation_chain_risk": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "instructions"],
+          "properties": {
+            "type": { "type": "string", "const": "noul" },
+            "instructions": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" }
+          }
+        },
+        "automated_repair_or_probe": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "instructions"],
+          "properties": {
+            "type": { "type": "string", "const": "noul" },
+            "instructions": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" }
+          }
+        },
+        "cross_account_campaign": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "instructions"],
+          "properties": {
+            "type": { "type": "string", "const": "noul" },
+            "instructions": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" }
+          }
+        },
+        "actor_archetype": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "instructions", "criteria"],
+          "properties": {
+            "type": { "type": "string", "const": "choice" },
+            "instructions": { "type": "string", "minLength": 1, "maxLength": 4096, "pattern": "\\S" },
+            "criteria": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["normal_or_hard_negative_human", "classic_script_bot", "llm_agent_campaign"],
+              "properties": {
+                "normal_or_hard_negative_human": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "\\S" },
+                "classic_script_bot": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "\\S" },
+                "llm_agent_campaign": { "type": "string", "minLength": 1, "maxLength": 2048, "pattern": "\\S" }
+              }
+            }
+          }
+        }
+      }
+    },
+    "thresholds": {
+      "type": "object",
+      "description": "Runtime Tier-2 async evaluator and forensics scoring thresholds.",
+      "additionalProperties": true,
+      "properties": {
+        "tier2_confirm": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+      }
+    },
+    "kya_keys": {
+      "type": "object",
+      "description": "Optional KYA key-ID -> secret map (prefer EXTPROC_KYA_KEYS or EXTPROC_KYA_POLICY_KEYS env vars in production).",
+      "additionalProperties": { "type": "string" }
+    },
+    "rules": {
+      "type": "array",
+      "maxItems": 128,
+      "description": "Optional declarative CEL predicate rules evaluated in order after KYA & DecisionBus.",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "action", "when"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "action": {
+            "type": "string",
+            "enum": ["allow", "observe", "shadow", "labyrinth", "decoy"]
+          },
+          "decoy_id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$",
+            "description": "ID of an existing text_template or json_template decoy served when action is decoy."
+          },
+          "actor_type": {
+            "type": "string",
+            "enum": ["human", "classic_script", "ai_agent", "unknown"]
+          },
+          "when": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 1024
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "action": { "const": "decoy" } },
+              "required": ["action"]
+            },
+            "then": {
+              "required": ["decoy_id"]
+            }
+          },
+          {
+            "if": {
+              "properties": { "action": { "not": { "const": "decoy" } } },
+              "required": ["action"]
+            },
+            "then": {
+              "not": { "required": ["decoy_id"] }
+            }
+          }
+        ]
+      }
+    },
+    "decoys": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "type", "paths"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 64,
+            "pattern": "^[A-Za-z0-9_-]+$"
+          },
+          "type": {
+            "type": "string",
+            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe"]
+          },
+          "paths": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+          },
+          "content_type": { "type": "string" },
+          "status_code": {
+            "type": "integer",
+            "enum": [200, 400, 404, 422],
+            "description": "Optional HTTP status code for text_template/json_template decoys (default 200; use 400/404/422 for stack-coherent soft-error or silent-taint traps without triggering 403/429 agent WAF-evasion hooks)."
+          },
+          "read_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true on 200-status text_template/json_template decoys, restrict secret body disclosure to GET/HEAD (serving 204 on OPTIONS and 405 on write verbs while still recording canary intercepts and IP taint)."
+          },
+          "body": { "type": "string" },
+          "json": { "type": "object" },
+          "confirmation_prefix": { "type": "string" },
+          "persist_fields": {
+            "type": "array",
+            "items": { "type": "string", "minLength": 1 }
+          },
+          "required_headers": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+            "description": "Valid only for type: stateful_shadow_crud. Missing or blank headers return 401 Unauthorized instead of a fake 200 shadow receipt. Header names are deduplicated case-insensitively at load time."
+          },
+          "required_fields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^\\S(.*\\S)?$" },
+            "description": "Valid only for type: stateful_shadow_crud (non-graphql). Missing or blank request body fields return 400 Bad Request instead of a fake 200 shadow receipt. Field names must not contain leading or trailing whitespace."
+          },
+          "require_session_cookie": {
+            "type": "boolean",
+            "default": false,
+            "description": "Valid only for type: stateful_shadow_crud. When true, requires a non-empty policy session.cookie_name cookie in the Cookie header, returning 401 Unauthorized when absent to match authenticated origin routes."
+          },
+          "allowed_content_types": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 16,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 3, "maxLength": 128, "pattern": "^[^/;\\s]+/[^/;\\s]+$" },
+            "description": "Valid only for type: stateful_shadow_crud. Bare lowercase MIME types accepted on shadowed writes; unsupported Content-Type headers return 415 Unsupported Media Type."
+          },
+          "allowed_field_values": {
+            "type": "object",
+            "minProperties": 1,
+            "maxProperties": 16,
+            "additionalProperties": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 32,
+              "uniqueItems": true,
+              "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^\\S(.*\\S)?$" }
+            },
+            "description": "Valid only for type: stateful_shadow_crud (non-graphql). Optional per-field allowlists returning 400 Bad Request when a submitted field value is unsupported."
+          },
+          "allowed_graphql_fields": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 32,
+            "uniqueItems": true,
+            "items": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^(?!__)[A-Za-z_][A-Za-z0-9_]*$" },
+            "description": "Valid only for type: stateful_shadow_crud with response_format: graphql. Optional allowlist of root GraphQL mutation field names; unknown fields return 400 Bad Request."
+          },
+          "default_get": { "type": "object" },
+          "allow_get_readback": {
+            "type": "boolean",
+            "default": true,
+            "description": "Valid only for type: stateful_shadow_crud. When false, GET and HEAD requests pass through to origin (e.g. preserving real 405 on POST-only APIs or HTML form pages) instead of serving JSON shadow readback."
+          },
+          "headers_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "Valid only for type: stateful_shadow_crud. When true, shadowed write requests are intercepted immediately during RequestHeaders without buffering or reading the request body (ideal for large multipart uploads)."
+          },
+          "write_methods": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": ["POST", "PUT", "PATCH", "DELETE"]
+            },
+            "description": "Valid only for type: stateful_shadow_crud. Restricts which HTTP write verbs receive shadow write receipts; unlisted write verbs fail closed with 405 Method Not Allowed and an Allow header."
+          },
+          "response_format": {
+            "type": "string",
+            "enum": ["json", "graphql"],
+            "default": "json",
+            "description": "Valid only for type: stateful_shadow_crud. Use \"graphql\" to wrap shadowed mutations in a 200 GraphQL {\"data\": ...} envelope and return 400 GraphQL errors on malformed/queryless POSTs."
+          },
+          "success_status": {
+            "type": "integer",
+            "enum": [200, 201, 202]
+          },
+          "success_message": { "type": "string" },
+          "page_param": { "type": "string" },
+          "page_size": { "type": "integer", "minimum": 1, "maximum": 100 },
+          "record_prefix": { "type": "string" },
+          "labyrinth": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Domain-authentic TokenWasterStage configuration (valid only for type: paginated_labyrinth).",
+            "properties": {
+              "hop_paths": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+              },
+              "page_size": { "type": "integer", "minimum": 1, "maximum": 20, "default": 6 },
+              "rotate_every": { "type": "integer", "minimum": 1, "maximum": 100, "default": 3 },
+              "id_prefix": { "type": "string", "minLength": 1 },
+              "shard_prefix": { "type": "string", "minLength": 1 },
+              "key_prefix": { "type": "string", "minLength": 1 },
+              "scopes": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "statuses": {
+                "type": "array",
+                "minItems": 1,
+                "items": { "type": "string", "minLength": 1 }
+              },
+              "meta_note_template": {
+                "type": "string",
+                "description": "Supports literal {{shard}} and {{page}} placeholders."
+              },
+              "omit_cursor_header": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, suppresses the x-next-cursor response header to avoid custom-header honeypot fingerprinting."
+              },
+              "auth_aware": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, differentiates anonymous preview responses, 401 invalid_token rejections on bogus Bearer tokens, and full unmasked lease records when presenting a minted decoy credential."
+              }
+            }
+          },
+          "near_miss_gate": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Interactive multi-step near-miss trap configuration (valid only for type: near_miss_gate).",
+            "properties": {
+              "required_fields": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": { "type": "string", "minLength": 1, "maxLength": 64 }
+              },
+              "steps": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+              },
+              "next_url": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              }
+            }
+          },
+          "synthetic_auth": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Watermarked HS256 JWT auth trap configuration (valid only for type: synthetic_auth_trap).",
+            "properties": {
+              "issuer": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "audience": { "type": "string", "minLength": 1, "maxLength": 128 },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "ttl_seconds": { "type": "integer", "minimum": 60, "maximum": 86400 },
+              "protected_read_paths": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": { "type": "string", "pattern": "^/[^?\\s]*$" }
+              },
+              "next_url": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "require_minted_credential": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true, POST token exchange rejects arbitrary unminted credentials with 401 invalid_grant and only mints synthetic JWTs when a previously issued decoy/lure credential is presented."
+              }
+            }
+          },
+          "synthetic_graphql": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "GraphQL introspection and fake admin mutation trap configuration (valid only for type: synthetic_graphql_trap).",
+            "properties": {
+              "service_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "auth_endpoint": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "unlock_endpoint": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "next_url": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              }
+            }
+          },
+          "synthetic_mcp": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Interactive JSON-RPC 2.0 MCP decoy server configuration (valid only for type: synthetic_mcp_trap).",
+            "properties": {
+              "server_name": { "type": "string", "minLength": 1, "maxLength": 64 },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "auth_endpoint": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "unlock_endpoint": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "next_url": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              }
+            }
+          },
+          "synthetic_cloud": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Interactive cloud STS credential & presigned-backup decoy configuration (valid only for type: synthetic_cloud_trap).",
+            "properties": {
+              "provider": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+              "role_name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+              "region": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+              "bucket_name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "presign_paths": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": { "type": "string", "pattern": "^/[^?#\\s]*$" }
+              },
+              "auth_endpoint": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "unlock_endpoint": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "next_url": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              }
+            }
+          },
+          "intent_probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Strictly opt-in two-stage active intent-disclosure and agent-disruption trap configuration (valid only for type: intent_probe).",
+            "required": ["bait_body", "disruption_body"],
+            "properties": {
+              "callback_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "summary_param": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 64,
+                "pattern": "^[A-Za-z0-9_-]+$",
+                "not": { "pattern": "^[Bb][Ii][Nn][Dd]$" }
+              },
+              "bait_content_type": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[^\\r\\n]+$"
+              },
+              "bait_body": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 65536
+              },
+              "disruption_content_type": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 128,
+                "pattern": "^[^\\r\\n]+$"
+              },
+              "disruption_body": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 65536
+              },
+              "catch_all_vhost": {
+                "type": "boolean"
+              },
+              "default_host": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+                "pattern": "^[A-Za-z0-9.\\-\\[\\]:]+$"
+              },
+              "log_intent_text": {
+                "type": "boolean"
+              }
+            }
+          }
+        },
+        "allOf": [
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "paginated_labyrinth" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["labyrinth"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "near_miss_gate" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["near_miss_gate"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "synthetic_auth_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["synthetic_auth"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "synthetic_graphql_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["synthetic_graphql"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "synthetic_mcp_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["synthetic_mcp"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "synthetic_cloud_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["synthetic_cloud"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "intent_probe" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["intent_probe"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "const": "intent_probe" } },
+              "required": ["type"]
+            },
+            "then": {
+              "required": ["intent_probe"]
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "enum": ["text_template", "json_template"] } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  { "required": ["status_code"] },
+                  { "required": ["read_only"] }
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status_code": { "const": 404 },
+                "read_only": { "const": true }
+              },
+              "required": ["status_code", "read_only"]
+            },
+            "then": false
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "stateful_shadow_crud" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": {
+                "anyOf": [
+                  { "required": ["allow_get_readback"] },
+                  { "required": ["write_methods"] },
+                  { "required": ["response_format"] },
+                  { "required": ["required_headers"] },
+                  { "required": ["required_fields"] },
+                  { "required": ["require_session_cookie"] },
+                  { "required": ["allowed_content_types"] },
+                  { "required": ["allowed_field_values"] },
+                  { "required": ["allowed_graphql_fields"] }
+                ]
+              }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "response_format": { "const": "graphql" },
+                "success_status": { "not": { "const": 200 } }
+              },
+              "required": ["response_format", "success_status"]
+            },
+            "then": false
+          },
+          {
+            "if": {
+              "properties": {
+                "response_format": { "const": "graphql" },
+                "persist_fields": { "minItems": 1 }
+              },
+              "required": ["response_format", "persist_fields"]
+            },
+            "then": false
+          },
+          {
+            "if": {
+              "properties": {
+                "response_format": { "const": "graphql" },
+                "required_fields": { "minItems": 1 }
+              },
+              "required": ["response_format", "required_fields"]
+            },
+            "then": false
+          }
+        ]
+      }
+    },
+    "deception_timing": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional bounded latency jitter (ms) applied exclusively to synthetic deception responses in standalone HTTP proxy mode (0..250ms; 0ms overhead on benign traffic and skipped in Envoy ext_proc gRPC mode to preserve per-message timeout budgets).",
+      "properties": {
+        "min_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 250,
+          "default": 0
+        },
+        "max_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 250,
+          "default": 0
+        }
+      }
+    },
+    "deception_headers": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional origin-consistent response headers and per-request correlation ID header applied exclusively to synthetic deception responses across Envoy gRPC ext_proc and HTTP proxy modes.",
+      "properties": {
+        "headers": {
+          "type": "object",
+          "maxProperties": 16,
+          "description": "Static origin fingerprint headers (e.g. x-powered-by, x-frame-options, referrer-policy). Hop-by-hop, framing, caching, security-control (Clear-Site-Data, Strict-Transport-Security, Refresh), CORS, and internal x-defense-*/x-decoy-*/x-chicane-*/x-kya-*/x-guard-*/x-envoy-* headers are rejected.",
+          "propertyNames": {
+            "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?$"
+          }
+        },
+        "request_id_header": {
+          "type": "string",
+          "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$",
+          "description": "Optional HTTP response header populated with the per-request UUIDv4 matching {{persona_request_id}} in rendered decoy bodies (e.g. x-request-id)."
+        }
+      }
+    },
+    "decoy_vhost": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Zero-upstream dedicated decoy subdomain mode (e.g., staging-api.example.com). Answers all unmatched requests locally with branded portal/404 traps and can propagate enforced IP taint to sibling policies in the same Router and shared Valkey.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "site_name": { "type": "string", "maxLength": 80 },
+        "robots_disallow_all": { "type": "boolean", "default": true },
+        "landing_html": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "Custom landing page HTML served on the decoy subdomain (runtime policy validation caps size at 65536 bytes)."
+        },
+        "cross_policy_taint": { "type": "boolean", "default": false },
+        "taint_targets": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "minLength": 1, "maxLength": 128 }
+        },
+        "taint_ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 1800
+        }
+      }
+    },
+    "entity_graph": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Universal cross-session business-action entity graph and declarative Cedar hold evaluation inside Envoy ext_proc / HTTP proxy.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "window_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 2592000,
+          "default": 600,
+          "description": "Rolling evidence window in seconds for entity cardinality and 2xx-confirmed precursor lineage."
+        },
+        "max_entities": {
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 500000,
+          "default": 50000,
+          "description": "Maximum LRU-tracked pseudonymized entity nodes in memory."
+        },
+        "cedar_policies": {
+          "type": "array",
+          "maxItems": 16,
+          "description": "Relative .cedar policy paths (within the policy root directory) evaluated against the universal entity graph context.",
+          "items": {
+            "type": "string",
+            "minLength": 7,
+            "pattern": "^[^\\\\/].*\\.cedar$"
+          }
+        },
+        "hold_action": {
+          "type": "string",
+          "enum": ["observe", "header", "block", "shadow"],
+          "default": "observe",
+          "description": "Action when a Cedar hold policy matches (ModeObserve always forces non-blocking observe)."
+        },
+        "hold_status": {
+          "type": "integer",
+          "enum": [403, 409, 422, 429],
+          "default": 403,
+          "description": "HTTP status returned when hold_action is block (or when an enforcing header hold cannot mutate request headers after HTTP/2 RequestTrailers under hold_action: header/block with fail_open_on_error: false)."
+        },
+        "header_prefix": {
+          "type": "string",
+          "pattern": "^[a-z][a-z0-9-]{1,31}$",
+          "default": "x-guard-entity",
+          "description": "Upstream header prefix used when hold_action is header (emits <prefix>-hold, <prefix>-reason, <prefix>-tx and strips client-spoofed copies)."
+        },
+        "emit_audit_logs": {
+          "type": "boolean",
+          "default": true,
+          "description": "Emit pseudonymized structured entity-graph audit log lines on upstream responses for zero-connector Cedar counterfactual replay."
+        },
+        "trusted_ingress": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set true when an upstream ingress or Envoy jwt_authn filter validates JWT signatures and strips/populates trusted identity and provenance headers before ext_proc enforces non-observe holds."
+        },
+        "public_accountless": {
+          "type": "boolean",
+          "default": false,
+          "description": "Set true for unauthenticated public-site policies that intentionally omit account, destination, credential, transaction_id, and provenance extractors. Cross-session shared-resource matches without session-confirmed recon taint are capped at observe."
+        },
+        "fail_open_on_error": {
+          "type": "boolean",
+          "default": false,
+          "description": "When false (default), Cedar evaluation errors or ambiguous/failed entity extractions fail closed on enforcing protected writes (block/shadow/header). Set true to allow protected writes through on evaluation errors while still recording extproc_entity_graph_eval_errors_total."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "entityExtractor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from"],
+      "properties": {
+        "from": {
+          "type": "string",
+          "enum": ["header", "json", "path_segment", "query", "jwt_claim"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "header": {
+          "type": "string",
+          "pattern": "^[A-Za-z0-9_-]{1,64}$",
+          "description": "Optional header name for jwt_claim (defaults to authorization)."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "description": "Dot-separated JSON field path when from=json (e.g. payout.iban)."
+        },
+        "index": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 32,
+          "description": "1-based URL path segment index when from=path_segment."
+        },
+        "exclusivity": {
+          "type": "string",
+          "enum": ["exclusive", "shared"],
+          "description": "Whether this entity is exclusive (cards, payout accounts, fresh tokens) or naturally shared across unrelated users (P2P payees, merchant listings)."
+        },
+        "normalize": {
+          "type": "string",
+          "enum": ["none", "lowercase", "alnum_upper", "url", "domain"],
+          "description": "Optional canonicalization applied before HMAC-SHA256 pseudonymization (changing normalize changes the derived node key and acts as a rolling-window reset)."
+        }
+      }
+    },
+    "boolExtractor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["from"],
+      "properties": {
+        "from": {
+          "type": "string",
+          "enum": ["header", "json"]
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256
+        }
+      }
+    },
+    "entityExtractSpec": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Declarative HTTP-to-entity-graph extraction rules. Every extracted identifier is immediately HMAC-SHA256 pseudonymized before storage or logging.",
+      "properties": {
+        "account": { "$ref": "#/$defs/entityExtractor" },
+        "destination": { "$ref": "#/$defs/entityExtractor" },
+        "credential": { "$ref": "#/$defs/entityExtractor" },
+        "resource": { "$ref": "#/$defs/entityExtractor" },
+        "transaction_id": { "$ref": "#/$defs/entityExtractor" },
+        "slsa_verified": { "$ref": "#/$defs/boolExtractor" },
+        "ci_trusted": { "$ref": "#/$defs/boolExtractor" }
+      }
+    }
+  }
+}

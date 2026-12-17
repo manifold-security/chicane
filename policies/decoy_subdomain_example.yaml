@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=./schema.json
+# Zero-upstream dedicated decoy subdomain policy example.
+# Point an unused tempting subdomain (e.g. staging-api.example.com) at Envoy/guard-proxy
+# alongside your production policies in EXTRA_POLICY_PATHS; all hits are served locally with
+# zero real backend, dedicated trap/replay hits propagate enforced IP taint to sibling production
+# policies, and generic landing/login/404 hits are recorded as observation-only.
+
+name: staging-decoy-subdomain
+description: "Dedicated zero-upstream decoy subdomain with cross-policy IP taint propagation."
+hosts:
+  - staging-api.example.com
+  - internal-staging.example.com
+
+imports:
+  - packs/common_scanner_traps.yaml
+  - packs/ssrf_traps.yaml
+  - packs/whitebox_labyrinth.yaml
+
+session:
+  cookie_name: __Host-staging-sid
+  trusted_xff_hops: 0
+  ttl_seconds: 1800
+
+deception_timing:
+  min_ms: 15
+  max_ms: 45
+
+deception_headers:
+  headers:
+    x-frame-options: DENY
+    referrer-policy: strict-origin-when-cross-origin
+    permissions-policy: camera=(), microphone=(), geolocation=(), interest-cohort=()
+
+decoy_vhost:
+  enabled: true
+  site_name: "Example Internal Staging"
+  robots_disallow_all: true
+  cross_policy_taint: true
+  taint_ttl_seconds: 3600
+
+routing:
+  static_prefixes:
+    - /static/
+  api_prefixes:
+    - /api/
+    - /internal/
+  protected_writes: []

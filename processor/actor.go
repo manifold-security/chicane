@@ -1,0 +1,694 @@
+package processor
+
+import (
+	"math"
+	"net/http"
+	"regexp"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	lru "github.com/hashicorp/golang-lru/v2"
+	"github.com/x-way/crawlerdetect"
+)
+
+// ActorClass separates autonomous AI/LLM agents from classic scripts and human browsers.
+// Grounded in:
+//   - "Say Shibboleth: Fingerprinting the LLMs and Harnesses Behind Agentic Attacks" (2026)
+//   - "LLM Agent Honeypot: Monitoring AI Hacking Agents in the Wild" (Reworr & Volkov, 2024–2026)
+//   - Autonomous Web-Agent Behavioral & Proof-of-Agentness (PoA) research (arXiv 2025–2026)
+type ActorClass string
+
+const (
+	ActorUnknown       ActorClass = "unknown"
+	ActorHuman         ActorClass = "human"
+	ActorClassicScript ActorClass = "classic_script"
+	ActorAIAgent       ActorClass = "ai_agent"
+)
+
+// Preallocated static evidence slices avoid per-request heap allocations inside shard locks.
+var (
+	evShibboleth                = []string{"shibboleth_declarative_disclosure"}
+	evIntentDisclosure          = []string{"intent_probe_callback_disclosure"}
+	evCanaryTokenReplay         = []string{"canary_token_replayed"}
+	evCrossSessCanaryReplay     = []string{"cross_session_canary_token_replay"}
+	evWatermarkBleed            = []string{"cross_session_polymorphic_watermark_bleed"}
+	evWatermarkBleedLLM         = []string{"cross_session_polymorphic_watermark_bleed", "capability_probe_semantic_json_repair_without_ui"}
+	evWatermarkBleedOffensiveUA = []string{"cross_session_polymorphic_watermark_bleed", "declared_aof_harness_ua"}
+	evWatermarkBleedThink       = []string{"cross_session_polymorphic_watermark_bleed", "llm_inference_think_time_band"}
+	evProbeLLM                  = []string{"capability_probe_semantic_json_repair_without_ui"}
+	evProbeScript               = []string{"capability_probe_blind_script_replay"}
+	evOffensiveAgentUA          = []string{"declared_aof_harness_ua"}
+	evScriptUA                  = []string{"declared_script_or_crawler_ua"}
+	evAICrawlerUA               = []string{"declared_ai_crawler_ua"}
+	evSub250msBurst             = []string{"sub_250ms_headless_burst", "zero_static_assets"}
+	evMetronomic                = []string{"metronomic_fixed_interval_cadence", "zero_static_assets"}
+	evCanaryThink               = []string{"exhaustive_canary_enumeration", "llm_inference_think_time_band"}
+	evPassiveLLM                = []string{"llm_inference_think_time_band", "zero_static_assets"}
+	evHumanBasic                = []string{"browser_subresources_or_form_render"}
+	evHumanSecFetch             = []string{"browser_subresources_or_form_render", "sec_fetch_metadata_present"}
+	evHumanNavHeaders           = []string{"browser_navigation_headers_present"}
+	evCELOverride               = []string{"cel_rule_actor_override"}
+	evDecisionOverride          = []string{"active_decision_actor_override"}
+	evCanaryFallback            = []string{"canary_probe_hit"}
+	evInsufficient              = []string{"insufficient_session_history"}
+
+	// Overlay of declared AI/RAG indexing crawlers (aligned with ai-robots-txt/ai.robots.txt)
+	// so telemetry separates declared_ai_crawler_ua from generic crawlers/scripts detected by
+	// github.com/x-way/crawlerdetect, while reserving ai_agent for adaptive agent behavior.
+	aiCrawlerUATokens = [...]string{
+		"gptbot", "oai-searchbot", "claudebot", "claude-web",
+		"anthropic-ai", "perplexitybot", "linkupbot", "keenablebot", "exasearchbot", "ccbot",
+		"amazonbot", "meta-externalagent", "cohere-ai", "diffbot", "youbot",
+		"firecrawl", "applebot-extended",
+	}
+
+	// Wire-observable prefixes of autonomous offensive agent frameworks (AOFs),
+	// matching exact User-Agent prefixes rather than broad substrings to prevent false positives:
+	//   - artex-enrich/ (ARTEX / ARTEX-Ultra enrich/enrich.go asset prober)
+	//   - norma/        (ARTEX / ARTEX-Ultra norma SDK WebFetch, including ReadOnlyMode first contact)
+	offensiveAgentUAPrefixes = [...]string{
+		"artex-enrich/", "norma/",
+	}
+
+	// Targeted security scanners supplemented alongside crawlerdetect (checked before benign
+	// crawler sampling so spoofed scanner UAs like "nuclei Googlebot/2.1" always log at 100% INFO).
+	extraScannerUATokens = [...]string{
+		"nuclei", "sqlmap", "ffuf", "gobuster", "dirbuster", "nikto", "masscan", "zgrab", "watchtowr",
+	}
+
+	// Additional offensive scanner product tokens matched strictly at product-token boundaries
+	// so package identifiers like Facebook Android's "FBPN/com.facebook.katana" never false-positive.
+	extraScannerProductTokens = [...]string{
+		"caido", "feroxbuster", "katana", "dalfox", "xsstrike", "commix", "metasploit", "wfuzz",
+	}
+
+	// Fallback monitor token pattern classified as classic_script (100% INFO) when a UA does not
+	// match the strict product/version benign crawler pattern (prevents silent regressions for
+	// non-standard Dash0 UAs like "custom-dash0-probe" without matching unrelated words like
+	// "AcmeDashboardDash01/2.0").
+	extraMonitorFallbackRe = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])dash0(?:$|[^0-9])`)
+
+	// Mask entire whitespace-delimited URL tokens before matching benign crawler product tokens
+	// so URLs containing legal URI characters like "(" / ")" / ";" (e.g.
+	// "https://example.com/a(1);Googlebot/2.1") cannot leak a product token into the matcher.
+	uaURLRe = regexp.MustCompile(`(?i)https?://\S+`)
+
+	// Declared synthetic monitors, major search crawlers, and social/feed preview fetchers
+	// matched strictly at complete product/version token boundaries. They still count toward
+	// extproc_actor_class_total{class="classic_script"}, and sample passive `elevated_actor_observed`
+	// logs (1-in-20 INFO + DEBUG) on benign read-only GET/HEAD traffic once the remainder of the
+	// UA passes crawlerdetect with no other script/crawler identity.
+	benignMonitorOrSearchUARe = regexp.MustCompile(
+		`(?i)(?:^|[\s(;])(?:dash0(?:synthetic)?|googlebot|bingbot|applebot|duckduckbot|yandexbot|baiduspider|facebookexternalhit|twitterbot|linkedinbot|slackbot(?:-linkexpanding)?|discordbot|feedly)/[0-9]+(?:\.[0-9]+)*(?:$|[\s);,])`,
+	)
+
+	// Bounded LRU memoizing UA classification results so regex evaluation runs at most once per
+	// distinct User-Agent string (max ~1 MiB at 4096 x 256 B).
+	uaClassCache = mustNewUAClassCache(4096)
+)
+
+type uaClassInfo struct {
+	kind             uaKind
+	quietElevatedLog bool
+}
+
+func mustNewUAClassCache(size int) *lru.Cache[string, uaClassInfo] {
+	c, err := lru.New[string, uaClassInfo](size)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
+type uaKind uint8
+
+const (
+	uaKindNone uaKind = iota
+	uaKindOffensiveAgent
+	uaKindAICrawler
+	uaKindCrawlerOrScript
+)
+
+// ActorVerdict is emitted into structured JSON logs, Prometheus counters, and debug headers.
+type ActorVerdict struct {
+	Class            ActorClass `json:"actor_class"`
+	Confidence       float64    `json:"confidence"`
+	Evidence         []string   `json:"evidence,omitempty"`
+	DisclosedModel   string     `json:"disclosed_model,omitempty"`
+	DisclosedHarness string     `json:"disclosed_harness,omitempty"`
+	DisclosedIntent  string     `json:"disclosed_intent,omitempty"`
+	// AdvisoryOnly marks weak first-hit telemetry classifications (such as navigation-header
+	// fallbacks) that must not exempt a session from async evaluation.
+	AdvisoryOnly bool `json:"-"`
+	// QuietElevatedLog suppresses repetitive passive `elevated_actor_observed` INFO logs for
+	// declared benign health monitors and search/social/feed crawlers on read-only traffic.
+	QuietElevatedLog bool `json:"-"`
+}
+
+const maxSessionSamplePaths = 10
+
+// SessionTelemetry stores compact bounded sliding telemetry per session for <0.5ms classification.
+type SessionTelemetry struct {
+	completed                  map[string]int64 // most recent confirmed precursor per configured action, under the session shard lock
+	tsBuf                      [32]float64
+	Timestamps                 []float64
+	samplePathBuf              [maxSessionSamplePaths]string
+	SamplePaths                []string
+	LastSeen                   float64
+	StaticCount                int
+	DynamicCount               int
+	SecFetchCount              int
+	FormRendered               bool
+	FormExpiresAt              time.Time
+	FormSyncedAt               time.Time
+	CanaryTripped              bool
+	ReconConfirmed             bool      // enforcement-eligible recon (origin-verified decoy/labyrinth hit or enforced token replay)
+	AttackWaveTainted          bool      // cookie-bound 404 attack wave (404-only labyrinth eligibility; never standalone Cedar hold or write shadowing)
+	AttackWaveExpiresAt        time.Time // bounded 10m TTL for AttackWaveTainted even if benign traffic keeps the 30m session alive
+	CanaryTokenReplayed        bool
+	CanaryTokenCrossSessionHit bool
+	WatermarkBleed             bool
+	WatermarkForeignHit        bool
+	ProbeLLMConfirmed          bool
+	ProbeScriptReplay          bool
+	SchemaRepairConfirmed      bool
+	SchemaRepairExpiresAt      time.Time
+	lastProtected4xxRoute      string
+	lastProtected4xxAt         time.Time
+	lastProtectedClearedAt     time.Time
+	uaCategory                 uaKind
+	DisclosedModel             string
+	DisclosedHarness           string
+	IntentDisclosed            bool
+	DisclosedIntent            string
+	UserAgent                  string
+}
+
+func (st *SessionTelemetry) Record(ts float64, isStatic bool, hasSecFetch bool, ua string) {
+	info := uaClassInfo{kind: st.uaCategory}
+	if ua != "" && ua != st.UserAgent {
+		info = classifyUAInfo(ua)
+	}
+	st.record(ts, isStatic, hasSecFetch, ua, info)
+}
+
+// record updates telemetry using a precomputed uaClassInfo so callers holding a shard lock
+// never run crawlerdetect regex evaluation under the mutex.
+func (st *SessionTelemetry) record(ts float64, isStatic bool, hasSecFetch bool, ua string, info uaClassInfo) {
+	st.recordWithDeferredStatic(ts, isStatic, false, hasSecFetch, ua, info)
+}
+
+func (st *SessionTelemetry) recordWithDeferredStatic(ts float64, isStatic, deferStaticCredit, hasSecFetch bool, ua string, info uaClassInfo) {
+	st.LastSeen = ts
+	if st.Timestamps == nil {
+		st.Timestamps = st.tsBuf[:0]
+	}
+	if len(st.Timestamps) >= len(st.tsBuf) {
+		copy(st.Timestamps, st.Timestamps[1:])
+		st.Timestamps[len(st.tsBuf)-1] = ts
+	} else {
+		st.Timestamps = append(st.Timestamps, ts)
+	}
+	if !deferStaticCredit {
+		if isStatic {
+			st.StaticCount++
+		} else {
+			st.DynamicCount++
+		}
+	}
+	if hasSecFetch {
+		st.SecFetchCount++
+	}
+	if ua != "" && ua != st.UserAgent {
+		st.UserAgent = ua
+		st.uaCategory = info.kind
+	}
+}
+
+// recordSamplePath appends a sanitized dynamic "METHOD /path" entry into the bounded fixed-size
+// ring buffer, collapsing consecutive identical polls so multi-step recon/mutation chains stay visible.
+func (st *SessionTelemetry) recordSamplePath(entry string) {
+	if entry == "" {
+		return
+	}
+	if st.SamplePaths == nil {
+		st.SamplePaths = st.samplePathBuf[:0]
+	}
+	if n := len(st.SamplePaths); n > 0 && st.SamplePaths[n-1] == entry {
+		return
+	}
+	if len(st.SamplePaths) >= len(st.samplePathBuf) {
+		copy(st.SamplePaths, st.SamplePaths[1:])
+		st.SamplePaths[len(st.samplePathBuf)-1] = entry
+	} else {
+		st.SamplePaths = append(st.SamplePaths, entry)
+	}
+}
+
+// isBrowserNavigationHeaders reports whether a request bears full top-level HTML document
+// Fetch Metadata so first-hit / CDN-cached page loads can emit an advisory human verdict.
+func isBrowserNavigationHeaders(hdrs map[string]string) bool {
+	if !strings.EqualFold(strings.TrimSpace(hdrs["sec-fetch-mode"]), "navigate") {
+		return false
+	}
+	if !strings.EqualFold(strings.TrimSpace(hdrs["sec-fetch-dest"]), "document") {
+		return false
+	}
+	if strings.TrimSpace(hdrs["sec-fetch-site"]) == "" || strings.TrimSpace(hdrs["accept-language"]) == "" {
+		return false
+	}
+	return acceptsHTML(hdrs["accept"])
+}
+
+// acceptsHTML reports whether an HTTP Accept header includes a text/html media range with a
+// valid positive RFC 9110 quality value (default 1.0 when `q` is omitted).
+func acceptsHTML(accept string) bool {
+	for part := range strings.SplitSeq(accept, ",") {
+		media, params, hasParams := strings.Cut(part, ";")
+		if !strings.EqualFold(strings.TrimSpace(media), "text/html") {
+			continue
+		}
+		if !hasParams {
+			return true
+		}
+		valid := true
+		for param := range strings.SplitSeq(params, ";") {
+			k, v, ok := strings.Cut(param, "=")
+			if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
+				continue
+			}
+			if !isPositiveQValue(strings.TrimSpace(v)) {
+				valid = false
+				break
+			}
+		}
+		if valid {
+			return true
+		}
+	}
+	return false
+}
+
+// isPositiveQValue validates RFC 9110 §12.4.2 qvalue syntax in (0, 1] (0..3 decimal places).
+func isPositiveQValue(qv string) bool {
+	if qv == "" || len(qv) > 5 {
+		return false
+	}
+	if dot := strings.IndexByte(qv, '.'); dot >= 0 && len(qv)-dot-1 > 3 {
+		return false
+	}
+	for i := range len(qv) {
+		c := qv[i]
+		if (c < '0' || c > '9') && c != '.' {
+			return false
+		}
+	}
+	f, err := strconv.ParseFloat(qv, 64)
+	return err == nil && !math.IsNaN(f) && f > 0 && f <= 1
+}
+
+func classifyUA(ua string) uaKind {
+	return classifyUAInfo(ua).kind
+}
+
+func classifyUAInfo(ua string) uaClassInfo {
+	trimmed := strings.TrimSpace(ua)
+	if trimmed == "" {
+		return uaClassInfo{}
+	}
+	if len(trimmed) > maxHeaderValueLen {
+		trimmed = trimmed[:maxHeaderValueLen]
+	}
+	if cached, ok := uaClassCache.Get(trimmed); ok {
+		return cached
+	}
+	info := classifyUAUncached(trimmed)
+	uaClassCache.Add(trimmed, info)
+	return info
+}
+
+func classifyUAUncached(trimmed string) uaClassInfo {
+	uaLow := strings.ToLower(trimmed)
+	for _, pref := range offensiveAgentUAPrefixes {
+		if strings.HasPrefix(uaLow, pref) {
+			return uaClassInfo{kind: uaKindOffensiveAgent}
+		}
+	}
+	for _, tok := range aiCrawlerUATokens {
+		if strings.Contains(uaLow, tok) {
+			return uaClassInfo{kind: uaKindAICrawler}
+		}
+	}
+	// Check explicit security scanners before benign crawler tokens so spoofed scanner UAs
+	// (e.g. "nuclei Googlebot/2.1") never suppress elevated telemetry logs.
+	for _, tok := range extraScannerUATokens {
+		if strings.Contains(uaLow, tok) {
+			return uaClassInfo{kind: uaKindCrawlerOrScript}
+		}
+	}
+	for _, tok := range extraScannerProductTokens {
+		if containsProductToken(uaLow, tok) {
+			return uaClassInfo{kind: uaKindCrawlerOrScript}
+		}
+	}
+	// Mask whitespace-delimited URLs before matching benign monitor/search product tokens,
+	// then strip the recognized benign token and run crawlerdetect on the remainder so mixed
+	// identities (e.g. "Apache-HttpClient/4.5 (compatible; Googlebot/2.1)" or "curl/8.7.1 ...")
+	// are still detected as classic_script without log suppression.
+	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
+	if benignMonitorOrSearchUARe.MatchString(nonURL) {
+		remainder := benignMonitorOrSearchUARe.ReplaceAllString(nonURL, " ")
+		if !crawlerdetect.IsCrawler(remainder) && !extraMonitorFallbackRe.MatchString(remainder) {
+			return uaClassInfo{kind: uaKindCrawlerOrScript, quietElevatedLog: true}
+		}
+		return uaClassInfo{kind: uaKindCrawlerOrScript}
+	}
+	if crawlerdetect.IsCrawler(trimmed) {
+		return uaClassInfo{kind: uaKindCrawlerOrScript}
+	}
+	// Match fallback monitor tokens only outside masked URLs at product boundaries so a browser
+	// UA mentioning a monitor URL or unrelated identifier like "AcmeDashboardDash01/2.0" stays unaffected.
+	if extraMonitorFallbackRe.MatchString(nonURL) {
+		return uaClassInfo{kind: uaKindCrawlerOrScript}
+	}
+	return uaClassInfo{}
+}
+
+// containsProductToken reports whether tok appears in a lowercased User-Agent string as an
+// independent product token (bounded on the left by start-of-string, whitespace, '(', or ';',
+// and on the right by end-of-string, '/', whitespace, ')', ';', ',', '-', or '_'), preventing
+// dotted package-name collisions such as Facebook Android's "FBPN/com.facebook.katana".
+func containsProductToken(uaLow, tok string) bool {
+	offset := 0
+	for offset <= len(uaLow)-len(tok) {
+		rel := strings.Index(uaLow[offset:], tok)
+		if rel < 0 {
+			return false
+		}
+		start := offset + rel
+		end := start + len(tok)
+		leftOK := start == 0 || uaLow[start-1] == ' ' || uaLow[start-1] == '\t' || uaLow[start-1] == '(' || uaLow[start-1] == ';'
+		rightOK := end == len(uaLow) || uaLow[end] == '/' || uaLow[end] == ' ' || uaLow[end] == '\t' ||
+			uaLow[end] == ')' || uaLow[end] == ';' || uaLow[end] == ',' || uaLow[end] == '-' || uaLow[end] == '_'
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
+// shouldSampleBenignElevatedLog reports whether a passive `elevated_actor_observed` log is
+// eligible for 1-in-N INFO sampling (+ DEBUG) rather than 100% INFO logging. Only ordinary
+// read-only GET/HEAD requests with an unambiguous benign monitor/search/social/feed UA qualify;
+// any non-GET/HEAD method, suspicious path, canary hit, CEL match, protected write, or active
+// decision is always logged at 100% INFO.
+func shouldSampleBenignElevatedLog(rc *RequestContext) bool {
+	if rc == nil || !rc.Actor.QuietElevatedLog {
+		return false
+	}
+	isReadOnly := rc.Method == http.MethodGet || rc.Method == http.MethodHead
+	return isReadOnly && !rc.SuspiciousPath && !rc.CanaryTripped && !rc.IsProtected && rc.MatchedCELRuleID == "" && rc.ActiveDecision == nil
+}
+
+// Classify evaluates active capability proofs first, then falls back to passive cadence & browser invariants.
+func (st *SessionTelemetry) Classify() ActorVerdict {
+	if st.DisclosedModel != "" || st.DisclosedHarness != "" {
+		return ActorVerdict{
+			Class:            ActorAIAgent,
+			Confidence:       0.99,
+			Evidence:         evShibboleth,
+			DisclosedModel:   st.DisclosedModel,
+			DisclosedHarness: st.DisclosedHarness,
+			DisclosedIntent:  st.DisclosedIntent,
+		}
+	}
+	if st.IntentDisclosed {
+		return ActorVerdict{
+			Class:           ActorAIAgent,
+			Confidence:      0.99,
+			Evidence:        evIntentDisclosure,
+			DisclosedIntent: st.DisclosedIntent,
+		}
+	}
+	if st.WatermarkBleed {
+		if st.ProbeLLMConfirmed {
+			return ActorVerdict{
+				Class:      ActorAIAgent,
+				Confidence: 0.99,
+				Evidence:   evWatermarkBleedLLM,
+			}
+		}
+		if !st.ProbeScriptReplay && st.uaCategory == uaKindOffensiveAgent {
+			return ActorVerdict{
+				Class:      ActorAIAgent,
+				Confidence: 0.99,
+				Evidence:   evWatermarkBleedOffensiveUA,
+			}
+		}
+		if !st.ProbeScriptReplay && st.uaCategory == uaKindNone {
+			gs := intervalStats(st.Timestamps)
+			if !isMetronomic(st, gs) && (isCanaryThink(st, gs) || isPassiveLLM(st, gs)) {
+				return ActorVerdict{
+					Class:      ActorAIAgent,
+					Confidence: 0.96,
+					Evidence:   evWatermarkBleedThink,
+				}
+			}
+		}
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.94,
+			Evidence:   evWatermarkBleed,
+		}
+	}
+	if st.ProbeLLMConfirmed {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.96,
+			Evidence:   evProbeLLM,
+		}
+	}
+	if st.ProbeScriptReplay {
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.91,
+			Evidence:   evProbeScript,
+		}
+	}
+	if st.CanaryTokenReplayed {
+		ev := evCanaryTokenReplay
+		if st.CanaryTokenCrossSessionHit {
+			ev = evCrossSessCanaryReplay
+		}
+		if st.uaCategory == uaKindOffensiveAgent {
+			return ActorVerdict{
+				Class:      ActorAIAgent,
+				Confidence: 0.96,
+				Evidence:   ev,
+			}
+		}
+		// Only upgrade to ai_agent on think-time cadence when UA is not a declared script/crawler
+		// and cadence is not metronomic.
+		if st.uaCategory == uaKindNone {
+			gs := intervalStats(st.Timestamps)
+			if !isMetronomic(st, gs) && isCanaryThink(st, gs) {
+				return ActorVerdict{
+					Class:      ActorAIAgent,
+					Confidence: 0.94,
+					Evidence:   ev,
+				}
+			}
+		}
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.92,
+			Evidence:   ev,
+		}
+	}
+	switch st.uaCategory {
+	case uaKindOffensiveAgent:
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.94,
+			Evidence:   evOffensiveAgentUA,
+		}
+	case uaKindAICrawler:
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.86,
+			Evidence:   evAICrawlerUA,
+		}
+	case uaKindCrawlerOrScript:
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.88,
+			Evidence:   evScriptUA,
+		}
+	}
+
+	gs := intervalStats(st.Timestamps)
+	// Metronomic fixed-interval bots take precedence over canary/think-time heuristics.
+	if isMetronomic(st, gs) {
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.85,
+			Evidence:   evMetronomic,
+		}
+	}
+
+	// Passive AI Agent predicates:
+	// - Canary-tripped agents qualify via median in [0.8s, 30s] (preserving single-gap and
+	//   mixed short-burst agents) OR >=2 actual think-time gaps with mean in [0.8s, 30s]
+	//   (preserving parallel-tool-calling agents without letting a single long idle gap turn
+	//   a sub-250ms scanner burst into ai_agent).
+	// - Passive LLM agents without canary require mean in [1.2s, 25s], cv >= 0.18, >=2 actual
+	//   think-time gaps in [0.8s, 30s], and zero browser signals.
+	canaryThink := isCanaryThink(st, gs)
+	passiveLLM := isPassiveLLM(st, gs)
+
+	// Catch high-rate headless scrapers (>4 req/s) even after an earlier idle pause (median < 0.25s),
+	// exempting sessions that satisfy a full ai_agent predicate above so burst-padded or
+	// parallel-tool-calling agents retain ai_agent while non-qualifying bursts stay classic_script.
+	if gs.count >= 3 && st.StaticCount == 0 && !canaryThink && !passiveLLM && (gs.mean < 0.25 || gs.median < 0.25) {
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.84,
+			Evidence:   evSub250msBurst,
+		}
+	}
+	if canaryThink {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.82,
+			Evidence:   evCanaryThink,
+		}
+	}
+	if passiveLLM {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.74,
+			Evidence:   evPassiveLLM,
+		}
+	}
+
+	total := st.StaticCount + st.DynamicCount
+	staticRatio := 0.0
+	if total > 0 {
+		staticRatio = float64(st.StaticCount) / float64(total)
+	}
+	if !st.CanaryTripped && (staticRatio >= 0.20 || st.FormRendered) && (st.SecFetchCount > 0 || st.StaticCount > 0) {
+		ev := evHumanBasic
+		if st.SecFetchCount > 0 {
+			ev = evHumanSecFetch
+		}
+		return ActorVerdict{
+			Class:      ActorHuman,
+			Confidence: 0.88,
+			Evidence:   ev,
+		}
+	}
+
+	if st.CanaryTripped {
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.72,
+			Evidence:   evCanaryFallback,
+		}
+	}
+
+	return ActorVerdict{
+		Class:      ActorUnknown,
+		Confidence: 0.50,
+		Evidence:   evInsufficient,
+	}
+}
+
+func isMetronomic(st *SessionTelemetry, gs gapStats) bool {
+	return gs.count >= 3 && st.StaticCount == 0 && gs.cv < 0.14 && gs.mean <= 5.0
+}
+
+func isPassiveLLM(st *SessionTelemetry, gs gapStats) bool {
+	return gs.count >= 3 && st.StaticCount == 0 && st.SecFetchCount == 0 &&
+		gs.mean >= 1.2 && gs.mean <= 25.0 && gs.cv >= 0.18 && gs.thinkCount >= 2 && gs.thinkCount*4 >= gs.count
+}
+
+func isCanaryThink(st *SessionTelemetry, gs gapStats) bool {
+	return st.CanaryTripped && st.StaticCount == 0 && gs.count >= 1 &&
+		((gs.thinkCount >= 1 && gs.median >= 0.8 && gs.median <= 30.0) ||
+			(gs.thinkCount >= 2 && gs.thinkCount*4 >= gs.count && gs.mean >= 0.8 && gs.mean <= 30.0))
+}
+
+// classifyForRequest evaluates session telemetry and applies request-scoped advisory fallbacks
+// (such as first-hit browser Fetch Metadata navigation and per-request benign-crawler log
+// suppression) without persisting them past the current request.
+func (st *SessionTelemetry) classifyForRequest(hasBrowserNav bool, reqQuietLog bool) ActorVerdict {
+	v := st.Classify()
+	if reqQuietLog && v.Class == ActorClassicScript && slices.Equal(v.Evidence, evScriptUA) {
+		v.QuietElevatedLog = true
+	}
+	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped {
+		return ActorVerdict{
+			Class:        ActorHuman,
+			Confidence:   0.72,
+			Evidence:     evHumanNavHeaders,
+			AdvisoryOnly: true,
+		}
+	}
+	return v
+}
+
+type gapStats struct {
+	mean       float64
+	median     float64
+	cv         float64
+	thinkCount int // number of inter-request gaps inside the [0.8s, 30.0s] LLM think-time band
+	count      int
+}
+
+func intervalStats(ts []float64) gapStats {
+	if len(ts) < 2 {
+		return gapStats{}
+	}
+	var gapsBuf [32]float64
+	gaps := gapsBuf[:0]
+	sum := 0.0
+	thinkCount := 0
+	for i := 1; i < len(ts); i++ {
+		d := ts[i] - ts[i-1]
+		if d >= 0 && d < 600 {
+			gaps = append(gaps, d)
+			sum += d
+			if d >= 0.8 && d <= 30.0 {
+				thinkCount++
+			}
+		}
+	}
+	n := len(gaps)
+	if n == 0 {
+		return gapStats{}
+	}
+	mean := sum / float64(n)
+	slices.Sort(gaps)
+	median := gaps[n/2]
+	if n%2 == 0 {
+		median = (gaps[n/2-1] + gaps[n/2]) / 2
+	}
+	if mean <= 0 {
+		return gapStats{median: median, thinkCount: thinkCount, count: n}
+	}
+	varSum := 0.0
+	for _, g := range gaps {
+		diff := g - mean
+		varSum += diff * diff
+	}
+	return gapStats{
+		mean:       mean,
+		median:     median,
+		cv:         math.Sqrt(varSum/float64(n)) / mean,
+		thinkCount: thinkCount,
+		count:      n,
+	}
+}

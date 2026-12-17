@@ -1,0 +1,29 @@
+name: False positive / heuristic tuning
+description: Report a benign browser/crawler false positive or a heuristic tuning gap in sample policies
+labels: ["tuning"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        > Use this form only for benign false positives or heuristic policy tuning. Report cryptographic, parser, or authentication vulnerabilities privately via [GitHub Security Advisories](https://github.com/manifold-security/chicane/security/advisories/new).
+        > Strip any real `Authorization`, `Cookie`, or secret values before posting.
+  - type: input
+    id: version
+    attributes:
+      label: chicane version
+      placeholder: "chicane 0.1.0"
+    validations:
+      required: true
+  - type: textarea
+    id: request
+    attributes:
+      label: Request & policy details
+      description: Sanitized request headers (`User-Agent`, `Sec-Fetch-*`, `Accept`), route type, and which stage/rule matched
+    validations:
+      required: true
+  - type: textarea
+    id: outcome
+    attributes:
+      label: What happened vs what should have happened
+    validations:
+      required: true

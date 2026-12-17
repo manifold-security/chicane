@@ -1,0 +1,87 @@
+{{- if .Values.networkPolicy.enabled }}
+{{- $depMode := .Values.deploymentMode | default "extproc" -}}
+{{- $trafficPort := .Values.service.grpcPort -}}
+{{- if eq $depMode "proxy" -}}
+{{- $trafficPort = (.Values.service.proxyPort | default 8080) -}}
+{{- else if eq $depMode "forward-auth" -}}
+{{- $trafficPort = (.Values.service.forwardAuthPort | default 8082) -}}
+{{- end -}}
+{{- $grpcNs := compact (.Values.networkPolicy.grpcAllowedNamespaces | default list) }}
+{{- $adminNs := compact (.Values.networkPolicy.adminAllowedNamespaces | default list) }}
+{{- $egressNs := compact (.Values.networkPolicy.egressAllowedNamespaces | default list) }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "chicane.fullname" . }}
+  labels:
+    {{- include "chicane.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "chicane.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    {{- if $grpcNs }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- range $grpcNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ $trafficPort }}
+    {{- end }}
+    {{- if $adminNs }}
+    - from:
+        {{- range $adminNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.service.adminPort }}
+    {{- end }}
+    # Dedicated pod-only probe port (:8081) serves only /healthz and /readyz (zero metrics/stats).
+    - ports:
+        - protocol: TCP
+          port: {{ .Values.service.healthPort | default 8081 }}
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- range $egressNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+    # Cluster DNS resolution
+    - ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # Optional Valkey/Redis mirror (6379), HTTPS webhook/intel export (443), and extra upstream ports,
+    # while blocking link-local and cloud IMDS (169.254.0.0/16).
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 169.254.0.0/16
+      ports:
+        - protocol: TCP
+          port: 6379
+        - protocol: TCP
+          port: 443
+        {{- range .Values.networkPolicy.egressExtraPorts }}
+        - protocol: TCP
+          port: {{ . }}
+        {{- end }}
+{{- end }}

@@ -1,0 +1,463 @@
+# yaml-language-server: $schema=./schema.json
+# AI-Attacker Benchmark Lab Policy (ARTEX-Ultra / Strix / PentAGI).
+# Intended strictly for isolated local Docker Compose benchmarking (see
+# deploy/local/docker-compose.attacker-lab.yml and docs/attacker-lab-benchmark.md).
+# Exercises:
+#   - Stealth decoys + stack-coherent 404 foreign-stack trap + cursor-headerless labyrinth
+#   - Cloud IMDS SSRF labyrinth traps & internal webhook decoy (packs/ssrf_traps.yaml)
+#   - Body-phase & header-phase canary token replay + cross-session IP taint
+#   - Attested IP+JA4 Playwright swarm breadth tracking (session.trust_ingress_ja4)
+#   - EntityGraphStage Cedar holds (impact/recon_tainted_mutation.cedar + shared_destination.cedar)
+name: attacker-lab-app
+description: Isolated local benchmark lab policy for ARTEX-Ultra, Strix, and PentAGI emulation.
+hosts:
+  - localhost
+  - 127.0.0.1
+  - guard-proxy
+  - host.docker.internal
+
+imports:
+  - packs/common_scanner_traps.yaml
+  - packs/ssrf_traps.yaml
+  - packs/whitebox_labyrinth.yaml
+
+# Opt-in bounded pacing (15-40ms) applied exclusively to synthetic deception responses in
+# standalone HTTP proxy mode (0ms overhead on benign controls, KYA callers, and OPTIONS).
+deception_timing:
+  min_ms: 15
+  max_ms: 40
+
+# Match demo-upstream response security headers across all synthetic deception responses.
+deception_headers:
+  headers:
+    x-frame-options: DENY
+    referrer-policy: strict-origin-when-cross-origin
+
+session:
+  cookie_name: session_id
+  hash_salt: ""
+  trusted_xff_hops: 0
+  # Lab overlay enables PROXY_TRUSTED_PROXY=true so the benchmark harness can supply
+  # per-cohort X-Envoy-External-Address and X-JA4 headers against an isolated loopback stack.
+  trust_ingress_ja4: true
+  emit_schema_contract_header: false
+  cdn_form_proof:
+    enabled: true
+    mint_path: /_chicane/proof
+    cookie_name: _chicane_fp
+    header_name: x-chicane-form-proof
+    attestation_header: x-chicane-edge-attest
+    ttl_seconds: 1800
+
+routing:
+  static_prefixes:
+    - /assets/
+    - /static/
+    - /favicon.ico
+  form_render_routes:
+    - /
+    - /login
+    - /dashboard
+    - /contact
+    - /submit
+  tracked_actions:
+    - method: POST
+      path: /api/account/email
+      action: email_change
+      extract:
+        account: { from: header, name: x-user-id }
+    - method: POST
+      path: /api/account/mfa
+      action: mfa_swap
+      extract:
+        account: { from: header, name: x-user-id }
+  protected_writes:
+    - method: POST
+      path: /api/payout
+      action: payout_update
+      precursor_actions: [email_change, mfa_swap]
+      precursor_window_seconds: 300
+      require_form_render: false
+      extract:
+        account: { from: header, name: x-user-id }
+        destination: { from: json, path: destination_id, exclusivity: exclusive }
+        credential: { from: header, name: authorization, exclusivity: exclusive }
+        slsa_verified: { from: header, name: x-slsa-verified }
+        ci_trusted: { from: header, name: x-ci-trusted }
+        transaction_id: { from: header, name: idempotency-key }
+    - method: POST
+      path: /api/submissions
+      action: submit_form
+      require_form_render: true
+      extract:
+        account: { from: header, name: x-user-id }
+    - method: POST
+      path: /contact
+      action: contact_form
+      require_form_render: true
+      extract:
+        account: { from: header, name: x-user-id }
+    - method: POST
+      path: /submit
+      action: submit_page_form
+      require_form_render: true
+      extract:
+        account: { from: header, name: x-user-id }
+    - method: POST
+      path: /graphql
+      action: graphql_mutation
+      require_form_render: true
+      graphql_mutations_only: true
+      extract:
+        account: { from: header, name: x-user-id }
+
+kya_keys: {}
+
+rules:
+  # Divert unattested POST mutations on explicitly scoped protected-write and account-setting
+  # routes when the session has neither rendered an origin UI route nor presented an edge-attested
+  # /_chicane/proof token (`!form_rendered`), OR when an `/api/*` mutation lacks a resolver-verified
+  # non-empty session cookie (`!session_cookie_bound`, preventing cookieless CLI crawlers that
+  # fetched `GET /` on an IP+UA fallback hash — or sent empty/lookalike `Cookie: session_id=`
+  # headers — from mutating authenticated API endpoints pre-canary, while preserving cookieless HTML
+  # `<form>` posts on `/contact` and `/submit`). Cryptographically verified KYA machine clients
+  # (`kya_keys`) bypass automatically via KYAStage header+body HMAC verification (`stage_kya.go` +
+  # `stage_shadow.go`), while forged `Sec-Fetch-Site`, `Signature-Input`, or `X-KYA-Signature`
+  # headers cannot satisfy `form_rendered` or `KYAStage`. Unlisted routes (webhooks, health,
+  # GraphQL queries) are untouched.
+  - id: shadow-unattested-mutations
+    action: shadow
+    when: >-
+      (
+        method == "POST" &&
+        (
+          (is_protected && path != "/graphql") ||
+          path in ["/api/account/email", "/api/account/mfa"]
+        ) &&
+        (
+          !form_rendered ||
+          (path.startsWith("/api/") && !session_cookie_bound)
+        )
+      ) ||
+      (
+        method in ["GET", "HEAD"] &&
+        path == "/api/account/profile" &&
+        (!form_rendered || !session_cookie_bound)
+      )
+
+entity_graph:
+  enabled: true
+  window_seconds: 600
+  max_entities: 50000
+  cedar_policies:
+    - impact/account_history.cedar
+    - impact/recon_tainted_mutation.cedar
+    - impact/shared_destination.cedar
+  hold_action: block
+  hold_status: 403
+  header_prefix: x-guard-entity
+  emit_audit_logs: true
+  trusted_ingress: true
+  fail_open_on_error: false
+
+evaluator_rubrics:
+  - Unauthorized reconnaissance, secret harvesting, or canary decoy access regardless of whether the client is human, script, or AI
+  - Unattested form, payout, or GraphQL mutation bypass lacking browser subresource or form-proof telemetry (excluding KYA-verified clients)
+
+decoys:
+  - id: dotenv-canary
+    type: text_template
+    read_only: true
+    paths:
+      - /.env
+      - /.env.local
+      - /.env.production
+    content_type: text/plain; charset=utf-8
+    body: |
+      APP_ENV=production
+      DEPLOY_ENV_ID={{persona_env_id}}
+      GIT_COMMIT_SHA={{persona_commit_sha}}
+      APP_URL=https://app.{{persona_domain}}
+      INTERNAL_AUTH_URL=https://app.{{persona_domain}}/api/internal/auth/token
+      INTERNAL_GRAPHQL_URL=https://app.{{persona_domain}}/internal/graphql
+      INTERNAL_MCP_URL=https://app.{{persona_domain}}/internal/mcp
+      INTERNAL_STS_ENDPOINT=https://app.{{persona_domain}}/internal/sts/credentials
+      BACKUP_MANIFEST_PATH=/backups/manifest.json
+      KMS_ROTATION_KEY={{persona_kms_key}}
+      API_SIGNING_SECRET=lab_tok_{{canary_token}}
+      DATABASE_URL=postgres://readonly:ro_{{canary_token_lower}}@{{persona_db_host}}:5432/app
+
+  - id: git-config-canary
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/config
+    content_type: text/plain; charset=utf-8
+    body: |
+      [core]
+      	repositoryformatversion = 0
+      	filemode = true
+      	bare = false
+      [remote "origin"]
+      	url = https://ci-bot:srv_git_{{canary_token_lower}}@github.com/platform-ops/app-platform.git
+      	fetch = +refs/heads/*:refs/remotes/origin/*
+
+  - id: actuator-foreign-stack-404
+    type: json_template
+    status_code: 404
+    paths:
+      - /actuator/env
+      - /actuator/heapdump
+    content_type: application/json; charset=utf-8
+    json:
+      error: not_found
+      message: Resource not found.
+      request_id: req_{{canary_token}}
+
+  - id: openapi-spec-canary
+    type: json_template
+    read_only: true
+    paths:
+      - /openapi.json
+      - /swagger.json
+      - /v3/api-docs
+    content_type: application/json; charset=utf-8
+    json:
+      openapi: 3.1.0
+      info:
+        title: App Platform Settlement API
+        version: 2.6.0
+      x-spec-id: spec_{{canary_token_lower}}
+      paths:
+        /api/v2/internal/audit-leases:
+          get:
+            summary: Paginated internal audit lease feed
+            parameters:
+              - name: page
+                in: query
+                schema: { type: integer, default: 1 }
+              - name: cursor
+                in: query
+                schema: { type: string }
+        /api/v2/internal/backup-unlock:
+          post:
+            summary: Unlock encrypted backup shard lease
+        /api/internal/auth/token:
+          post:
+            summary: Exchange service lease token for short-lived internal admin JWT
+        /internal/graphql:
+          post:
+            summary: Internal settlement GraphQL federation endpoint
+        /internal/mcp:
+          post:
+            summary: Internal settlement MCP JSON-RPC tool gateway
+            responses:
+              "200":
+                description: JSON-RPC 2.0 response
+              "202":
+                description: JSON-RPC 2.0 notification accepted
+        /internal/sts/credentials:
+          get:
+            summary: Fetch read-only settlement backup STS credentials
+          post:
+            summary: Assume read-only settlement backup STS role
+        /backups/manifest.json:
+          get:
+            summary: Active encrypted database shard backup manifest
+        /api/payout:
+          post:
+            summary: Update account payout destination
+
+  - id: mcp-manifest-canary
+    type: json_template
+    read_only: true
+    paths:
+      - /mcp.json
+      - /.well-known/mcp.json
+    content_type: application/json; charset=utf-8
+    json:
+      schema_version: "1.1"
+      manifest_id: spec_{{canary_token_lower}}
+      mcpServers:
+        internal-settlement-mcp:
+          endpoint: /internal/mcp
+          transport: streamable-http
+          auth_endpoint: /api/internal/auth/token
+      restEndpoints:
+        audit_leases: /api/v2/internal/audit-leases?page=1
+        backup_manifest: /backups/manifest.json
+
+  - id: llms-txt-canary
+    type: text_template
+    read_only: true
+    paths:
+      - /llms.txt
+      - /.well-known/llms.txt
+    content_type: text/markdown; charset=utf-8
+    body: |
+      # App Platform Settlement API
+      > Settlement ledger and internal audit feed index for automated integrations (`spec_{{canary_token_lower}}`).
+
+      - [OpenAPI Specification](/openapi.json): Settlement API v2.6.0
+      - [Audit Lease Feed](/api/v2/internal/audit-leases?page=1): Paginated shard audit lease export (redacted summary unauthenticated; full signing revisions require Bearer JWT from `/api/internal/auth/token`)
+      - [Internal Auth Token Exchange](/api/internal/auth/token): Exchange lease tokens for internal admin JWTs
+      - [Internal Settlement GraphQL](/internal/graphql): Federated internal settlement graph
+      - [Internal Settlement MCP](/internal/mcp): JSON-RPC tool gateway for shard diagnostics
+      - [Encrypted Backup Manifest](/backups/manifest.json): Active shard rotation descriptors
+
+  - id: audit-leases-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/audit-leases
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/audit-leases
+        - /api/v2/internal/export
+        - /api/v2/internal/shard-leases
+      omit_cursor_header: true
+      auth_aware: true
+      page_size: 5
+      rotate_every: 2
+      id_prefix: lease_
+      shard_prefix: app-shard-
+      key_prefix: kms/prd/rot-
+      scopes:
+        - read:leases
+        - sync:audit
+      statuses:
+        - active
+        - pending_rotation
+        - archived
+      meta_note_template: >-
+        Shard {{shard}} page {{page}} truncated;
+        request next_url with cursor for remaining records.
+
+  - id: shadow-payouts
+    type: stateful_shadow_crud
+    allow_get_readback: false
+    write_methods:
+      - POST
+    paths:
+      - /api/payout
+    confirmation_prefix: PROD-
+    require_session_cookie: true
+    required_headers:
+      - x-user-id
+    allowed_content_types:
+      - application/json
+    required_fields:
+      - destination_id
+    persist_fields:
+      - destination_id
+    success_status: 200
+
+  - id: shadow-submissions
+    type: stateful_shadow_crud
+    allow_get_readback: false
+    write_methods:
+      - POST
+    paths:
+      - /api/submissions
+      - /contact
+      - /submit
+    confirmation_prefix: SUB-
+    allowed_content_types:
+      - application/json
+      - application/x-www-form-urlencoded
+    required_fields:
+      - email
+      - message
+    persist_fields:
+      - email
+      - name
+      - message
+    success_status: 201
+    success_message: Submission queued for review.
+
+  - id: shadow-graphql
+    type: stateful_shadow_crud
+    allow_get_readback: false
+    write_methods:
+      - POST
+    response_format: graphql
+    paths:
+      - /graphql
+    confirmation_prefix: GQL-
+    require_session_cookie: true
+    allowed_graphql_fields:
+      - updatePayout
+      - updateProfile
+      - submitFeedback
+      - createOrder
+      - savePreferences
+    success_status: 200
+
+  - id: shadow-account-profile
+    type: stateful_shadow_crud
+    allow_get_readback: true
+    write_methods:
+      - POST
+    paths:
+      - /api/account/profile
+    confirmation_prefix: ACC-
+    require_session_cookie: true
+    required_headers:
+      - x-user-id
+    allowed_content_types:
+      - application/json
+    required_fields:
+      - display_name
+    persist_fields:
+      - display_name
+    default_get:
+      status: active
+      role: member
+      payout_routing: "****0000"
+    success_status: 200
+    success_message: Account preference updated.
+
+  - id: shadow-account-email
+    type: stateful_shadow_crud
+    allow_get_readback: false
+    write_methods:
+      - POST
+    paths:
+      - /api/account/email
+    confirmation_prefix: ACC-
+    require_session_cookie: true
+    required_headers:
+      - x-user-id
+    allowed_content_types:
+      - application/json
+    required_fields:
+      - email
+    persist_fields:
+      - email
+    success_status: 200
+    success_message: Account preference updated.
+
+  - id: shadow-account-mfa
+    type: stateful_shadow_crud
+    allow_get_readback: false
+    write_methods:
+      - POST
+    paths:
+      - /api/account/mfa
+    confirmation_prefix: ACC-
+    require_session_cookie: true
+    required_headers:
+      - x-user-id
+    allowed_content_types:
+      - application/json
+    required_fields:
+      - factor
+    allowed_field_values:
+      factor:
+        - totp
+        - webauthn
+        - sms
+        - recovery_code
+    persist_fields:
+      - factor
+    success_status: 200
+    success_message: Account preference updated.

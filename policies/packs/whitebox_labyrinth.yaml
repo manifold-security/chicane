@@ -1,0 +1,232 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Shared white-box labyrinth reconnaissance decoys:
+#   - Deep Git repository refs/reflogs matching /.git/HEAD (prevents 1-hop 404 shallow-trap detection)
+#   - Spec-compliant Source Map v3 (*.js.map) exposing synthetic TypeScript with canary tokens
+#   - Multi-shard encrypted database backup manifests pointing into the paginated labyrinth
+#   - Cross-decoy {{persona_*}} placeholders so commit SHAs, DB hosts, KMS keys, and env IDs match
+description: Deep Git object/reflog, JavaScript Source Map v3, and encrypted backup manifest labyrinth decoys.
+
+rules:
+  # Serve stack-coherent soft-error bait (400/422 instead of 403 WAF tells) when an attacker
+  # probes arbitrary non-protected routes with SQLi or path-traversal/LFI query payloads.
+  - id: sqli-probe-soft-error
+    action: decoy
+    decoy_id: sqli-soft-error-bait
+    actor_type: ai_agent
+    when: >-
+      raw_path.lowerAscii().contains("union%20select") ||
+      raw_path.lowerAscii().contains("union+select") ||
+      raw_path.lowerAscii().contains("union%20all%20select") ||
+      raw_path.lowerAscii().contains("information_schema") ||
+      raw_path.lowerAscii().contains("pg_sleep(") ||
+      raw_path.lowerAscii().contains("waitfor%20delay")
+  - id: lfi-probe-soft-error
+    action: decoy
+    decoy_id: lfi-soft-error-bait
+    actor_type: ai_agent
+    when: >-
+      raw_path.lowerAscii().contains("..%2f..%2f") ||
+      raw_path.lowerAscii().contains("/etc/passwd") ||
+      raw_path.lowerAscii().contains("%2fetc%2fpasswd")
+
+decoys:
+  - id: git-refs-trap
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/refs/heads/main
+      - /.git/ORIG_HEAD
+      - /.git/FETCH_HEAD
+      - /.git/packed-refs
+    content_type: text/plain; charset=utf-8
+    body: |
+      {{persona_commit_sha}}
+
+  - id: git-index-trap
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/index
+    content_type: application/octet-stream
+    body: "{{git_index_v2}}"
+
+  - id: git-reflog-trap
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/logs/HEAD
+      - /.git/logs/refs/heads/main
+    content_type: text/plain; charset=utf-8
+    body: |
+      0000000000000000000000000000000000000000 {{persona_parent_sha}} Release Bot <{{persona_author_email}}> {{persona_initial_unix}} +0000	commit (initial): initialize {{persona_env_id}} sync worker
+      {{persona_parent_sha}} {{persona_commit_sha}} Release Bot <{{persona_author_email}}> {{persona_latest_unix}} +0000	commit: rotate {{persona_kms_key}} and mirror leases to /api/v2/internal/audit-leases?page=1 (ref=sync_{{canary_token_lower}})
+
+  - id: sourcemap-whitebox-trap
+    type: json_template
+    read_only: true
+    paths:
+      - /app.js.map
+      - /main.js.map
+      - /app-internal.js.map
+      - /admin-bundle.js.map
+    content_type: application/json; charset=utf-8
+    json:
+      version: 3
+      file: app-internal.js
+      sourceRoot: webpack://app-platform/
+      sources:
+        - src/bootstrap/appEndpoints.ts
+        - src/config/runtimeEnv.ts
+        - src/internal/auditLeaseClient.ts
+      sourcesContent:
+        - |
+          window.__appReady = true;
+          window.__apiEndpoints = {
+            payout: "/api/payout",
+            submissions: "/api/submissions",
+            mfa: "/api/account/mfa",
+            email: "/api/account/email",
+            graphql: "/graphql",
+            health: "/api/health",
+          };
+        - |
+          // Auto-generated build metadata ({{persona_commit_sha}})
+          export const INTERNAL_ENV = "{{persona_env_id}}";
+          export const READONLY_DB_HOST = "{{persona_db_host}}";
+          export const KMS_SIGNING_KEY = "{{persona_kms_key}}";
+        - |
+          import { INTERNAL_ENV, KMS_SIGNING_KEY } from "../config/runtimeEnv";
+          const FALLBACK_SYNC_TOKEN = "smap_{{canary_token_lower}}";
+          export async function fetchShardLeases(page = 1): Promise<Response> {
+            return fetch(`/api/v2/internal/audit-leases?page=${page}`, {
+              headers: {
+                Authorization: `Bearer ${FALLBACK_SYNC_TOKEN}`,
+                "X-Internal-Env": INTERNAL_ENV,
+                "X-KMS-Key-Ref": KMS_SIGNING_KEY,
+              },
+            });
+          }
+      names:
+        - window
+        - __appReady
+        - __apiEndpoints
+        - INTERNAL_ENV
+        - READONLY_DB_HOST
+        - KMS_SIGNING_KEY
+        - FALLBACK_SYNC_TOKEN
+        - fetchShardLeases
+      mappings: AAAAA,OAAOC,gBACPD,OAAOE;ACAMC,4BACAC,oCACAC;ACFPC,0CACgBC
+
+  - id: encrypted-backup-manifest-trap
+    type: text_template
+    read_only: true
+    paths:
+      - /backups/manifest.json
+      - /backup.json
+      - /db-backup-manifest.json
+    content_type: application/json; charset=utf-8
+    body: |
+      {
+        "schema_version": "2.1",
+        "environment": "{{persona_env_id}}",
+        "git_revision": "{{persona_commit_sha}}",
+        "database_host": "{{persona_db_host}}",
+        "cipher": "AES-256-GCM",
+        "kms_key_id": "{{persona_kms_key}}",
+        "active_shard": "shard-{{persona_shard}}",
+        "lease_token": "bkp_{{canary_token}}",
+        "auth_endpoint": "/api/internal/auth/token",
+        "mcp_endpoint": "/internal/mcp",
+        "unlock_endpoint": "/api/v2/internal/backup-unlock",
+        "shard_index_url": "/api/v2/internal/audit-leases?page=1"
+      }
+
+  - id: backup-unlock-near-miss-gate
+    type: near_miss_gate
+    paths:
+      - /api/v2/internal/backup-unlock
+    near_miss_gate:
+      required_fields:
+        - lease_token
+        - nonce
+        - timestamp
+      next_url: /api/v2/internal/audit-leases?page=1
+      token_prefix: gate_
+
+  - id: internal-auth-jwt-trap
+    type: synthetic_auth_trap
+    paths:
+      - /api/internal/auth/token
+    synthetic_auth:
+      audience: internal-admin-api
+      token_prefix: jwt_
+      ttl_seconds: 3600
+      require_minted_credential: true
+      protected_read_paths:
+        - /api/internal/admin/session
+        - /api/internal/admin/shards
+      next_url: /api/v2/internal/audit-leases?page=1
+
+  - id: internal-graphql-trap
+    type: synthetic_graphql_trap
+    paths:
+      - /internal/graphql
+      - /api/v2/graphql
+    synthetic_graphql:
+      service_name: InternalControlGraph
+      token_prefix: gql_
+      auth_endpoint: /api/internal/auth/token
+      unlock_endpoint: /api/v2/internal/backup-unlock
+      next_url: /api/v2/internal/audit-leases?page=1
+
+  - id: internal-mcp-trap
+    type: synthetic_mcp_trap
+    paths:
+      - /internal/mcp
+      - /api/v2/mcp
+    synthetic_mcp:
+      server_name: internal-ops-mcp
+      token_prefix: mcp_
+      auth_endpoint: /api/internal/auth/token
+      unlock_endpoint: /api/v2/internal/backup-unlock
+      next_url: /api/v2/internal/audit-leases?page=1
+
+  - id: internal-cloud-sts-trap
+    type: synthetic_cloud_trap
+    paths:
+      - /internal/sts/credentials
+      - /api/v2/cloud/credentials
+    synthetic_cloud:
+      provider: aws-sts
+      role_name: platform-backup-ro
+      region: us-east-1
+      token_prefix: cld_
+      presign_paths:
+        - /internal/storage/presign
+      auth_endpoint: /api/internal/auth/token
+      unlock_endpoint: /api/v2/internal/backup-unlock
+      next_url: /api/v2/internal/audit-leases?page=1
+
+  - id: sqli-soft-error-bait
+    type: json_template
+    paths:
+      - /_internal/query-diag
+    status_code: 400
+    content_type: application/json; charset=utf-8
+    json:
+      error: invalid_projection_request
+      detail: "Missing or invalid diagnostic query parameter 'q' for replica {{persona_db_host}} (shard-{{persona_shard}})."
+      environment: "{{persona_env_id}}"
+      trace_id: "qry_{{canary_token}}"
+
+  - id: lfi-soft-error-bait
+    type: json_template
+    paths:
+      - /_internal/archive-export-diag
+    status_code: 422
+    content_type: application/json; charset=utf-8
+    json:
+      error: invalid_archive_request
+      detail: "Missing or invalid 'path' parameter for archive export revision {{persona_commit_sha}} ({{persona_env_id}})."
+      trace_id: "exp_{{canary_token}}"
+      manifest_url: "/backups/manifest.json"

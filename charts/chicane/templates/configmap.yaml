@@ -1,0 +1,11 @@
+{{- if .Values.extproc.customPolicyYaml }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "chicane.fullname" . }}-policy
+  labels:
+    {{- include "chicane.labels" . | nindent 4 }}
+data:
+  policy.yaml: |
+{{- .Values.extproc.customPolicyYaml | nindent 4 }}
+{{- end }}

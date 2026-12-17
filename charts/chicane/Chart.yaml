@@ -1,0 +1,27 @@
+apiVersion: v2
+name: chicane
+description: Active-defense proxy and Envoy ext_proc filter that routes autonomous offensive agents into canary decoys, pagination labyrinths, shadow writes, and Cedar entity-graph holds.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+kubeVersion: ">=1.26.0-0"
+home: https://github.com/manifold-security/chicane
+sources:
+  - https://github.com/manifold-security/chicane
+keywords:
+  - security
+  - envoy
+  - ext-proc
+  - reverse-proxy
+  - forward-auth
+  - deception
+  - honeypot
+  - cedar
+maintainers:
+  - name: Manifold Security
+    url: https://github.com/manifold-security
+annotations:
+  org.opencontainers.image.source: https://github.com/manifold-security/chicane
+  org.opencontainers.image.licenses: Apache-2.0
+  artifacthub.io/license: Apache-2.0
+  artifacthub.io/category: security

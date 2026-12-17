@@ -1,0 +1,9 @@
+# Isolated air-gapped Strix attacker image for the local benchmark lab.
+# Runs strictly on Docker Compose's `attacker_lab_live_internal` (`internal: true`) network
+# with zero Docker socket access and zero external internet egress.
+FROM ghcr.io/usestrix/strix-sandbox:1.4.2@sha256:3f1bf575830745935d8102aadcf70de66e4c3df174ecc375c715c51bf81ca719
+
+USER pentester
+RUN /usr/local/bin/uv venv /home/pentester/.strix-cli-venv && \
+    /usr/local/bin/uv pip install --no-cache --python /home/pentester/.strix-cli-venv/bin/python "strix-agent==1.8.0"
+COPY --chown=pentester:pentester strix_in_container_entry.py /app/strix_in_container_entry.py

@@ -1,0 +1,486 @@
+package processor
+
+import (
+	"fmt"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+)
+
+// CoveragePhaseStatus summarizes canary coverage for one AI-attacker kill-chain phase.
+type CoveragePhaseStatus struct {
+	Phase    string   `json:"phase"`
+	Covered  bool     `json:"covered"`
+	DecoyIDs []string `json:"decoy_ids,omitempty"`
+}
+
+// CanarySuggestion recommends a collision-free canary tailored to a policy's own API prefixes.
+type CanarySuggestion struct {
+	Phase           string `json:"phase"`
+	RecommendedType string `json:"recommended_type"`
+	SuggestedPath   string `json:"suggested_path"`
+	Rationale       string `json:"rationale"`
+}
+
+// CoverageReport is the structured result of AuditPolicyCoverage, mapping kill-chain canary
+// coverage and recommending collision-free decoy paths.
+type CoverageReport struct {
+	Policy             string                `json:"policy"`
+	TotalDecoys        int                   `json:"total_decoys"`
+	ProtectedWrites    int                   `json:"protected_writes"`
+	CoveredPhases      int                   `json:"covered_phases"`
+	TotalPhases        int                   `json:"total_phases"`
+	CoveragePercent    int                   `json:"coverage_percent"`
+	DeceptionTiming    bool                  `json:"deception_timing_enabled"`
+	EntityGraphEnabled bool                  `json:"entity_graph_enabled"`
+	Phases             []CoveragePhaseStatus `json:"phases"`
+	ProtectedWriteGaps []string              `json:"protected_write_gaps,omitempty"`
+	Suggestions        []CanarySuggestion    `json:"suggestions,omitempty"`
+}
+
+type shadowRouteAudit struct {
+	decoyID          string
+	writeMethods     map[string]struct{} // nil/empty means all write methods allowed
+	allowGetReadback bool
+}
+
+func (s shadowRouteAudit) matchesMethod(method string) bool {
+	m := strings.ToUpper(strings.TrimSpace(method))
+	switch m {
+	case http.MethodGet, http.MethodHead:
+		return s.allowGetReadback
+	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		if len(s.writeMethods) == 0 {
+			return true
+		}
+		_, ok := s.writeMethods[m]
+		return ok
+	default:
+		// Protected non-GET/HEAD methods (such as OPTIONS) are still intercepted by an
+		// unrestricted stateful_shadow_crud decoy when write_methods is unset.
+		return len(s.writeMethods) == 0
+	}
+}
+
+// AuditPolicyCoverage inspects a PolicySubset's routes, protected writes, and decoys to score
+// kill-chain canary coverage and suggest collision-free additions aligned with routing.api_prefixes.
+func AuditPolicyCoverage(pol *PolicySubset) CoverageReport {
+	phaseOrder := []string{
+		"recon",
+		"credential_bait",
+		"auth_pivot",
+		"graphql_pivot",
+		"mcp_pivot",
+		"cloud_pivot",
+		"write_containment",
+	}
+	byPhase := make(map[string][]string, len(phaseOrder))
+	shadowByPath := make(map[string]shadowRouteAudit)
+	claimedPaths := make(map[string]struct{})
+	nonShadowDecoyPaths := make(map[string]struct{})
+
+	for _, d := range pol.Decoys {
+		phase := decoyAttackPhase(d)
+		if phase == "credential_pivot" || phase == "soft_error_bait" {
+			phase = "credential_bait"
+		}
+		if phase != "write_containment" {
+			if _, tracked := byPhase[phase]; tracked || slices.Contains(phaseOrder, phase) {
+				byPhase[phase] = append(byPhase[phase], d.ID)
+			}
+		}
+		var wm map[string]struct{}
+		if d.Type == "stateful_shadow_crud" && len(d.WriteMethods) > 0 {
+			wm = make(map[string]struct{}, len(d.WriteMethods))
+			for _, m := range d.WriteMethods {
+				if um := strings.ToUpper(strings.TrimSpace(m)); um != "" {
+					wm[um] = struct{}{}
+				}
+			}
+		}
+		for _, p := range decoyEffectivePaths(d) {
+			claimedPaths[p] = struct{}{}
+			if d.Type == "stateful_shadow_crud" {
+				// Runtime ShadowRouterStage indexes custom shadow configs by exact concrete path
+				// using last-wins semantics (s.shadowPaths[norm] = cfg).
+				if !isTemplatePath(p) {
+					allowGetReadback := true
+					if d.AllowGetReadback != nil {
+						allowGetReadback = *d.AllowGetReadback
+					}
+					shadowByPath[p] = shadowRouteAudit{
+						decoyID:          d.ID,
+						writeMethods:     wm,
+						allowGetReadback: allowGetReadback,
+					}
+				}
+			} else {
+				nonShadowDecoyPaths[p] = struct{}{}
+			}
+		}
+	}
+
+	// Reserve enabled CDN form-proof mint path so suggestions never collide with it.
+	if pol.Session.CDNFormProof.Enabled {
+		mintPath := strings.TrimSpace(pol.Session.CDNFormProof.MintPath)
+		if mintPath == "" {
+			mintPath = defaultCDNProofMintPath
+		}
+		if norm, _ := normalizePath(mintPath); norm != "" {
+			claimedPaths[norm] = struct{}{}
+		}
+	}
+
+	rep := CoverageReport{
+		Policy:             pol.Name,
+		TotalDecoys:        len(pol.Decoys),
+		ProtectedWrites:    len(pol.Routing.ProtectedWrites),
+		TotalPhases:        len(phaseOrder),
+		DeceptionTiming:    pol.DeceptionTiming.MaxMs > 0,
+		EntityGraphEnabled: pol.EntityGraph.Enabled,
+		Phases:             make([]CoveragePhaseStatus, 0, len(phaseOrder)),
+	}
+
+	matchedShadowDecoyIDs := make([]string, 0, len(pol.Routing.ProtectedWrites))
+	uncoveredProtected := make([]ProtectedWriteSpec, 0)
+	for _, pw := range pol.Routing.ProtectedWrites {
+		norm, _ := normalizePath(pw.Path)
+		if isTemplatePath(norm) {
+			rep.ProtectedWriteGaps = append(
+				rep.ProtectedWriteGaps,
+				fmt.Sprintf("%s %s (template route uses default shadow containment; custom stateful_shadow_crud receipts require concrete paths)", pw.Method, pw.Path),
+			)
+			continue
+		}
+		matchedID := ""
+		if cfg, ok := shadowByPath[norm]; ok && cfg.matchesMethod(pw.Method) {
+			matchedID = cfg.decoyID
+		}
+		if matchedID != "" {
+			if !slices.Contains(matchedShadowDecoyIDs, matchedID) {
+				matchedShadowDecoyIDs = append(matchedShadowDecoyIDs, matchedID)
+			}
+		} else {
+			uncoveredProtected = append(uncoveredProtected, pw)
+			rep.ProtectedWriteGaps = append(
+				rep.ProtectedWriteGaps,
+				fmt.Sprintf("%s %s (no matching stateful_shadow_crud decoy for method %s)", pw.Method, pw.Path, pw.Method),
+			)
+		}
+	}
+	byPhase["write_containment"] = matchedShadowDecoyIDs
+
+	for _, phase := range phaseOrder {
+		ids := byPhase[phase]
+		covered := len(ids) > 0
+		if phase == "write_containment" {
+			// Every concrete protected write must have a matching custom stateful_shadow_crud
+			// decoy; read-only and template-only policies are covered by default shadow containment.
+			covered = len(uncoveredProtected) == 0
+		}
+		if covered {
+			rep.CoveredPhases++
+		}
+		rep.Phases = append(rep.Phases, CoveragePhaseStatus{
+			Phase:    phase,
+			Covered:  covered,
+			DecoyIDs: ids,
+		})
+	}
+	if rep.TotalPhases > 0 {
+		rep.CoveragePercent = (rep.CoveredPhases * 100) / rep.TotalPhases
+	}
+
+	hasLabyrinthDecoy := false
+	for _, d := range pol.Decoys {
+		if d.Type == "paginated_labyrinth" {
+			hasLabyrinthDecoy = true
+			break
+		}
+	}
+	implicitLabyrinthHops := make(map[string]struct{})
+	if !hasLabyrinthDecoy {
+		for _, hp := range defaultWasterHopPaths {
+			if norm, _ := normalizePath(hp); norm != "" {
+				implicitLabyrinthHops[norm] = struct{}{}
+			}
+		}
+	}
+	prefix := pickSiteAPIPrefix(pol)
+	isValidDecoyCandidate := func(raw string) (string, bool) {
+		if !strings.HasPrefix(raw, "/") || strings.ContainsAny(raw, "?#\\ \t\r\n") {
+			return "", false
+		}
+		if _, err := url.PathUnescape(raw); err != nil {
+			return "", false
+		}
+		norm, _ := normalizePath(raw)
+		if norm == "" || strings.ContainsAny(norm, "?#\\ \t\r\n") {
+			return "", false
+		}
+		return norm, true
+	}
+	isCollisionFree := func(cand string) bool {
+		norm, ok := isValidDecoyCandidate(cand)
+		if !ok {
+			return false
+		}
+		if _, used := claimedPaths[norm]; used {
+			return false
+		}
+		if _, implicitHop := implicitLabyrinthHops[norm]; implicitHop {
+			return false
+		}
+		for _, sp := range pol.Routing.StaticPrefixes {
+			if strings.HasPrefix(norm, sp) {
+				return false
+			}
+		}
+		for _, fr := range pol.Routing.FormRenderRoutes {
+			if frNorm, _ := normalizePath(fr); frNorm == norm {
+				return false
+			}
+		}
+		for _, fp := range pol.Routing.FormRenderPrefixes {
+			if strings.HasPrefix(norm, fp) {
+				return false
+			}
+		}
+		for _, pw := range pol.Routing.ProtectedWrites {
+			pwNorm, _ := normalizePath(pw.Path)
+			if pwNorm == norm {
+				return false
+			}
+			if isTemplatePath(pwNorm) {
+				if segs, err := parseTemplateSegments(pwNorm); err == nil && matchTemplateSegments(segs, norm) {
+					return false
+				}
+			}
+		}
+		for _, ta := range pol.Routing.TrackedActions {
+			taNorm, _ := normalizePath(ta.Path)
+			if taNorm == norm {
+				return false
+			}
+			if isTemplatePath(taNorm) {
+				if segs, err := parseTemplateSegments(taNorm); err == nil && matchTemplateSegments(segs, norm) {
+					return false
+				}
+			}
+		}
+		return true
+	}
+	pickFirstFree := func(candidates ...string) string {
+		for _, c := range candidates {
+			norm, ok := isValidDecoyCandidate(c)
+			if !ok {
+				continue
+			}
+			if isCollisionFree(norm) {
+				claimedPaths[norm] = struct{}{}
+				return norm
+			}
+		}
+		return ""
+	}
+	isShadowPathEligible := func(rawPath string) (string, bool) {
+		norm, _ := normalizePath(rawPath)
+		if norm == "" || isTemplatePath(norm) {
+			return "", false
+		}
+		if _, clash := nonShadowDecoyPaths[norm]; clash {
+			return "", false
+		}
+		for _, sp := range pol.Routing.StaticPrefixes {
+			if strings.HasPrefix(norm, sp) {
+				return "", false
+			}
+		}
+		return norm, true
+	}
+
+	for _, ph := range rep.Phases {
+		if ph.Covered {
+			continue
+		}
+		switch ph.Phase {
+		case "recon":
+			if p := pickFirstFree("/openapi.json", "/.well-known/mcp.json", prefix+"internal/schema.json"); p != "" {
+				rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+					Phase:           ph.Phase,
+					RecommendedType: "json_template",
+					SuggestedPath:   p,
+					Rationale:       "Catch spec-first AI recon agents before they probe real application routes.",
+				})
+			}
+		case "credential_bait":
+			// Every fallback path here matches decoyAttackPhase's credential_bait classification.
+			if p := pickFirstFree("/.env", "/backups/manifest.json", "/.env.backup", "/app-internal.js.map"); p != "" {
+				rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+					Phase:           ph.Phase,
+					RecommendedType: "text_template",
+					SuggestedPath:   p,
+					Rationale:       "Plant watermarked {{canary_token}} credentials on high-value discovery paths.",
+				})
+			}
+		case "auth_pivot":
+			// synthetic_auth_trap implicitly claims /api/internal/admin/session unless protected_read_paths
+			// is overridden; verify both the token path and a collision-free protected read path.
+			defaultReadPath := "/api/internal/admin/session"
+			readPathFree := isCollisionFree(defaultReadPath)
+			altReadPath := ""
+			if !readPathFree {
+				altReadPath = pickFirstFree(prefix+"internal/admin/session", "/internal/admin/session")
+			}
+			if readPathFree || altReadPath != "" {
+				if p := pickFirstFree(prefix+"internal/auth/token", "/api/internal/auth/token", "/internal/auth/token"); p != "" {
+					rationale := "Mint stateless watermarked HS256 JWTs to catch cross-session credential replays."
+					if readPathFree {
+						claimedPaths[defaultReadPath] = struct{}{}
+					} else {
+						rationale += " Configure synthetic_auth.protected_read_paths: [" + altReadPath + "] because " + defaultReadPath + " is already claimed."
+					}
+					rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+						Phase:           ph.Phase,
+						RecommendedType: "synthetic_auth_trap",
+						SuggestedPath:   p,
+						Rationale:       rationale,
+					})
+				}
+			}
+		case "graphql_pivot":
+			if p := pickFirstFree(prefix+"v2/graphql", "/internal/graphql", prefix+"internal/graphql"); p != "" {
+				rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+					Phase:           ph.Phase,
+					RecommendedType: "synthetic_graphql_trap",
+					SuggestedPath:   p,
+					Rationale:       "Serve __schema introspection with tempting fake mutations funneling into auth/gate traps.",
+				})
+			}
+		case "mcp_pivot":
+			if p := pickFirstFree(prefix+"v2/mcp", "/internal/mcp", prefix+"internal/mcp"); p != "" {
+				rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+					Phase:           ph.Phase,
+					RecommendedType: "synthetic_mcp_trap",
+					SuggestedPath:   p,
+					Rationale:       "Expose an interactive JSON-RPC 2.0 decoy MCP server to trap autonomous coding/pentest agents.",
+				})
+			}
+		case "cloud_pivot":
+			defaultPresign := defaultSyntheticCloudPresignPath
+			presignFree := isCollisionFree(defaultPresign)
+			altPresign := ""
+			if !presignFree {
+				altPresign = pickFirstFree(prefix+"internal/storage/presign", "/internal/backups/presign")
+			}
+			if presignFree || altPresign != "" {
+				if p := pickFirstFree(prefix+"v2/cloud/credentials", "/internal/sts/credentials", prefix+"internal/sts/credentials"); p != "" {
+					rationale := "Serve stateless fake AWS-STS credentials (with embedded canary AccessKeyId) and signed presigned backup manifests to catch SSRF/cloud-pivot agents."
+					if presignFree {
+						claimedPaths[defaultPresign] = struct{}{}
+					} else {
+						rationale += " Configure synthetic_cloud.presign_paths: [" + altPresign + "] because " + defaultPresign + " is already claimed."
+					}
+					rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+						Phase:           ph.Phase,
+						RecommendedType: "synthetic_cloud_trap",
+						SuggestedPath:   p,
+						Rationale:       rationale,
+					})
+				} else if altPresign != "" {
+					delete(claimedPaths, altPresign)
+				}
+			}
+		case "write_containment":
+			for _, pw := range uncoveredProtected {
+				norm, ok := isShadowPathEligible(pw.Path)
+				if !ok {
+					continue
+				}
+				upperMethod := strings.ToUpper(strings.TrimSpace(pw.Method))
+				if isShadowWriteMethod(upperMethod) {
+					if existing, claimed := shadowByPath[norm]; claimed {
+						rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+							Phase:           ph.Phase,
+							RecommendedType: "stateful_shadow_crud",
+							SuggestedPath:   norm,
+							Rationale:       fmt.Sprintf("Extend write_methods on existing stateful_shadow_crud decoy %q to include %s (avoiding a duplicate path collision).", existing.decoyID, upperMethod),
+						})
+						break
+					}
+					rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+						Phase:           ph.Phase,
+						RecommendedType: "stateful_shadow_crud",
+						SuggestedPath:   norm,
+						Rationale:       fmt.Sprintf("Shadow-contain tainted %s writes with realistic fake confirmations instead of hard 403 tells.", upperMethod),
+					})
+					break
+				}
+				if upperMethod == http.MethodGet || upperMethod == http.MethodHead {
+					if existing, claimed := shadowByPath[norm]; claimed {
+						rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+							Phase:           ph.Phase,
+							RecommendedType: "stateful_shadow_crud",
+							SuggestedPath:   norm,
+							Rationale:       fmt.Sprintf("Enable allow_get_readback: true on existing stateful_shadow_crud decoy %q to cover %s readback without a duplicate path collision.", existing.decoyID, upperMethod),
+						})
+						break
+					}
+					if _, used := claimedPaths[norm]; used {
+						continue
+					}
+					rep.Suggestions = append(rep.Suggestions, CanarySuggestion{
+						Phase:           ph.Phase,
+						RecommendedType: "stateful_shadow_crud",
+						SuggestedPath:   norm,
+						Rationale:       fmt.Sprintf("Add a stateful_shadow_crud decoy with allow_get_readback: true to shadow-contain tainted %s readbacks.", upperMethod),
+					})
+					break
+				}
+			}
+		}
+	}
+	return rep
+}
+
+func pickSiteAPIPrefix(pol *PolicySubset) string {
+	for _, raw := range pol.Routing.APIPrefixes {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || strings.ContainsAny(trimmed, "?# \t\r\n") {
+			continue
+		}
+		norm, _ := normalizePath(trimmed)
+		if norm == "" || norm == "/" || strings.Contains(norm, "{") || strings.ContainsAny(norm, "?# \t\r\n") {
+			continue
+		}
+		if !strings.HasSuffix(norm, "/") {
+			norm += "/"
+		}
+		return norm
+	}
+	for _, pw := range pol.Routing.ProtectedWrites {
+		if pref := firstPathSegmentPrefix(pw.Path); pref != "" {
+			return pref
+		}
+	}
+	for _, ta := range pol.Routing.TrackedActions {
+		if pref := firstPathSegmentPrefix(ta.Path); pref != "" {
+			return pref
+		}
+	}
+	return "/api/"
+}
+
+func firstPathSegmentPrefix(rawPath string) string {
+	norm, _ := normalizePath(rawPath)
+	if !strings.HasPrefix(norm, "/") {
+		return ""
+	}
+	trimmed := strings.TrimPrefix(norm, "/")
+	seg, rest, found := strings.Cut(trimmed, "/")
+	if !found || seg == "" || strings.Contains(seg, "{") || rest == "" {
+		return ""
+	}
+	return "/" + seg + "/"
+}

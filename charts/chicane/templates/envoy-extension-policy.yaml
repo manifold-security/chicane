@@ -1,0 +1,42 @@
+{{- $svcName := include "chicane.fullname" . -}}
+{{- $svcNs := .Release.Namespace -}}
+{{- $grpcPort := .Values.service.grpcPort -}}
+{{- $mode := .Values.extproc.mode | default "observe" -}}
+{{- range .Values.extensionPolicies }}
+{{- if .enabled }}
+{{- if and (ne $mode "observe") (hasKey . "allowModeOverride") (not .allowModeOverride) }}
+{{- fail (printf "extensionPolicies[%s]: allowModeOverride must be true in %s mode because ext_proc dynamically upgrades protected write and stateful_shadow_crud routes to BUFFERED mode" .name $mode) }}
+{{- end }}
+{{- $effFailOpen := true -}}
+{{- if hasKey . "failOpen" }}{{- $effFailOpen = .failOpen -}}{{- end -}}
+{{- if and $.Values.extproc.monitorGatewayStrip $effFailOpen (not .gatewayStripsMonitorHeader) }}
+{{- fail (printf "extensionPolicies[%s]: monitorGatewayStrip requires either failOpen: false or gatewayStripsMonitorHeader: true (confirming HTTPRoute RequestHeaderModifier.remove: [x-chicane-monitor-token])" .name) }}
+{{- end }}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyExtensionPolicy
+metadata:
+  name: {{ .name }}
+  namespace: {{ .namespace }}
+  labels:
+    {{- include "chicane.labels" $ | nindent 4 }}
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: HTTPRoute
+      name: {{ .targetRouteName }}
+  extProc:
+    - backendRefs:
+        - name: {{ $svcName }}
+          namespace: {{ $svcNs }}
+          port: {{ $grpcPort }}
+      failOpen: {{ if hasKey . "failOpen" }}{{ .failOpen }}{{ else }}true{{ end }}
+      messageTimeout: {{ .messageTimeout | default "50ms" }}
+      processingMode:
+        allowModeOverride: {{ if hasKey . "allowModeOverride" }}{{ .allowModeOverride }}{{ else }}true{{ end }}
+        # Omit `body` for headers-only default; ext_proc dynamically upgrades protected
+        # write routes to BUFFERED via ModeOverride.
+        request: {}
+        response: {}
+{{- end }}
+{{- end }}

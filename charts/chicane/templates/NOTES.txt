@@ -1,0 +1,22 @@
+{{- $depMode := .Values.deploymentMode | default "extproc" -}}
+{{- $svcName := include "chicane.fullname" . -}}
+Chicane ({{ .Chart.AppVersion }}) is deployed in "{{ $depMode }}" runtime mode with extproc.mode="{{ .Values.extproc.mode }}".
+
+{{- if eq $depMode "proxy" }}
+Service endpoint (HTTP reverse proxy -> {{ .Values.proxy.upstreamUrl }}):
+  http://{{ $svcName }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.proxyPort | default 8080 }}
+{{- else if eq $depMode "forward-auth" }}
+Service endpoint (HTTP ForwardAuth subrequest server):
+  http://{{ $svcName }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.forwardAuthPort | default 8082 }}/auth
+{{- else }}
+Service endpoint (Envoy ext_proc gRPC):
+  {{ $svcName }}.{{ .Release.Namespace }}.svc.cluster.local:{{ .Values.service.grpcPort }}
+{{- end }}
+
+Inspect live metrics and telemetry counters locally:
+  kubectl -n {{ .Release.Namespace }} port-forward deploy/{{ $svcName }} 9090:{{ .Values.service.adminPort }}
+  curl -sS http://127.0.0.1:9090/_extproc/stats | jq .
+
+{{- if ne .Values.extproc.mode "observe" }}
+IMPORTANT: Modes "challenge" and "shadow" require a >=32-byte EXTPROC_HASH_SALT via `secret.existingSecret`, `secret.create=true`, or `externalSecret.enabled=true`.
+{{- end }}

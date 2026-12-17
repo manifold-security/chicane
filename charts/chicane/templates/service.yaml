@@ -1,0 +1,31 @@
+{{- $depMode := .Values.deploymentMode | default "extproc" -}}
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "chicane.fullname" . }}
+  labels:
+    {{- include "chicane.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  ports:
+    {{- if eq $depMode "proxy" }}
+    - name: http
+      port: {{ .Values.service.proxyPort | default 8080 }}
+      targetPort: http
+      protocol: TCP
+      appProtocol: http
+    {{- else if eq $depMode "forward-auth" }}
+    - name: forward-auth
+      port: {{ .Values.service.forwardAuthPort | default 8082 }}
+      targetPort: forward-auth
+      protocol: TCP
+      appProtocol: http
+    {{- else }}
+    - name: grpc
+      port: {{ .Values.service.grpcPort }}
+      targetPort: grpc
+      protocol: TCP
+      appProtocol: grpc
+    {{- end }}
+  selector:
+    {{- include "chicane.selectorLabels" . | nindent 4 }}

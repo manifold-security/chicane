@@ -1,0 +1,1793 @@
+package processor
+
+import (
+	"bytes"
+	"cmp"
+	"encoding/base64"
+	"encoding/json"
+	"log/slog"
+	"maps"
+	"net/http"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+	"github.com/hashicorp/golang-lru/v2/simplelru"
+)
+
+const (
+	canaryTokenLen                   = 12
+	maxCanaryRemoteLookups           = 64
+	reservedCanaryQueryRemoteLookups = 16
+	canaryIPTaintTTL                 = 10 * time.Minute
+	canaryIPTaintNegTTL              = 5 * time.Second
+)
+
+type canaryIPTaintRecord struct {
+	Reason           string `json:"r"`
+	ExpiresAtNano    int64  `json:"e"`
+	Enforced         bool   `json:"f,omitempty"`
+	nextMirrorAtNano int64
+}
+
+type canaryIPTaintStore struct {
+	mu                 sync.Mutex
+	pos                *simplelru.LRU[string, canaryIPTaintRecord] // enforcement-eligible records (isolated from observation-only eviction)
+	obs                *simplelru.LRU[string, canaryIPTaintRecord] // observation-only / legacy unversioned records
+	neg                *simplelru.LRU[string, int64]
+	posTTL             time.Duration
+	negTTL             time.Duration
+	hasAny             atomic.Bool
+	remoteBackoffUntil atomic.Int64
+}
+
+func newCanaryIPTaintStore(maxEntries int, posTTL, negTTL time.Duration) *canaryIPTaintStore {
+	pos, err := simplelru.NewLRU[string, canaryIPTaintRecord](maxEntries, nil)
+	if err != nil {
+		panic("newCanaryIPTaintStore pos: " + err.Error())
+	}
+	obs, err := simplelru.NewLRU[string, canaryIPTaintRecord](maxEntries, nil)
+	if err != nil {
+		panic("newCanaryIPTaintStore obs: " + err.Error())
+	}
+	neg, err := simplelru.NewLRU[string, int64](maxEntries, nil)
+	if err != nil {
+		panic("newCanaryIPTaintStore neg: " + err.Error())
+	}
+	return &canaryIPTaintStore{
+		pos:    pos,
+		obs:    obs,
+		neg:    neg,
+		posTTL: posTTL,
+		negTTL: negTTL,
+	}
+}
+
+type canarySource uint8
+
+const (
+	canarySourceNone canarySource = iota
+	canarySourceQuery
+	canarySourceBody
+	canarySourceCookie
+	canarySourceHeader
+)
+
+func (src canarySource) String() string {
+	switch src {
+	case canarySourceHeader:
+		return "header"
+	case canarySourceCookie:
+		return "cookie"
+	case canarySourceBody:
+		return "body"
+	default:
+		return "query"
+	}
+}
+
+var (
+	canaryTokenPlaceholder      = []byte("{{canary_token}}")
+	canaryTokenLowerPlaceholder = []byte("{{canary_token_lower}}")
+	canaryReplayHeaders         = [...]string{
+		"authorization",
+		"x-api-key",
+		"x-auth-token",
+		"x-service-token",
+		"x-access-token",
+		"x-trace-token",
+		"cookie",
+	}
+)
+
+const maxCanaryIssuersPerToken = 16
+
+type canaryTokenOwner struct {
+	SessionHash   string   `json:"s"`
+	Issuers       []string `json:"is,omitempty"`
+	DecoyID       string   `json:"d"`
+	OriginPath    string   `json:"p"`
+	ExpiresAtNano int64    `json:"e"`
+	IsTrace       bool     `json:"tr,omitempty"`
+	MatchedToken  string   `json:"-"`
+	PlantID       string   `json:"-"`
+}
+
+func (s *Server) canaryTokenFingerprint(rawTok string) string {
+	if rawTok == "" {
+		return ""
+	}
+	// Normalize neutral svc_ and legacy lure_ spellings to one canonical input so log
+	// correlations stay unified across the prefix migration.
+	if _, rest, ok := stripLureTokenPrefix(rawTok); ok {
+		rawTok = legacyLureTokenPrefix + rest
+	}
+	return s.hmacTag("canary:fp:"+strconv.Itoa(len(s.pol.Name))+":"+s.pol.Name, strings.ToUpper(rawTok))[:16]
+}
+
+func (s *Server) verifyLureTokenInHeaders(rc *RequestContext) (plantID, canonical string, ok bool) {
+	if rc == nil || s == nil || !s.hasLureCapableDecoy || s.hashSaltStr == "" {
+		return "", "", false
+	}
+	salt := s.hashSaltStr
+	seen := make(map[string]struct{}, 4)
+	for _, hdrName := range canaryReplayHeaders {
+		val := rc.Headers[hdrName]
+		if val == "" {
+			continue
+		}
+		if pid, canon, valid := extractVerifiedLureTokenPooled(&s.hmacPool, salt, s.pol.Name, val, seen); valid {
+			return pid, canon, true
+		}
+		if hdrName == "authorization" {
+			if decoded, decOK := decodeBasicAuth(val); decOK {
+				if pid, canon, valid := extractVerifiedLureTokenPooled(&s.hmacPool, salt, s.pol.Name, decoded, seen); valid {
+					return pid, canon, true
+				}
+			}
+		}
+	}
+	return "", "", false
+}
+
+func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, includeBody bool) (canaryTokenOwner, canarySource, bool) {
+	if rc == nil || s == nil || !s.hasLureCapableDecoy || s.hashSaltStr == "" {
+		return canaryTokenOwner{}, canarySourceNone, false
+	}
+	// Planted .mcp.json lures intentionally present their Bearer token to the configured MCP trap
+	// endpoint; let SyntheticMCPTrapStage attribute the plant and apply its own mode/origin policy
+	// rather than treating intended MCP traffic as an off-endpoint replay.
+	if _, isMCP := s.syntheticMCPByPath[rc.Path]; isMCP {
+		return canaryTokenOwner{}, canarySourceNone, false
+	}
+	// Planted .env.local lures point INTERNAL_STS_CREDENTIALS_URL at synthetic_cloud_trap paths
+	// and SyntheticCloudTrapStage verifies lure headers on trap-handled methods; skip header
+	// scanning only on those method-eligible requests while scanning query/body and other methods.
+	skipCloudHeaders := s.syntheticCloudChecksLureHeaders(rc)
+	salt := s.hashSaltStr
+	var seen map[string]struct{}
+	ensureSeen := func() map[string]struct{} {
+		if seen == nil {
+			seen = make(map[string]struct{}, 8)
+		}
+		return seen
+	}
+	scanText := func(text string) (string, string, bool) {
+		if !hasLureTokenPrefix(text) {
+			return "", "", false
+		}
+		return extractVerifiedLureTokenPooled(&s.hmacPool, salt, s.pol.Name, text, ensureSeen())
+	}
+	makeOwner := func(plantID, canonical string) canaryTokenOwner {
+		return canaryTokenOwner{
+			DecoyID:      "planted_lure",
+			OriginPath:   "plant:" + plantID,
+			MatchedToken: canonical,
+			PlantID:      plantID,
+		}
+	}
+	if includeHeadersQuery && !skipCloudHeaders {
+		for _, hdrName := range canaryReplayHeaders {
+			val := rc.Headers[hdrName]
+			if val == "" {
+				continue
+			}
+			hdrSource := canarySourceHeader
+			if hdrName == "cookie" {
+				hdrSource = canarySourceCookie
+			}
+			if pid, canon, ok := scanText(val); ok {
+				return makeOwner(pid, canon), hdrSource, true
+			}
+			if hdrName == "authorization" {
+				if decoded, decOK := decodeBasicAuth(val); decOK {
+					if pid, canon, ok := scanText(decoded); ok {
+						return makeOwner(pid, canon), canarySourceHeader, true
+					}
+				}
+			}
+		}
+	}
+	if includeBody && len(rc.RawBody) > 0 && !rc.BodyOversized {
+		// Zero-allocation fast-path: only copy RawBody to string when a lure prefix is present.
+		if hasLureTokenPrefixBytes(rc.RawBody) {
+			if pid, canon, ok := scanText(string(rc.RawBody)); ok {
+				return makeOwner(pid, canon), canarySourceBody, true
+			}
+		}
+		if rc.BodyParsed && rc.BodyFormat == BodyFormatJSON && len(rc.BodyMap) > 0 && bytes.IndexByte(rc.RawBody, '\\') >= 0 {
+			var foundOwner canaryTokenOwner
+			var found bool
+			scanCanaryJSONValue(rc.BodyMap, 0, func(decoded string) bool {
+				if pid, canon, ok := scanText(decoded); ok {
+					foundOwner = makeOwner(pid, canon)
+					found = true
+					return true
+				}
+				return false
+			})
+			if found {
+				return foundOwner, canarySourceBody, true
+			}
+		}
+		if isFormURLEncodedBody(rc) && bytes.IndexByte(rc.RawBody, '%') >= 0 {
+			rawBody := string(rc.RawBody)
+			if decoded, err := url.QueryUnescape(rawBody); err == nil && decoded != rawBody {
+				if pid, canon, ok := scanText(decoded); ok {
+					return makeOwner(pid, canon), canarySourceBody, true
+				}
+			}
+		}
+	}
+	if includeHeadersQuery {
+		if _, query, hasQuery := strings.Cut(rc.RawPath, "?"); hasQuery && query != "" {
+			if pid, canon, ok := scanText(query); ok {
+				return makeOwner(pid, canon), canarySourceQuery, true
+			}
+			if strings.ContainsRune(query, '%') {
+				if decoded, err := url.QueryUnescape(query); err == nil && decoded != query {
+					if pid, canon, ok := scanText(decoded); ok {
+						return makeOwner(pid, canon), canarySourceQuery, true
+					}
+				}
+			}
+		}
+	}
+	return canaryTokenOwner{}, canarySourceNone, false
+}
+
+func (o canaryTokenOwner) hasIssuer(sessionHash string) bool {
+	if sessionHash == "" {
+		return false
+	}
+	return o.SessionHash == sessionHash || slices.Contains(o.Issuers, sessionHash)
+}
+
+func mergeCanaryTokenOwners(local, remote canaryTokenOwner) canaryTokenOwner {
+	out := local
+	if out.SessionHash == "" {
+		out.SessionHash = remote.SessionHash
+	}
+	if out.DecoyID == "" {
+		out.DecoyID = remote.DecoyID
+	}
+	if out.OriginPath == "" {
+		out.OriginPath = remote.OriginPath
+	}
+	if remote.ExpiresAtNano > out.ExpiresAtNano {
+		out.ExpiresAtNano = remote.ExpiresAtNano
+	}
+	out.IsTrace = local.IsTrace && remote.IsTrace
+	addIssuer := func(sess string) {
+		if sess == "" || out.hasIssuer(sess) || len(out.Issuers) >= maxCanaryIssuersPerToken {
+			return
+		}
+		out.Issuers = append(slices.Clone(out.Issuers), sess)
+	}
+	addIssuer(remote.SessionHash)
+	for _, iss := range remote.Issuers {
+		addIssuer(iss)
+	}
+	return out
+}
+
+// CanaryReplayStage detects same-origin and cross-session replays of minted decoy canary tokens
+// (effective even against egress-allowlisted agents like ARTEX-Ultra). It runs before DecisionBus,
+// CEL, and TokenWasterStage so tokens replayed onto labyrinth breadcrumbs are still recorded, while
+// deferring enforcement on KYA-pending protected writes until KYAStage.OnRequestBody completes.
+type CanaryReplayStage struct{ srv *Server }
+
+func (s *CanaryReplayStage) Name() string { return "canary_token_replay" }
+
+func (s *CanaryReplayStage) OnRequestHeaders(rc *RequestContext) Decision {
+	// Defer enforcement when KYA body verification is pending so verified KYA requests
+	// bypass cleanly without mutating session telemetry or shadow state.
+	if rc.KYABodySHA256 != "" {
+		return Decision{Kind: DecisionContinue}
+	}
+	s.evaluateReplay(rc, true, false)
+	if s.srv.syntheticAuthStage != nil && !s.srv.isSyntheticAuthPath(rc.Path) {
+		if dec := s.srv.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind != DecisionContinue {
+			return dec
+		}
+	}
+	return Decision{Kind: DecisionContinue}
+}
+
+func (s *CanaryReplayStage) OnRequestBody(rc *RequestContext) Decision {
+	if rc.KYABodySHA256 != "" {
+		// Headers phase deferred due to pending KYA body verification and KYAStage.OnRequestBody
+		// did not bypass the request: evaluate replay first (mirroring header-phase order so any
+		// newly published IP taint is visible), then resolve swarm breadth, passive IP taint, and
+		// deferred async admission.
+		s.evaluateReplay(rc, true, true)
+		if s.srv.syntheticAuthStage != nil && !s.srv.isSyntheticAuthPath(rc.Path) {
+			if dec := s.srv.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind != DecisionContinue {
+				return dec
+			}
+		}
+		if ip := s.srv.clientIPForContext(rc); ip != "" {
+			if ipHash := s.srv.HashIPForDecision(ip); ipHash != "" {
+				now := time.Now()
+				ja4Hash := ""
+				if ja4 := s.srv.attestedSwarmJA4(rc); ja4 != "" {
+					ja4Hash = s.srv.HashJA4ForDecision(ja4)
+				}
+				s.srv.recordSwarmBreadth(rc, ipHash, ja4Hash, now)
+				reason, enforced, hit, needRemote := s.srv.lookupCanaryIPTaintLocal(ipHash, now)
+				if hit {
+					s.srv.recordCanaryIPTaintMatch(rc, reason, enforced)
+				}
+				if needRemote {
+					s.srv.lookupCanaryIPTaintRemote(rc, ipHash, now)
+				}
+			}
+		}
+		if s.srv.asyncStage != nil {
+			s.srv.asyncStage.enqueueIfEligible(rc)
+		}
+		return Decision{Kind: DecisionContinue}
+	}
+	// Headers/query were already checked in OnRequestHeaders; inspect buffered bodies unless an
+	// enforced replay was already recorded in the headers phase.
+	if !rc.CanaryReplayEnforced && len(rc.RawBody) > 0 && !rc.BodyOversized {
+		s.evaluateReplay(rc, false, true)
+		if rc.CanaryReplayEnforced && rc.SessionCookieBound && s.srv.asyncStage != nil {
+			s.srv.asyncStage.enqueueIfEligible(rc)
+		}
+	}
+	return Decision{Kind: DecisionContinue}
+}
+
+func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQuery, includeBody bool) {
+	var (
+		owner    canaryTokenOwner
+		source   canarySource
+		replayed bool
+	)
+	if s.srv.hasCanaryTokens.Load() || s.srv.redis.Enabled() {
+		owner, source, replayed = s.srv.detectCanaryTokenReplay(rc, includeHeadersQuery, includeBody)
+	}
+	if !replayed {
+		owner, source, replayed = s.srv.detectLureTokenReplay(rc, includeHeadersQuery, includeBody)
+	}
+	if !replayed {
+		return
+	}
+	crossSession := owner.SessionHash != "" && rc.SessionHash != "" && !owner.hasIssuer(rc.SessionHash)
+
+	// Cross-origin links can carry a decoy token in a URL query string, cross-site <form>/simple
+	// POSTs can carry one in a request body, and browsers attach Cookie headers automatically.
+	// canaryCandidateEnforceable enforces one unified origin-safe predicate across session taint,
+	// shadowing, ReconConfirmed, and enforced IP taint.
+	enforceSession := s.srv.canaryCandidateEnforceable(rc, source, owner)
+	if owner.PlantID != "" && rc.Mode == ModeObserve {
+		enforceSession = false
+	}
+	if rc.CanaryReplayObserved && !enforceSession {
+		return
+	}
+	if !rc.CanaryReplayObserved {
+		rc.CanaryReplayObserved = true
+		s.srv.incCanaryTokenReplay()
+	}
+
+	if enforceSession {
+		rc.CanaryReplayEnforced = true
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.srv.shardFor(rc.SessionHash)
+		}
+		sh.mu.Lock()
+		rc.Telemetry.CanaryTripped = true
+		rc.Telemetry.ReconConfirmed = true
+		rc.Telemetry.CanaryTokenReplayed = true
+		if crossSession {
+			rc.Telemetry.CanaryTokenCrossSessionHit = true
+		}
+		rc.CanaryTripped = true
+		rc.ReconConfirmed = true
+		prevActor := rc.Actor
+		rc.Actor = rc.Telemetry.Classify()
+		// Body-phase replay runs after DecisionBus and CEL stages; preserve an explicit
+		// non-advisory ai_agent policy override instead of downgrading it to classic_script.
+		if prevActor.Class == ActorAIAgent && !prevActor.AdvisoryOnly && rc.Actor.Class != ActorAIAgent {
+			rc.Actor.Class = ActorAIAgent
+		}
+		sh.mu.Unlock()
+
+		// Enforce only against the replaying session; never void an unrelated issuing session's
+		// pending writes solely because another caller presented a token from a public decoy.
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
+	}
+	// Publish passive, log-only IP taint on every observed replay (including non-enforceable
+	// cross-origin replays) so scripted agents forging Sec-Fetch-Site/Origin still leave IP taint,
+	// while encoding enforced vs observed-only distinction in the stored reason for operators.
+	if owner.PlantID != "" && rc.VerifiedPlantID == "" {
+		rc.VerifiedPlantID = owner.PlantID
+	}
+	taintReason := "canary_token_replay_observed:" + owner.DecoyID
+	if enforceSession {
+		taintReason = "canary_token_replay:" + owner.DecoyID
+	}
+	s.srv.publishCanaryIPTaint(rc, taintReason)
+	replayAttrs := []slog.Attr{
+		slog.String("defense.canary_decoy", owner.DecoyID),
+		slog.String("defense.canary_origin_path", owner.OriginPath),
+		slog.String("defense.canary_issuer_session_hash", owner.SessionHash),
+		slog.String("defense.canary_source", source.String()),
+		slog.Bool("defense.cross_session", crossSession),
+		slog.Bool("defense.canary_enforced", enforceSession),
+	}
+	if fp := s.srv.canaryTokenFingerprint(owner.MatchedToken); fp != "" {
+		replayAttrs = append(replayAttrs, slog.String("defense.token_fingerprint", fp))
+	}
+	if owner.PlantID != "" {
+		replayAttrs = append(replayAttrs,
+			slog.String("defense.plant_id", owner.PlantID),
+			slog.Bool("defense.plant_verified", true),
+		)
+	}
+	s.srv.logTelemetry(rc, "canary_token_replay", replayAttrs...)
+}
+
+// CanaryShibbolethStage intercepts deterministic zero-FP decoy paths, serves convincing
+// templated responses with per-session canary tokens, and marks the caller shadowed.
+type CanaryShibbolethStage struct{ srv *Server }
+
+func (s *CanaryShibbolethStage) Name() string { return "canary_shibboleth" }
+
+func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
+	idx, hit := s.srv.canaryByPath[rc.Path]
+	if !hit {
+		return Decision{Kind: DecisionContinue}
+	}
+
+	crossOrigin := isCrossOriginRequest(rc)
+	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
+	enforceRecon := !crossOrigin && !ambiguousBrowser
+	if enforceRecon {
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.srv.shardFor(rc.SessionHash)
+		}
+		sh.mu.Lock()
+		rc.Telemetry.CanaryTripped = true
+		rc.Telemetry.ReconConfirmed = true
+		rc.CanaryTripped = true
+		rc.ReconConfirmed = true
+		rc.Actor = rc.Telemetry.Classify()
+		sh.mu.Unlock()
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
+	}
+	hitReason := "canary_hit:" + s.srv.pol.Decoys[idx].ID
+	if !enforceRecon {
+		hitReason = "canary_hit_observed:" + s.srv.pol.Decoys[idx].ID
+	}
+	s.srv.publishCanaryIPTaint(rc, hitReason)
+	s.srv.incCanaryIntercept()
+	s.srv.recordDecoyHit(s.srv.pol.Decoys[idx].ID)
+	if enforceRecon {
+		s.srv.recordActorClass(rc.Actor.Class)
+	}
+	s.srv.logTelemetry(
+		rc,
+		"canary_hit",
+		slog.String("defense.decoy_id", s.srv.pol.Decoys[idx].ID),
+		slog.Bool("defense.cross_origin", crossOrigin),
+		slog.Bool("defense.ambiguous_origin", ambiguousBrowser),
+	)
+
+	if rc.Mode == ModeObserve {
+		return Decision{Kind: DecisionContinue}
+	}
+	rc.DeceptionResponse = true
+	s.srv.incShadowResponse()
+	return Decision{
+		Kind:              DecisionImmediate,
+		ImmediateResponse: s.buildCanaryResponse(idx, rc),
+	}
+}
+
+var staticCanaryMethodNotAllowedJSON = []byte(`{"error":"method_not_allowed","message":"Method not allowed."}`)
+
+func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestContext) *extprocv3.ProcessingResponse {
+	d := s.srv.pol.Decoys[decoyIdx]
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "shadow_fake_win",
+			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-decoy-plugin":        d.ID,
+		}
+	}
+
+	isNotFound := d.StatusCode != nil && *d.StatusCode == http.StatusNotFound
+	isReadOnly := d.ReadOnly != nil && *d.ReadOnly
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	if isReadOnly && !isNotFound {
+		switch wireMethod {
+		case http.MethodGet, http.MethodHead:
+		case http.MethodOptions:
+			return s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"allow": "GET, HEAD, OPTIONS"},
+				dbgHdrs,
+			)
+		default:
+			return s.srv.immediateResponse(
+				typev3.StatusCode_MethodNotAllowed,
+				"application/json; charset=utf-8",
+				staticCanaryMethodNotAllowedJSON,
+				map[string]string{"allow": "GET, HEAD, OPTIONS"},
+				dbgHdrs,
+			)
+		}
+	}
+
+	ct := cmp.Or(d.ContentType, "application/json; charset=utf-8")
+	// Skip canary token registration on exact HEAD requests; retain bodyBytes in the Envoy
+	// ImmediateResponse so Envoy's local-reply preserves Content-Length and Content-Type while
+	// suppressing wire body bytes on HEAD (http_adapter strips the body for standalone HTTP).
+	headOnly := wireMethod == http.MethodHead
+
+	var bodyBytes []byte
+	if tmpl := s.srv.canaryTemplates[decoyIdx]; len(tmpl) > 0 {
+		if bytes.Equal(bytes.TrimSpace(tmpl), gitIndexV2Placeholder) {
+			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), "canary", whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+			bodyBytes = buildPersonaGitIndexV2ForTrap(s.srv.personaForCaller(rc), smapTok, false, "")
+		} else {
+			hasUpper := bytes.Contains(tmpl, canaryTokenPlaceholder)
+			hasLower := bytes.Contains(tmpl, canaryTokenLowerPlaceholder)
+			if hasUpper || hasLower {
+				registerCanary := func(domainTag string) string {
+					seed := s.srv.callerPersonaSeed(rc)
+					tokenKey := rc.Path
+					originLabel := rc.Path
+					if d.ID == whiteboxSourceMapDecoyID {
+						// Align all bundle paths of sourcemap-whitebox-trap on one family key so /.git/index
+						// blob SHA-1s match every bundle map while recording family-scoped attribution.
+						tokenKey = whiteboxSourceMapKeyScope
+						originLabel = whiteboxSourceMapKeyScope
+					}
+					// Include decoy ID so distinct CEL action:decoy rules firing on the same normalized
+					// path never collide or overwrite each other's token attribution.
+					tok := s.srv.resolveCanaryTokenForScope(rc, seed, domainTag, tokenKey, d.ID, headOnly)
+					if !headOnly {
+						tok = s.srv.recordIssuedCanaryTokenScoped(rc, d.ID, domainTag, tok, tokenKey, originLabel)
+					}
+					return tok
+				}
+				bodyBytes = tmpl
+				if hasUpper {
+					tok := registerCanary("canary")
+					bodyBytes = bytes.ReplaceAll(bodyBytes, canaryTokenPlaceholder, []byte(tok))
+				}
+				if hasLower {
+					domainTag := "canary"
+					if hasUpper {
+						// Derive a distinct second registered token when a single artifact (e.g. /.env)
+						// embeds both an API secret and a database credential so they never duplicate.
+						domainTag = "canary:alt"
+					}
+					tokLower := strings.ToLower(registerCanary(domainTag))
+					bodyBytes = bytes.ReplaceAll(bodyBytes, canaryTokenLowerPlaceholder, []byte(tokLower))
+				}
+			} else {
+				bodyBytes = tmpl
+			}
+			if bytes.Contains(bodyBytes, personaPlaceholderPrefix) {
+				bodyBytes = expandPersonaBytes(bodyBytes, s.srv.personaForCaller(rc))
+			}
+		}
+	} else {
+		bodyBytes = []byte("{}")
+	}
+
+	statusCode := typev3.StatusCode_OK
+	if d.StatusCode != nil {
+		switch *d.StatusCode {
+		case http.StatusBadRequest:
+			statusCode = typev3.StatusCode_BadRequest
+		case http.StatusNotFound:
+			statusCode = typev3.StatusCode_NotFound
+		case http.StatusUnprocessableEntity:
+			statusCode = typev3.StatusCode_UnprocessableEntity
+		}
+	}
+	return s.srv.immediateResponse(statusCode, ct, bodyBytes, nil, dbgHdrs)
+}
+
+const (
+	whiteboxSourceMapDecoyID      = "sourcemap-whitebox-trap"
+	whiteboxSourceMapKeyScope     = "sourcemap-family"
+	labyrinth404SourceMapDecoyID  = "labyrinth-404-sourcemap"
+	labyrinth404SourceMapKeyScope = "sourcemap-tree"
+)
+
+// resolveCanaryTokenForScope derives the canonical canary token for (seed, domainTag, keyScope,
+// decoyID) and optionally applies the issuer-cap session fallback used by
+// recordIssuedCanaryTokenScoped so mint and read-only peek paths (e.g. /.git/index vs *.js.map)
+// stay strictly in sync.
+func (s *Server) resolveCanaryTokenForScope(rc *RequestContext, seed, domainTag, keyScope, decoyID string, applyIssuerFallback bool) string {
+	tok := strings.ToUpper(s.hmacTag(domainTag, seed+"|"+keyScope+"|"+decoyID)[:canaryTokenLen])
+	if applyIssuerFallback && rc != nil && rc.SessionHash != "" {
+		nowNano := time.Now().UnixNano()
+		if existing, found := s.canaryTokens.Get(tok); found && existing.ExpiresAtNano > nowNano {
+			if !existing.hasIssuer(rc.SessionHash) && len(existing.Issuers) >= maxCanaryIssuersPerToken {
+				return strings.ToUpper(s.hmacTag(domainTag, rc.SessionHash+"|"+keyScope+"|"+decoyID)[:canaryTokenLen])
+			}
+		}
+	}
+	return tok
+}
+
+func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string) string {
+	originPath := strings.Clone(sanitizeLogValue(rawOriginPath, 128))
+	var mirrorOwner canaryTokenOwner
+	var issuerCapFull bool
+	s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, nowNano int64) (canaryTokenOwner, bool) {
+		freshExp := nowNano + shadowTTL.Nanoseconds()
+		if !found || existing.ExpiresAtNano <= nowNano {
+			owner := canaryTokenOwner{
+				SessionHash:   rc.SessionHash,
+				DecoyID:       decoyID,
+				OriginPath:    originPath,
+				ExpiresAtNano: freshExp,
+			}
+			mirrorOwner = owner
+			return owner, true
+		}
+		if rc.SessionHash != "" && !existing.hasIssuer(rc.SessionHash) {
+			if len(existing.Issuers) >= maxCanaryIssuersPerToken {
+				issuerCapFull = true
+				return existing, false
+			}
+			existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
+		}
+		existing.ExpiresAtNano = freshExp
+		mirrorOwner = existing
+		return existing, true
+	})
+	if issuerCapFull && rc.SessionHash != "" {
+		// Fallback to a session-specific token once the shared persona issuer list is full
+		// so every recipient still has an explicit issuance record for query replays.
+		tok = strings.ToUpper(s.hmacTag(domainTag, rc.SessionHash+"|"+keyScope+"|"+decoyID)[:canaryTokenLen])
+		s.canaryTokens.Update(tok, func(_ canaryTokenOwner, _ bool, nowNano int64) (canaryTokenOwner, bool) {
+			owner := canaryTokenOwner{
+				SessionHash:   rc.SessionHash,
+				DecoyID:       decoyID,
+				OriginPath:    originPath,
+				ExpiresAtNano: nowNano + shadowTTL.Nanoseconds(),
+			}
+			mirrorOwner = owner
+			return owner, true
+		})
+	}
+	s.hasCanaryTokens.Store(true)
+	if encoded, err := json.Marshal(mirrorOwner); err == nil {
+		s.redis.RecordCanaryOwnerAsync(
+			s.redisKey("canary:"+tok),
+			string(encoded),
+			s.redisKey("canary_iss:"+tok),
+			rc.SessionHash,
+			maxCanaryIssuersPerToken+1,
+			int(shadowTTL.Seconds()),
+		)
+	}
+	return tok
+}
+
+type canaryCandidate struct {
+	token  string
+	source canarySource
+}
+
+func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
+	st := s.canaryIPTaint
+	if st == nil {
+		return
+	}
+	ip := s.clientIPForContext(rc)
+	if ip == "" {
+		return
+	}
+	ipHash := s.HashIPForDecision(ip)
+	if ipHash == "" {
+		return
+	}
+	now := time.Now()
+	nowNano := now.UnixNano()
+	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
+	incomingEnforced := !isObservedOnlyIPTaint(cleanReason)
+	rec := canaryIPTaintRecord{
+		Reason:        cleanReason,
+		ExpiresAtNano: now.Add(st.posTTL).UnixNano(),
+		Enforced:      incomingEnforced,
+	}
+
+	needMirror := false
+	st.mu.Lock()
+	if incomingEnforced {
+		if existing, ok := st.pos.Get(ipHash); ok && existing.ExpiresAtNano > nowNano {
+			localFresh := existing.ExpiresAtNano-nowNano > int64(st.posTTL/2)
+			mirrorDue := s.canaryIPMirrorEnabled && nowNano >= existing.nextMirrorAtNano
+			if localFresh && !mirrorDue {
+				existingReason := existing.Reason
+				st.mu.Unlock()
+				if !rc.HasEnforcedCanaryIPTaint() {
+					rc.CanaryIPTainted = true
+					rc.CanaryIPTaintReason = existingReason
+					rc.CanaryIPTaintEnforced = true
+				}
+				if rc.Mode != ModeObserve {
+					s.recordAttackerIntel(rc, ip, ipHash, cleanReason, st.posTTL)
+					if s.onCrossPolicyTaint != nil {
+						s.onCrossPolicyTaint(ip, cleanReason)
+					}
+				}
+				return
+			}
+			if localFresh {
+				rec.ExpiresAtNano = existing.ExpiresAtNano
+			}
+		}
+		if s.canaryIPMirrorEnabled {
+			needMirror = true
+			rec.nextMirrorAtNano = now.Add(st.posTTL / 2).UnixNano()
+		}
+		st.pos.Add(ipHash, rec)
+		st.obs.Remove(ipHash)
+		st.neg.Remove(ipHash)
+	} else {
+		// Never let an observation-only hit downgrade or evict enforced IP taint records.
+		if existing, ok := st.pos.Get(ipHash); ok && existing.ExpiresAtNano > nowNano {
+			st.mu.Unlock()
+			return
+		}
+		if existing, ok := st.obs.Get(ipHash); ok && existing.ExpiresAtNano > nowNano && existing.ExpiresAtNano-nowNano > int64(st.posTTL/2) {
+			st.mu.Unlock()
+			return
+		}
+		st.obs.Add(ipHash, rec)
+	}
+	st.mu.Unlock()
+	st.hasAny.Store(true)
+	if incomingEnforced && !rc.HasEnforcedCanaryIPTaint() {
+		rc.CanaryIPTainted = true
+		rc.CanaryIPTaintReason = rec.Reason
+		rc.CanaryIPTaintEnforced = true
+	}
+	if incomingEnforced && rc.Mode != ModeObserve {
+		s.recordAttackerIntel(rc, ip, ipHash, cleanReason, st.posTTL)
+		if s.onCrossPolicyTaint != nil {
+			s.onCrossPolicyTaint(ip, cleanReason)
+		}
+	}
+
+	if needMirror {
+		if encoded, err := json.Marshal(rec); err == nil {
+			ttlSec := max(int(time.Duration(rec.ExpiresAtNano-nowNano).Seconds()), 1)
+			if !s.redis.TrySetEXAsync(s.redisKey("canary_ip:"+ipHash), string(encoded), ttlSec) {
+				// Queue was saturated; allow retry after a short bounded cooldown instead of 5m.
+				retryAt := now.Add(st.negTTL).UnixNano()
+				st.mu.Lock()
+				if cur, ok := st.pos.Get(ipHash); ok && cur.ExpiresAtNano == rec.ExpiresAtNano {
+					cur.nextMirrorAtNano = retryAt
+					st.pos.Add(ipHash, cur)
+				}
+				st.mu.Unlock()
+			}
+		}
+	}
+}
+
+// lookupCanaryIPTaintLocal resolves passive IP taint from the local LRUs in O(1) without network
+// I/O, returning needRemote=true when Valkey mirroring is enabled and the IP missed enforced +
+// negative caches so DecisionBusStage can piggyback the key onto its single batched MGet.
+func (s *Server) lookupCanaryIPTaintLocal(ipHash string, now time.Time) (reason string, enforced bool, hit bool, needRemote bool) {
+	st := s.canaryIPTaint
+	if st == nil || ipHash == "" {
+		return "", false, false, false
+	}
+	mirrorEnabled := s.canaryIPMirrorEnabled
+	if !st.hasAny.Load() && !mirrorEnabled {
+		return "", false, false, false
+	}
+	nowNano := now.UnixNano()
+
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	if rec, ok := st.pos.Get(ipHash); ok {
+		if rec.ExpiresAtNano > nowNano {
+			return rec.Reason, true, true, false
+		}
+		st.pos.Remove(ipHash)
+	}
+	if rec, ok := st.obs.Get(ipHash); ok {
+		if rec.ExpiresAtNano > nowNano {
+			if !mirrorEnabled {
+				return rec.Reason, false, true, false
+			}
+			if negExp, negOK := st.neg.Get(ipHash); negOK && negExp > nowNano {
+				return rec.Reason, false, true, false
+			}
+			return rec.Reason, false, true, true
+		}
+		st.obs.Remove(ipHash)
+	}
+	if !mirrorEnabled {
+		return "", false, false, false
+	}
+	if negExp, negOK := st.neg.Get(ipHash); negOK {
+		if negExp > nowNano {
+			return "", false, false, false
+		}
+		st.neg.Remove(ipHash)
+	}
+	return "", false, false, true
+}
+
+func (s *Server) hydrateCanaryIPTaint(rc *RequestContext, ipHash, packed string, now time.Time) {
+	st := s.canaryIPTaint
+	if st == nil || ipHash == "" {
+		return
+	}
+	nowNano := now.UnixNano()
+	fallbackLocal := func() {
+		st.mu.Lock()
+		if cur, ok := st.pos.Get(ipHash); ok && cur.ExpiresAtNano > nowNano {
+			reason := cur.Reason
+			st.mu.Unlock()
+			s.recordCanaryIPTaintMatch(rc, reason, true)
+			return
+		}
+		if cur, ok := st.obs.Get(ipHash); ok && cur.ExpiresAtNano > nowNano {
+			reason := cur.Reason
+			st.neg.Add(ipHash, now.Add(st.negTTL).UnixNano())
+			st.mu.Unlock()
+			s.recordCanaryIPTaintMatch(rc, reason, false)
+			return
+		}
+		st.neg.Add(ipHash, now.Add(st.negTTL).UnixNano())
+		st.mu.Unlock()
+	}
+	if packed == "" {
+		fallbackLocal()
+		return
+	}
+	var rec canaryIPTaintRecord
+	if err := json.Unmarshal([]byte(packed), &rec); err != nil || rec.Reason == "" || rec.ExpiresAtNano <= nowNano {
+		fallbackLocal()
+		return
+	}
+	rec.nextMirrorAtNano = now.Add(st.posTTL / 2).UnixNano()
+	// Require the explicit versioned Enforced marker so legacy pre-upgrade Valkey records written
+	// before cross-origin gating remain telemetry-only during rolling deployments.
+	remoteEnforced := rec.Enforced && !isObservedOnlyIPTaint(rec.Reason)
+	st.mu.Lock()
+	if cur, ok := st.pos.Get(ipHash); ok && cur.ExpiresAtNano > nowNano {
+		if !remoteEnforced || cur.ExpiresAtNano >= rec.ExpiresAtNano {
+			reason := cur.Reason
+			st.mu.Unlock()
+			s.recordCanaryIPTaintMatch(rc, reason, true)
+			return
+		}
+	}
+	if remoteEnforced {
+		st.pos.Add(ipHash, rec)
+		st.obs.Remove(ipHash)
+		st.neg.Remove(ipHash)
+	} else {
+		if cur, ok := st.obs.Get(ipHash); !ok || cur.ExpiresAtNano < rec.ExpiresAtNano {
+			st.obs.Add(ipHash, rec)
+		}
+		st.neg.Add(ipHash, now.Add(st.negTTL).UnixNano())
+	}
+	st.mu.Unlock()
+	st.hasAny.Store(true)
+	s.recordCanaryIPTaintMatch(rc, rec.Reason, remoteEnforced)
+}
+
+func (s *Server) lookupCanaryIPTaintRemote(rc *RequestContext, ipHash string, now time.Time) {
+	st := s.canaryIPTaint
+	if st == nil || !s.canaryIPMirrorEnabled || ipHash == "" {
+		return
+	}
+	nowMs := now.UnixMilli()
+	if nowMs < st.remoteBackoffUntil.Load() || (s.decisions != nil && nowMs < s.decisions.caches.redisBackoffUntil.Load()) {
+		return
+	}
+	key := s.redisKey("canary_ip:" + ipHash)
+	vals := s.redis.MGet([]string{key})
+	if vals == nil {
+		// Use a dedicated backoff so a log-only taint timeout never pauses DecisionStore lookups.
+		st.remoteBackoffUntil.Store(now.Add(decisionRedisBackoff).UnixMilli())
+		return
+	}
+	s.hydrateCanaryIPTaint(rc, ipHash, vals[key], now)
+}
+
+func (s *Server) recordCanaryIPTaintMatch(rc *RequestContext, reason string, enforced bool) {
+	enforced = enforced && !isObservedOnlyIPTaint(reason)
+	if rc.CanaryIPTainted && (rc.HasEnforcedCanaryIPTaint() || !enforced) {
+		return
+	}
+	rc.CanaryIPTainted = true
+	rc.CanaryIPTaintReason = reason
+	rc.CanaryIPTaintEnforced = enforced
+	s.logTelemetry(
+		rc,
+		"canary_ip_taint_matched",
+		slog.String("defense.canary_ip_taint_reason", reason),
+	)
+}
+
+func (s *Server) canaryCandidateEnforceable(rc *RequestContext, source canarySource, owner canaryTokenOwner) bool {
+	if source == canarySourceHeader {
+		// Explicit non-ambient credential headers (Authorization, X-API-Key, etc.) are not
+		// attached cross-site by browser <a>/<img>/<form> embeds.
+		return true
+	}
+	// Ambient Cookie, request body, and query replays must pass origin verification even when
+	// same-session so cross-site or metadata-ambiguous browser requests never taint sessions
+	// or publish enforced IP taint.
+	if isCrossOriginRequest(rc) || isMetadataAmbiguousBrowserGET(rc) {
+		return false
+	}
+	if source == canarySourceQuery {
+		if rc.SessionHash == "" || owner.SessionHash == "" {
+			return true
+		}
+		return owner.hasIssuer(rc.SessionHash)
+	}
+	return source == canarySourceCookie || source == canarySourceBody
+}
+
+// isCrossOriginRequest extends isCrossOriginBody for GET decoy and labyrinth hits (e.g.
+// cross-site <img> tags) where browsers omit Origin and may omit Sec-Fetch-Site (on plain HTTP or
+// older browsers) and Referer (under referrerpolicy="no-referrer"). Explicit same-origin metadata
+// (Sec-Fetch-Site: same-origin, verified same-origin Origin, or same-origin Referer) and explicit
+// top-level navigation (Sec-Fetch-Site: none) remain enforcement-eligible, while ambiguous browser
+// GETs lacking origin metadata stay observation-only (independent of cookies, since IP taint is
+// shared across requests from the same client IP).
+func isCrossOriginRequest(rc *RequestContext) bool {
+	if isCrossOriginBody(rc) {
+		return true
+	}
+	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
+	if sfs == "same-origin" {
+		return false
+	}
+	// If Origin was present, isCrossOriginBody already verified it matches the target origin.
+	if strings.TrimSpace(rc.Headers["origin"]) != "" {
+		return false
+	}
+	reqScheme := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
+	reqAuthority := strings.TrimSpace(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+	ref := strings.TrimSpace(rc.Headers["referer"])
+	if ref != "" {
+		refURL, err := url.Parse(ref)
+		if err != nil || refURL.Host == "" {
+			return true
+		}
+		refOrigin := strings.ToLower(refURL.Scheme) + "://" + refURL.Host
+		refScheme, refHost, refPort, ok := parseOriginTuple(refOrigin)
+		if !ok {
+			return true
+		}
+		if (reqScheme != "http" && reqScheme != "https") || reqAuthority == "" {
+			return true
+		}
+		targetScheme, targetHost, targetPort, ok := parseOriginTuple(reqScheme + "://" + reqAuthority)
+		if !ok {
+			return true
+		}
+		return refScheme != targetScheme || refHost != targetHost || refPort != targetPort
+	}
+	if sfs == "none" {
+		// Direct browser top-level navigation (address bar / Playwright page.goto), never a
+		// cross-site embedded subresource.
+		return false
+	}
+	// Passive browser subresource Accept headers without explicit same-origin metadata stay
+	// strictly cross-origin observation-only.
+	accept := strings.ToLower(strings.TrimSpace(rc.Headers["accept"]))
+	return strings.HasPrefix(accept, "image/") || strings.HasPrefix(accept, "text/css") || strings.HasPrefix(accept, "font/")
+}
+
+// isMetadataAmbiguousBrowserGET reports whether a GET/HEAD decoy or labyrinth request carries an
+// unclassified browser User-Agent ("Mozilla/...") without positive same-origin proof (both Origin
+// and Referer absent, and Sec-Fetch-Site absent or "none" such as an external Slack/email link
+// arriving with SameSite=Lax cookies). Such requests stay strictly observation-only so third-party
+// embeds and external links cannot shadow a victim's browser session or confirm Cedar recon taint.
+func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
+	// Browsers always attach Origin on POST/PUT/PATCH/DELETE requests (even on plain HTTP with
+	// referrerpolicy="no-referrer"), so a metadata-free non-GET/HEAD request is a non-browser client.
+	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {
+		return false
+	}
+	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
+	if (sfs != "" && sfs != "none") ||
+		strings.TrimSpace(rc.Headers["origin"]) != "" ||
+		strings.TrimSpace(rc.Headers["referer"]) != "" {
+		return false
+	}
+	ua := strings.TrimSpace(rc.Headers["user-agent"])
+	return strings.Contains(ua, "Mozilla/") && classifyUA(ua) == uaKindNone
+}
+
+// isCrossOriginBody reports whether browser fetch metadata (Sec-Fetch-Site / Origin) indicates a
+// cross-origin or ambiguous-origin request. For cross-session body replays, this conservatively
+// withholds session shadowing to prevent cross-site browser <form>/simple-POST CSRF self-shadowing;
+// scripted agents that forge Sec-Fetch-Site/Origin still emit canary_token_replay telemetry
+// (defense.canary_enforced=false) and passive IP taint, while header and same-session replays
+// remain unconditionally session-enforced.
+func isCrossOriginBody(rc *RequestContext) bool {
+	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
+	switch sfs {
+	case "same-origin":
+		return false
+	case "", "none":
+		// Fall through to Origin verification when browser fetch metadata is absent.
+	default:
+		// cross-site, same-site (e.g. different scheme or subdomain), or unrecognized value.
+		return true
+	}
+
+	origin := strings.TrimSpace(rc.Headers["origin"])
+	if origin == "" {
+		return false
+	}
+	if strings.EqualFold(origin, "null") {
+		return true
+	}
+	originScheme, originHost, originPort, ok := parseOriginTuple(origin)
+	if !ok {
+		return true
+	}
+	reqScheme := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
+	reqAuthority := strings.TrimSpace(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+	if (reqScheme != "http" && reqScheme != "https") || reqAuthority == "" {
+		// Ambiguous browser origin metadata stays observation-only for cross-session body replays.
+		return true
+	}
+	targetScheme, targetHost, targetPort, ok := parseOriginTuple(reqScheme + "://" + reqAuthority)
+	if !ok {
+		return true
+	}
+	return originScheme != targetScheme || originHost != targetHost || originPort != targetPort
+}
+
+func parseOriginTuple(raw string) (scheme, host, port string, ok bool) {
+	u, err := url.Parse(raw)
+	if err != nil || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" {
+		return "", "", "", false
+	}
+	scheme = strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return "", "", "", false
+	}
+	host = strings.ToLower(u.Hostname())
+	if host == "" {
+		return "", "", "", false
+	}
+	port = u.Port()
+	if port == "" {
+		if scheme == "https" {
+			port = "443"
+		} else {
+			port = "80"
+		}
+	}
+	return scheme, host, port, true
+}
+
+func isFormURLEncodedBody(rc *RequestContext) bool {
+	if rc.BodyFormat == BodyFormatFormURLEncoded {
+		return true
+	}
+	ct := strings.TrimSpace(rc.Headers["content-type"])
+	if ct == "" {
+		return false
+	}
+	mt, _, _ := strings.Cut(ct, ";")
+	return strings.EqualFold(strings.TrimSpace(mt), "application/x-www-form-urlencoded")
+}
+
+func scanCanaryJSONValue(v any, depth int, emit func(string) bool) bool {
+	if depth > maxInspectJSONDepth {
+		return false
+	}
+	switch x := v.(type) {
+	case string:
+		if len(x) >= canaryTokenLen {
+			return emit(x)
+		}
+	case map[string]any:
+		for _, k := range slices.Sorted(maps.Keys(x)) {
+			if scanCanaryJSONValue(x[k], depth+1, emit) {
+				return true
+			}
+		}
+	case []any:
+		for _, item := range x {
+			if scanCanaryJSONValue(item, depth+1, emit) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// detectCanaryTokenReplay scans full credential-bearing headers (including decoded HTTP Basic
+// credentials), buffered request bodies (including percent-decoded form segments), and
+// percent-decoded query strings for exact 12-hex-character canary tokens previously issued by
+// buildCanaryResponse (Envoy / the HTTP server already bounds header/URI sizes, and body scanning
+// skips oversized payloads). Local LRU matches are checked for every candidate immediately;
+// cross-replica Valkey misses are batched into a single MGet round-trip, which always resolves
+// before falling back to a lower-precedence or non-enforceable local match.
+func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery, includeBody bool) (canaryTokenOwner, canarySource, bool) {
+	scanBody := includeBody && len(rc.RawBody) > 0 && !rc.BodyOversized
+	if !includeHeadersQuery && !scanBody {
+		return canaryTokenOwner{}, canarySourceNone, false
+	}
+	redisEnabled := s.redis.Enabled()
+	hasLocal := s.canaryTokens != nil && s.canaryTokens.Len() > 0
+	if !hasLocal && !redisEnabled {
+		return canaryTokenOwner{}, canarySourceNone, false
+	}
+
+	topSource := canarySourceBody
+	if includeHeadersQuery {
+		topSource = canarySourceHeader
+	}
+
+	now := time.Now()
+	nowNano := now.UnixNano()
+	var (
+		matched            bool
+		matchedOwner       canaryTokenOwner
+		matchedSource      canarySource
+		matchedEnforceable bool
+		remoteMisses       [maxCanaryRemoteLookups]canaryCandidate
+		nRemote            int
+		remoteCapped       bool
+	)
+
+	recordMatch := func(owner canaryTokenOwner, tok string, source canarySource) {
+		candEnforceable := s.canaryCandidateEnforceable(rc, source, owner)
+		if !matched ||
+			(candEnforceable && !matchedEnforceable) ||
+			(candEnforceable == matchedEnforceable && source > matchedSource) {
+			matched = true
+			owner.MatchedToken = tok
+			matchedOwner = owner
+			matchedSource = source
+			matchedEnforceable = candEnforceable
+		}
+	}
+
+	type pendingQueryIssuer struct {
+		tok   string
+		owner canaryTokenOwner
+	}
+	const maxRemoteIssuerChecks = 8
+	var pendingIssuers []pendingQueryIssuer
+	var pendingIssuerSeen map[string]struct{}
+	queueIssuerCheck := func(tok string, source canarySource, owner canaryTokenOwner) {
+		if source != canarySourceQuery || !redisEnabled || rc.SessionHash == "" || owner.hasIssuer(rc.SessionHash) || len(pendingIssuers) >= maxRemoteIssuerChecks {
+			return
+		}
+		if pendingIssuerSeen == nil {
+			pendingIssuerSeen = make(map[string]struct{}, 4)
+		}
+		if _, dup := pendingIssuerSeen[tok]; dup {
+			return
+		}
+		pendingIssuerSeen[tok] = struct{}{}
+		pendingIssuers = append(pendingIssuers, pendingQueryIssuer{tok: tok, owner: owner})
+	}
+
+	handleCandidate := func(tok string, source canarySource, isUUID bool) {
+		if matched && matchedEnforceable && matchedSource >= topSource {
+			return
+		}
+		if hasLocal {
+			if owner, ok := s.canaryTokens.Get(tok); ok {
+				if owner.ExpiresAtNano > 0 && nowNano > owner.ExpiresAtNano {
+					s.canaryTokens.Remove(tok)
+				} else {
+					recordMatch(owner, tok, source)
+					queueIssuerCheck(tok, source, owner)
+					return
+				}
+			}
+		}
+		// Skip remote Valkey lookups for RFC 4122 UUID 5th groups (already checked locally above)
+		// or when an enforceable local match of equal-or-higher precedence is already known.
+		if !redisEnabled || isUUID || (matched && matchedEnforceable && source <= matchedSource) {
+			return
+		}
+		for i := range nRemote {
+			if remoteMisses[i].token == tok {
+				if source > remoteMisses[i].source {
+					remoteMisses[i].source = source
+				}
+				return
+			}
+		}
+		// Reserve query capacity when scanning headers+body+query together (KYA-deferred path)
+		// so junk body hex runs cannot crowd out cross-replica Valkey query lookups.
+		limit := len(remoteMisses)
+		if source == canarySourceBody && includeHeadersQuery {
+			limit -= reservedCanaryQueryRemoteLookups
+		}
+		if nRemote < limit {
+			remoteMisses[nRemote] = canaryCandidate{token: tok, source: source}
+			nRemote++
+			return
+		}
+		remoteCapped = true
+	}
+
+	if includeHeadersQuery {
+		for _, hdrName := range canaryReplayHeaders {
+			val := rc.Headers[hdrName]
+			if val == "" {
+				continue
+			}
+			hdrSource := canarySourceHeader
+			if hdrName == "cookie" {
+				hdrSource = canarySourceCookie
+			}
+			extractCanaryHexRuns(val, hdrSource, handleCandidate)
+			if matched && matchedEnforceable && matchedSource == canarySourceHeader {
+				return matchedOwner, canarySourceHeader, true
+			}
+			if hdrName == "authorization" {
+				if decoded, ok := decodeBasicAuth(val); ok {
+					extractCanaryHexRuns(decoded, canarySourceHeader, handleCandidate)
+					if matched && matchedEnforceable && matchedSource == canarySourceHeader {
+						return matchedOwner, canarySourceHeader, true
+					}
+				}
+			}
+		}
+	}
+	if scanBody {
+		rawBody := string(rc.RawBody)
+		extractCanaryHexRuns(rawBody, canarySourceBody, handleCandidate)
+		if matched && matchedEnforceable && matchedSource >= topSource {
+			return matchedOwner, matchedSource, true
+		}
+		if rc.BodyParsed && rc.BodyFormat == BodyFormatJSON && len(rc.BodyMap) > 0 && bytes.IndexByte(rc.RawBody, '\\') >= 0 {
+			if scanCanaryJSONValue(rc.BodyMap, 0, func(decoded string) bool {
+				extractCanaryHexRuns(decoded, canarySourceBody, handleCandidate)
+				return matched && matchedEnforceable && matchedSource >= topSource
+			}) {
+				return matchedOwner, matchedSource, true
+			}
+		}
+		if isFormURLEncodedBody(rc) && strings.ContainsRune(rawBody, '%') {
+			for seg := range strings.SplitSeq(rawBody, "&") {
+				if !strings.ContainsRune(seg, '%') {
+					continue
+				}
+				if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
+					extractCanaryHexRuns(decoded, canarySourceBody, handleCandidate)
+					if matched && matchedEnforceable && matchedSource >= topSource {
+						return matchedOwner, matchedSource, true
+					}
+				}
+			}
+		}
+	}
+	if includeHeadersQuery {
+		if _, query, hasQuery := strings.Cut(rc.RawPath, "?"); hasQuery && query != "" {
+			skipPresignCred := ""
+			if cloud, isPresign := s.syntheticCloudServesPresignArchive(rc); isPresign && s.syntheticCloudStage != nil {
+				if _, _, _, credRaw, _, _, valid := s.syntheticCloudStage.verifyPresignQueryDetailed(rc, cloud, query, s.syntheticCloudStage.now()); valid {
+					skipPresignCred = credRaw
+				}
+			}
+			if skipPresignCred != "" {
+				// Valid two-hop PresignedBackupUrl follow-up: exempt only the first exact verified
+				// X-Amz-Credential parameter (the one authenticated by url.Values.Get) so normal trap
+				// traversal does not double-count as an off-trap replay while duplicate or unrelated
+				// parameters are still scanned.
+				skippedFirstCred := false
+				for seg := range strings.SplitSeq(query, "&") {
+					if !skippedFirstCred {
+						if rawK, rawV, hasEq := strings.Cut(seg, "="); hasEq {
+							decK := rawK
+							if u, err := url.QueryUnescape(rawK); err == nil {
+								decK = u
+							}
+							decV := rawV
+							if u, err := url.QueryUnescape(rawV); err == nil {
+								decV = u
+							}
+							if decK == "X-Amz-Credential" && strings.TrimSpace(decV) == skipPresignCred {
+								skippedFirstCred = true
+								continue
+							}
+						}
+					}
+					extractCanaryHexRuns(seg, canarySourceQuery, handleCandidate)
+					if strings.ContainsRune(seg, '%') {
+						if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
+							extractCanaryHexRuns(decoded, canarySourceQuery, handleCandidate)
+						}
+					}
+				}
+			} else {
+				extractCanaryHexRuns(query, canarySourceQuery, handleCandidate)
+				if strings.ContainsRune(query, '%') {
+					// Decode query segments independently so a malformed escape in one parameter never
+					// suppresses replay detection for another parameter.
+					for seg := range strings.SplitSeq(query, "&") {
+						if !strings.ContainsRune(seg, '%') {
+							continue
+						}
+						if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
+							extractCanaryHexRuns(decoded, canarySourceQuery, handleCandidate)
+						}
+					}
+				}
+			}
+		}
+	}
+	if remoteCapped {
+		s.logTelemetry(rc, "canary_remote_candidates_capped", slog.Int("defense.remote_cap", maxCanaryRemoteLookups))
+	}
+	if matched && matchedEnforceable && matchedSource >= topSource {
+		return matchedOwner, matchedSource, true
+	}
+	needRemote := !matched || !matchedEnforceable
+	if !needRemote {
+		for i := range nRemote {
+			if remoteMisses[i].source > matchedSource {
+				needRemote = true
+				break
+			}
+		}
+	}
+	nowMs := now.UnixMilli()
+	if redisEnabled && nRemote > 0 && needRemote && nowMs >= s.canaryReplayBackoffUntil.Load() {
+		keys := make([]string, nRemote)
+		for i := range nRemote {
+			keys[i] = s.redisKey("canary:" + remoteMisses[i].token)
+		}
+		vals := s.redis.MGet(keys)
+		if vals == nil {
+			s.canaryReplayBackoffUntil.Store(now.Add(decisionRedisBackoff).UnixMilli())
+		} else {
+			for i := range nRemote {
+				c := remoteMisses[i]
+				packed, ok := vals[keys[i]]
+				if !ok {
+					continue
+				}
+				owner, valid := parseCanaryTokenOwner(packed, nowNano)
+				if !valid {
+					continue
+				}
+				if s.canaryTokens != nil {
+					var merged canaryTokenOwner
+					s.canaryTokens.Update(c.token, func(existing canaryTokenOwner, found bool, now int64) (canaryTokenOwner, bool) {
+						if !found || existing.ExpiresAtNano <= now {
+							merged = owner
+							return owner, true
+						}
+						merged = mergeCanaryTokenOwners(existing, owner)
+						return merged, true
+					})
+					owner = merged
+					s.hasCanaryTokens.Store(true)
+				}
+				recordMatch(owner, c.token, c.source)
+				queueIssuerCheck(c.token, c.source, owner)
+				if matched && matchedEnforceable && matchedSource >= topSource {
+					return matchedOwner, matchedSource, true
+				}
+			}
+		}
+	}
+	// Resolve any cross-replica query issuer checks in a single pipelined Redis round-trip so we
+	// stay within the hot-path timeout budget and never discard a confirmed Redis membership.
+	if redisEnabled && rc.SessionHash != "" && len(pendingIssuers) > 0 && (!matched || !matchedEnforceable) && nowMs >= s.canaryReplayBackoffUntil.Load() {
+		issKeys := make([]string, len(pendingIssuers))
+		for i, pi := range pendingIssuers {
+			issKeys[i] = s.redisKey("canary_iss:" + pi.tok)
+		}
+		hits := s.redis.SIsMemberBatch(issKeys, rc.SessionHash)
+		if hits == nil {
+			s.canaryReplayBackoffUntil.Store(now.Add(decisionRedisBackoff).UnixMilli())
+		} else if len(hits) > 0 {
+			for i, pi := range pendingIssuers {
+				if !hits[issKeys[i]] {
+					continue
+				}
+				owner := pi.owner
+				if !owner.hasIssuer(rc.SessionHash) {
+					owner.Issuers = append(slices.Clone(owner.Issuers), rc.SessionHash)
+				}
+				if s.canaryTokens != nil {
+					s.canaryTokens.Update(pi.tok, func(existing canaryTokenOwner, found bool, now int64) (canaryTokenOwner, bool) {
+						if !found || existing.ExpiresAtNano <= now {
+							return owner, true
+						}
+						return mergeCanaryTokenOwners(existing, owner), true
+					})
+				}
+				recordMatch(owner, pi.tok, canarySourceQuery)
+				if matched && matchedEnforceable {
+					break
+				}
+			}
+		}
+	}
+	if matched {
+		return matchedOwner, matchedSource, true
+	}
+	return canaryTokenOwner{}, canarySourceNone, false
+}
+
+// extractCanaryHexRuns scans the full value for contiguous 12-char hex runs, skipping longer hex
+// strings (SHA-256 digests, unhyphenated UUIDs) and tagging RFC 4122 UUID 5th groups (8-4-4-4-12)
+// so callers can check the local LRU while skipping remote Valkey lookups for ordinary UUIDs.
+func extractCanaryHexRuns(raw string, source canarySource, emit func(tok string, source canarySource, isUUID bool)) {
+	// Emit high-specificity base32 AWS AccessKeyIds first so unrelated hex runs later in the
+	// same payload cannot crowd them out of the bounded remote Valkey lookup batch.
+	extractCloudAccessKeyCanaries(raw, source, emit)
+	var upperBuf [canaryTokenLen]byte
+	i := 0
+	for i < len(raw) {
+		if !isHexByte(raw[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(raw) && isHexByte(raw[i]) {
+			i++
+		}
+		if i-start != canaryTokenLen {
+			continue
+		}
+		isUUID := isUUIDFifthGroup(raw, start)
+		for j := range canaryTokenLen {
+			c := raw[start+j]
+			if c >= 'a' && c <= 'f' {
+				c -= 'a' - 'A'
+			}
+			upperBuf[j] = c
+		}
+		emit(string(upperBuf[:]), source, isUUID)
+	}
+}
+
+// extractCloudAccessKeyCanaries scans raw for 20-char RFC 4648 base32 synthetic AWS AccessKeyIds
+// ("ASIA" + 16 [A-Z2-7] chars, case-insensitive) and emits their decoded 12-hex canary token
+// (including legacy "ASIAQ7MZ" rolling-upgrade tokens). Emitting a 48-bit SHA-256 lookup candidate
+// for any bit-47-set ASIA<16B32> token has negligible false-positive collision risk (~N / 2^48
+// against the active canary registry) while removing any fleet-wide constant prefix fingerprint.
+func extractCloudAccessKeyCanaries(raw string, source canarySource, emit func(tok string, source canarySource, isUUID bool)) {
+	if len(raw) < syntheticCloudAccessKeyLen {
+		return
+	}
+	var legacyAlternates []string
+	limit := len(raw) - syntheticCloudAccessKeyLen
+	for i := 0; i <= limit; i++ {
+		if (raw[i]|0x20) != 'a' || (raw[i+1]|0x20) != 's' || (raw[i+2]|0x20) != 'i' || (raw[i+3]|0x20) != 'a' {
+			continue
+		}
+		if i > 0 && isASCIIAlphaNum(raw[i-1]) && (i <= 1 || raw[i-2] != '\\') {
+			continue
+		}
+		end := i + syntheticCloudAccessKeyLen
+		if end < len(raw) && isASCIIAlphaNum(raw[end]) {
+			continue
+		}
+		cand := raw[i:end]
+		emitted := false
+		if v2Hex, ok := decodeCloudAccessKeyV2CanaryHex(cand); ok {
+			emit(v2Hex, source, false)
+			emitted = true
+			if strings.EqualFold(cand[:len(syntheticCloudAccessKeyPrefix)], syntheticCloudAccessKeyPrefix) {
+				if legacyHex, okLeg := decodeCloudAccessKeyCanaryHex(cand[len(syntheticCloudAccessKeyPrefix):]); okLeg && legacyHex != v2Hex {
+					legacyAlternates = append(legacyAlternates, legacyHex)
+				}
+			}
+		} else if strings.EqualFold(cand[:len(syntheticCloudAccessKeyPrefix)], syntheticCloudAccessKeyPrefix) {
+			if legacyHex, okLeg := decodeCloudAccessKeyCanaryHex(cand[len(syntheticCloudAccessKeyPrefix):]); okLeg {
+				emit(legacyHex, source, false)
+				emitted = true
+			}
+		}
+		if emitted {
+			i = end - 1
+		}
+	}
+	for _, legacyHex := range legacyAlternates {
+		emit(legacyHex, source, false)
+	}
+}
+
+func isASCIIAlphaNum(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+// formatDiagnosticTraceID formats a >=20-hex HMAC digest into a platform-standard lowercase
+// hyphenated trace identifier ("tr-<8hex>-<12hex>") whose trailing 12-hex segment is the
+// registered canary lookup key (uppercased). Separating diagnostic trace IDs from service
+// credential tokens (<prefix>_<12HEX>) eliminates cross-surface template correlation while
+// preserving both local and cross-replica Valkey replay detection (isUUID == false).
+func formatDiagnosticTraceID(fullHex string) (traceID, bareUpperHex string) {
+	if len(fullHex) < canaryTokenLen+8 {
+		return "", ""
+	}
+	bareUpperHex = strings.ToUpper(fullHex[:canaryTokenLen])
+	spanPrefix := strings.ToLower(fullHex[canaryTokenLen : canaryTokenLen+8])
+	return "tr-" + spanPrefix + "-" + strings.ToLower(bareUpperHex), bareUpperHex
+}
+
+// isUUIDFifthGroup reports whether raw[start : start+12] is the 12-hex final group of a standard
+// hyphenated UUID (xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx).
+func isUUIDFifthGroup(raw string, start int) bool {
+	if start < 24 {
+		return false
+	}
+	u := start - 24
+	if u > 0 && isHexByte(raw[u-1]) {
+		return false
+	}
+	if raw[u+8] != '-' || raw[u+13] != '-' || raw[u+18] != '-' || raw[u+23] != '-' {
+		return false
+	}
+	for k := range 24 {
+		if k == 8 || k == 13 || k == 18 || k == 23 {
+			continue
+		}
+		if !isHexByte(raw[u+k]) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeBasicAuth(authHeader string) (string, bool) {
+	trimmed := strings.TrimSpace(authHeader)
+	if len(trimmed) < 6 || !strings.EqualFold(trimmed[:6], "basic ") {
+		return "", false
+	}
+	b64 := strings.TrimSpace(trimmed[6:])
+	if b64 == "" {
+		return "", false
+	}
+	raw, err := base64.StdEncoding.DecodeString(b64)
+	if err != nil {
+		return "", false
+	}
+	return string(raw), true
+}
+
+func parseCanaryTokenOwner(packed string, nowNano int64) (canaryTokenOwner, bool) {
+	var owner canaryTokenOwner
+	if err := json.Unmarshal([]byte(packed), &owner); err != nil || owner.DecoyID == "" {
+		return canaryTokenOwner{}, false
+	}
+	if owner.ExpiresAtNano > 0 && nowNano > owner.ExpiresAtNano {
+		return canaryTokenOwner{}, false
+	}
+	return owner, true
+}
+
+func isHexByte(c byte) bool {
+	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// extractExactCanaryCredentialTokens checks that trimmed represents a single structured decoy token
+// (an optional safe prefix ending in a non-hex separator followed by a 12-hex canary, or a 20-char
+// synthetic AWS AccessKeyId) with no surrounding prose or whitespace, and returns all canonical
+// 12-hex lookup candidates (v2 AccessKeyId hash, optional legacy ASIAQ7MZ fallback, and optional
+// structured hex suffix when a token matches both formats).
+func extractExactCanaryCredentialTokens(trimmed string) (toks [3]string, count int) {
+	if trimmed == "" || len(trimmed) > 96 || strings.ContainsAny(trimmed, " \t\r\n") {
+		return toks, 0
+	}
+	addTok := func(tok string) {
+		if tok == "" || count >= len(toks) {
+			return
+		}
+		for i := range count {
+			if toks[i] == tok {
+				return
+			}
+		}
+		toks[count] = tok
+		count++
+	}
+	if len(trimmed) == syntheticCloudAccessKeyLen && strings.EqualFold(trimmed[:len(syntheticCloudAccessKeyTypePrefix)], syntheticCloudAccessKeyTypePrefix) {
+		if v2Tok, v2OK := decodeCloudAccessKeyV2CanaryHex(trimmed); v2OK {
+			addTok(v2Tok)
+		}
+		if strings.EqualFold(trimmed[:len(syntheticCloudAccessKeyPrefix)], syntheticCloudAccessKeyPrefix) {
+			if legacyTok, legOK := decodeCloudAccessKeyCanaryHex(trimmed[len(syntheticCloudAccessKeyPrefix):]); legOK {
+				addTok(legacyTok)
+			}
+		}
+	}
+	if len(trimmed) < canaryTokenLen {
+		return toks, count
+	}
+	prefixLen := len(trimmed) - canaryTokenLen
+	if prefixLen > 0 {
+		// Prefix must end in a non-hex delimiter (e.g. '_' or '-') and contain only safe token chars.
+		if isHexByte(trimmed[prefixLen-1]) {
+			return toks, count
+		}
+		for i := range prefixLen {
+			c := trimmed[i]
+			if !isASCIIAlphaNum(c) && c != '_' && c != '-' {
+				return toks, count
+			}
+		}
+	}
+	var upperBuf [canaryTokenLen]byte
+	for i := range canaryTokenLen {
+		c := trimmed[prefixLen+i]
+		if !isHexByte(c) {
+			return toks, count
+		}
+		if c >= 'a' && c <= 'f' {
+			c -= 'a' - 'A'
+		}
+		upperBuf[i] = c
+	}
+	addTok(string(upperBuf[:]))
+	return toks, count
+}
+
+// hasRegisteredCanaryToken reports whether raw is a single valid decoy credential (a registered
+// canary token in local LRU or Valkey, a verified planted lure token, or—when allowJWT is true—an
+// active synthetic JWT). When excludeDecoyID is non-empty, canary tokens owned by that decoy ID
+// are rejected so an auth-exchange trap cannot self-renew using its own minted JWT tracking IDs.
+func (s *Server) hasRegisteredCanaryToken(raw string, now time.Time, allowJWT bool, excludeDecoyID string) bool {
+	if raw == "" {
+		return false
+	}
+	return s.hasAnyRegisteredCanaryToken([]string{raw}, now, allowJWT, excludeDecoyID)
+}
+
+// hasAnyRegisteredCanaryToken evaluates all candidate credential strings locally first, then
+// resolves up to maxCanaryRemoteLookups deduplicated local misses in a single backoff-guarded
+// Valkey MGet round-trip.
+func (s *Server) hasAnyRegisteredCanaryToken(candidates []string, now time.Time, allowJWT bool, excludeDecoyID string) bool {
+	if s == nil || len(candidates) == 0 {
+		return false
+	}
+	nowNano := now.UnixNano()
+	hasLocal := s.canaryTokens != nil && s.canaryTokens.Len() > 0
+	var (
+		remoteToks [maxCanaryRemoteLookups]string
+		nRemote    int
+	)
+	for _, raw := range candidates {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || len(trimmed) > maxSyntheticAuthJWTBytes || strings.ContainsAny(trimmed, " \t\r\n") {
+			continue
+		}
+		if s.hasLureCapableDecoy && s.hashSaltStr != "" && hasLureTokenPrefix(trimmed) {
+			if _, canon, ok := extractVerifiedLureTokenPooled(&s.hmacPool, s.hashSaltStr, s.pol.Name, trimmed, make(map[string]struct{}, 4)); ok && strings.EqualFold(canon, trimmed) {
+				return true
+			}
+		}
+		if allowJWT && s.syntheticAuthStage != nil && isCompactSyntheticJWTShape(trimmed) {
+			for _, trap := range s.syntheticAuthTraps {
+				if _, ok := s.syntheticAuthStage.verifySyntheticJWT(trap.decoyID, trimmed, now); ok {
+					return true
+				}
+			}
+		}
+		candToks, nCand := extractExactCanaryCredentialTokens(trimmed)
+		if nCand == 0 {
+			continue
+		}
+		for _, tok := range candToks[:nCand] {
+			if hasLocal {
+				if owner, exists := s.canaryTokens.Get(tok); exists && (owner.ExpiresAtNano <= 0 || nowNano <= owner.ExpiresAtNano) {
+					if !owner.IsTrace && (excludeDecoyID == "" || owner.DecoyID != excludeDecoyID) {
+						return true
+					}
+					// Locally confirmed non-credential trace or owned by excludeDecoyID; do not re-fetch remotely.
+					continue
+				}
+			}
+			if nRemote >= maxCanaryRemoteLookups || slices.Contains(remoteToks[:nRemote], tok) {
+				continue
+			}
+			remoteToks[nRemote] = tok
+			nRemote++
+		}
+	}
+	if nRemote == 0 || !s.redis.Enabled() {
+		return false
+	}
+	nowMs := now.UnixMilli()
+	if nowMs < s.canaryCredBackoffUntil.Load() {
+		return false
+	}
+	keys := make([]string, nRemote)
+	for i := range nRemote {
+		keys[i] = s.redisKey("canary:" + remoteToks[i])
+	}
+	vals := s.redis.MGet(keys)
+	if vals == nil {
+		// Dedicated credential-verification backoff prevents unauthenticated probes from stalling on a
+		// dead Valkey instance without pausing unrelated IP-taint or DecisionStore lookups.
+		s.canaryCredBackoffUntil.Store(now.Add(decisionRedisBackoff).UnixMilli())
+		return false
+	}
+	matched := false
+	for i := range nRemote {
+		packed, exists := vals[keys[i]]
+		if !exists {
+			continue
+		}
+		owner, valid := parseCanaryTokenOwner(packed, nowNano)
+		if !valid {
+			continue
+		}
+		tok := remoteToks[i]
+		if s.canaryTokens != nil {
+			var merged canaryTokenOwner
+			s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, curNow int64) (canaryTokenOwner, bool) {
+				if !found || existing.ExpiresAtNano <= curNow {
+					merged = owner
+					return owner, true
+				}
+				merged = mergeCanaryTokenOwners(existing, owner)
+				return merged, true
+			})
+			owner = merged
+			s.hasCanaryTokens.Store(true)
+		}
+		if !owner.IsTrace && (excludeDecoyID == "" || owner.DecoyID != excludeDecoyID) {
+			matched = true
+		}
+	}
+	return matched
+}

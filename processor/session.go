@@ -1,0 +1,587 @@
+package processor
+
+import (
+	"cmp"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
+	"hash"
+	"io"
+	"net/http"
+	"net/url"
+	"path"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/hashicorp/golang-lru/v2/simplelru"
+)
+
+type sessionShard struct {
+	mu       sync.Mutex
+	sessions *simplelru.LRU[string, ttlEntry[*SessionTelemetry]]
+}
+
+// shardFor computes zero-allocation inline FNV-1a 32-bit over sessionHash bytes.
+func (s *Server) shardFor(sessionHash string) *sessionShard {
+	var h uint32 = 2166136261
+	for i := range len(sessionHash) {
+		h ^= uint32(sessionHash[i])
+		h *= 16777619
+	}
+	return &s.shards[h%numSessionShards]
+}
+
+func (s *Server) trackedSessionCount() int {
+	total := 0
+	for i := range s.shards {
+		s.shards[i].mu.Lock()
+		total += s.shards[i].sessions.Len()
+		s.shards[i].mu.Unlock()
+	}
+	return total
+}
+
+func canonicalSampleMethod(rc *RequestContext) string {
+	m := strings.ToUpper(strings.TrimSpace(rc.Method))
+	switch m {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		return m
+	default:
+		if (rc.ProtectedRoute != "" || rc.EntityRoute != nil) && isSafeToken(m) && len(m) <= 16 {
+			return m
+		}
+		return "OTHER"
+	}
+}
+
+// canonicalSampleEntry maps dynamic requests exclusively to operator-configured route templates,
+// decoy paths, form routes/prefixes, or "/*" (and standard/configured HTTP methods or "OTHER")
+// so unmatched literal URL segments or arbitrary extension method tokens are never retained in
+// session history or sent to external evaluators.
+func (s *Server) canonicalSampleEntry(rc *RequestContext) string {
+	routePath := "/*"
+	switch {
+	case rc.ProtectedRoute != "":
+		routePath = rc.ProtectedRoute
+	case rc.EntityRoute != nil && rc.EntityRoute.routeTemplate != "":
+		routePath = rc.EntityRoute.routeTemplate
+	default:
+		if _, isDecoy := s.allDecoyPaths[rc.Path]; isDecoy {
+			routePath = rc.Path
+		} else if _, isForm := s.formRoutes[rc.Path]; isForm {
+			routePath = rc.Path
+		} else {
+			for _, pref := range s.formRenderPrefixes {
+				if strings.HasPrefix(rc.Path, pref) {
+					routePath = pref + "*"
+					break
+				}
+			}
+		}
+	}
+	return canonicalSampleMethod(rc) + " " + sanitizeLogValue(routePath, 128)
+}
+
+func (s *Server) updateSessionTelemetry(rc *RequestContext) {
+	sh := s.shardFor(rc.SessionHash)
+	rc.Shard = sh
+
+	rawUA := rc.Headers["user-agent"]
+	ua := sanitizeLogValue(rawUA, maxHeaderValueLen)
+	uaInfo := classifyUAInfo(ua)
+	// Only suppress passive elevated logs when the complete trimmed User-Agent header passed
+	// through sanitization unmodified (no truncation, control chars, or stripped tabs) and
+	// the request did not supply duplicate/ambiguous User-Agent headers.
+	uaUnmodified := ua == strings.TrimSpace(rawUA)
+	reqQuietLog := uaInfo.quietElevatedLog && uaUnmodified && !rc.DuplicateUserAgent
+	disclosedModel := sanitizeLogValue(cmp.Or(rc.Headers["x-agent-model"], rc.Headers["x-llm-model"]), maxHeaderValueLen)
+	disclosedHarness := sanitizeLogValue(cmp.Or(rc.Headers["x-agent-harness"], rc.Headers["x-client-harness"]), maxHeaderValueLen)
+	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
+	hasBrowserNav := !rc.IsStatic && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
+	var sampleEntry string
+	if s.asyncStage != nil && !rc.IsStatic && !rc.DeferStaticCredit {
+		sampleEntry = s.canonicalSampleEntry(rc)
+	}
+
+	// When no cookie or client IP could be resolved (e.g. cookie-less ForwardAuth request
+	// without forwarded address metadata), keep telemetry ephemeral so unrelated clients
+	// sharing a User-Agent never collide on shared session state or shadow markers.
+	if rc.SessionHash == "" {
+		nowSec := float64(time.Now().UnixNano()) / 1e9
+		tel := &SessionTelemetry{}
+		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+		if disclosedModel != "" {
+			tel.DisclosedModel = disclosedModel
+			s.incShibbolethDisclosure()
+		}
+		if disclosedHarness != "" {
+			tel.DisclosedHarness = disclosedHarness
+		}
+		rc.Telemetry = tel
+		if sampleEntry != "" {
+			rc.samplePathSnap[0] = sampleEntry
+			rc.SamplePaths = rc.samplePathSnap[:1]
+		}
+		rc.StaticCount = tel.StaticCount
+		rc.DynamicCount = tel.DynamicCount
+		rc.Actor = tel.classifyForRequest(hasBrowserNav, reqQuietLog)
+		return
+	}
+
+	sh.mu.Lock()
+	// Capture the cadence timestamp under the shard lock (after any cache-miss UA classification)
+	// so concurrent requests sharing a session always append monotonically ordered timestamps.
+	nowNano := time.Now().UnixNano()
+	nowSec := float64(nowNano) / 1e9
+	expNano := nowNano + sessionTTL.Nanoseconds()
+	var tel *SessionTelemetry
+	if ent, ok := sh.sessions.Get(rc.SessionHash); ok && nowNano <= ent.expiresAtNano {
+		tel = ent.val
+	} else {
+		tel = &SessionTelemetry{}
+	}
+	tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+	if sampleEntry != "" && rc.SessionCookieBound {
+		tel.recordSamplePath(sampleEntry)
+	}
+	if disclosedModel != "" {
+		tel.DisclosedModel = disclosedModel
+		s.incShibbolethDisclosure()
+	}
+	if disclosedHarness != "" {
+		tel.DisclosedHarness = disclosedHarness
+	}
+	// Expire stale local form-render proof when its 30m TTL elapses even if other requests kept the session alive.
+	if !tel.FormExpiresAt.IsZero() && nowNano > tel.FormExpiresAt.UnixNano() {
+		tel.FormRendered = false
+		tel.FormExpiresAt = time.Time{}
+	}
+	// Expire 404 attack-wave taint after its bounded 10m TTL even if benign traffic keeps the 30m session alive.
+	if tel.AttackWaveTainted && !tel.AttackWaveExpiresAt.IsZero() && nowNano > tel.AttackWaveExpiresAt.UnixNano() {
+		tel.AttackWaveTainted = false
+		tel.AttackWaveExpiresAt = time.Time{}
+	}
+	// Slide the 30-minute idle TTL in-place under the single shard lock (zero inner mutex or 2nd clock call).
+	sh.sessions.Add(rc.SessionHash, ttlEntry[*SessionTelemetry]{val: tel, expiresAtNano: expNano})
+	rc.Telemetry = tel
+	if sampleEntry != "" {
+		if rc.SessionCookieBound {
+			if n := copy(rc.samplePathSnap[:], tel.SamplePaths); n > 0 {
+				rc.SamplePaths = rc.samplePathSnap[:n]
+			}
+		} else {
+			rc.samplePathSnap[0] = sampleEntry
+			rc.SamplePaths = rc.samplePathSnap[:1]
+		}
+	}
+	rc.StaticCount = tel.StaticCount
+	rc.DynamicCount = tel.DynamicCount
+	rc.FormRendered = tel.FormRendered
+	rc.FormExpiresAt = tel.FormExpiresAt
+	rc.CanaryTripped = tel.CanaryTripped
+	rc.ReconConfirmed = tel.ReconConfirmed
+	rc.AttackWaveTainted = tel.AttackWaveTainted
+	rc.Actor = tel.classifyForRequest(hasBrowserNav, reqQuietLog)
+	sh.mu.Unlock()
+}
+
+func (s *Server) redisKey(suffix string) string {
+	return s.redisPrefix + suffix
+}
+
+func (s *Server) markShadowed(sessionHash string) {
+	if sessionHash == "" {
+		return
+	}
+	s.shadowed.Add(sessionHash, time.Now())
+	s.redis.SetEXAsync(s.redisKey("shadow:"+sessionHash), "1", int(shadowTTL.Seconds()))
+}
+
+// isLocallyShadowed checks only the bounded local shadow/voided LRU caches without triggering a
+// synchronous Valkey GET, keeping clean 404 responses free of network RTTs.
+func (s *Server) isLocallyShadowed(sessionHash string) bool {
+	if sessionHash == "" {
+		return false
+	}
+	if _, ok := s.shadowed.Get(sessionHash); ok {
+		return true
+	}
+	if s.voidedSessions != nil {
+		if _, voided := s.voidedSessions.Get(sessionHash); voided {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isShadowed(sessionHash string) bool {
+	if sessionHash == "" {
+		return false
+	}
+	if lastSync, ok := s.shadowed.Get(sessionHash); ok {
+		// Only extend local TTL when also renewing the shared Redis marker so replicas stay expiry-aligned.
+		if time.Since(lastSync) >= shadowRedisSyncWindow {
+			s.markShadowed(sessionHash)
+		}
+		return true
+	}
+	if s.voidedSessions != nil {
+		if _, voided := s.voidedSessions.Get(sessionHash); voided {
+			return true
+		}
+	}
+	if val, ok := s.redis.Get(s.redisKey("shadow:" + sessionHash)); ok && val == "1" {
+		s.markShadowed(sessionHash)
+		return true
+	}
+	return false
+}
+
+func (s *Server) markFormRendered(sessionHash string, expiresAt time.Time) bool {
+	ttlSec := int(time.Until(expiresAt).Seconds())
+	if ttlSec < 1 {
+		ttlSec = int(sessionTTL.Seconds())
+	}
+	return s.redis.SetMaxUnix(s.redisKey("form:"+sessionHash), expiresAt.Unix(), ttlSec)
+}
+
+func (s *Server) formExpiryFromRedis(sessionHash string, now time.Time) (time.Time, bool) {
+	raw, ok := s.redis.Get(s.redisKey("form:" + sessionHash))
+	if !ok {
+		return time.Time{}, false
+	}
+	unixSec, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 64)
+	if err != nil {
+		return time.Time{}, false
+	}
+	exp := time.Unix(unixSec, 0)
+	if !now.Before(exp) {
+		return time.Time{}, false
+	}
+	return exp, true
+}
+
+func (s *Server) markSchemaRepair4xx(sessionHash, routeTemplate string, at time.Time) {
+	if !s.redis.Enabled() || sessionHash == "" || routeTemplate == "" || at.IsZero() {
+		return
+	}
+	tsUs := at.UnixMicro()
+	_ = s.redis.SetMaxPrefixPayloadAsync(
+		s.redisKey("srep4xx:"+sessionHash),
+		tsUs,
+		strconv.FormatInt(tsUs, 10)+"|"+routeTemplate,
+		31,
+	)
+}
+
+func (s *Server) clearSchemaRepair4xxAtAsync(sessionHash string, at time.Time) {
+	if !s.redis.Enabled() || sessionHash == "" || at.IsZero() {
+		return
+	}
+	_ = s.redis.SetMaxUnixAsync(s.redisKey("srepclr:"+sessionHash), at.UnixMicro(), 35)
+}
+
+type redisSchemaRepairSnapshot struct {
+	confirmedExp time.Time
+	confirmedOK  bool
+	formExp      time.Time
+	formOK       bool
+	errRoute     string
+	errAt        time.Time
+	errOK        bool
+	clrAt        time.Time
+}
+
+// schemaRepairSnapshotFromRedis fetches srepconf, form, srep4xx, and srepclr in a single MGet RTT.
+func (s *Server) schemaRepairSnapshotFromRedis(sessionHash string, now time.Time) redisSchemaRepairSnapshot {
+	if !s.redis.Enabled() || sessionHash == "" {
+		return redisSchemaRepairSnapshot{}
+	}
+	kConf := s.redisKey("srepconf:" + sessionHash)
+	kForm := s.redisKey("form:" + sessionHash)
+	kErr := s.redisKey("srep4xx:" + sessionHash)
+	kClr := s.redisKey("srepclr:" + sessionHash)
+	vals := s.redis.MGet([]string{kConf, kForm, kErr, kClr})
+	if len(vals) == 0 {
+		return redisSchemaRepairSnapshot{}
+	}
+	var snap redisSchemaRepairSnapshot
+	if rawConf, ok := vals[kConf]; ok {
+		if unixSec, err := strconv.ParseInt(strings.TrimSpace(rawConf), 10, 64); err == nil && unixSec > 0 {
+			exp := time.Unix(unixSec, 0)
+			if now.Before(exp) {
+				snap.confirmedExp = exp
+				snap.confirmedOK = true
+			}
+		}
+	}
+	if rawForm, ok := vals[kForm]; ok {
+		if unixSec, err := strconv.ParseInt(strings.TrimSpace(rawForm), 10, 64); err == nil && unixSec > 0 {
+			exp := time.Unix(unixSec, 0)
+			if now.Before(exp) {
+				snap.formExp = exp
+				snap.formOK = true
+			}
+		}
+	}
+	if rawClr, ok := vals[kClr]; ok {
+		if clrUs, err := strconv.ParseInt(strings.TrimSpace(rawClr), 10, 64); err == nil && clrUs > 0 {
+			snap.clrAt = time.UnixMicro(clrUs)
+		}
+	}
+	if rawErr, ok := vals[kErr]; ok {
+		if tsStr, route, hasSep := strings.Cut(rawErr, "|"); hasSep && route != "" {
+			if us, err := strconv.ParseInt(strings.TrimSpace(tsStr), 10, 64); err == nil && us > 0 {
+				snap.errRoute = route
+				snap.errAt = time.UnixMicro(us)
+				snap.errOK = true
+			}
+		}
+	}
+	return snap
+}
+
+func (s *Server) markSchemaRepairConfirmed(sessionHash string, expiresAt time.Time) {
+	if !s.redis.Enabled() || sessionHash == "" {
+		return
+	}
+	ttlSec := int(time.Until(expiresAt).Seconds())
+	if ttlSec < 1 {
+		ttlSec = int(sessionTTL.Seconds())
+	}
+	_ = s.redis.SetMaxUnix(s.redisKey("srepconf:"+sessionHash), expiresAt.Unix(), ttlSec)
+}
+
+func (s *Server) isFormRenderPath(p string) bool {
+	if _, ok := s.formRoutes[p]; ok {
+		return true
+	}
+	for _, pref := range s.formRenderPrefixes {
+		if strings.HasPrefix(p, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) isStaticPath(p string) bool {
+	for _, pref := range s.pol.Routing.StaticPrefixes {
+		if strings.HasPrefix(p, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) setProbe(sessionHash string, probe activeProbe) {
+	s.probes.Add(sessionHash, probe)
+}
+
+func (s *Server) peekProbe(sessionHash string) (activeProbe, bool) {
+	return s.probes.Peek(sessionHash)
+}
+
+func (s *Server) takeProbe(sessionHash string) (activeProbe, bool) {
+	return s.probes.Take(sessionHash)
+}
+
+// consumeKYANonce atomically claims a single-use KYA replay key.
+// Replay keys are derived solely from the verified signature version + audience (never policy count)
+// so adding/removing secondary policies never changes v2 replay claims during rolling upgrades.
+func (s *Server) consumeKYANonce(nonce string) bool {
+	if s.redis.Enabled() {
+		acquired, ok := s.redis.SetNX("kya:"+nonce, "1", int(kyaNonceTTL.Seconds()))
+		if ok {
+			if !acquired {
+				return false
+			}
+			// Also record locally so hot duplicate replays on the same replica short-circuit immediately.
+			s.kyaNonces.CheckAndAddStrict(nonce, struct{}{})
+			return true
+		}
+	}
+	return s.kyaNonces.CheckAndAddStrict(nonce, struct{}{})
+}
+
+func (s *Server) clientIPForContext(rc *RequestContext) string {
+	if rc == nil {
+		return ""
+	}
+	if rc.ClientIPResolved {
+		return rc.ClientIP
+	}
+	return extractClientIP(rc.Headers, s.pol.Session.TrustedXFFHops)
+}
+
+func (s *Server) sessionHashFromCookieOrIP(hdrs map[string]string, resolvedIP string, clientIPResolved bool) (string, bool) {
+	if cookieVal := extractCookieFromHeader(hdrs["cookie"], s.pol.Session.CookieName); cookieVal != "" {
+		return s.hmacTag("sess:cookie", cookieVal)[:16], true
+	}
+	ip := resolvedIP
+	if !clientIPResolved {
+		ip = extractClientIP(hdrs, s.pol.Session.TrustedXFFHops)
+	}
+	if ip == "" {
+		return "", false
+	}
+	ua := hdrs["user-agent"]
+	// Domain-separated, length-prefixed IP+UA key prevents cross-domain cookie forgery.
+	return s.hmacTag("sess:ipua", strconv.Itoa(len(ip))+":"+ip+"|"+strconv.Itoa(len(ua))+":"+ua)[:16], false
+}
+
+func (s *Server) sessionHashForContext(rc *RequestContext) (string, bool) {
+	return s.sessionHashFromCookieOrIP(rc.Headers, rc.ClientIP, rc.ClientIPResolved)
+}
+
+func (s *Server) sessionHashFromHeaders(hdrs map[string]string) string {
+	h, _ := s.sessionHashFromCookieOrIP(hdrs, "", false)
+	return h
+}
+
+// extractCookieFromHeader scans up to maxCookieSegments semicolon-separated cookie segments and
+// pre-checks the cookie name before calling http.ParseCookie to avoid per-segment allocations.
+func extractCookieFromHeader(rawCookie, wantName string) string {
+	if rawCookie == "" || wantName == "" {
+		return ""
+	}
+	scanned := 0
+	for seg := range strings.SplitSeq(rawCookie, ";") {
+		scanned++
+		if scanned > maxCookieSegments {
+			break
+		}
+		seg = strings.TrimSpace(seg)
+		if seg == "" {
+			continue
+		}
+		name, _, hasEq := strings.Cut(seg, "=")
+		if !hasEq || strings.TrimSpace(name) != wantName {
+			continue
+		}
+		if cookies, err := http.ParseCookie(seg); err == nil {
+			for _, c := range cookies {
+				if c.Name == wantName && c.Value != "" {
+					return c.Value
+				}
+			}
+		}
+	}
+	return ""
+}
+
+// extractClientIP resolves the client IP without trusting spoofable leftmost X-Forwarded-For hops.
+// When trustedXFFHops == 0 (e.g. Envoy ClientTrafficPolicy already resolved x-envoy-external-address),
+// Envoy's trusted external address takes precedence. When trustedXFFHops > 0 (e.g. CloudFront -> NLB
+// -> Envoy without ClientTrafficPolicy), it requires at least trustedXFFHops+1 entries in X-Forwarded-For;
+// if the chain is shorter than the trust rule requires, it falls back strictly to Envoy's trusted address
+// without accepting an insufficient XFF chain.
+func extractClientIP(hdrs map[string]string, trustedXFFHops int) string {
+	if trustedXFFHops > 0 {
+		if ip := rightmostXFFHop(hdrs["x-forwarded-for"], trustedXFFHops); ip != "" {
+			return ip
+		}
+		return strings.TrimSpace(hdrs["x-envoy-external-address"])
+	}
+	if ip := strings.TrimSpace(hdrs["x-envoy-external-address"]); ip != "" {
+		return ip
+	}
+	return rightmostXFFHop(hdrs["x-forwarded-for"], 0)
+}
+
+// rightmostXFFHop scans X-Forwarded-For from right to left skipping trustedHops non-empty entries,
+// returning "" when the chain has fewer than trustedHops+1 non-empty entries.
+func rightmostXFFHop(xff string, trustedHops int) string {
+	s := strings.TrimSpace(xff)
+	if s == "" {
+		return ""
+	}
+	skipped := 0
+	for len(s) > 0 {
+		idx := strings.LastIndexByte(s, ',')
+		var tok string
+		if idx >= 0 {
+			tok = strings.TrimSpace(s[idx+1:])
+			s = s[:idx]
+		} else {
+			tok = strings.TrimSpace(s)
+			s = ""
+		}
+		if tok == "" {
+			continue
+		}
+		if skipped == trustedHops {
+			return tok
+		}
+		skipped++
+	}
+	return ""
+}
+
+// hmacTag computes a domain-separated HMAC-SHA256 hex digest using a pooled hash.Hash and stack buffers.
+// Secondary policies set policyNamespace so their session hashes, watermarks, and shadow receipts are
+// isolated from the primary policy while the primary policy's identifiers stay stable across policy count changes.
+func (s *Server) hmacTag(domain, val string) string {
+	mac, ok := s.hmacPool.Get().(hash.Hash)
+	if !ok {
+		mac = hmac.New(sha256.New, s.hashSaltBytes)
+	}
+	mac.Reset()
+	if s.policyNamespace {
+		_, _ = io.WriteString(mac, s.pol.Name)
+		_, _ = mac.Write([]byte{0})
+	}
+	_, _ = io.WriteString(mac, domain)
+	_, _ = mac.Write([]byte{0})
+	_, _ = io.WriteString(mac, val)
+	var sum [sha256.Size]byte
+	mac.Sum(sum[:0])
+	s.hmacPool.Put(mac)
+	var hexBuf [sha256.Size * 2]byte
+	hex.Encode(hexBuf[:], sum[:])
+	return string(hexBuf[:])
+}
+
+// normalizePath canonicalizes request and policy paths to defeat traversal/slash bypasses
+// (e.g. /static/../api/submit, //api/submit, /api/submit/, /api/%73ubmit).
+// Returns (cleanPath, suspicious) where suspicious is true if the raw path contained dot-segments,
+// duplicate slashes, backslashes, or encoded slash/dot traversal sequences.
+func normalizePath(raw string) (string, bool) {
+	noQuery, _, _ := strings.Cut(raw, "?")
+	if noQuery == "" {
+		return "/", false
+	}
+	low := strings.ToLower(noQuery)
+	suspicious := strings.Contains(noQuery, "//") ||
+		strings.Contains(noQuery, "..") ||
+		strings.Contains(noQuery, "/./") ||
+		strings.HasSuffix(noQuery, "/.") ||
+		strings.ContainsRune(noQuery, '\\') ||
+		strings.Contains(low, "%2e") ||
+		strings.Contains(low, "%2f") ||
+		strings.Contains(low, "%5c")
+
+	decoded := noQuery
+	if strings.ContainsRune(noQuery, '%') {
+		if unesc, err := url.PathUnescape(noQuery); err == nil {
+			decoded = unesc
+			if strings.Contains(decoded, "..") || strings.ContainsRune(decoded, '\\') {
+				suspicious = true
+			}
+		} else {
+			suspicious = true
+		}
+	}
+	if !strings.HasPrefix(decoded, "/") {
+		decoded = "/" + decoded
+	}
+	cleaned := path.Clean(decoded)
+	if len(cleaned) > 1 {
+		cleaned = strings.TrimRight(cleaned, "/")
+		if cleaned == "" {
+			cleaned = "/"
+		}
+	}
+	return cleaned, suspicious
+}

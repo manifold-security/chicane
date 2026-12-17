@@ -1,0 +1,277 @@
+// Package guardapp provides the reusable CLI and server runtime for chicane and downstream
+// embedders that plug in custom AsyncEvaluator providers or AsyncVerdictHooks.
+package guardapp
+
+import (
+	"cmp"
+	"context"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"strings"
+
+	"github.com/KimMachineGun/automemlimit/memlimit"
+	"github.com/alecthomas/kong"
+	"github.com/manifold-security/chicane/config"
+	"github.com/manifold-security/chicane/processor"
+	"github.com/manifold-security/chicane/webhook"
+	"golang.org/x/time/rate"
+)
+
+const (
+	defaultBinaryName          = "chicane"
+	defaultDescription         = "Active-defense Envoy ext_proc filter, standalone HTTP reverse proxy, and ForwardAuth server against autonomous agentic attacks."
+	defaultContainerPolicyPath = "/etc/chicane/policies/local_demo.yaml"
+	defaultLocalPolicyPath     = "policies/local_demo.yaml"
+)
+
+func init() {
+	// Configure GOMEMLIMIT from container cgroup limits without noisy stderr logs on non-cgroup hosts (e.g. macOS).
+	_, _ = memlimit.Set(memlimit.WithLogger(slog.New(slog.DiscardHandler)))
+}
+
+// Options customizes binary metadata, default policy lookup, and optional evaluator/verdict hooks.
+type Options struct {
+	BinaryName                 string
+	Description                string
+	Version                    string
+	Commit                     string
+	Stdin                      io.Reader
+	Stdout                     io.Writer
+	DefaultContainerPolicyPath string
+	DefaultLocalPolicyPath     string
+	SupportedProviders         []string
+	NewEvaluator               func(cfg *config.Config) (processor.AsyncEvaluator, error)
+	IsMissingEvaluatorKey      func(err error) bool
+	OnAsyncVerdict             func(ctx context.Context, snap processor.ClusterSnapshot, v processor.EvaluatorVerdict, enf bool)
+}
+
+func (o Options) withDefaults() Options {
+	o.BinaryName = cmp.Or(strings.TrimSpace(o.BinaryName), defaultBinaryName)
+	o.Description = cmp.Or(strings.TrimSpace(o.Description), defaultDescription)
+	o.Version = cmp.Or(strings.TrimSpace(o.Version), "dev")
+	o.Commit = cmp.Or(strings.TrimSpace(o.Commit), "unknown")
+	if o.Stdin == nil {
+		o.Stdin = os.Stdin
+	}
+	if o.Stdout == nil {
+		o.Stdout = os.Stdout
+	}
+	if len(o.SupportedProviders) == 0 {
+		o.SupportedProviders = config.DefaultSupportedProviders
+	}
+	if o.NewEvaluator == nil {
+		o.NewEvaluator = DefaultEvaluatorBuilder
+	}
+	return o
+}
+
+func (o Options) resolveDefaultPolicyPath() string {
+	o = o.withDefaults()
+	if o.DefaultContainerPolicyPath != "" {
+		if _, err := os.Stat(o.DefaultContainerPolicyPath); err == nil {
+			return o.DefaultContainerPolicyPath
+		}
+	} else {
+		if _, err := os.Stat(defaultContainerPolicyPath); err == nil {
+			return defaultContainerPolicyPath
+		}
+	}
+	return cmp.Or(strings.TrimSpace(o.DefaultLocalPolicyPath), defaultLocalPolicyPath)
+}
+
+func (o Options) loadConfig() (config.Config, error) {
+	o = o.withDefaults()
+	return config.LoadWithOptions(config.LoadOptions{
+		SupportedProviders: o.SupportedProviders,
+	})
+}
+
+// DefaultEvaluatorBuilder constructs the built-in zero-SDK stdlib HTTP webhook evaluator when
+// EVALUATOR_PROVIDER=webhook, or returns (nil, nil) when EVALUATOR_PROVIDER=none.
+func DefaultEvaluatorBuilder(cfg *config.Config) (processor.AsyncEvaluator, error) {
+	prov := strings.ToLower(strings.TrimSpace(cfg.EvaluatorProvider))
+	switch prov {
+	case "", config.ProviderNone:
+		return nil, nil
+	case config.ProviderWebhook:
+		var maxRetriesOpt *int
+		if cfg.EvaluatorMaxRetriesSet {
+			maxRetriesOpt = new(cfg.EvaluatorMaxRetries)
+		}
+		return webhook.New(webhook.Config{
+			BaseURL:        cfg.EvaluatorBaseURL,
+			Model:          cfg.EvaluatorModel,
+			FallbackModels: cfg.EvaluatorFallbackModels,
+			Timeout:        cfg.EvaluatorTimeout,
+			MaxRetries:     maxRetriesOpt,
+		})
+	default:
+		return nil, fmt.Errorf("EVALUATOR_PROVIDER %q is not registered in this build", cfg.EvaluatorProvider)
+	}
+}
+
+type cli struct {
+	Serve          serveCmd          `cmd:"" default:"1" help:"Run the Envoy ext_proc defense gRPC server (configured via env vars)."`
+	Proxy          proxyCmd          `cmd:"" name:"proxy" help:"Run as a standalone HTTP reverse proxy (configured via env vars, no Envoy required)."`
+	ForwardAuth    forwardAuthCmd    `cmd:"" name:"forward-auth" help:"Run as an HTTP ForwardAuth subrequest server for NGINX auth_request, Traefik, Caddy, and HAProxy."`
+	ValidatePolicy validatePolicyCmd `cmd:"" name:"validate-policy" help:"Validate declarative YAML policy files (from positional args or POLICY_PATH / EXTRA_POLICY_PATHS)."`
+	AuditCoverage  auditCoverageCmd  `cmd:"" name:"audit-coverage" help:"Audit kill-chain canary coverage and suggest collision-free decoys for a policy."`
+	GenLures       genLuresCmd       `cmd:"" name:"gen-lures" help:"Generate self-hosted developer-laptop/repo canary lure files (.mcp.json, .env.local)."`
+	CaptureDecoys  captureDecoysCmd  `cmd:"" name:"capture-decoys" help:"Capture wire-level HTTP decoy transcripts for a policy (for offline stealth audits and blind LLM discriminator runs)."`
+	ScaffoldDecoy  scaffoldDecoyCmd  `cmd:"" name:"scaffold-decoy" help:"Auto-scaffold a site-cloned zero-upstream decoy_vhost YAML policy with 100% kill-chain coverage."`
+	ExportIntel    exportIntelCmd    `cmd:"" name:"export-intel" help:"Fetch or convert confirmed attacker intel into Cloudflare WAF, AWS WAF, Envoy RBAC, CrowdSec, STIX, or CIDR lists."`
+	KYASign        kyaSignCmd        `cmd:"" name:"kya-sign" help:"Sign audience-bound v2 KYA request headers using EXTPROC_KYA_SECRET."`
+	Healthcheck    healthcheckCmd    `cmd:"" name:"healthcheck" help:"Probe HEALTHCHECK_URL (default http://127.0.0.1:9090/healthz) for distroless container healthchecks."`
+}
+
+// Execute parses os.Args[1:] and runs the selected subcommand, exiting on error.
+func Execute(opts Options) {
+	if err := Run(os.Args[1:], os.Stdout, opts); err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+}
+
+// Run parses args and executes the selected subcommand without calling os.Exit on command errors.
+func Run(args []string, stdout io.Writer, opts Options) error {
+	if stdout != nil {
+		opts.Stdout = stdout
+	}
+	opts = opts.withDefaults()
+	if len(args) == 1 && (args[0] == "--version" || args[0] == "-v" || args[0] == "version") {
+		_, err := fmt.Fprintf(opts.Stdout, "%s %s (commit: %s)\n", opts.BinaryName, opts.Version, opts.Commit)
+		return err
+	}
+	var app cli
+	parser, err := kong.New(
+		&app,
+		kong.Name(opts.BinaryName),
+		kong.Description(opts.Description),
+		kong.UsageOnError(),
+		kong.Bind(&opts),
+	)
+	if err != nil {
+		return err
+	}
+	kctx, err := parser.Parse(args)
+	if err != nil {
+		return err
+	}
+	return kctx.Run(&opts)
+}
+
+// LoadPolicies loads and validates primary + extra YAML policy files.
+func LoadPolicies(primaryPath string, extraPaths []string, entityHoldActionOverride string, requireFormRenderOverride bool, defaultPath string) ([]*processor.PolicySubset, error) {
+	paths := make([]string, 0, 1+len(extraPaths))
+	paths = append(paths, cmp.Or(strings.TrimSpace(primaryPath), defaultPath))
+	for _, p := range extraPaths {
+		if trimmed := strings.TrimSpace(p); trimmed != "" {
+			paths = append(paths, trimmed)
+		}
+	}
+	policies := make([]*processor.PolicySubset, 0, len(paths))
+	for _, p := range paths {
+		pol, err := processor.LoadPolicy(
+			p,
+			processor.WithEntityHoldAction(entityHoldActionOverride),
+			processor.WithRequireFormRender(requireFormRenderOverride),
+		)
+		if err != nil {
+			return nil, fmt.Errorf("load policy %q: %w", p, err)
+		}
+		policies = append(policies, pol)
+	}
+	if err := processor.ValidatePolicySet(policies); err != nil {
+		return nil, fmt.Errorf("validate policy set: %w", err)
+	}
+	return policies, nil
+}
+
+// InitRouter initializes a multi-policy Router from cfg and opts.
+func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*processor.Router, processor.Mode, error) {
+	opts = opts.withDefaults()
+	mode, err := processor.ParseMode(cfg.Mode)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse mode: %w", err)
+	}
+	policies, err := LoadPolicies(cfg.PolicyPath, cfg.ExtraPolicyPaths, cfg.EntityHoldAction, cfg.RequireFormRender, opts.resolveDefaultPolicyPath())
+	if err != nil {
+		return nil, "", err
+	}
+	for _, pol := range policies {
+		if err = processor.ApplyEnvSecrets(pol, mode, logger); err != nil {
+			return nil, "", fmt.Errorf("validate runtime secrets for %q: %w", pol.Name, err)
+		}
+	}
+
+	evalMode, err := processor.ParseEvaluatorMode(cfg.EvaluatorMode)
+	if err != nil {
+		return nil, "", fmt.Errorf("parse evaluator mode: %w", err)
+	}
+	baseEval, err := opts.NewEvaluator(cfg)
+	if err != nil {
+		if cfg.EvaluatorFailOpen && opts.IsMissingEvaluatorKey != nil && opts.IsMissingEvaluatorKey(err) {
+			if logger != nil {
+				logger.Warn(
+					"async evaluator API key unset; running with Tier-2 evaluator disabled (EVALUATOR_FAIL_OPEN=true)",
+					"provider", cfg.EvaluatorProvider,
+				)
+			}
+			baseEval = nil
+		} else {
+			return nil, "", fmt.Errorf("init async evaluator: %w", err)
+		}
+	}
+
+	var evalFactory func(*processor.PolicySubset) processor.AsyncEvaluator
+	if baseEval != nil {
+		byPolicy := make(map[string]processor.AsyncEvaluator, len(policies))
+		for _, pol := range policies {
+			polEval := baseEval
+			if pol.EvaluatorModel != "" {
+				if sw, ok := polEval.(processor.ModelSwitchableEvaluator); ok {
+					polEval, err = sw.WithModel(pol.EvaluatorModel)
+					if err != nil {
+						return nil, "", fmt.Errorf("configure evaluator model for policy %q: %w", pol.Name, err)
+					}
+				}
+			}
+			if pra, ok := polEval.(processor.PolicyRubricAwareEvaluator); ok {
+				polEval = pra.WithPolicyRubrics(pol.EvaluatorRubrics, pol.StructuredRubrics)
+			} else if ra, ok := polEval.(processor.RubricAwareEvaluator); ok {
+				polEval = ra.WithRubrics(pol.EvaluatorRubrics)
+			}
+			byPolicy[pol.Name] = polEval
+		}
+		evalFactory = func(pol *processor.PolicySubset) processor.AsyncEvaluator {
+			return byPolicy[pol.Name]
+		}
+	}
+
+	var evalRate rate.Limit
+	if cfg.EvaluatorRPS > 0 {
+		evalRate = rate.Limit(cfg.EvaluatorRPS)
+	}
+	router, err := processor.NewRouter(policies, logger, processor.Options{
+		Mode:                mode,
+		RedisAddr:           cfg.RedisAddr,
+		RedisTLSPQOnly:      cfg.RedisTLSPQOnly,
+		EvaluatorForPolicy:  evalFactory,
+		EvaluatorMode:       evalMode,
+		AsyncEvalRateLimit:  evalRate,
+		AsyncEvalBurst:      cfg.EvaluatorBurst,
+		AsyncEvalMaxPerHour: cfg.EvaluatorMaxPerHour,
+		AsyncEvalTimeout:    cfg.EvaluatorTimeout,
+		OnAsyncVerdict:      opts.OnAsyncVerdict,
+		DecisionTTL:         cfg.DecisionTTL,
+		DebugHeaders:        cfg.DebugHeaders,
+		IntelWebhookURL:     cfg.IntelWebhookURL,
+		IntelWebhookSecret:  cfg.IntelWebhookSecret,
+	})
+	if err != nil {
+		return nil, "", fmt.Errorf("init policy router: %w", err)
+	}
+	return router, mode, nil
+}

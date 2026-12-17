@@ -1,0 +1,194 @@
+version: "3"
+
+vars:
+  PROXY_PORT: '{{.PROXY_PORT | default "8080"}}'
+  ADMIN_PORT: '{{.ADMIN_PORT | default "9090"}}'
+  PROXY_URL: '{{.PROXY_URL | default (printf "http://127.0.0.1:%s" .PROXY_PORT)}}'
+  ADMIN_URL: '{{.ADMIN_URL | default (printf "http://127.0.0.1:%s" .ADMIN_PORT)}}'
+  EDGE_ATTEST_SECRET: '{{.EXTPROC_CDN_ATTESTATION_SECRET | default "local-dev-edge-attestation-secret"}}'
+
+tasks:
+  up:
+    desc: Build and start the local zero-Redis standalone proxy + demo origin stack via Docker Compose
+    cmds:
+      - docker compose up --build -d
+      - echo "Chicane proxy ready at {{.PROXY_URL}} (zero-Redis mode) | Metrics & stats at {{.ADMIN_URL}}/metrics and {{.ADMIN_URL}}/_extproc/stats"
+
+  up:valkey:
+    desc: Build and start the local standalone proxy stack with optional Valkey L2 state sync enabled
+    cmds:
+      - REDIS_ADDR=redis://valkey:6379 docker compose --profile valkey up --build -d
+      - echo "Chicane proxy + Valkey ready at {{.PROXY_URL}} | Metrics & stats at {{.ADMIN_URL}}/metrics and {{.ADMIN_URL}}/_extproc/stats"
+
+  down:
+    desc: Stop and remove the local Docker Compose stack (including optional Valkey profile)
+    cmds:
+      - docker compose --profile valkey down --remove-orphans
+
+  envoy:up:
+    desc: Build and start the local zero-Redis Envoy Proxy + Go ext_proc gRPC defense stack
+    cmds:
+      - docker compose -p chicane-envoy -f deploy/envoy/docker-compose.yml up --build -d
+      - echo "Envoy + Chicane ext_proc ready at http://127.0.0.1:${ENVOY_PORT:-8080} | Admin at {{.ADMIN_URL}}/_extproc/stats"
+
+  envoy:up:valkey:
+    desc: Build and start the local Envoy Proxy + Go ext_proc gRPC defense stack with Valkey enabled
+    cmds:
+      - REDIS_ADDR=redis://valkey:6379 docker compose -p chicane-envoy -f deploy/envoy/docker-compose.yml --profile valkey up --build -d
+      - echo "Envoy + Chicane ext_proc + Valkey ready at http://127.0.0.1:${ENVOY_PORT:-8080} | Admin at {{.ADMIN_URL}}/_extproc/stats"
+
+  envoy:down:
+    desc: Stop and remove the local Envoy Proxy + ext_proc Docker Compose stack
+    cmds:
+      - docker compose -p chicane-envoy -f deploy/envoy/docker-compose.yml --profile valkey down --remove-orphans
+
+  logs:
+    desc: Tail logs from the local Docker Compose stack
+    cmds:
+      - docker compose logs -f
+
+  ps:
+    desc: Show running local containers
+    cmds:
+      - docker compose ps
+
+  validate-policies:
+    desc: Validate all declarative YAML policy files and reusable packs
+    cmds:
+      - |
+        set -euo pipefail
+        shopt -s nullglob
+        go run ./cmd/chicane validate-policy policies/saas_scanner_site.yaml policies/marketing_site.yaml
+        for f in policies/*.yaml policies/*.yml; do
+          case "$f" in
+            policies/saas_scanner_site.yaml|policies/marketing_site.yaml) continue ;;
+          esac
+          go run ./cmd/chicane validate-policy "$f"
+        done
+        policies=(policies/*.yaml policies/*.yml)
+        pack_list="$(find policies -mindepth 2 -type f \( -name '*.yaml' -o -name '*.yml' \))"
+        packs=()
+        while IFS= read -r p; do [ -n "$p" ] && packs+=("$p"); done <<< "$pack_list"
+        uv tool run check-jsonschema --schemafile policies/schema.json "${policies[@]}"
+        uv tool run check-jsonschema --schemafile policies/pack.schema.json "${packs[@]}"
+
+  build:
+    desc: Build the chicane CLI binary into bin/chicane
+    cmds:
+      - go build -trimpath -o bin/chicane ./cmd/chicane
+
+  test:
+    desc: Run Go unit tests with race detector
+    cmds:
+      - go test -race ./...
+
+  test:integration:
+    desc: Run testcontainers-go integration tests (Valkey + Envoy)
+    cmds:
+      - go test -tags=integration -race -count=1 -timeout 5m -v ./processor/... ./envoytest/...
+
+  bench:
+    desc: Run hot-path processor Go benchmarks
+    cmds:
+      - go test -bench=. -benchmem ./processor
+
+  lint:
+    desc: Run Go vet, golangci-lint (default + integration), Helm lint, and Python ruff
+    cmds:
+      - go vet ./...
+      - go vet -tags=integration ./processor ./envoytest
+      - golangci-lint run ./...
+      - golangci-lint run --build-tags=integration ./processor ./envoytest
+      - helm lint charts/chicane
+      - uv tool run ruff check deploy/local/
+
+  vulncheck:
+    desc: Run govulncheck across the Go module
+    cmds:
+      - go run golang.org/x/vuln/cmd/govulncheck@v1.11.0 ./...
+
+  helm:validate:
+    desc: Lint charts/chicane and run multi-mode Helm render and binary startup smoke tests
+    cmds:
+      - helm lint charts/chicane
+      - >-
+        env -u CHICANE_RENDERED_DEFAULT -u CHICANE_RENDERED_PROXY -u CHICANE_RENDERED_FORWARD_AUTH
+        CHICANE_HELM_SMOKE=1 go test -count=1 -v -run '^TestHelmChartRenderedModesAndForwardAuthStartupSmoke$' ./guardapp
+
+  python:lint:
+    desc: Run ruff and Python unit tests for local attacker-lab tooling
+    cmds:
+      - uv tool run ruff check deploy/local/
+      - python3 -m unittest discover -s deploy/local -p 'test_*.py'
+
+  check:
+    desc: Run all local CI checks (tests, linters, Helm validation, Python checks, and policies)
+    cmds:
+      - task: test
+      - task: lint
+      - task: helm:validate
+      - task: python:lint
+      - task: validate-policies
+
+  demo:attack:
+    desc: Exercise benign passthrough, decoys, labyrinth, GraphQL query vs mutation, CDN form-proof, and cognitive probe against the local stack
+    cmds:
+      - |
+        set -euo pipefail
+        echo "=== 1. Benign page passthrough (hits real demo-upstream + sets X-Schema-Contract) ==="
+        curl -sS -i -H "Cookie: session_id=human-1" "{{.PROXY_URL}}/contact" | head -n 12
+        echo ""
+        echo "=== 2. Canary decoy (/.env) ==="
+        curl -sS -H "Cookie: session_id=agent-1" -H "User-Agent: python-httpx/0.28" "{{.PROXY_URL}}/.env"
+        echo ""
+        echo "=== 3. Policy-driven Token-Waster Labyrinth (page 2 -> rotates to audit-feed) ==="
+        curl -sS -H "Cookie: session_id=agent-1" "{{.PROXY_URL}}/api/v2/internal/export?page=2"
+        echo ""
+        echo "=== 4. Read-only GraphQL query (bypasses write protection -> reaches real upstream) ==="
+        curl -sS -X POST -H "Content-Type: application/json" -H "Cookie: session_id=gql-1" \
+          -d '{"query":"query Viewer { viewer { id } }"}' "{{.PROXY_URL}}/graphql"
+        echo ""
+        echo "=== 5. Direct GraphQL mutation without form render (triggers 422 cognitive probe) ==="
+        curl -sS -i -X POST -H "Content-Type: application/json" -H "Cookie: session_id=gql-1" \
+          -d '{"query":"mutation CreateThing { createThing { id } }"}' "{{.PROXY_URL}}/graphql" | head -n 12
+        echo ""
+        echo "=== 6. CDN Form-Proof mint (/_chicane/proof: rejected without edge attestation, minted with trusted edge header) ==="
+        curl -sS -i -H "Cookie: session_id=cdn-user-1" "{{.PROXY_URL}}/_chicane/proof" | head -n 6
+        curl -sS -i -H "Cookie: session_id=cdn-user-1" -H "X-Chicane-Edge-Attest: {{.EDGE_ATTEST_SECRET}}" "{{.PROXY_URL}}/_chicane/proof" | head -n 12
+        echo ""
+        echo "=== 7. Live stats snapshot ==="
+        curl -sS "{{.ADMIN_URL}}/_extproc/stats"
+        echo ""
+
+  lab:up:
+    desc: Start the isolated AI-attacker benchmark lab (attacker_lab.yaml + Valkey + demo origin)
+    cmds:
+      - docker compose -p chicane-attacker-lab -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml up --build -d guard-proxy
+      - echo "Attacker lab ready at http://127.0.0.1:${LAB_PROXY_PORT:-8088} | Stats at http://127.0.0.1:${LAB_ADMIN_PORT:-9098}/_extproc/stats"
+
+  lab:bench:
+    desc: Run the deterministic ARTEX-Ultra / Strix / PentAGI / NAT-control benchmark scorecard against the AI-attacker lab
+    cmds:
+      - EXTPROC_MODE=shadow docker compose -p chicane-attacker-lab -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml up --build -d guard-proxy
+      - EXTPROC_MODE=shadow docker compose -p chicane-attacker-lab -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml --profile bench run --rm attacker-lab-bench
+
+  lab:live-llm:
+    desc: Run a spend-capped live Fireworks LLM scenario driver against an isolated per-run AI-attacker lab via llm-budget-proxy (default max $0.25 / 30 reqs / 150k tokens)
+    cmds:
+      - bash deploy/local/run_live_llm.sh
+
+  lab:strix:
+    desc: Run a spend-capped real usestrix/strix autonomous pentest agent against an isolated per-run AI-attacker lab via llm-budget-proxy (default max $0.25)
+    cmds:
+      - bash deploy/local/run_strix.sh
+
+  lab:down:
+    desc: Stop and remove the AI-attacker benchmark lab containers (including any leftover per-run live-llm or strix stacks)
+    cmds:
+      - |
+        set -euo pipefail
+        docker compose -p chicane-attacker-lab -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml --profile bench --profile live-llm --profile strix down --timeout 20 --remove-orphans
+        leftovers="$(docker compose ls --all --quiet | grep -E '^chicane-attacker-lab-(live|strix)-' | sort -u || true)"
+        for proj in $leftovers; do
+          docker compose -p "$proj" -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml --profile live-llm --profile strix down --timeout 20 --remove-orphans --volumes --rmi local
+        done

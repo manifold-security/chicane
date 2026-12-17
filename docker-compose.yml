@@ -1,0 +1,67 @@
+services:
+  # Optional Valkey/Redis L2 state mirror for multi-replica cluster sync.
+  # Single-replica deployments run zero-Redis in-memory state by default (`docker compose up`);
+  # opt in with: `REDIS_ADDR=redis://valkey:6379 docker compose --profile valkey up --build -d`.
+  valkey:
+    profiles: ["valkey"]
+    image: valkey/valkey:9-alpine@sha256:ae04a5023e8dcdcf6aee74542ca38e1e55769bad888e7b2fb99c232b6a63b21a
+    command: ["valkey-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  demo-upstream:
+    image: python:3.15-alpine@sha256:8cec9d3b3500a37c019f8688183b2416eef3b243d5b2ca2c080a58db15762f20
+    command: ["python3", "/app/demo_upstream.py"]
+    environment:
+      PORT: "3000"
+      DEMO_PUBLIC_ORIGINS: "http://127.0.0.1:${PROXY_PORT:-8080},http://localhost:${PROXY_PORT:-8080}"
+    volumes:
+      - ./deploy/local/demo_upstream.py:/app/demo_upstream.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  guard-proxy:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    command: ["proxy"]
+    environment:
+      PROXY_LISTEN_ADDR: ":8080"
+      PROXY_UPSTREAM_URL: "http://demo-upstream:3000"
+      EXTPROC_ADMIN_ADDR: ":9090"
+      POLICY_PATH: "/etc/chicane/policies/local_demo.yaml"
+      EXTPROC_MODE: ${EXTPROC_MODE:-shadow}
+      REDIS_ADDR: ${REDIS_ADDR:-}
+      HEALTHCHECK_URL: "http://127.0.0.1:9090/healthz"
+      # Local-only dev secrets (>=32 chars salt, >=16 chars edge attestation secret).
+      EXTPROC_HASH_SALT: ${EXTPROC_HASH_SALT:-local-dev-only-salt-replace-in-production-0123456789}
+      EXTPROC_CDN_ATTESTATION_SECRET: ${EXTPROC_CDN_ATTESTATION_SECRET:-local-dev-edge-attestation-secret}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: ${LOG_FORMAT:-json}
+      EVALUATOR_PROVIDER: ${EVALUATOR_PROVIDER:-none}
+      EVALUATOR_MODE: ${EVALUATOR_MODE:-observe}
+      EVALUATOR_MODEL: ${EVALUATOR_MODEL:-}
+      EVALUATOR_FALLBACK_MODELS: ${EVALUATOR_FALLBACK_MODELS:-}
+      EVALUATOR_MAX_RETRIES: ${EVALUATOR_MAX_RETRIES:-}
+      EVALUATOR_BASE_URL: ${EVALUATOR_BASE_URL:-}
+      EVALUATOR_API_KEY: ${EVALUATOR_API_KEY:-}
+    ports:
+      - "127.0.0.1:${PROXY_PORT:-8080}:8080"
+      - "127.0.0.1:${ADMIN_PORT:-9090}:9090"
+    depends_on:
+      demo-upstream:
+        condition: service_healthy
+      valkey:
+        condition: service_healthy
+        required: false
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/chicane", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10

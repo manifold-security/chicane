@@ -1,0 +1,333 @@
+package processor
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"time"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+)
+
+// DecisionKind tells the thin Envoy gRPC adapter what to emit after a stage runs.
+type DecisionKind int
+
+const (
+	DecisionContinue   DecisionKind = iota
+	DecisionBypass                  // stop running further stages and forward untouched
+	DecisionImmediate               // short-circuit with an Envoy ImmediateResponse
+	DecisionMutateBody              // replace buffered request body before forwarding upstream
+)
+
+// Decision is the uniform return value from any HeaderStage or BodyStage.
+type Decision struct {
+	Kind              DecisionKind
+	ImmediateResponse *extprocv3.ProcessingResponse
+	HeaderMutation    map[string]string
+	RemoveHeaders     []string
+	MutatedBody       []byte
+}
+
+// BodyFormat records how a protected write request body was decoded so watermark rewrites
+// preserve the original wire encoding (JSON vs application/x-www-form-urlencoded).
+type BodyFormat int
+
+const (
+	BodyFormatNone BodyFormat = iota
+	BodyFormatJSON
+	BodyFormatFormURLEncoded
+)
+
+// RequestContext carries per-stream parsed metadata and shared telemetry across pipeline stages.
+type RequestContext struct {
+	writeSpec                   *ProtectedWriteSpec
+	Trajectory                  Trajectory
+	Ctx                         context.Context
+	Mode                        Mode
+	RawMethod                   string // raw wire HTTP method before uppercase normalization
+	Method                      string
+	Path                        string // normalized clean path (query stripped, dot-segments collapsed)
+	RawPath                     string // raw :path including query string (for KYA HMAC binding)
+	SuspiciousPath              bool   // true if raw path contained traversal/dot-segment/double-slash anomalies
+	Headers                     map[string]string
+	SyntheticAuthHeaderValues   []string            // bounded unique compact JWT candidates across duplicate Authorization/X-Auth-Token/X-Admin-Token headers
+	SyntheticAuthHeaderOverflow bool                // true when distinct compact JWT candidates exceeded maxSyntheticAuthHeaderCandidates (fail-closed signal)
+	DuplicateUserAgent          bool                // true when the request supplied multiple User-Agent headers
+	DuplicateOriginVerify       bool                // true when the request supplied multiple origin-verify headers
+	DuplicateHeaders            map[string]struct{} // lowercase tracked shadow required_headers supplied more than once
+	ConnectionHeaders           map[string]struct{} // lowercase tracked shadow headers nominated as hop-by-hop via Connection
+	OriginVerified              bool                // true when cloudfront_origin_verify_header matched in constant time (header deleted from Headers)
+	CloudFrontJA4               string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
+	ClientIP                    string              // canonical client IP when resolved at the adapter boundary
+	ClientIPResolved            bool                // true when ClientIP was authoritatively resolved by the adapter
+	EndOfStream                 bool
+	SessionHash                 string
+	SessionCookieBound          bool // true when SessionHash came from the configured session cookie (not IP+UA fallback)
+	IsStatic                    bool
+	StaticFastPath              bool // true when RequestHeaders exited early via the static fast path
+	DeferStaticCredit           bool // true for static-prefixed .map requests whose StaticCount credit waits for upstream 2xx/304
+	IsProtected                 bool
+	ProtectedRoute              string // configured protected route template (bounded cardinality for metrics)
+	RequireFormRender           bool
+	GraphQLMutationsOnly        bool
+	IsFormRoute                 bool
+	RawBody                     []byte
+	BodyMap                     map[string]any
+	BodyFormat                  BodyFormat
+	BodyParsed                  bool
+	BodyOversized               bool
+	BodyTooManyKeys             bool
+	BodyDuplicateKey            bool
+	BodyTooDeep                 bool
+	BodyMalformedForm           bool
+	BodyEvaluated               bool
+	DisallowBodyHeaderMutation  bool // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
+	ShadowBodyPending           bool
+	ShadowRouted                bool
+	EntityShadowAudited         bool
+	DeceptionResponse           bool
+	PersonaRequestID            string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
+	NearMissGatePending         bool
+	NearMissGateDecoyIdx        int
+	SyntheticAuthPending        bool
+	SyntheticGraphQLPending     bool
+	SyntheticMCPPending         bool
+	SyntheticMCPHandled         bool
+	SyntheticCloudPending       bool
+	SyntheticCloudHandled       bool
+	VerifiedPlantID             string // verified HMAC-authenticated plant ID from lure token replay or trap header
+	KYABodySHA256               string
+	KYANonce                    string
+	KYATimestamp                int64
+	KYAVerified                 bool
+	MonitorVerified             bool
+	MonitorBypassed             bool
+	Shard                       *sessionShard
+	Telemetry                   *SessionTelemetry
+	samplePathSnap              [maxSessionSamplePaths]string
+	SamplePaths                 []string
+	StaticCount                 int
+	DynamicCount                int
+	FormRendered                bool
+	FormExpiresAt               time.Time
+	CDNProofChecked             bool
+	CanaryTripped               bool
+	ReconConfirmed              bool // origin-verified decoy/labyrinth hit or enforced canary token replay (Cedar reconTainted eligible)
+	CanaryReplayObserved        bool
+	CanaryReplayEnforced        bool // session telemetry/taint enforced on replay (shadow markers are only written in ModeShadow)
+	CanaryIPTainted             bool
+	CanaryIPTaintReason         string
+	CanaryIPTaintEnforced       bool
+	AttackWaveTainted           bool // cookie-bound session previously crossed the 404 attack-wave threshold
+	AttackWaveFlagged           bool
+	SwarmSessionCount           int
+	SwarmScope                  string
+	SwarmBucketKey              string
+	SwarmElevated               bool
+	SwarmLocalElevated          bool
+	SwarmRemoteElevatedUntilMs  int64
+	HeaderReceivedAt            time.Time
+	Matched4xxAt                time.Time
+	SchemaRepair                bool
+	SchemaRepairCandidate       bool
+	UpstreamMutationStaged      bool
+	ActiveDecision              *ActiveDecision
+	MatchedCELRuleID            string
+	MatchedCELAction            CELRuleAction
+	Actor                       ActorVerdict
+	BypassFurther               bool
+	EntityRoute                 *entityRouteConfig
+	MatchedPathSegments         []string
+	TrackedActionNeedsBody      bool
+	EntityEvent                 *EntityEvent
+	EntityHold                  bool
+	EntityHoldAction            EntityHoldAction
+	EntityHoldReason            string
+	EntityHoldBlocked           bool
+}
+
+// HasSessionConfirmedReconTaint reports whether recon taint is both origin-verified (excluding
+// cross-origin and metadata-ambiguous browser embeds) and bound to a cookie-identified session
+// (excluding IP+UA fallback sessions where unrelated cookie-less NAT peers could collide).
+func (rc *RequestContext) HasSessionConfirmedReconTaint() bool {
+	return rc != nil && rc.ReconConfirmed && rc.SessionCookieBound
+}
+
+// EffectiveSwarmElevated revalidates whether SwarmElevated remains active at evalNowMs,
+// dropping remote-only elevation if the remote threshold member's 60s window expired while
+// the request body was buffering.
+func (rc *RequestContext) EffectiveSwarmElevated(evalNowMs int64) bool {
+	if rc == nil || !rc.SwarmElevated {
+		return false
+	}
+	if rc.SwarmLocalElevated {
+		return true
+	}
+	return rc.SwarmRemoteElevatedUntilMs == 0 || evalNowMs < rc.SwarmRemoteElevatedUntilMs
+}
+
+// HasSessionConfirmedSchemaRepair reports whether a cookie-bound session exhibited an adaptive
+// 400/422 -> write retry within [1s, 30s] without an intervening or valid UI form render.
+func (rc *RequestContext) HasSessionConfirmedSchemaRepair() bool {
+	return rc != nil && rc.SessionCookieBound && (rc.SchemaRepair || rc.SchemaRepairCandidate)
+}
+
+// HasEnforcedCanaryIPTaint reports whether the request's IP carries an enforcement-eligible
+// canary taint (explicitly attested as non-cross-origin / enforced, excluding both observation-only
+// cross-origin hits/replays and legacy unversioned Valkey records during rolling upgrades).
+func (rc *RequestContext) HasEnforcedCanaryIPTaint() bool {
+	if rc == nil || !rc.CanaryIPTainted || !rc.CanaryIPTaintEnforced {
+		return false
+	}
+	return !isObservedOnlyIPTaint(rc.CanaryIPTaintReason)
+}
+
+func isObservedOnlyIPTaint(reason string) bool {
+	return strings.HasPrefix(reason, "canary_token_replay_observed:") ||
+		strings.HasPrefix(reason, "canary_jwt_replay_observed:") ||
+		strings.HasPrefix(reason, "canary_hit_observed:") ||
+		strings.HasPrefix(reason, "near_miss_gate_observed:") ||
+		strings.HasPrefix(reason, "synthetic_auth_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_graphql_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_mcp_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_cloud_trap_observed:") ||
+		strings.HasPrefix(reason, "intent_probe_observed:") ||
+		strings.HasPrefix(reason, "intent_probe_bait_observed:") ||
+		strings.HasPrefix(reason, "decoy_vhost_observed:") ||
+		strings.HasPrefix(reason, "attack_wave_observed:")
+}
+
+// HasPendingBodyTrap reports whether an interactive trap or KYA stage requires body buffering
+// before any zero-upstream decoy_vhost fallback may respond.
+func (rc *RequestContext) HasPendingBodyTrap() bool {
+	if rc == nil {
+		return false
+	}
+	return rc.NearMissGatePending ||
+		rc.SyntheticAuthPending ||
+		rc.SyntheticGraphQLPending ||
+		rc.SyntheticMCPPending ||
+		rc.SyntheticCloudPending ||
+		rc.ShadowBodyPending ||
+		rc.KYABodySHA256 != ""
+}
+
+// DecisionRequiresShadow reports whether the current request matched a non-expired shadow/labyrinth
+// ActiveDecision or a request-scoped shadow/labyrinth CEL rule (never extending legacy shadow markers).
+func (rc *RequestContext) DecisionRequiresShadow() bool {
+	if rc == nil {
+		return false
+	}
+	if rc.ActiveDecision != nil &&
+		(rc.ActiveDecision.Action == ActionShadow || rc.ActiveDecision.Action == ActionLabyrinth) {
+		return true
+	}
+	return rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth
+}
+
+// HeaderStage runs during Envoy RequestHeaders phase (must complete in <1ms).
+type HeaderStage interface {
+	Name() string
+	OnRequestHeaders(rc *RequestContext) Decision
+}
+
+// BodyStage runs during Envoy RequestBody phase on buffered protected mutations.
+type BodyStage interface {
+	Name() string
+	OnRequestBody(rc *RequestContext) Decision
+}
+
+// ResponseHeaderStage runs during Envoy ResponseHeaders phase (e.g. minting schema contracts).
+type ResponseHeaderStage interface {
+	Name() string
+	OnResponseHeaders(rc *RequestContext) map[string]string
+}
+
+// ClusterSnapshot is the compact behavioral summary passed asynchronously to an optional
+// scoring webhook or custom AsyncEvaluator off the request hot path.
+type ClusterSnapshot struct {
+	Trajectory         Trajectory `json:"trajectory,omitzero"`
+	ClusterKey         string     `json:"cluster_key"`
+	SessionCount       int        `json:"session_count"`
+	SamplePaths        []string   `json:"sample_paths"`
+	UserAgent          string     `json:"user_agent"`
+	ActorClass         string     `json:"actor_class"`
+	StaticRatio        float64    `json:"static_ratio"`
+	SwarmSessions      int        `json:"swarm_sessions,omitempty"`
+	SwarmScope         string     `json:"swarm_scope,omitempty"`
+	SessionCookieBound bool       `json:"session_cookie_bound,omitempty"`
+	ReconTainted       bool       `json:"recon_tainted,omitempty"`
+	CanaryIPTainted    bool       `json:"canary_ip_tainted,omitempty"`
+}
+
+// EvaluatorVerdict is returned asynchronously by an AsyncEvaluator.
+// MeanRisk reflects decoupled behavioral/business abuse risk; AIAttribution is advisory only.
+type EvaluatorVerdict struct {
+	MeanRisk         float64
+	AIAttribution    float64
+	Archetype        string
+	Rationale        string
+	Source           string
+	ConfirmedAt      time.Time
+	AcknowledgedOnly bool // true when a webhook sink returned 202/204 without scoring
+	Retries          int  // transient retry attempts executed before returning this verdict
+	FallbackUsed     bool // true when a fallback model answered after the primary model failed
+}
+
+// EvalAttemptStats is optionally implemented by errors returned from AsyncEvaluator.Evaluate so
+// retry and model-fallback counters remain accurate even when all attempts ultimately fail.
+type EvalAttemptStats interface {
+	error
+	EvalAttemptMetadata() (retries int, fallbackUsed bool)
+}
+
+// ErrEvalBudgetExhausted indicates that an additional retry or fallback attempt inside Evaluate
+// was denied by the shared replica hourly budget or dispatch rate limiter.
+var ErrEvalBudgetExhausted = errors.New("async evaluator retry/fallback budget exhausted")
+
+type evalAttemptAdmitKey struct{}
+
+// WithEvalAttemptAdmitter attaches a per-attempt admission gate to ctx so multi-attempt evaluators
+// charge every retry and fallback request against the shared dispatch rate limiter and hourly budget.
+func WithEvalAttemptAdmitter(ctx context.Context, admit func(context.Context) error) context.Context {
+	if admit == nil {
+		return ctx
+	}
+	return context.WithValue(ctx, evalAttemptAdmitKey{}, admit)
+}
+
+// AdmitAdditionalEvalAttempt charges one dispatch + hourly budget slot before an AsyncEvaluator
+// executes a retry or model-fallback request. Returns nil when no admitter is attached to ctx.
+func AdmitAdditionalEvalAttempt(ctx context.Context) error {
+	if ctx == nil {
+		return nil
+	}
+	admit, _ := ctx.Value(evalAttemptAdmitKey{}).(func(context.Context) error)
+	if admit == nil {
+		return nil
+	}
+	return admit(ctx)
+}
+
+// AsyncEvaluator decouples optional asynchronous session scoring from request transport.
+type AsyncEvaluator interface {
+	Evaluate(ctx context.Context, snap ClusterSnapshot) (EvaluatorVerdict, error)
+}
+
+// RubricAwareEvaluator is optionally implemented by AsyncEvaluator implementations that accept
+// per-policy rubric strings loaded from YAML policy files.
+type RubricAwareEvaluator interface {
+	WithRubrics(rubrics []string) AsyncEvaluator
+}
+
+// PolicyRubricAwareEvaluator is optionally implemented by AsyncEvaluator implementations that
+// accept both sequential `evaluator_rubrics` and structured `structured_rubrics` from a PolicySubset.
+type PolicyRubricAwareEvaluator interface {
+	WithPolicyRubrics(rubrics []string, structuredRubrics map[string]StructuredRubricSpec) AsyncEvaluator
+}
+
+// ModelSwitchableEvaluator is optionally implemented by AsyncEvaluator implementations that support
+// per-policy `evaluator_model` overrides while preserving shared fallback models.
+type ModelSwitchableEvaluator interface {
+	WithModel(modelOverride string) (AsyncEvaluator, error)
+}

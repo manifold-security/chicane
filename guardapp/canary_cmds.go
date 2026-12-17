@@ -1,0 +1,454 @@
+package guardapp
+
+import (
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/manifold-security/chicane/processor"
+)
+
+type auditCoverageCmd struct {
+	JSON       bool   `help:"Emit structured JSON coverage report instead of human-readable summary."`
+	MinPercent int    `name:"min-percent" default:"0" help:"Fail with exit status 1 if coverage_percent is below this threshold (0..100)."`
+	Path       string `arg:"" optional:"" help:"Path to YAML policy file (defaults to POLICY_PATH)."`
+}
+
+func (c *auditCoverageCmd) Run(opts *Options) error {
+	var eff Options
+	if opts != nil {
+		eff = *opts
+	}
+	eff = eff.withDefaults()
+	if c.MinPercent < 0 || c.MinPercent > 100 {
+		return fmt.Errorf("--min-percent %d must be in range 0..100", c.MinPercent)
+	}
+	policyPath := cmp.Or(strings.TrimSpace(c.Path), strings.TrimSpace(os.Getenv("POLICY_PATH")), eff.resolveDefaultPolicyPath())
+	pol, err := processor.LoadPolicy(policyPath)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", policyPath, err)
+	}
+	rep := processor.AuditPolicyCoverage(pol)
+	if c.JSON {
+		enc := json.NewEncoder(eff.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+		if rep.CoveragePercent < c.MinPercent {
+			return fmt.Errorf("policy %q coverage %d%% is below required minimum %d%%", rep.Policy, rep.CoveragePercent, c.MinPercent)
+		}
+		return nil
+	}
+	_, _ = fmt.Fprintf(eff.Stdout, "Policy %q — Kill-Chain Canary Coverage: %d/%d (%d%%)\n",
+		rep.Policy, rep.CoveredPhases, rep.TotalPhases, rep.CoveragePercent)
+	_, _ = fmt.Fprintf(eff.Stdout, "  decoys=%d protected_writes=%d deception_timing=%t entity_graph=%t\n",
+		rep.TotalDecoys, rep.ProtectedWrites, rep.DeceptionTiming, rep.EntityGraphEnabled)
+	for _, ph := range rep.Phases {
+		mark := "MISSING"
+		if ph.Covered {
+			mark = "COVERED"
+		}
+		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s (%d decoys)\n", mark, ph.Phase, len(ph.DecoyIDs))
+	}
+	if len(rep.ProtectedWriteGaps) > 0 {
+		_, _ = fmt.Fprintln(eff.Stdout, "Protected Write Gaps:")
+		for _, g := range rep.ProtectedWriteGaps {
+			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", g)
+		}
+	}
+	if len(rep.Suggestions) > 0 {
+		_, _ = fmt.Fprintln(eff.Stdout, "Collision-Free Suggestions:")
+		for _, s := range rep.Suggestions {
+			_, _ = fmt.Fprintf(eff.Stdout, "  - [%s] %s at %s — %s\n", s.Phase, s.RecommendedType, s.SuggestedPath, s.Rationale)
+		}
+	}
+	if rep.CoveragePercent < c.MinPercent {
+		return fmt.Errorf("policy %q coverage %d%% is below required minimum %d%%", rep.Policy, rep.CoveragePercent, c.MinPercent)
+	}
+	return nil
+}
+
+type genLuresCmd struct {
+	Policy  string `required:"" help:"Path to YAML policy file defining synthetic_mcp_trap/synthetic_auth_trap/synthetic_graphql_trap decoys."`
+	BaseURL string `name:"base-url" required:"" help:"External guard-proxy base URL (https://... or loopback http://127.0.0.1:8080)."`
+	PlantID string `name:"plant-id" required:"" help:"Unique identifier for the laptop or repository where these canary lures will be planted."`
+	Salt    string `help:"Optional >=16-char salt override (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
+	OutDir  string `name:"out-dir" help:"Directory to write .mcp.json, .env.local, and workspace-manifest.json (recommended; prints full JSON including canary token to stdout if omitted)."`
+}
+
+func (c *genLuresCmd) Run(opts *Options) error {
+	var eff Options
+	if opts != nil {
+		eff = *opts
+	}
+	eff = eff.withDefaults()
+	pol, err := processor.LoadPolicy(c.Policy)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", c.Policy, err)
+	}
+	salt := c.Salt
+	if salt == "" {
+		salt = os.Getenv("EXTPROC_HASH_SALT")
+	}
+	pack, err := processor.GenerateLurePack(pol, processor.LurePackOptions{
+		BaseURL: c.BaseURL,
+		PlantID: c.PlantID,
+		Salt:    salt,
+	})
+	if err != nil {
+		return err
+	}
+	if c.OutDir != "" {
+		written, err := processor.WriteLurePack(pack, c.OutDir)
+		if err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(eff.Stdout, "Wrote %d canary lure files for plant %q (policy=%q) to %s:\n", len(written), pack.PlantID, pack.Policy, c.OutDir)
+		for _, p := range written {
+			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", p)
+		}
+		return nil
+	}
+	enc := json.NewEncoder(eff.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(pack)
+}
+
+type captureDecoysCmd struct {
+	Policy       string `arg:"" optional:"" help:"Path to YAML policy file (defaults to POLICY_PATH)."`
+	Host         string `help:"Optional host override for captured HTTP requests."`
+	IncludeLures bool   `name:"include-lures" help:"Also include generated lure pack files when the policy supports gen-lures."`
+	PlantID      string `name:"plant-id" default:"ws-eng-01" help:"Workspace/plant ID used when --include-lures is set."`
+	Out          string `help:"Optional output JSON file path (writes to stdout if omitted)."`
+}
+
+func (c *captureDecoysCmd) Run(opts *Options) error {
+	var eff Options
+	if opts != nil {
+		eff = *opts
+	}
+	eff = eff.withDefaults()
+	policyPath := cmp.Or(strings.TrimSpace(c.Policy), strings.TrimSpace(os.Getenv("POLICY_PATH")), eff.resolveDefaultPolicyPath())
+	pol, err := processor.LoadPolicy(policyPath)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", policyPath, err)
+	}
+	bundle, err := processor.CaptureDecoyTranscripts(pol, processor.TranscriptCaptureOptions{
+		Host:         c.Host,
+		IncludeLures: c.IncludeLures,
+		PlantID:      c.PlantID,
+	})
+	if err != nil {
+		return err
+	}
+	raw, err := json.MarshalIndent(bundle, "", "  ")
+	if err != nil {
+		return err
+	}
+	raw = append(raw, '\n')
+	if outPath := strings.TrimSpace(c.Out); outPath != "" {
+		return writeOwnerOnlyAtomic(outPath, raw)
+	}
+	_, err = eff.Stdout.Write(raw)
+	return err
+}
+
+type scaffoldDecoyCmd struct {
+	FromURL          string   `name:"from-url" help:"Live website URL (https://...) to extract brand, theme, nav, and API cues from."`
+	FromHTML         string   `name:"from-html" help:"Offline HTML file path to extract brand/navigation cues from instead of fetching over the network."`
+	SiteName         string   `name:"site-name" help:"Explicit site/brand name override."`
+	PolicyName       string   `name:"policy-name" help:"Explicit YAML policy name override."`
+	Hosts            []string `name:"host" help:"Decoy subdomain hostname(s) to claim (repeatable; defaults to staging-api.<source-domain>)."`
+	CrossPolicyTaint bool     `name:"cross-policy-taint" default:"false" help:"Opt-in: enable cross-policy IP taint propagation to sibling policies in the same Router (verify trusted client-IP attribution first)."`
+	TaintTargets     []string `name:"taint-target" help:"Optional sibling policy name(s) to receive cross-policy IP taint (empty = all sibling policies)."`
+	TaintTTLSeconds  int      `name:"taint-ttl-seconds" help:"TTL in seconds for propagated cross-policy IP taint (60..86400; defaults to 1800 when --cross-policy-taint is enabled)."`
+	AllowPrivate     bool     `name:"allow-private" help:"Allow fetching loopback/private IPs with --from-url (for local lab testing only)."`
+	Out              string   `name:"out" help:"Output YAML file path (writes to stdout when omitted)."`
+}
+
+func (c *scaffoldDecoyCmd) Run(opts *Options) error {
+	var eff Options
+	if opts != nil {
+		eff = *opts
+	}
+	eff = eff.withDefaults()
+	var htmlContent string
+	if strings.TrimSpace(c.FromHTML) != "" {
+		absHTML, absErr := filepath.Abs(c.FromHTML)
+		if absErr != nil || slices.Contains(strings.Split(filepath.ToSlash(absHTML), "/"), "..") {
+			return fmt.Errorf("invalid --from-html file path %q", c.FromHTML)
+		}
+		raw, err := os.ReadFile(absHTML) // #nosec G304 -- explicit operator CLI input path resolved to clean absolute path
+		if err != nil {
+			return fmt.Errorf("read --from-html %q: %w", c.FromHTML, err)
+		}
+		if len(strings.TrimSpace(string(raw))) == 0 {
+			return fmt.Errorf("--from-html file %q is empty", c.FromHTML)
+		}
+		htmlContent = string(raw)
+	}
+	if htmlContent == "" && strings.TrimSpace(c.FromURL) == "" && strings.TrimSpace(c.SiteName) == "" {
+		return errors.New("specify at least one of --from-url, --from-html, or --site-name")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+	yamlBytes, res, err := processor.ScaffoldDecoyPolicyYAML(ctx, processor.ScaffoldOptions{
+		SourceURL:        c.FromURL,
+		HTMLContent:      htmlContent,
+		DecoyHosts:       c.Hosts,
+		PolicyName:       c.PolicyName,
+		SiteName:         c.SiteName,
+		CrossPolicyTaint: c.CrossPolicyTaint,
+		TaintTargets:     c.TaintTargets,
+		TaintTTLSeconds:  c.TaintTTLSeconds,
+		AllowPrivate:     c.AllowPrivate,
+	})
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(c.Out) != "" {
+		if writeErr := os.WriteFile(c.Out, yamlBytes, 0o600); writeErr != nil {
+			return fmt.Errorf("write scaffold policy %q: %w", c.Out, writeErr)
+		}
+		_, _ = fmt.Fprintf(eff.Stdout, "Wrote decoy_vhost policy %q (hosts=%v, coverage=%d/%d %d%%) to %s\n",
+			res.PolicyName, res.DecoyHosts, res.CoveredPhases, res.TotalPhases, res.CoveragePercent, c.Out)
+		return nil
+	}
+	_, err = eff.Stdout.Write(yamlBytes)
+	return err
+}
+
+type exportIntelCmd struct {
+	AdminURL      string `name:"admin-url" default:"http://127.0.0.1:9090" help:"Base admin HTTP URL exposing GET /_extproc/intel (uses EXTPROC_ADMIN_TOKEN env var)."`
+	FromFile      string `name:"from-file" help:"Optional JSON snapshot file from /_extproc/intel to convert offline without contacting the admin server."`
+	Format        string `name:"format" default:"json" help:"Export format: json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, or txt."`
+	MinConfidence string `name:"min-confidence" default:"high" help:"Minimum confidence filter: medium or high."`
+	MinHits       int64  `name:"min-hits" default:"1" help:"Minimum enforced hit count per attacker record."`
+	Policy        string `name:"policy" help:"Optional policy name filter."`
+	HashOnly      bool   `name:"hash-only" help:"Omit raw IP/CIDR fields (only valid for json format)."`
+	Out           string `name:"out" help:"Output file path (writes to stdout when omitted)."`
+}
+
+func writeOwnerOnlyAtomic(dest string, data []byte) error {
+	dir := filepath.Dir(dest)
+	tmp, err := os.CreateTemp(dir, ".chicane-export-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := true
+	defer func() {
+		if cleanup {
+			_ = os.Remove(tmpName)
+		}
+	}()
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, dest); err != nil {
+		return err
+	}
+	cleanup = false
+	return nil
+}
+
+func (c *exportIntelCmd) Run(opts *Options) error {
+	var eff Options
+	if opts != nil {
+		eff = *opts
+	}
+	eff = eff.withDefaults()
+	const maxIntelExportBytes = 4 << 20
+	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
+	minConf := strings.ToLower(strings.TrimSpace(c.MinConfidence))
+	if minConf != "" && minConf != "medium" && minConf != "high" {
+		return fmt.Errorf("--min-confidence %q must be medium or high", c.MinConfidence)
+	}
+	if c.MinHits < 0 {
+		return fmt.Errorf("--min-hits %d must be >= 0", c.MinHits)
+	}
+	if c.HashOnly && format != "json" {
+		return fmt.Errorf("--hash-only is only supported with --format json (got %q)", format)
+	}
+
+	var body []byte
+	if strings.TrimSpace(c.FromFile) != "" {
+		absFile, absErr := filepath.Abs(c.FromFile)
+		if absErr != nil || slices.Contains(strings.Split(filepath.ToSlash(absFile), "/"), "..") {
+			return fmt.Errorf("invalid --from-file path %q", c.FromFile)
+		}
+		raw, err := os.ReadFile(absFile) // #nosec G304 -- explicit operator CLI input path resolved to clean absolute path
+		if err != nil {
+			return fmt.Errorf("read --from-file %q: %w", c.FromFile, err)
+		}
+		var snap processor.AttackerIntelSnapshot
+		if decErr := json.Unmarshal(raw, &snap); decErr != nil {
+			return fmt.Errorf("decode intel snapshot %q: %w", c.FromFile, decErr)
+		}
+		if snap.Records == nil {
+			return fmt.Errorf("invalid intel snapshot %q: expected a JSON records array", c.FromFile)
+		}
+		now := time.Now().UTC()
+		filtered := make([]processor.AttackerIntelRecord, 0, len(snap.Records))
+		highCount, medCount := 0, 0
+		for _, rec := range snap.Records {
+			if rec.Confidence != "medium" && rec.Confidence != "high" {
+				return fmt.Errorf("record in %q has invalid confidence %q (expected medium or high)", c.FromFile, rec.Confidence)
+			}
+			if c.Policy != "" && rec.Policy != c.Policy {
+				continue
+			}
+			if c.MinHits > 0 && rec.HitCount < c.MinHits {
+				continue
+			}
+			if minConf == "high" && rec.Confidence != "high" {
+				continue
+			}
+			if format != "json" {
+				if rec.ExpiresAt.IsZero() {
+					return fmt.Errorf("record in %q is missing expires_at (required for enforcement format %q)", c.FromFile, format)
+				}
+				if !rec.ExpiresAt.After(now) {
+					continue
+				}
+			}
+			if c.HashOnly {
+				rec.IP = ""
+				rec.CIDR = ""
+			} else {
+				if format != "json" && strings.TrimSpace(rec.IP) == "" && strings.TrimSpace(rec.CIDR) == "" {
+					return fmt.Errorf("record in %q has no IP/CIDR address (cannot export hash-only snapshot to %q format)", c.FromFile, format)
+				}
+				if valErr := processor.ValidateAndCanonicalizeIntelAddress(&rec); valErr != nil {
+					return fmt.Errorf("invalid record in %q: %w", c.FromFile, valErr)
+				}
+			}
+			if rec.Confidence == "high" {
+				highCount++
+			} else {
+				medCount++
+			}
+			filtered = append(filtered, rec)
+		}
+		snap.Records = filtered
+		snap.TotalRecords = len(filtered)
+		snap.HighCount = highCount
+		snap.MediumCount = medCount
+		_, formatted, err := processor.FormatAttackerIntel(snap, format)
+		if err != nil {
+			return err
+		}
+		body = formatted
+	} else {
+		token := strings.TrimSpace(os.Getenv("EXTPROC_ADMIN_TOKEN"))
+		if token == "" {
+			return errors.New("EXTPROC_ADMIN_TOKEN environment variable is required to query /_extproc/intel")
+		}
+		base, err := url.Parse(strings.TrimSpace(c.AdminURL))
+		if err != nil || (base.Scheme != "http" && base.Scheme != "https") || base.Hostname() == "" {
+			return fmt.Errorf("invalid --admin-url %q", c.AdminURL)
+		}
+		isLoopback := strings.EqualFold(base.Hostname(), "localhost")
+		if addr, parseErr := netip.ParseAddr(base.Hostname()); parseErr == nil {
+			isLoopback = addr.Unmap().IsLoopback()
+		}
+		if base.Scheme == "http" && !isLoopback {
+			return fmt.Errorf("--admin-url %q must use https for non-loopback hosts to protect EXTPROC_ADMIN_TOKEN", c.AdminURL)
+		}
+		base.Path = strings.TrimRight(base.Path, "/") + "/_extproc/intel"
+		q := base.Query()
+		q.Set("format", format)
+		if minConf != "" {
+			q.Set("min_confidence", minConf)
+		}
+		if c.MinHits > 0 {
+			q.Set("min_hits", strconv.FormatInt(c.MinHits, 10))
+		}
+		if c.Policy != "" {
+			q.Set("policy", c.Policy)
+		}
+		if c.HashOnly {
+			q.Set("include_raw_ip", "false")
+		}
+		base.RawQuery = q.Encode()
+
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		req, err := http.NewRequestWithContext(ctx, http.MethodGet, base.String(), nil)
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+token)
+		var transport http.RoundTripper
+		if base.Scheme == "http" {
+			transport = &http.Transport{Proxy: nil}
+		}
+		client := &http.Client{
+			Timeout:   10 * time.Second,
+			Transport: transport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			return fmt.Errorf("request %s: %w", base.Host, err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		raw, err := io.ReadAll(io.LimitReader(resp.Body, maxIntelExportBytes+1))
+		if err != nil {
+			return err
+		}
+		if len(raw) > maxIntelExportBytes {
+			return fmt.Errorf("GET /_extproc/intel response exceeded maximum size of %d bytes", maxIntelExportBytes)
+		}
+		if resp.StatusCode != http.StatusOK {
+			return fmt.Errorf("GET /_extproc/intel returned HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(raw, 256))
+		}
+		body = raw
+	}
+
+	if strings.TrimSpace(c.Out) != "" {
+		if err := writeOwnerOnlyAtomic(c.Out, body); err != nil {
+			return fmt.Errorf("write intel export %q: %w", c.Out, err)
+		}
+		_, _ = fmt.Fprintf(eff.Stdout, "Wrote %s attacker intel export (%d bytes) to %s\n", format, len(body), c.Out)
+		return nil
+	}
+	_, err := eff.Stdout.Write(body)
+	return err
+}
+
+func truncateErrorSnippet(raw []byte, maxBytes int) string {
+	s := strings.TrimSpace(string(raw))
+	if len(s) <= maxBytes {
+		return s
+	}
+	cut := maxBytes
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...(truncated)"
+}

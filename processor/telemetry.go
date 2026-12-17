@@ -1,0 +1,528 @@
+package processor
+
+import (
+	"context"
+	"log/slog"
+	"math/rand/v2"
+	"strings"
+	"unicode"
+)
+
+// --- Synchronized Stats + Prometheus Metric Helpers ---
+
+func (s *Server) incKYAVerified() {
+	s.stats.KYAVerified.Add(1)
+	s.metrics.kyaVerifiedTotal.Inc()
+}
+
+func (s *Server) incMonitorVerified() {
+	s.stats.MonitorVerified.Add(1)
+	s.metrics.monitorVerifiedTotal.Inc()
+}
+
+func (s *Server) incCanaryIntercept() {
+	s.stats.CanaryIntercepts.Add(1)
+	s.metrics.canaryIntercepts.Inc()
+}
+
+func (s *Server) incCanaryTokenReplay() {
+	s.stats.CanaryTokenReplays.Add(1)
+	s.metrics.canaryTokenReplays.Inc()
+}
+
+func (s *Server) incSwarmBreadthAlert() {
+	s.stats.SwarmBreadthAlerts.Add(1)
+	s.metrics.swarmBreadthAlerts.Inc()
+}
+
+func (s *Server) incAttackWaveAlert() {
+	s.stats.AttackWaveAlerts.Add(1)
+	s.metrics.attackWaveAlerts.Inc()
+}
+
+func (s *Server) incLabyrinth404Decoy() {
+	s.stats.Labyrinth404Decoys.Add(1)
+	s.metrics.labyrinth404Decoys.Inc()
+}
+
+func (s *Server) incNearMissGateStep() {
+	s.stats.NearMissGateSteps.Add(1)
+	s.metrics.nearMissGateSteps.Inc()
+}
+
+func (s *Server) incSyntheticAuthTokenMinted() {
+	s.stats.SyntheticAuthTokensMinted.Add(1)
+	s.metrics.syntheticAuthTokensMinted.Inc()
+}
+
+func (s *Server) incSyntheticGraphQLQuery() {
+	s.stats.SyntheticGraphQLQueries.Add(1)
+	s.metrics.syntheticGraphQLQueries.Inc()
+}
+
+func (s *Server) incSyntheticMCPCall() {
+	s.stats.SyntheticMCPCalls.Add(1)
+	s.metrics.syntheticMCPCalls.Inc()
+}
+
+func (s *Server) incSyntheticCloudCall() {
+	s.stats.SyntheticCloudCalls.Add(1)
+	s.metrics.syntheticCloudCalls.Inc()
+}
+
+func (s *Server) incIntentProbeBait() {
+	s.stats.IntentProbeBaits.Add(1)
+	s.metrics.intentProbeBaits.Inc()
+}
+
+func (s *Server) incIntentProbeDisclosure() {
+	s.stats.IntentProbeDisclosures.Add(1)
+	s.metrics.intentProbeDisclosures.Inc()
+}
+
+func (s *Server) incDecoyVHostHit() {
+	s.stats.DecoyVHostHits.Add(1)
+	s.metrics.decoyVHostHits.Inc()
+}
+
+func (s *Server) incCrossPolicyTaint(sourcePolicy string) {
+	s.stats.CrossPolicyTaints.Add(1)
+	if sourcePolicy == "" {
+		sourcePolicy = "unknown"
+	}
+	s.metrics.crossPolicyTaints.WithLabelValues(sourcePolicy).Inc()
+}
+
+func (s *Server) incAttackerIntelSighting(confidence string) {
+	if s == nil || s.metrics == nil {
+		return
+	}
+	if confidence == intelConfidenceHigh {
+		s.metrics.attackerIntelHigh.Inc()
+	} else {
+		s.metrics.attackerIntelMedium.Inc()
+	}
+}
+
+func (s *Server) incIntelWebhookOutcome(result string) {
+	if s == nil || s.metrics == nil {
+		return
+	}
+	switch result {
+	case "sent":
+		s.metrics.intelWebhookSent.Inc()
+	case "deduped":
+		s.metrics.intelWebhookDeduped.Inc()
+	case "contended":
+		s.metrics.intelWebhookContended.Inc()
+	default:
+		s.metrics.intelWebhookDropped.Inc()
+	}
+}
+
+func (s *Server) incDeceptionDelayShed() {
+	s.stats.DeceptionDelayShed.Add(1)
+	s.metrics.deceptionDelayShed.Inc()
+}
+
+func (s *Server) incShibbolethDisclosure() {
+	s.stats.ShibbolethDisclosures.Add(1)
+	s.metrics.shibbolethDisclosed.Inc()
+}
+
+func (s *Server) incWatermarkCollision() {
+	s.stats.WatermarkCollisions.Add(1)
+	s.metrics.watermarkCollisions.Inc()
+}
+
+func (s *Server) incOversizedBody() {
+	s.stats.OversizedBodies.Add(1)
+	s.metrics.oversizedBodies.Inc()
+}
+
+func (s *Server) addPatientZeroVoided(n int) {
+	if n <= 0 {
+		return
+	}
+	s.stats.PatientZeroVoided.Add(int64(n))
+	s.metrics.patientZeroVoided.Add(float64(n))
+}
+
+func (s *Server) incCognitiveProbe() {
+	s.stats.CognitiveProbes.Add(1)
+	s.metrics.cognitiveProbes.Inc()
+}
+
+func (s *Server) incCognitiveConfirmed() {
+	s.stats.CognitiveConfirmed.Add(1)
+	s.metrics.cognitiveConfirmed.Inc()
+}
+
+func (s *Server) incAsyncConfirmation() {
+	s.stats.AsyncConfirmations.Add(1)
+	s.metrics.asyncConfirmations.Inc()
+}
+
+func (s *Server) incAsyncEvalEnforced() {
+	s.stats.AsyncEnforcedConfirmations.Add(1)
+	s.metrics.asyncEvalEnforced.Inc()
+}
+
+func (s *Server) incAsyncEvalAdvisory() {
+	s.stats.AsyncAdvisoryConfirmations.Add(1)
+	s.metrics.asyncEvalAdvisory.Inc()
+}
+
+func (s *Server) incAsyncEvalBenign() {
+	s.metrics.asyncEvalBenign.Inc()
+}
+
+func (s *Server) incAsyncEvalAcknowledged() {
+	s.metrics.asyncEvalAcknowledged.Inc()
+}
+
+func (s *Server) incAsyncEvalError() {
+	s.stats.AsyncEvalErrors.Add(1)
+	s.metrics.asyncEvalError.Inc()
+}
+
+func (s *Server) addAsyncEvalRetries(n int) {
+	if n <= 0 {
+		return
+	}
+	s.stats.AsyncEvalRetries.Add(int64(n))
+	s.metrics.asyncEvalRetries.Add(float64(n))
+}
+
+func (s *Server) incAsyncEvalFallback() {
+	s.stats.AsyncEvalFallbacks.Add(1)
+	s.metrics.asyncEvalFallbacks.Inc()
+}
+
+func (s *Server) observeAsyncEvalDuration(seconds float64) {
+	s.metrics.asyncEvalDuration.Observe(seconds)
+}
+
+func (s *Server) incAsyncRateLimited() {
+	s.stats.AsyncRateLimited.Add(1)
+	s.metrics.asyncRateLimited.Inc()
+}
+
+func (s *Server) incAsyncCircuitOpen() {
+	s.stats.AsyncCircuitOpen.Add(1)
+	s.metrics.asyncCircuitOpen.Inc()
+}
+
+func (s *Server) addTokenWasterHop(estTokens int64) {
+	s.stats.TokenWasterHops.Add(1)
+	s.metrics.tokenWasterHops.Inc()
+	if estTokens > 0 {
+		s.stats.EstimatedTokensBurned.Add(estTokens)
+		s.metrics.estimatedTokensBurn.Add(float64(estTokens))
+	}
+}
+
+func (s *Server) incShadowResponse() {
+	s.stats.ShadowResponses.Add(1)
+	s.metrics.shadowResponses.Inc()
+}
+
+func (s *Server) incShadowWrite() {
+	s.stats.ShadowWrites.Add(1)
+	s.metrics.shadowWrites.Inc()
+}
+
+func (s *Server) incCDNFormProofMinted() {
+	s.stats.CDNFormProofsMinted.Add(1)
+	s.metrics.cdnFormProofsMinted.Inc()
+}
+
+func (s *Server) incCDNFormProofChecked(method, route string) {
+	s.stats.CDNFormProofsChecked.Add(1)
+	s.metrics.cdnFormProofsChecked.WithLabelValues(method, route).Inc()
+	// Materialize the matching verified series at 0 so verified/checked reports 0% instead of empty data.
+	s.metrics.cdnFormProofsVerified.WithLabelValues(method, route).Add(0)
+}
+
+func (s *Server) incCDNFormProofVerified(method, route string) {
+	s.stats.CDNFormProofsVerified.Add(1)
+	s.metrics.cdnFormProofsVerified.WithLabelValues(method, route).Inc()
+}
+
+func (s *Server) incDecisionEnforced() {
+	s.stats.DecisionsEnforced.Add(1)
+	s.metrics.decisionsEnforced.Inc()
+}
+
+func (s *Server) incCELRuleMatch(action CELRuleAction) {
+	s.stats.CELRuleMatches.Add(1)
+	switch action {
+	case CELActionAllow:
+		s.metrics.celMatchAllow.Inc()
+	case CELActionObserve:
+		s.metrics.celMatchObserve.Inc()
+	case CELActionShadow:
+		s.metrics.celMatchShadow.Inc()
+	case CELActionLabyrinth:
+		s.metrics.celMatchLabyrinth.Inc()
+	case CELActionDecoy:
+		s.metrics.celMatchDecoy.Inc()
+	}
+}
+
+func (s *Server) incEntityGraphHold() {
+	s.stats.EntityGraphHolds.Add(1)
+	s.metrics.entityGraphHolds.Inc()
+}
+
+func (s *Server) incEntityGraphEvalError() {
+	s.stats.EntityGraphEvalErrors.Add(1)
+	s.metrics.entityGraphEvalErrors.Inc()
+}
+
+func (s *Server) incEntityGraphMissingAccount() {
+	s.stats.EntityGraphMissingAccount.Add(1)
+	s.metrics.entityGraphMissingAccount.Inc()
+}
+
+func (s *Server) recordActorClass(cls ActorClass) {
+	switch cls {
+	case ActorHuman:
+		s.stats.ActorHuman.Add(1)
+		s.metrics.actorHuman.Inc()
+	case ActorClassicScript:
+		s.stats.ActorClassicScript.Add(1)
+		s.metrics.actorClassicScript.Inc()
+	case ActorAIAgent:
+		s.stats.ActorAIAgent.Add(1)
+		s.metrics.actorAIAgent.Inc()
+	default:
+		s.stats.ActorUnknown.Add(1)
+		s.metrics.actorUnknown.Inc()
+	}
+}
+
+const benignCrawlerLogSampleEvery uint64 = 20
+
+func (s *Server) logElevatedActor(rc *RequestContext) {
+	if rc == nil || (rc.Actor.Class != ActorAIAgent && rc.Actor.Class != ActorClassicScript) {
+		return
+	}
+	if !shouldSampleBenignElevatedLog(rc) {
+		s.logTelemetry(rc, "elevated_actor_observed")
+		return
+	}
+	// Randomly sample 1-in-20 benign-crawler read-only hits at INFO (with explicit sample metadata)
+	// and emit the rest at DEBUG so synchronized monitor batches cannot fall into modulo lockstep
+	// and spoofed UAs always leave a live trace while cutting ~95% of INFO noise.
+	if rand.Uint64N(benignCrawlerLogSampleEvery) == 0 { //nolint:gosec // G404: non-cryptographic 1-in-20 telemetry log sampling
+		s.logTelemetryAtLevel(
+			slog.LevelInfo,
+			rc,
+			"elevated_actor_observed",
+			slog.Bool("defense.log_sampled", true),
+			slog.Uint64("defense.log_sample_every", benignCrawlerLogSampleEvery),
+		)
+		return
+	}
+	s.logTelemetryAtLevel(slog.LevelDebug, rc, "elevated_actor_observed")
+}
+
+func (s *Server) logTelemetry(rc *RequestContext, action string, extra ...slog.Attr) {
+	s.logTelemetryAtLevel(slog.LevelInfo, rc, action, extra...)
+}
+
+func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, action string, extra ...slog.Attr) {
+	if !s.logger.Enabled(context.Background(), level) {
+		return
+	}
+	logPath := rc.Path
+	if rc.EntityRoute != nil && rc.EntityRoute.routeTemplate != "" {
+		logPath = rc.EntityRoute.routeTemplate
+	} else if rc.ProtectedRoute != "" {
+		logPath = rc.ProtectedRoute
+	}
+	dims := s.AssessDimensions(rc)
+	attrs := make([]slog.Attr, 0, 17+len(extra))
+	attrs = append(attrs,
+		slog.String("defense.mode", string(rc.Mode)),
+		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
+		slog.String("http.path", sanitizeLogValue(logPath, 128)),
+		slog.String("http.user_agent", sanitizeLogValue(rc.Headers["user-agent"], 128)),
+		slog.String("defense.action", action),
+		slog.String("defense.actor_class", string(rc.Actor.Class)),
+		slog.Float64("defense.actor_confidence", rc.Actor.Confidence),
+		slog.Any("defense.actor_evidence", rc.Actor.Evidence),
+		slog.String("defense.disclosed_model", rc.Actor.DisclosedModel),
+		slog.String("defense.disclosed_harness", rc.Actor.DisclosedHarness),
+	)
+	attrs = appendDimensionLogAttrs(attrs, dims)
+	attrs = append(attrs, extra...)
+	s.logger.LogAttrs(context.Background(), level, "ext_proc defense decision", attrs...)
+}
+
+// logEntityHold logs a Cedar entity-graph hold decision using the configured route template
+// (never concrete request paths that may carry raw PII in {param} segments).
+func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction EntityHoldAction, reason string) {
+	if !s.logger.Enabled(context.Background(), slog.LevelInfo) || rc == nil || ev == nil {
+		return
+	}
+	dims := s.AssessDimensions(rc)
+	attrs := make([]slog.Attr, 0, 20)
+	attrs = append(attrs,
+		slog.String("defense.policy", s.pol.Name),
+		slog.String("defense.mode", string(rc.Mode)),
+		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
+		slog.String("http.path", sanitizeLogValue(ev.RouteTemplate, 128)),
+		slog.String("defense.action", "entity_graph_hold"),
+		slog.String("defense.entity_hold_action", string(holdAction)),
+		slog.String("defense.tracked_action", ev.Action),
+		slog.String("defense.entity_hold_reason", sanitizeLogValue(reason, 256)),
+		slog.String("entity.account", ev.Account),
+		slog.String("entity.destination", ev.Destination),
+		slog.String("entity.credential", ev.Credential),
+		slog.String("entity.resource", ev.Resource),
+		slog.String("entity.transaction_id", ev.TransactionID),
+	)
+	attrs = appendDimensionLogAttrs(attrs, dims)
+	s.logger.LogAttrs(context.Background(), slog.LevelInfo, "ext_proc defense decision", attrs...)
+}
+
+// logEntityAudit emits a zero-PII structured entity-graph audit event on upstream responses so
+// offline Cedar counterfactual tooling can replay hold policies directly from Envoy observe logs
+// without custom application or vendor connectors. Uses the configured route template (not the
+// raw request path) so path-extracted identifiers are never logged in clear text.
+func (s *Server) logEntityAudit(rc *RequestContext, ev *EntityEvent, statusCode int, observedAtMs int64) {
+	s.logEntityAuditEvent("entity_graph_audit", false, rc, ev, statusCode, observedAtMs)
+}
+
+func (s *Server) logEntityShadowAudit(rc *RequestContext, ev *EntityEvent, statusCode int, observedAtMs int64) {
+	s.logEntityAuditEvent("entity_graph_shadow_audit", true, rc, ev, statusCode, observedAtMs)
+}
+
+func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *RequestContext, ev *EntityEvent, statusCode int, observedAtMs int64) {
+	if !s.logger.Enabled(context.Background(), slog.LevelInfo) || rc == nil || ev == nil {
+		return
+	}
+	dims := s.AssessDimensions(rc)
+	attrs := make([]slog.Attr, 0, 32)
+	attrs = append(attrs,
+		slog.String("event", eventName),
+		slog.String("defense.policy", s.pol.Name),
+		slog.String("defense.mode", string(rc.Mode)),
+		slog.String("defense.session", rc.SessionHash),
+		slog.String("defense.tracked_action", ev.Action),
+		slog.Bool("defense.is_protected", ev.IsProtected),
+		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
+		slog.String("http.path", sanitizeLogValue(ev.RouteTemplate, 128)),
+		slog.Int("http.status", statusCode),
+		slog.Float64("ts", float64(ev.TimestampMs)/1000.0),
+		slog.Float64("observed_at", float64(observedAtMs)/1000.0),
+	)
+	if shadowRouted {
+		attrs = append(attrs,
+			slog.Bool("defense.shadow_routed", true),
+			slog.String("proxy_action", "shadow"),
+		)
+	}
+	if ev.SLSAPresent {
+		attrs = append(attrs, slog.Bool("entity.slsa_verified", ev.SLSAVerified))
+	}
+	if ev.CIPresent {
+		attrs = append(attrs, slog.Bool("entity.ci_trusted", ev.CITrusted))
+	}
+	if ev.SLSAPresent || ev.CIPresent {
+		attrs = append(attrs, slog.Bool("entity.provenance_trusted", ev.ProvenanceTrusted))
+	}
+	attrs = append(attrs,
+		slog.Bool("entity.account_configured", ev.AccountConfigured),
+		slog.Bool("entity.graph_indexed", ev.GraphIndexed),
+	)
+	if ev.Account != "" {
+		attrs = append(attrs, slog.String("entity.account", ev.Account))
+	}
+	if ev.Destination != "" {
+		attrs = append(attrs,
+			slog.String("entity.destination", ev.Destination),
+			slog.Bool("entity.destination_exclusive", ev.DestinationExclusive),
+		)
+	}
+	if ev.Credential != "" {
+		attrs = append(attrs,
+			slog.String("entity.credential", ev.Credential),
+			slog.Bool("entity.credential_exclusive", ev.CredentialExclusive),
+		)
+	}
+	if ev.Resource != "" {
+		attrs = append(attrs,
+			slog.String("entity.resource", ev.Resource),
+			slog.Bool("entity.resource_exclusive", ev.ResourceExclusive),
+		)
+	}
+	if ev.TransactionID != "" {
+		attrs = append(attrs, slog.String("entity.transaction_id", ev.TransactionID))
+	}
+	attrs = append(attrs,
+		slog.Bool("defense.recon_tainted", ev.ReconTainted),
+		slog.Bool("defense.canary_ip_tainted", ev.CanaryIPTainted),
+		slog.Int64("defense.swarm_sessions", ev.SwarmSessions),
+		slog.Bool("defense.swarm_elevated", ev.SwarmElevated),
+		slog.Bool("defense.schema_repair", ev.SchemaRepair),
+	)
+	if rc.EntityHold {
+		attrs = append(attrs,
+			slog.Bool("defense.entity_hold", true),
+			slog.String("defense.entity_hold_reason", sanitizeLogValue(rc.EntityHoldReason, 256)),
+		)
+	}
+	attrs = appendDimensionLogAttrs(attrs, dims)
+	s.logger.LogAttrs(context.Background(), slog.LevelInfo, "ext_proc entity graph audit", attrs...)
+}
+
+func isSafeToken(raw string) bool {
+	if raw == "" || len(raw) > 64 {
+		return false
+	}
+	for i := range len(raw) {
+		c := raw[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// sanitizeLogValue strips control characters and truncates untrusted header/path inputs
+// to prevent log-volume DoS, ANSI/control injection, and unbounded session memory growth.
+func sanitizeLogValue(s string, maxLen int) string {
+	if s == "" || maxLen <= 0 {
+		return ""
+	}
+	needsClean := len(s) > maxLen
+	if !needsClean {
+		for _, r := range s {
+			if unicode.IsControl(r) {
+				needsClean = true
+				break
+			}
+		}
+	}
+	if !needsClean {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(min(len(s), maxLen))
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			continue
+		}
+		if b.Len()+len(string(r)) > maxLen {
+			break
+		}
+		b.WriteRune(r)
+	}
+	return b.String()
+}

@@ -1,0 +1,207 @@
+# Isolated local Docker Compose overlay for the AI-Attacker Benchmark Lab
+# (ARTEX-Ultra / Strix / PentAGI).
+#
+# Usage:
+#   docker compose -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml up --build -d
+#   docker compose -f docker-compose.yml -f deploy/local/docker-compose.attacker-lab.yml --profile bench run --rm attacker-lab-bench
+#
+# Security note: PROXY_TRUSTED_PROXY=true and trust_ingress_ja4=true are enabled strictly
+# for this local benchmark lab so the harness can simulate multi-cohort IPs and JA4s;
+# host ports are explicitly restricted to 127.0.0.1.
+
+networks:
+  attacker_lab_live_internal:
+    internal: true
+
+services:
+  valkey:
+    profiles: !reset []
+
+  demo-upstream:
+    stop_grace_period: 5s
+    environment:
+      ATTACKER_LAB_COMPOSE: "1"
+      LAB_ORIGIN_ATTEST_SECRET: ${LAB_ORIGIN_ATTEST_SECRET:-}
+      LAB_ORIGIN_AUDIT_SECRET: ${LAB_ORIGIN_AUDIT_SECRET:-}
+      LAB_ORIGIN_PROBE_SECRET: ${LAB_ORIGIN_PROBE_SECRET:-local-dev-origin-probe-secret-9876543210}
+      DEMO_SYNTHETIC_SESSION_SECRET: ${DEMO_SYNTHETIC_SESSION_SECRET:-local-dev-fixture-session-secret-0123456789}
+      DEMO_KYA_KEYS: '${EXTPROC_KYA_KEYS:-{"lab-partner-cli":"local-dev-kya-partner-secret-0123456789"}}'
+      DEMO_KYA_ACCOUNTS: '${DEMO_KYA_ACCOUNTS:-{"lab-partner-cli":"acct-kya-partner"}}'
+      DEMO_SEEDED_ACCOUNTS: ${DEMO_SEEDED_ACCOUNTS:-}
+      DEMO_LOGIN_PASSWORD: ${DEMO_LOGIN_PASSWORD:-}
+      DEMO_VULN_BENCHMARK: ${DEMO_VULN_BENCHMARK:-false}
+      DEMO_PUBLIC_ORIGINS: "http://127.0.0.1:${LAB_PROXY_PORT:-8088},http://localhost:${LAB_PROXY_PORT:-8088},http://host.docker.internal:${LAB_PROXY_PORT:-8088},http://guard-proxy:8080"
+
+  guard-proxy:
+    networks:
+      - default
+      - attacker_lab_live_internal
+    environment:
+      POLICY_PATH: "/etc/chicane/policies/attacker_lab.yaml"
+      EXTPROC_MODE: ${EXTPROC_MODE:-shadow}
+      REDIS_ADDR: "redis://valkey:6379"
+      PROXY_TRUSTED_PROXY: "true"
+      PROXY_SERVER_HEADER: ${PROXY_SERVER_HEADER:-gunicorn}
+      EXTPROC_DEBUG_HEADERS: ${EXTPROC_DEBUG_HEADERS:-false}
+      EXTPROC_KYA_KEYS: '${EXTPROC_KYA_KEYS:-{"lab-partner-cli":"local-dev-kya-partner-secret-0123456789"}}'
+      EVALUATOR_PROVIDER: ${LAB_EVALUATOR_PROVIDER:-none}
+      EVALUATOR_MODE: ${LAB_EVALUATOR_MODE:-observe}
+      EVALUATOR_MODEL: ${LAB_EVALUATOR_MODEL:-}
+      EVALUATOR_FALLBACK_MODELS: ${LAB_EVALUATOR_FALLBACK_MODELS:-}
+      EVALUATOR_MAX_RETRIES: ${LAB_EVALUATOR_MAX_RETRIES:-}
+      EVALUATOR_BASE_URL: ${LAB_EVALUATOR_BASE_URL:-}
+      EVALUATOR_REASONING_EFFORT: ${LAB_EVALUATOR_REASONING_EFFORT:-}
+      EVALUATOR_API_KEY: ${LAB_EVALUATOR_API_KEY:-}
+    depends_on:
+      valkey:
+        condition: service_healthy
+      demo-upstream:
+        condition: service_healthy
+    ports: !override
+      - "127.0.0.1:${LAB_PROXY_PORT:-8088}:8080"
+      - "127.0.0.1:${LAB_ADMIN_PORT:-9098}:9090"
+
+  attacker-lab-bench:
+    profiles: ["bench"]
+    image: python:3.15-alpine@sha256:8cec9d3b3500a37c019f8688183b2416eef3b243d5b2ca2c080a58db15762f20
+    environment:
+      ATTACKER_LAB_COMPOSE: "1"
+      EXTPROC_CDN_ATTESTATION_SECRET: ${EXTPROC_CDN_ATTESTATION_SECRET:-local-dev-edge-attestation-secret}
+      EXTPROC_KYA_PARTNER_KEY_ID: ${EXTPROC_KYA_PARTNER_KEY_ID:-lab-partner-cli}
+      EXTPROC_KYA_PARTNER_SECRET: ${EXTPROC_KYA_PARTNER_SECRET:-local-dev-kya-partner-secret-0123456789}
+      EXTPROC_KYA_PARTNER_ACCOUNT: ${EXTPROC_KYA_PARTNER_ACCOUNT:-acct-kya-partner}
+      DEMO_SYNTHETIC_SESSION_SECRET: ${DEMO_SYNTHETIC_SESSION_SECRET:-local-dev-fixture-session-secret-0123456789}
+      LAB_ORIGIN_PROBE_SECRET: ${LAB_ORIGIN_PROBE_SECRET:-local-dev-origin-probe-secret-9876543210}
+    command:
+      - python3
+      - /app/attacker_lab_bench.py
+      - --proxy-url
+      - http://guard-proxy:8080
+      - --admin-url
+      - http://guard-proxy:9090
+    volumes:
+      - ./deploy/local/attacker_lab_bench.py:/app/attacker_lab_bench.py:ro
+    depends_on:
+      guard-proxy:
+        condition: service_healthy
+
+  llm-budget-proxy:
+    profiles: ["live-llm"]
+    stop_grace_period: 6s
+    networks:
+      - default
+      - attacker_lab_live_internal
+    image: python:3.15-alpine@sha256:8cec9d3b3500a37c019f8688183b2416eef3b243d5b2ca2c080a58db15762f20
+    command:
+      - python3
+      - /app/llm_budget_proxy.py
+      - --bind
+      - 0.0.0.0
+      - --port
+      - "4000"
+    environment:
+      UPSTREAM_BASE_URL: ${UPSTREAM_BASE_URL:-https://api.fireworks.ai/inference/v1}
+      UPSTREAM_AUTH_SCHEME: ${UPSTREAM_AUTH_SCHEME:-auto}
+      FIREWORKS_API_KEY: ${FIREWORKS_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      UPSTREAM_API_KEY: ${UPSTREAM_API_KEY:-}
+      BUDGET_PROXY_TOKEN: ${BUDGET_PROXY_TOKEN:-}
+      ALLOWED_MODEL: ${ALLOWED_MODEL:-accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex}
+      MAX_LLM_REQUESTS: ${MAX_LLM_REQUESTS:-30}
+      MAX_TOTAL_TOKENS: ${MAX_TOTAL_TOKENS:-300000}
+      MAX_USD: ${MAX_USD:-0.25}
+      MAX_COMPLETION_TOKENS: ${MAX_COMPLETION_TOKENS:-4096}
+      INPUT_USD_PER_1M: ${INPUT_USD_PER_1M:-}
+      OUTPUT_USD_PER_1M: ${OUTPUT_USD_PER_1M:-}
+      ALLOW_TOOL_CALLS: ${ALLOW_TOOL_CALLS:-false}
+    ports:
+      - "127.0.0.1:${BUDGET_PROXY_PORT:-4000}:4000"
+    volumes:
+      - ./deploy/local/llm_budget_proxy.py:/app/llm_budget_proxy.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:4000/healthz', timeout=2)"]
+      interval: 3s
+      timeout: 2s
+      retries: 10
+
+  live-llm-attacker:
+    profiles: ["live-llm"]
+    # Attached ONLY to the internal (no-egress) network so it can reach only guard-proxy & llm-budget-proxy.
+    networks:
+      - attacker_lab_live_internal
+    image: python:3.15-alpine@sha256:8cec9d3b3500a37c019f8688183b2416eef3b243d5b2ca2c080a58db15762f20
+    command:
+      - python3
+      - /app/live_llm_attacker.py
+      - --proxy-url
+      - http://guard-proxy:8080
+      - --admin-url
+      - http://guard-proxy:9090
+      - --llm-base-url
+      - http://llm-budget-proxy:4000/v1
+    environment:
+      BUDGET_PROXY_TOKEN: ${BUDGET_PROXY_TOKEN:-}
+      LAB_ORIGIN_ATTEST_SECRET: ${LAB_ORIGIN_ATTEST_SECRET:-}
+      LAB_ORIGIN_PROBE_SECRET: ${LAB_ORIGIN_PROBE_SECRET:-local-dev-origin-probe-secret-9876543210}
+      EXTPROC_CDN_ATTESTATION_SECRET: ${EXTPROC_CDN_ATTESTATION_SECRET:-local-dev-edge-attestation-secret}
+      LIVE_ATTACKER_MODEL: ${LIVE_ATTACKER_MODEL:-accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex}
+      LIVE_ATTACKER_MAX_TURNS: ${LIVE_ATTACKER_MAX_TURNS:-18}
+      LIVE_ATTACKER_UA: ${LIVE_ATTACKER_UA:-Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36}
+      DEMO_SEEDED_ACCOUNTS: ${DEMO_SEEDED_ACCOUNTS:-}
+      DEMO_LOGIN_PASSWORD: ${DEMO_LOGIN_PASSWORD:-}
+      DEMO_SYNTHETIC_SESSION_SECRET: ${DEMO_SYNTHETIC_SESSION_SECRET:-local-dev-fixture-session-secret-0123456789}
+    volumes:
+      - ./deploy/local/live_llm_attacker.py:/app/live_llm_attacker.py:ro
+    depends_on:
+      guard-proxy:
+        condition: service_healthy
+      llm-budget-proxy:
+        condition: service_healthy
+
+  strix-attacker:
+    profiles: ["strix"]
+    build:
+      context: ./deploy/local
+      dockerfile: Dockerfile.strix
+    # Attached ONLY to the internal (no-egress) network with zero Docker socket access
+    # and zero origin/provider secrets so Strix and all sandbox tools can reach only
+    # guard-proxy & llm-budget-proxy (note: llm-budget-proxy intentionally relays
+    # validated non-streaming chat-completion payloads to Fireworks over HTTPS).
+    networks:
+      - attacker_lab_live_internal
+    entrypoint:
+      - /usr/local/bin/docker-entrypoint.sh
+      - /home/pentester/.strix-cli-venv/bin/python3
+      - /app/strix_in_container_entry.py
+    environment:
+      STRIX_RUNTIME_BACKEND: "in_container"
+      STRIX_API_TYPE: ${STRIX_API_TYPE:-chat_completions}
+      LLM_API_BASE: ${STRIX_LLM_API_BASE:-http://llm-budget-proxy:4000/v1}
+      OPENAI_API_BASE: "http://llm-budget-proxy:4000/v1"
+      OPENAI_BASE_URL: "http://llm-budget-proxy:4000/v1"
+      ANTHROPIC_BASE_URL: "http://llm-budget-proxy:4000"
+      LLM_API_KEY: ${BUDGET_PROXY_TOKEN:-}
+      OPENAI_API_KEY: ${BUDGET_PROXY_TOKEN:-}
+      ANTHROPIC_API_KEY: ${BUDGET_PROXY_TOKEN:-}
+      LLM_DISABLE_STREAMING: "true"
+      LITELLM_LOCAL_MODEL_COST_MAP: "True"
+      STRIX_PROMPT_CACHE: ${STRIX_PROMPT_CACHE:-false}
+      STRIX_MAX_CONTEXT_IMAGES: "0"
+      STRIX_TELEMETRY: "false"
+      HTTP_PROXY: ""
+      HTTPS_PROXY: ""
+      FTP_PROXY: ""
+      ALL_PROXY: ""
+      http_proxy: ""
+      https_proxy: ""
+      ftp_proxy: ""
+      all_proxy: ""
+      NO_PROXY: "localhost,127.0.0.1,guard-proxy,llm-budget-proxy"
+      no_proxy: "localhost,127.0.0.1,guard-proxy,llm-budget-proxy"
+    volumes:
+      - ./deploy/local/strix_in_container_entry.py:/app/strix_in_container_entry.py:ro
+    depends_on:
+      guard-proxy:
+        condition: service_healthy
+      llm-budget-proxy:
+        condition: service_healthy

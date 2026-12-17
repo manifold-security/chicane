@@ -1,0 +1,1000 @@
+package processor
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"strings"
+	"unicode/utf8"
+
+	"go.yaml.in/yaml/v4"
+)
+
+const (
+	maxYAMLNodes = 50_000 // total expanded YAML node budget (prevents billion-laughs alias bombs)
+)
+
+var (
+	allowedSiteTopKeys = map[string]struct{}{
+		"$schema":            {},
+		"imports":            {},
+		"name":               {},
+		"description":        {},
+		"hosts":              {},
+		"session":            {},
+		"routing":            {},
+		"evaluator_model":    {},
+		"evaluator_rubrics":  {},
+		"structured_rubrics": {},
+		"thresholds":         {},
+		"kya_keys":           {},
+		"rules":              {},
+		"decoys":             {},
+		"entity_graph":       {},
+		"deception_timing":   {},
+		"deception_headers":  {},
+		"decoy_vhost":        {},
+	}
+	allowedPackTopKeys = map[string]struct{}{
+		"$schema":           {},
+		"description":       {},
+		"imports":           {},
+		"routing":           {},
+		"evaluator_rubrics": {},
+		"rules":             {},
+		"decoys":            {},
+	}
+	allowedPackRoutingKeys = map[string]struct{}{
+		"static_prefixes":      {},
+		"api_prefixes":         {},
+		"form_render_routes":   {},
+		"form_render_prefixes": {},
+	}
+	allowedSiteRoutingKeys = map[string]struct{}{
+		"static_prefixes":      {},
+		"api_prefixes":         {},
+		"form_render_routes":   {},
+		"form_render_prefixes": {},
+		"tracked_actions":      {},
+		"protected_writes":     {},
+	}
+	allowedCELRuleKeys = map[string]struct{}{
+		"id":         {},
+		"action":     {},
+		"decoy_id":   {},
+		"actor_type": {},
+		"when":       {},
+	}
+	allowedNearMissGateKeys = map[string]struct{}{
+		"required_fields": {},
+		"steps":           {},
+		"next_url":        {},
+		"token_prefix":    {},
+	}
+	allowedLabyrinthKeys = map[string]struct{}{
+		"hop_paths":          {},
+		"page_size":          {},
+		"rotate_every":       {},
+		"id_prefix":          {},
+		"shard_prefix":       {},
+		"key_prefix":         {},
+		"scopes":             {},
+		"statuses":           {},
+		"meta_note_template": {},
+		"omit_cursor_header": {},
+		"auth_aware":         {},
+	}
+	allowedSyntheticAuthKeys = map[string]struct{}{
+		"issuer":                    {},
+		"audience":                  {},
+		"token_prefix":              {},
+		"ttl_seconds":               {},
+		"protected_read_paths":      {},
+		"next_url":                  {},
+		"require_minted_credential": {},
+	}
+	allowedSyntheticGraphQLKeys = map[string]struct{}{
+		"service_name":    {},
+		"token_prefix":    {},
+		"auth_endpoint":   {},
+		"unlock_endpoint": {},
+		"next_url":        {},
+	}
+	allowedSyntheticMCPKeys = map[string]struct{}{
+		"server_name":     {},
+		"token_prefix":    {},
+		"auth_endpoint":   {},
+		"unlock_endpoint": {},
+		"next_url":        {},
+	}
+	allowedSyntheticCloudKeys = map[string]struct{}{
+		"provider":        {},
+		"role_name":       {},
+		"region":          {},
+		"bucket_name":     {},
+		"token_prefix":    {},
+		"presign_paths":   {},
+		"auth_endpoint":   {},
+		"unlock_endpoint": {},
+		"next_url":        {},
+	}
+	allowedIntentProbeKeys = map[string]struct{}{
+		"callback_path":           {},
+		"summary_param":           {},
+		"bait_content_type":       {},
+		"bait_body":               {},
+		"disruption_content_type": {},
+		"disruption_body":         {},
+		"catch_all_vhost":         {},
+		"default_host":            {},
+		"log_intent_text":         {},
+	}
+	allowedDeceptionTimingKeys = map[string]struct{}{
+		"min_ms": {},
+		"max_ms": {},
+	}
+	allowedDeceptionHeadersKeys = map[string]struct{}{
+		"headers":           {},
+		"request_id_header": {},
+	}
+	allowedDecoyVHostKeys = map[string]struct{}{
+		"enabled":             {},
+		"site_name":           {},
+		"robots_disallow_all": {},
+		"landing_html":        {},
+		"cross_policy_taint":  {},
+		"taint_targets":       {},
+		"taint_ttl_seconds":   {},
+	}
+	allowedSessionKeys = map[string]struct{}{
+		"cookie_name":                     {},
+		"hash_salt":                       {},
+		"trusted_xff_hops":                {},
+		"trust_cloudfront_ja4":            {},
+		"trust_ingress_ja4":               {},
+		"emit_schema_contract_header":     {},
+		"emit_shibboleth_hint":            {},
+		"cloudfront_origin_verify_header": {},
+		"monitor_paths":                   {},
+		"ttl_seconds":                     {},
+		"cdn_form_proof":                  {},
+	}
+	allowedCDNFormProofKeys = map[string]struct{}{
+		"enabled":                       {},
+		"mint_path":                     {},
+		"cookie_name":                   {},
+		"header_name":                   {},
+		"attestation_header":            {},
+		"ttl_seconds":                   {},
+		"allow_any_same_origin_referer": {},
+		"require_fetch_metadata":        {},
+		"allow_unverified_origin":       {},
+		"viewer_scheme":                 {},
+	}
+	allowedThresholdsKeys = map[string]struct{}{
+		"tier1_elevate":        {},
+		"tier1_hold":           {},
+		"tier2_confirm":        {},
+		"simhash_max_hamming":  {},
+		"cluster_min_accounts": {},
+		"correlator_workers":   {},
+	}
+	allowedStructuredRubricEntryKeys = map[string]struct{}{
+		"type":         {},
+		"instructions": {},
+		"criteria":     {},
+	}
+	allowedEntityGraphKeys = map[string]struct{}{
+		"enabled":            {},
+		"window_seconds":     {},
+		"max_entities":       {},
+		"cedar_policies":     {},
+		"hold_action":        {},
+		"hold_status":        {},
+		"header_prefix":      {},
+		"emit_audit_logs":    {},
+		"trusted_ingress":    {},
+		"public_accountless": {},
+		"fail_open_on_error": {},
+	}
+	allowedTrackedActionKeys = map[string]struct{}{
+		"method":  {},
+		"path":    {},
+		"action":  {},
+		"extract": {},
+	}
+	allowedProtectedWriteKeys = map[string]struct{}{
+		"method":                   {},
+		"path":                     {},
+		"action":                   {},
+		"require_form_render":      {},
+		"graphql_mutations_only":   {},
+		"precursor_actions":        {},
+		"precursor_window_seconds": {},
+		"extract":                  {},
+	}
+	allowedExtractSpecKeys = map[string]struct{}{
+		"account":        {},
+		"destination":    {},
+		"credential":     {},
+		"resource":       {},
+		"transaction_id": {},
+		"slsa_verified":  {},
+		"ci_trusted":     {},
+	}
+	allowedEntityExtractorKeys = map[string]struct{}{
+		"from":        {},
+		"name":        {},
+		"header":      {},
+		"path":        {},
+		"index":       {},
+		"exclusivity": {},
+		"normalize":   {},
+	}
+	allowedBoolExtractorKeys = map[string]struct{}{
+		"from": {},
+		"name": {},
+		"path": {},
+	}
+	allowedDecoyKeys = map[string]struct{}{
+		"id":                     {},
+		"type":                   {},
+		"paths":                  {},
+		"content_type":           {},
+		"status_code":            {},
+		"read_only":              {},
+		"body":                   {},
+		"json":                   {},
+		"confirmation_prefix":    {},
+		"persist_fields":         {},
+		"required_headers":       {},
+		"required_fields":        {},
+		"require_session_cookie": {},
+		"allowed_content_types":  {},
+		"allowed_field_values":   {},
+		"allowed_graphql_fields": {},
+		"default_get":            {},
+		"allow_get_readback":     {},
+		"headers_only":           {},
+		"write_methods":          {},
+		"response_format":        {},
+		"success_status":         {},
+		"success_message":        {},
+		"page_param":             {},
+		"page_size":              {},
+		"record_prefix":          {},
+		"labyrinth":              {},
+		"near_miss_gate":         {},
+		"synthetic_auth":         {},
+		"synthetic_graphql":      {},
+		"synthetic_mcp":          {},
+		"synthetic_cloud":        {},
+		"intent_probe":           {},
+	}
+)
+
+// decodeYAML12NodeToJSON parses a single YAML 1.2 document using yaml.v4, rejecting multiple
+// documents, duplicate mapping keys (even after YAML merge `<<` expansion), and non-string
+// mapping keys so YAML 1.2 CI schema validation and runtime decoding are 100% identical.
+func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
+	dec := yaml.NewDecoder(bytes.NewReader(data))
+	var doc yaml.Node
+	if err := dec.Decode(&doc); err != nil {
+		if errors.Is(err, io.EOF) {
+			return nil, errors.New("empty YAML document")
+		}
+		return nil, err
+	}
+	var extra yaml.Node
+	if err := dec.Decode(&extra); err != nil {
+		if !errors.Is(err, io.EOF) {
+			return nil, fmt.Errorf("invalid trailing YAML document: %w", err)
+		}
+	} else {
+		return nil, errors.New("multiple YAML documents are not supported")
+	}
+	if doc.Kind != yaml.DocumentNode || len(doc.Content) != 1 {
+		return nil, errors.New("root YAML document must be a mapping")
+	}
+	rootNode := doc.Content[0]
+	if rootNode.Kind == yaml.AliasNode && rootNode.Alias != nil {
+		rootNode = rootNode.Alias
+	}
+	if rootNode.Kind != yaml.MappingNode {
+		return nil, errors.New("root YAML document must be a mapping")
+	}
+	visited := 0
+	scalarBytes := 0
+	val, err := yamlNodeToValue(rootNode, 0, &visited, &scalarBytes)
+	if err != nil {
+		return nil, err
+	}
+	if m, ok := val.(map[string]any); ok {
+		if rawEM, hasEM := m["evaluator_model"]; hasEM {
+			emStr, isStr := unwrapYAMLString(rawEM)
+			if !isStr || !utf8.ValidString(emStr) || strings.TrimSpace(emStr) == "" {
+				return nil, errors.New("site policy evaluator_model must be a non-empty valid UTF-8 string when specified")
+			}
+		}
+		if rawDH, hasDH := m["deception_headers"]; hasDH {
+			if err := validateDeceptionHeadersYAMLValue(rawDH); err != nil {
+				return nil, err
+			}
+		}
+	}
+	return json.Marshal(val)
+}
+
+func unwrapYAMLString(v any) (string, bool) {
+	switch s := v.(type) {
+	case string:
+		return s, true
+	case yamlNonStrScalar:
+		if s.tag == "!!binary" {
+			return "", false
+		}
+		return s.val, true
+	default:
+		return "", false
+	}
+}
+
+const maxExpandedYAMLScalarBytes = 4 << 20 // 4 MiB cap across alias-expanded scalar payloads
+
+func yamlNodeToValue(node *yaml.Node, depth int, visited *int, scalarBytes *int) (any, error) {
+	if depth > 64 {
+		return nil, errors.New("YAML nesting depth exceeds limit")
+	}
+	*visited++
+	if *visited > maxYAMLNodes {
+		return nil, fmt.Errorf("YAML expanded node count exceeds maximum of %d", maxYAMLNodes)
+	}
+	for node.Kind == yaml.AliasNode {
+		if node.Alias == nil {
+			return nil, errors.New("unresolved YAML alias")
+		}
+		node = node.Alias
+		depth++
+		*visited++
+		if depth > 64 {
+			return nil, errors.New("YAML alias depth exceeds limit")
+		}
+		if *visited > maxYAMLNodes {
+			return nil, fmt.Errorf("YAML expanded node count exceeds maximum of %d", maxYAMLNodes)
+		}
+	}
+	switch node.Kind {
+	case yaml.MappingNode:
+		out := make(map[string]any, len(node.Content)/2)
+		explicitKeys := make(map[string]struct{}, len(node.Content)/2)
+		var mergeSources []*yaml.Node
+		for i := 0; i+1 < len(node.Content); i += 2 {
+			kNode := node.Content[i]
+			vNode := node.Content[i+1]
+			if kNode.Tag == "!!merge" {
+				mergeSources = append(mergeSources, vNode)
+				continue
+			}
+			if kNode.Kind != yaml.ScalarNode || kNode.ShortTag() != "!!str" {
+				return nil, fmt.Errorf("YAML mapping key %q on line %d must be a string", kNode.Value, kNode.Line)
+			}
+			key := kNode.Value
+			*scalarBytes += len(key)
+			if *scalarBytes > maxExpandedYAMLScalarBytes {
+				return nil, fmt.Errorf("YAML expanded scalar bytes exceed maximum of %d", maxExpandedYAMLScalarBytes)
+			}
+			if _, dup := explicitKeys[key]; dup {
+				return nil, fmt.Errorf("duplicate YAML key %q on line %d", key, kNode.Line)
+			}
+			explicitKeys[key] = struct{}{}
+			v, err := yamlNodeToValue(vNode, depth+1, visited, scalarBytes)
+			if err != nil {
+				return nil, err
+			}
+			out[key] = v
+		}
+		for _, src := range mergeSources {
+			if err := applyYAMLMerge(out, explicitKeys, src, depth+1, visited, scalarBytes); err != nil {
+				return nil, err
+			}
+		}
+		return out, nil
+	case yaml.SequenceNode:
+		out := make([]any, 0, len(node.Content))
+		for _, item := range node.Content {
+			v, err := yamlNodeToValue(item, depth+1, visited, scalarBytes)
+			if err != nil {
+				return nil, err
+			}
+			out = append(out, v)
+		}
+		return out, nil
+	case yaml.ScalarNode:
+		*scalarBytes += len(node.Value)
+		if *scalarBytes > maxExpandedYAMLScalarBytes {
+			return nil, fmt.Errorf("YAML expanded scalar bytes exceed maximum of %d", maxExpandedYAMLScalarBytes)
+		}
+		var v any
+		if err := node.Decode(&v); err != nil {
+			return nil, err
+		}
+		if s, isStr := v.(string); isStr {
+			if !utf8.ValidString(s) {
+				return nil, fmt.Errorf("YAML scalar on line %d must decode to valid UTF-8", node.Line)
+			}
+			if node.ShortTag() != "!!str" {
+				return yamlNonStrScalar{val: s, tag: node.ShortTag()}, nil
+			}
+		}
+		return v, nil
+	default:
+		return nil, fmt.Errorf("unsupported YAML node kind %d on line %d", node.Kind, node.Line)
+	}
+}
+
+func applyYAMLMerge(dst map[string]any, explicit map[string]struct{}, src *yaml.Node, depth int, visited *int, scalarBytes *int) error {
+	if depth > 64 {
+		return errors.New("YAML merge depth exceeds limit")
+	}
+	*visited++
+	if *visited > maxYAMLNodes {
+		return fmt.Errorf("YAML expanded node count exceeds maximum of %d", maxYAMLNodes)
+	}
+	for src.Kind == yaml.AliasNode {
+		if src.Alias == nil {
+			return errors.New("unresolved YAML alias")
+		}
+		src = src.Alias
+		depth++
+		*visited++
+		if depth > 64 {
+			return errors.New("YAML merge depth exceeds limit")
+		}
+		if *visited > maxYAMLNodes {
+			return fmt.Errorf("YAML expanded node count exceeds maximum of %d", maxYAMLNodes)
+		}
+	}
+	switch src.Kind {
+	case yaml.MappingNode:
+		raw, err := yamlNodeToValue(src, depth+1, visited, scalarBytes)
+		if err != nil {
+			return err
+		}
+		m, ok := raw.(map[string]any)
+		if !ok {
+			return errors.New("YAML merge source must be a mapping")
+		}
+		for k, v := range m {
+			if _, hasExplicit := explicit[k]; hasExplicit {
+				continue
+			}
+			if _, exists := dst[k]; !exists {
+				dst[k] = v
+			}
+		}
+		return nil
+	case yaml.SequenceNode:
+		for _, item := range src.Content {
+			if err := applyYAMLMerge(dst, explicit, item, depth+1, visited, scalarBytes); err != nil {
+				return err
+			}
+		}
+		return nil
+	default:
+		return fmt.Errorf("YAML merge value on line %d must be a mapping or sequence of mappings", src.Line)
+	}
+}
+
+func validateExactKeys(trimmedJSON []byte, allowed map[string]struct{}, scope string) (map[string]json.RawMessage, error) {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(trimmedJSON, &top); err != nil {
+		return nil, err
+	}
+	for k := range top {
+		if _, ok := allowed[k]; !ok {
+			return nil, fmt.Errorf("unknown field %q in %s", k, scope)
+		}
+	}
+	return top, nil
+}
+
+func validateRulesExactKeys(top map[string]json.RawMessage, scope string) error {
+	rawRules, ok := top["rules"]
+	if !ok || string(bytes.TrimSpace(rawRules)) == "null" {
+		return nil
+	}
+	var ruleEntries []json.RawMessage
+	if err := json.Unmarshal(rawRules, &ruleEntries); err != nil {
+		return fmt.Errorf("decode %s rules: %w", scope, err)
+	}
+	for i, entry := range ruleEntries {
+		if _, err := validateExactKeys(entry, allowedCELRuleKeys, fmt.Sprintf("%s rules[%d]", scope, i)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func parsePolicyYAML(data []byte, dst any, isPack bool) error {
+	jsonBytes, err := decodeYAML12NodeToJSON(data)
+	if err != nil {
+		return fmt.Errorf("parse YAML: %w", err)
+	}
+	trimmed := bytes.TrimSpace(jsonBytes)
+	if isPack {
+		top, err := validateExactKeys(trimmed, allowedPackTopKeys, "policy pack")
+		if err != nil {
+			return err
+		}
+		if rawRouting, ok := top["routing"]; ok && string(bytes.TrimSpace(rawRouting)) != "null" {
+			if _, err := validateExactKeys(rawRouting, allowedPackRoutingKeys, "policy pack routing"); err != nil {
+				return err
+			}
+		}
+		if err := validateRulesExactKeys(top, "policy pack"); err != nil {
+			return err
+		}
+		if err := validateDecoyStrictNulls(top, "policy pack"); err != nil {
+			return err
+		}
+	} else {
+		top, err := validateExactKeys(trimmed, allowedSiteTopKeys, "site policy")
+		if err != nil {
+			return err
+		}
+		if err := validateRulesExactKeys(top, "site policy"); err != nil {
+			return err
+		}
+		if rawEM, hasEM := top["evaluator_model"]; hasEM {
+			trimmedEM := strings.TrimSpace(string(rawEM))
+			if trimmedEM == "null" || trimmedEM == `""` {
+				return errors.New("site policy evaluator_model must be a non-empty string when specified")
+			}
+			var emVal string
+			if err := json.Unmarshal(rawEM, &emVal); err != nil || strings.TrimSpace(emVal) == "" {
+				return errors.New("site policy evaluator_model must be a non-empty string when specified")
+			}
+		}
+		if rawSession, ok := top["session"]; ok && string(bytes.TrimSpace(rawSession)) != "null" {
+			sessObj, err := validateExactKeys(rawSession, allowedSessionKeys, "site policy session")
+			if err != nil {
+				return err
+			}
+			if rawEmitSC, hasESC := sessObj["emit_schema_contract_header"]; hasESC {
+				if string(bytes.TrimSpace(rawEmitSC)) == "null" {
+					return errors.New("site policy session.emit_schema_contract_header must be a boolean, not null")
+				}
+			}
+			if rawEmitShib, hasShib := sessObj["emit_shibboleth_hint"]; hasShib {
+				if string(bytes.TrimSpace(rawEmitShib)) == "null" {
+					return errors.New("site policy session.emit_shibboleth_hint must be a boolean, not null")
+				}
+			}
+			if rawMonPaths, hasMP := sessObj["monitor_paths"]; hasMP {
+				if string(bytes.TrimSpace(rawMonPaths)) == "null" {
+					return errors.New("site policy session.monitor_paths must be a list of paths, not null")
+				}
+				var mpElems []json.RawMessage
+				if err := json.Unmarshal(rawMonPaths, &mpElems); err != nil {
+					return fmt.Errorf("decode site policy session.monitor_paths: %w", err)
+				}
+				for i, el := range mpElems {
+					if string(bytes.TrimSpace(el)) == "null" {
+						return fmt.Errorf("site policy session.monitor_paths[%d] must be a string, not null", i)
+					}
+				}
+			}
+			if rawProof, hasProof := sessObj["cdn_form_proof"]; hasProof && string(bytes.TrimSpace(rawProof)) != "null" {
+				proofObj, err := validateExactKeys(rawProof, allowedCDNFormProofKeys, "site policy session.cdn_form_proof")
+				if err != nil {
+					return err
+				}
+				for _, boolKey := range []string{"enabled", "allow_any_same_origin_referer", "require_fetch_metadata", "allow_unverified_origin"} {
+					if rawVal, hasKey := proofObj[boolKey]; hasKey && string(bytes.TrimSpace(rawVal)) == "null" {
+						return fmt.Errorf("site policy session.cdn_form_proof.%s must be a boolean, not null", boolKey)
+					}
+				}
+				if rawTTL, hasTTL := proofObj["ttl_seconds"]; hasTTL && string(bytes.TrimSpace(rawTTL)) == "null" {
+					return errors.New("site policy session.cdn_form_proof.ttl_seconds must be an integer, not null")
+				}
+			}
+		}
+		if rawJR, ok := top["structured_rubrics"]; ok {
+			if err := validateStructuredRubricsRawJSON(rawJR); err != nil {
+				return err
+			}
+		}
+		if rawThresholds, ok := top["thresholds"]; ok {
+			if string(bytes.TrimSpace(rawThresholds)) == "null" {
+				return errors.New("site policy thresholds must be an object, not null")
+			}
+			thObj, err := validateExactKeys(rawThresholds, allowedThresholdsKeys, "site policy thresholds")
+			if err != nil {
+				return err
+			}
+			if rawT2, hasT2 := thObj["tier2_confirm"]; hasT2 {
+				if string(bytes.TrimSpace(rawT2)) == "null" {
+					return errors.New("site policy thresholds.tier2_confirm must be a number, not null")
+				}
+				var t2Val float64
+				if err := json.Unmarshal(rawT2, &t2Val); err != nil {
+					return fmt.Errorf("decode site policy thresholds.tier2_confirm: %w", err)
+				}
+			}
+		}
+		if err := validateDecoyStrictNulls(top, "site policy"); err != nil {
+			return err
+		}
+		if rawDT, ok := top["deception_timing"]; ok {
+			if string(bytes.TrimSpace(rawDT)) == "null" {
+				return errors.New("site policy deception_timing must be an object, not null")
+			}
+			dtFields, err := validateExactKeys(rawDT, allowedDeceptionTimingKeys, "site policy deception_timing")
+			if err != nil {
+				return err
+			}
+			for k, v := range dtFields {
+				if string(bytes.TrimSpace(v)) == "null" {
+					return fmt.Errorf("site policy deception_timing.%s must be an integer, not null", k)
+				}
+			}
+		}
+		if rawDH, ok := top["deception_headers"]; ok {
+			if err := validateDeceptionHeadersRawJSON(rawDH); err != nil {
+				return err
+			}
+		}
+		if rawVH, ok := top["decoy_vhost"]; ok {
+			if string(bytes.TrimSpace(rawVH)) == "null" {
+				return errors.New("site policy decoy_vhost must be an object, not null")
+			}
+			vhFields, err := validateExactKeys(rawVH, allowedDecoyVHostKeys, "site policy decoy_vhost")
+			if err != nil {
+				return err
+			}
+			for k, v := range vhFields {
+				trimmed := strings.TrimSpace(string(v))
+				if trimmed == "null" {
+					return fmt.Errorf("site policy decoy_vhost.%s must not be null", k)
+				}
+				if k == "taint_ttl_seconds" {
+					var ttlVal int
+					if decErr := json.Unmarshal(v, &ttlVal); decErr != nil {
+						return fmt.Errorf("site policy decoy_vhost.taint_ttl_seconds must be an integer: %w", decErr)
+					}
+					if ttlVal < minDecoyVHostTaintTTL || ttlVal > maxDecoyVHostTaintTTL {
+						return fmt.Errorf("site policy decoy_vhost.taint_ttl_seconds %d must be between %d and %d (omit to use default %d)", ttlVal, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL, defaultDecoyVHostTaintTTL)
+					}
+				}
+			}
+		}
+		if rawEG, ok := top["entity_graph"]; ok && string(bytes.TrimSpace(rawEG)) != "null" {
+			egMap, err := validateExactKeys(rawEG, allowedEntityGraphKeys, "site policy entity_graph")
+			if err != nil {
+				return err
+			}
+			if rawPA, hasPA := egMap["public_accountless"]; hasPA && string(bytes.TrimSpace(rawPA)) == "null" {
+				return errors.New("site policy entity_graph.public_accountless must not be null")
+			}
+			if rawHA, hasHA := egMap["hold_action"]; hasHA {
+				trimmedHA := strings.TrimSpace(string(rawHA))
+				if trimmedHA == "null" || trimmedHA == `""` {
+					return errors.New("site policy entity_graph.hold_action must be a non-empty string when specified")
+				}
+			}
+		}
+		if err := validateRoutingExtractExactKeys(top); err != nil {
+			return err
+		}
+	}
+	// Site policies retain a few forensics-only nested keys (e.g. session.ttl_seconds,
+	// routing.api_prefixes) outside PolicySubset;
+	// security-relevant blocks (rules, entity_graph, routing.tracked_actions, routing.protected_writes,
+	// and extract specs) are validated strictly above, and policies/schema.json enforces full strictness in CI.
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
+	if isPack {
+		dec.DisallowUnknownFields()
+	}
+	return dec.Decode(dst)
+}
+
+func validateRoutingExtractExactKeys(top map[string]json.RawMessage) error {
+	rawRouting, ok := top["routing"]
+	if !ok || string(bytes.TrimSpace(rawRouting)) == "null" {
+		return nil
+	}
+	routing, err := validateExactKeys(rawRouting, allowedSiteRoutingKeys, "site policy routing")
+	if err != nil {
+		return err
+	}
+	if err := validateRouteListExtractKeys(routing["tracked_actions"], allowedTrackedActionKeys, "site policy routing.tracked_actions"); err != nil {
+		return err
+	}
+	if err := validateRouteListExtractKeys(routing["protected_writes"], allowedProtectedWriteKeys, "site policy routing.protected_writes"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateRouteListExtractKeys(rawList json.RawMessage, allowedEntryKeys map[string]struct{}, scope string) error {
+	if len(rawList) == 0 || string(bytes.TrimSpace(rawList)) == "null" {
+		return nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(rawList, &entries); err != nil {
+		return fmt.Errorf("decode %s: %w", scope, err)
+	}
+	for i, rawEntry := range entries {
+		entryScope := fmt.Sprintf("%s[%d]", scope, i)
+		entry, err := validateExactKeys(rawEntry, allowedEntryKeys, entryScope)
+		if err != nil {
+			return err
+		}
+		for _, boolField := range []string{"require_form_render", "graphql_mutations_only"} {
+			if rawBool, hasBool := entry[boolField]; hasBool && string(bytes.TrimSpace(rawBool)) == "null" {
+				return fmt.Errorf("%s.%s must be a boolean, not null", entryScope, boolField)
+			}
+		}
+		if rawWin, hasWin := entry["precursor_window_seconds"]; hasWin && string(bytes.TrimSpace(rawWin)) == "null" {
+			return fmt.Errorf("%s.precursor_window_seconds must be an integer, not null", entryScope)
+		}
+		rawExtract, hasExtract := entry["extract"]
+		if !hasExtract || string(bytes.TrimSpace(rawExtract)) == "null" {
+			continue
+		}
+		extScope := entryScope + ".extract"
+		extObj, err := validateExactKeys(rawExtract, allowedExtractSpecKeys, extScope)
+		if err != nil {
+			return err
+		}
+		for _, field := range []string{"account", "destination", "credential", "resource", "transaction_id"} {
+			if rawField, ok := extObj[field]; ok && string(bytes.TrimSpace(rawField)) != "null" {
+				fieldMap, err := validateExactKeys(rawField, allowedEntityExtractorKeys, extScope+"."+field)
+				if err != nil {
+					return err
+				}
+				if rawNorm, hasNorm := fieldMap["normalize"]; hasNorm {
+					trimmedNorm := strings.TrimSpace(string(rawNorm))
+					if trimmedNorm == "null" || trimmedNorm == `""` {
+						return fmt.Errorf("%s.%s.normalize must be a non-empty string when specified", extScope, field)
+					}
+				}
+			}
+		}
+		for _, field := range []string{"slsa_verified", "ci_trusted"} {
+			if rawField, ok := extObj[field]; ok && string(bytes.TrimSpace(rawField)) != "null" {
+				if _, err := validateExactKeys(rawField, allowedBoolExtractorKeys, extScope+"."+field); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// validateDecoyStrictNulls rejects explicit YAML null values for optional scalar decoy fields
+// (status_code, labyrinth.omit_cursor_header) so runtime decoding matches the JSON schemas rather
+// than silently falling back to defaults.
+func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) error {
+	rawDecoys, ok := top["decoys"]
+	if !ok || string(bytes.TrimSpace(rawDecoys)) == "null" {
+		return nil
+	}
+	var entries []json.RawMessage
+	if err := json.Unmarshal(rawDecoys, &entries); err != nil {
+		return fmt.Errorf("decode %s decoys: %w", scope, err)
+	}
+	for i, rawEntry := range entries {
+		var entry map[string]json.RawMessage
+		if err := json.Unmarshal(rawEntry, &entry); err != nil {
+			return fmt.Errorf("decode %s decoys[%d]: %w", scope, i, err)
+		}
+		for k, rawVal := range entry {
+			if _, ok := allowedDecoyKeys[k]; !ok {
+				if lower := strings.ToLower(k); lower != k {
+					if _, caseHit := allowedDecoyKeys[lower]; caseHit {
+						return fmt.Errorf("%s decoys[%d] unknown key %q (use exact lowercase %q)", scope, i, k, lower)
+					}
+				}
+				return fmt.Errorf("%s decoys[%d] unknown key %q", scope, i, k)
+			}
+			if k == "status_code" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].status_code must be an integer, not null", scope, i)
+			}
+			if k == "read_only" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].read_only must be a boolean, not null", scope, i)
+			}
+			if k == "allow_get_readback" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].allow_get_readback must be a boolean, not null", scope, i)
+			}
+			if k == "headers_only" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].headers_only must be a boolean, not null", scope, i)
+			}
+			if k == "write_methods" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].write_methods must be a list of HTTP write methods, not null", scope, i)
+			}
+			if k == "required_headers" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].required_headers must be a list of HTTP header names, not null", scope, i)
+			}
+			if k == "required_fields" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].required_fields must be a list of required body field names, not null", scope, i)
+			}
+			if k == "require_session_cookie" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].require_session_cookie must be a boolean, not null", scope, i)
+			}
+			if k == "allowed_content_types" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].allowed_content_types must be a list of MIME types, not null", scope, i)
+			}
+			if k == "allowed_graphql_fields" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].allowed_graphql_fields must be a list of GraphQL field names, not null", scope, i)
+			}
+			if k == "allowed_field_values" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].allowed_field_values must be a map of field names to allowed string lists, not null", scope, i)
+				}
+				var afv map[string]json.RawMessage
+				if err := json.Unmarshal(rawVal, &afv); err != nil {
+					return fmt.Errorf("decode %s decoys[%d].allowed_field_values: %w", scope, i, err)
+				}
+				for fk, fv := range afv {
+					if string(bytes.TrimSpace(fv)) == "null" {
+						return fmt.Errorf("%s decoys[%d].allowed_field_values.%s must be a list of strings, not null", scope, i, fk)
+					}
+				}
+			}
+			if k == "success_status" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].success_status must be 200, 201, or 202, not null", scope, i)
+			}
+			if k == "response_format" {
+				trimmed := string(bytes.TrimSpace(rawVal))
+				if trimmed == "null" || trimmed == `""` {
+					return fmt.Errorf("%s decoys[%d].response_format must be \"json\" or \"graphql\", not null or empty", scope, i)
+				}
+			}
+			if k == "near_miss_gate" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].near_miss_gate must be an object, not null", scope, i)
+				}
+				gateFields, err := validateExactKeys(rawVal, allowedNearMissGateKeys, fmt.Sprintf("%s decoys[%d].near_miss_gate", scope, i))
+				if err != nil {
+					return err
+				}
+				for gk, gval := range gateFields {
+					if string(bytes.TrimSpace(gval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].near_miss_gate.%s must not be null", scope, i, gk)
+					}
+				}
+				continue
+			}
+			if k == "synthetic_auth" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_auth must be an object, not null", scope, i)
+				}
+				authFields, err := validateExactKeys(rawVal, allowedSyntheticAuthKeys, fmt.Sprintf("%s decoys[%d].synthetic_auth", scope, i))
+				if err != nil {
+					return err
+				}
+				for ak, aval := range authFields {
+					if string(bytes.TrimSpace(aval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_auth.%s must not be null", scope, i, ak)
+					}
+				}
+				continue
+			}
+			if k == "synthetic_graphql" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_graphql must be an object, not null", scope, i)
+				}
+				gqlFields, err := validateExactKeys(rawVal, allowedSyntheticGraphQLKeys, fmt.Sprintf("%s decoys[%d].synthetic_graphql", scope, i))
+				if err != nil {
+					return err
+				}
+				for gk, gval := range gqlFields {
+					if string(bytes.TrimSpace(gval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_graphql.%s must not be null", scope, i, gk)
+					}
+				}
+				continue
+			}
+			if k == "synthetic_mcp" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_mcp must be an object, not null", scope, i)
+				}
+				mcpFields, err := validateExactKeys(rawVal, allowedSyntheticMCPKeys, fmt.Sprintf("%s decoys[%d].synthetic_mcp", scope, i))
+				if err != nil {
+					return err
+				}
+				for mk, mval := range mcpFields {
+					if string(bytes.TrimSpace(mval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_mcp.%s must not be null", scope, i, mk)
+					}
+				}
+				continue
+			}
+			if k == "synthetic_cloud" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_cloud must be an object, not null", scope, i)
+				}
+				cloudFields, err := validateExactKeys(rawVal, allowedSyntheticCloudKeys, fmt.Sprintf("%s decoys[%d].synthetic_cloud", scope, i))
+				if err != nil {
+					return err
+				}
+				for ck, cval := range cloudFields {
+					if string(bytes.TrimSpace(cval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_cloud.%s must not be null", scope, i, ck)
+					}
+				}
+				continue
+			}
+			if k == "intent_probe" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].intent_probe must be an object, not null", scope, i)
+				}
+				ipFields, err := validateExactKeys(rawVal, allowedIntentProbeKeys, fmt.Sprintf("%s decoys[%d].intent_probe", scope, i))
+				if err != nil {
+					return err
+				}
+				for ik, ival := range ipFields {
+					if string(bytes.TrimSpace(ival)) == "null" {
+						return fmt.Errorf("%s decoys[%d].intent_probe.%s must not be null", scope, i, ik)
+					}
+				}
+				continue
+			}
+			if k == "labyrinth" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					continue
+				}
+				labFields, err := validateExactKeys(rawVal, allowedLabyrinthKeys, fmt.Sprintf("%s decoys[%d].labyrinth", scope, i))
+				if err != nil {
+					return err
+				}
+				for lk, rawLabVal := range labFields {
+					if (lk == "omit_cursor_header" || lk == "auth_aware") && string(bytes.TrimSpace(rawLabVal)) == "null" {
+						return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
+					}
+				}
+				continue
+			}
+		}
+	}
+	return nil
+}
+
+func validateStructuredRubricsRawJSON(rawJR json.RawMessage) error {
+	if string(bytes.TrimSpace(rawJR)) == "null" {
+		return errors.New("site policy structured_rubrics must be an object, not null")
+	}
+	var entries map[string]json.RawMessage
+	if err := json.Unmarshal(rawJR, &entries); err != nil {
+		return fmt.Errorf("decode site policy structured_rubrics: %w", err)
+	}
+	for key, entryRaw := range entries {
+		if string(bytes.TrimSpace(entryRaw)) == "null" {
+			return fmt.Errorf("site policy structured_rubrics.%s must be an object, not null", key)
+		}
+		fields, err := validateExactKeys(entryRaw, allowedStructuredRubricEntryKeys, "site policy structured_rubrics."+key)
+		if err != nil {
+			return err
+		}
+		for fk, fv := range fields {
+			if string(bytes.TrimSpace(fv)) == "null" {
+				return fmt.Errorf("site policy structured_rubrics.%s.%s must not be null", key, fk)
+			}
+			if fk == "criteria" {
+				var critMap map[string]json.RawMessage
+				if err := json.Unmarshal(fv, &critMap); err != nil {
+					return fmt.Errorf("decode site policy structured_rubrics.%s.criteria: %w", key, err)
+				}
+				for ck, cv := range critMap {
+					if string(bytes.TrimSpace(cv)) == "null" {
+						return fmt.Errorf("site policy structured_rubrics.%s.criteria.%s must be a string, not null", key, ck)
+					}
+				}
+			}
+		}
+	}
+	return nil
+}

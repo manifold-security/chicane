@@ -1,0 +1,33 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Reusable cloud-metadata and internal Kubernetes SSRF probe traps and internal proxy decoys.
+# Scope & limitations: header-phase CEL rules inspect the request path and query string only;
+# POST-body SSRF URLs and non-dotted IP encodings (decimal/hex/octal) are out of scope here.
+# High-signal cloud IMDS endpoints funnel into the paginated labyrinth (200 OK); internal
+# Kubernetes DNS (.svc.cluster.local) is observe-only without actor reclassification so
+# legitimate internal URL-config or webhook-preview workflows are not disrupted.
+description: Reusable cloud-metadata SSRF labyrinth traps and passive internal Kubernetes DNS telemetry.
+
+rules:
+  - id: ssrf-cloud-metadata-labyrinth
+    action: labyrinth
+    actor_type: ai_agent
+    when: >-
+      raw_path.lowerAscii().matches("(^|[^0-9a-z.]|%2f|%3a|%40|%5b)((::ffff:|%3a%3affff%3a)?169(\\.|%2e)254(\\.|%2e)(169(\\.|%2e)254|170(\\.|%2e)2)|100(\\.|%2e)100(\\.|%2e)100(\\.|%2e)200|metadata(\\.|%2e)google(\\.|%2e)internal|fd00(:|%3a)ec2(:|%3a){2}254)($|[^0-9a-z.])")
+  - id: ssrf-internal-k8s-dns-observe
+    action: observe
+    when: >-
+      raw_path.lowerAscii().matches("(^|[^0-9a-z.-]|%2f|%3a|%40)([a-z0-9-]+(\\.|%2e))+svc(\\.|%2e)cluster(\\.|%2e)local($|[^0-9a-z.-])")
+
+decoys:
+  - id: internal-webhook-ssrf-bait
+    type: json_template
+    paths:
+      - /api/v2/internal/webhook-preview
+      - /api/v2/internal/metadata-proxy
+    content_type: application/json; charset=utf-8
+    json:
+      service: internal-egress-gateway
+      status: active
+      region: us-east-1
+      lease_feed: /api/v2/internal/audit-leases?page=1
+      signing_token: gw_live_{{canary_token}}

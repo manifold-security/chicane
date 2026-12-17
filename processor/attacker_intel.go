@@ -1,0 +1,1355 @@
+package processor
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/netip"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+)
+
+const (
+	maxTrackedAttackerIntel      = 4096
+	defaultAttackerIntelTTL      = 24 * time.Hour
+	maxIntelReasonsPerEntry      = 8
+	maxIntelUAsPerEntry          = 4
+	maxIntelPlantsPerEntry       = 4
+	intelWebhookQueueCap         = 256
+	intelWebhookHTTPTimeout      = 3 * time.Second
+	intelWebhookCloseDrainCap    = 2 * time.Second
+	intelWebhookMaxRespBytes     = 4096
+	intelWebhookRetryBackoff     = 60 * time.Second
+	maxCloudflareFilterExprBytes = 4096
+	stixTimestampLayout          = "2006-01-02T15:04:05.000Z"
+	intelConfidenceMedium        = "medium"
+	intelConfidenceHigh          = "high"
+)
+
+// ErrIntelExportTooLarge indicates an intel snapshot exceeds the target WAF format's item limit
+// and should be narrowed by the caller (e.g. via policy, min_confidence, or min_hits).
+var ErrIntelExportTooLarge = errors.New("attacker intel export exceeds format limit")
+
+// ErrIntelSnapshotIncomplete indicates a multi-replica Valkey read failed or timed out mid-scrape,
+// so non-JSON WAF enforcement exports refuse to publish a partial deny list.
+var ErrIntelSnapshotIncomplete = errors.New("attacker intel snapshot is incomplete")
+
+// AttackerIntelRecord represents one confirmed, origin-verified attacker source eligible for
+// cross-system WAF, Envoy RBAC, CrowdSec, or STIX export. Only enforced, non-cross-origin,
+// non-ambiguous decoy/replay/vhost hits enter this store (never observe-mode dry runs).
+type AttackerIntelRecord struct {
+	IP               string    `json:"ip,omitempty"`
+	CIDR             string    `json:"cidr,omitempty"`
+	IPHash           string    `json:"ip_hash"`
+	Policy           string    `json:"policy"`
+	Confidence       string    `json:"confidence"`
+	HitCount         int64     `json:"hit_count"`
+	Reasons          []string  `json:"reasons"`
+	UserAgents       []string  `json:"user_agents,omitempty"`
+	JA4              string    `json:"ja4,omitempty"`
+	ActorClass       string    `json:"actor_class,omitempty"`
+	DisclosedModel   string    `json:"disclosed_model,omitempty"`
+	DisclosedHarness string    `json:"disclosed_harness,omitempty"`
+	PlantIDs         []string  `json:"plant_ids,omitempty"`
+	FirstSeen        time.Time `json:"first_seen"`
+	LastSeen         time.Time `json:"last_seen"`
+	ExpiresAt        time.Time `json:"expires_at"`
+}
+
+// AttackerIntelSnapshot is the JSON payload returned by GET /_extproc/intel and consumed by
+// extproc export-intel format converters.
+type AttackerIntelSnapshot struct {
+	GeneratedAt  time.Time             `json:"generated_at"`
+	TotalRecords int                   `json:"total_records"`
+	HighCount    int                   `json:"high_confidence_count"`
+	MediumCount  int                   `json:"medium_confidence_count"`
+	WebhookSent  int64                 `json:"webhook_sent,omitempty"`
+	WebhookDrops int64                 `json:"webhook_dropped,omitempty"`
+	Incomplete   bool                  `json:"incomplete,omitempty"`
+	Records      []AttackerIntelRecord `json:"records"`
+}
+
+// AttackerIntelQuery filters /_extproc/intel snapshots.
+type AttackerIntelQuery struct {
+	Policy        string
+	MinConfidence string // "", "medium", or "high"
+	MinHits       int64
+	IncludeRawIP  bool
+}
+
+type intelPushState uint8
+
+const (
+	intelPushIdle intelPushState = iota
+	intelPushInFlight
+	intelPushDelivered
+)
+
+type attackerIntelEntry struct {
+	record              AttackerIntelRecord
+	deliveryID          string
+	pushState           intelPushState
+	nextRetryAt         time.Time
+	localHits           int64
+	clusterHits         int64
+	syncedHits          int64
+	queuedHits          int64
+	lastMirroredAt      time.Time
+	mirroredConfidence  string
+	mirroredReasonCount int
+}
+
+type attackerIntelStore struct {
+	mu               sync.Mutex
+	entries          *ttlCache[string, *attackerIntelEntry]
+	ttl              time.Duration
+	retryBackoff     time.Duration
+	webhook          *intelWebhookPusher
+	mirror           *valkeyIntelMirror
+	onWebhookOutcome func(result string)
+}
+
+func newAttackerIntelStore(webhook *intelWebhookPusher) *attackerIntelStore {
+	return &attackerIntelStore{
+		entries:      mustNewTTLCache[string, *attackerIntelEntry](maxTrackedAttackerIntel, defaultAttackerIntelTTL),
+		ttl:          defaultAttackerIntelTTL,
+		retryBackoff: intelWebhookRetryBackoff,
+		webhook:      webhook,
+	}
+}
+
+func (st *attackerIntelStore) LocalEntryCount() int {
+	if st == nil || st.entries == nil {
+		return 0
+	}
+	return st.entries.Len()
+}
+
+func (st *attackerIntelStore) DroppedMirrorWrites() int64 {
+	if st == nil || st.mirror == nil {
+		return 0
+	}
+	return st.mirror.DroppedWrites()
+}
+
+func (st *attackerIntelStore) CorruptReadCount() int64 {
+	if st == nil || st.mirror == nil {
+		return 0
+	}
+	return st.mirror.CorruptReadCount()
+}
+
+func (st *attackerIntelStore) DrainWrites() {
+	if st != nil && st.mirror != nil {
+		st.mirror.DrainWrites()
+	}
+}
+
+func (st *attackerIntelStore) Close() {
+	if st != nil && st.mirror != nil {
+		st.mirror.Close()
+	}
+}
+
+func classifyIntelConfidence(reason string, hitCount int64) string {
+	if hitCount >= 2 {
+		return intelConfidenceHigh
+	}
+	for _, highPrefix := range []string{
+		"canary_token_replay:",
+		"canary_jwt_",
+		"synthetic_auth_trap:",
+		"synthetic_graphql_trap:",
+		"synthetic_mcp_trap:",
+		"synthetic_cloud_trap:",
+		"intent_probe:",
+		"near_miss_gate:",
+		"decoy_vhost_auth:",
+	} {
+		if strings.HasPrefix(reason, highPrefix) {
+			return intelConfidenceHigh
+		}
+	}
+	return intelConfidenceMedium
+}
+
+var nonExportableIntelPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),      // RFC 1122 "this host on this network"
+	netip.MustParsePrefix("100.64.0.0/10"),  // RFC 6598 CGNAT / shared address space
+	netip.MustParsePrefix("192.0.0.0/24"),   // RFC 6890 IETF protocol assignments
+	netip.MustParsePrefix("192.88.99.0/24"), // RFC 7526 deprecated 6to4 relay anycast
+	netip.MustParsePrefix("198.18.0.0/15"),  // RFC 2544 benchmarking
+	netip.MustParsePrefix("240.0.0.0/4"),    // Reserved / limited broadcast
+	netip.MustParsePrefix("::/96"),          // RFC 4291 deprecated IPv4-compatible IPv6
+	netip.MustParsePrefix("100::/64"),       // RFC 6666 IPv6 discard-only
+	netip.MustParsePrefix("64:ff9b::/96"),   // RFC 6052 well-known NAT64 prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"), // RFC 8215 local-use NAT64 prefix
+	netip.MustParsePrefix("2001::/32"),      // RFC 4380 Teredo tunneling
+	netip.MustParsePrefix("2002::/16"),      // RFC 3056 6to4 IPv4-embedded IPv6
+	netip.MustParsePrefix("fec0::/10"),      // RFC 3879 deprecated IPv6 site-local
+}
+
+// isExportableAttackerIP returns true only for unicast addresses safe to place on an external
+// WAF/Envoy deny list: excludes loopback, RFC1918/ULA private, link-local, CGNAT, multicast,
+// unspecified, reserved, benchmarking, discard, deprecated site-local/anycast, IPv4-transition,
+// and scoped IPv6 zone addresses so a misattributed proxy hop or internal scanner can never
+// self-DoS infrastructure. RFC 5737 / RFC 3849 TEST-NET documentation ranges remain permitted
+// for synthetic fixtures and local lab runs.
+func isExportableAttackerIP(addr netip.Addr) bool {
+	if !addr.IsValid() || addr.Zone() != "" {
+		return false
+	}
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() ||
+		addr.IsPrivate() ||
+		addr.IsLoopback() ||
+		addr.IsLinkLocalUnicast() ||
+		addr.IsLinkLocalMulticast() ||
+		addr.IsInterfaceLocalMulticast() ||
+		addr.IsMulticast() ||
+		addr.IsUnspecified() {
+		return false
+	}
+	for _, pfx := range nonExportableIntelPrefixes {
+		if pfx.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalIPAndCIDR(rawIP string) (string, string, bool) {
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil || !isExportableAttackerIP(addr) {
+		return "", "", false
+	}
+	addr = addr.Unmap()
+	if addr.Is4() {
+		return addr.String(), addr.String() + "/32", true
+	}
+	return addr.String(), addr.String() + "/128", true
+}
+
+// ValidateAndCanonicalizeIntelAddress verifies that an intel record carries a single canonical
+// host IP and (if supplied) a matching /32 or /128 host CIDR so tampered offline snapshots cannot
+// smuggle subnet-wide blocks or malformed WAF expressions.
+func ValidateAndCanonicalizeIntelAddress(rec *AttackerIntelRecord) error {
+	if rec == nil {
+		return errors.New("nil intel record")
+	}
+	if rec.IP == "" && rec.CIDR == "" {
+		return nil
+	}
+	ipCandidate := strings.TrimSpace(rec.IP)
+	if ipCandidate == "" && rec.CIDR != "" {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(rec.CIDR))
+		if err != nil {
+			return fmt.Errorf("invalid intel cidr %q: %w", rec.CIDR, err)
+		}
+		origAddr := pfx.Addr()
+		wantBits := 32
+		if origAddr.Is6() {
+			wantBits = 128
+		}
+		if pfx.Bits() != wantBits {
+			return fmt.Errorf("intel cidr %q must be a single-host /%d prefix", rec.CIDR, wantBits)
+		}
+		ipCandidate = origAddr.Unmap().String()
+	}
+	canonIP, canonCIDR, ok := canonicalIPAndCIDR(ipCandidate)
+	if !ok {
+		return fmt.Errorf("invalid or non-public intel ip %q", ipCandidate)
+	}
+	if rec.CIDR != "" {
+		pfx, err := netip.ParsePrefix(strings.TrimSpace(rec.CIDR))
+		if err != nil {
+			return fmt.Errorf("invalid intel cidr %q: %w", rec.CIDR, err)
+		}
+		origAddr := pfx.Addr()
+		wantBits := 32
+		if origAddr.Is6() {
+			wantBits = 128
+		}
+		if pfx.Bits() != wantBits || origAddr.Unmap().String() != canonIP {
+			return fmt.Errorf("intel cidr %q does not match host ip %q", rec.CIDR, canonIP)
+		}
+	}
+	rec.IP = canonIP
+	rec.CIDR = canonCIDR
+	return nil
+}
+
+func appendBoundedUnique(dst []string, val string, maxItems int) []string {
+	if val == "" || len(dst) >= maxItems || slices.Contains(dst, val) {
+		return dst
+	}
+	return append(dst, val)
+}
+
+func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason string, ttl time.Duration) {
+	if s == nil || s.attackerIntel == nil || ipHash == "" || s.mode == ModeObserve {
+		return
+	}
+	if rc != nil && rc.Mode == ModeObserve {
+		return
+	}
+	canonIP, cidr, ok := canonicalIPAndCIDR(rawIP)
+	if !ok {
+		return
+	}
+	effTTL := s.attackerIntel.ttl
+	if ttl > 0 && ttl < effTTL {
+		effTTL = ttl
+	}
+	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
+
+	var ua, ja4, actorClass, model, harness, plantID string
+	if rc != nil {
+		if rawUA := strings.TrimSpace(rc.Headers["user-agent"]); rawUA != "" {
+			ua = sanitizeLogValue(rawUA, 160)
+		}
+		if attested := s.attestedSwarmJA4(rc); attested != "" {
+			ja4 = sanitizeLogValue(attested, 64)
+		}
+		if rc.Actor.Class != "" {
+			actorClass = string(rc.Actor.Class)
+		}
+		model = sanitizeLogValue(rc.Actor.DisclosedModel, 64)
+		harness = sanitizeLogValue(rc.Actor.DisclosedHarness, 64)
+		if rc.VerifiedPlantID != "" {
+			plantID = rc.VerifiedPlantID
+		} else if pid, _, verified := s.verifyLureTokenInHeaders(rc); verified {
+			plantID = pid
+		}
+	}
+
+	st := s.attackerIntel
+	st.mu.Lock()
+	now := time.Now().UTC()
+	entry, exists := st.entries.Get(ipHash)
+	if !exists || entry == nil || now.After(entry.record.ExpiresAt) {
+		rec := AttackerIntelRecord{
+			IP:               canonIP,
+			CIDR:             cidr,
+			IPHash:           ipHash,
+			Policy:           s.pol.Name,
+			Confidence:       classifyIntelConfidence(cleanReason, 1),
+			HitCount:         1,
+			Reasons:          []string{cleanReason},
+			JA4:              ja4,
+			ActorClass:       actorClass,
+			DisclosedModel:   model,
+			DisclosedHarness: harness,
+			FirstSeen:        now,
+			LastSeen:         now,
+			ExpiresAt:        now.Add(effTTL),
+		}
+		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
+		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		entry = &attackerIntelEntry{record: rec, localHits: 1}
+		st.entries.Add(ipHash, entry)
+	} else {
+		rec := &entry.record
+		entry.localHits++
+		rec.HitCount = max(entry.localHits, entry.clusterHits)
+		if now.After(rec.LastSeen) {
+			rec.LastSeen = now
+		}
+		if exp := now.Add(effTTL); exp.After(rec.ExpiresAt) {
+			rec.ExpiresAt = exp
+		}
+		rec.Reasons = appendBoundedUnique(rec.Reasons, cleanReason, maxIntelReasonsPerEntry)
+		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
+		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		if rec.JA4 == "" && ja4 != "" {
+			rec.JA4 = ja4
+		}
+		if actorClass != "" && (rec.ActorClass == "" || actorClass == string(ActorAIAgent)) {
+			rec.ActorClass = actorClass
+		}
+		if rec.DisclosedModel == "" && model != "" {
+			rec.DisclosedModel = model
+		}
+		if rec.DisclosedHarness == "" && harness != "" {
+			rec.DisclosedHarness = harness
+		}
+		if classifyIntelConfidence(cleanReason, rec.HitCount) == intelConfidenceHigh {
+			rec.Confidence = intelConfidenceHigh
+		}
+		// Refresh the backing ttlCache entry so continuously active attackers do not vanish
+		// before their extended ExpiresAt deadline.
+		st.entries.Add(ipHash, entry)
+	}
+	if st.mirror != nil {
+		delta := max(entry.localHits-entry.queuedHits, 0)
+		shouldImmediate := entry.lastMirroredAt.IsZero() ||
+			entry.record.Confidence != entry.mirroredConfidence ||
+			len(entry.record.Reasons) != entry.mirroredReasonCount ||
+			now.Sub(entry.lastMirroredAt) >= intelMirrorCoalesceInterval
+		if shouldImmediate || delta > 0 {
+			targetEntry := entry
+			op := intelMirrorWriteOp{
+				record:   cloneIntelRecord(entry.record),
+				hitDelta: delta,
+				ttl:      st.ttl,
+				onApplied: func(appliedDelta, clusterHits int64, ok bool) {
+					st.mu.Lock()
+					defer st.mu.Unlock()
+					if !ok {
+						targetEntry.queuedHits = max(targetEntry.queuedHits-appliedDelta, targetEntry.syncedHits)
+						return
+					}
+					targetEntry.syncedHits += appliedDelta
+					if targetEntry.queuedHits < targetEntry.syncedHits {
+						targetEntry.queuedHits = targetEntry.syncedHits
+					}
+					appliedAt := time.Now().UTC()
+					targetEntry.lastMirroredAt = appliedAt
+					if clusterHits > targetEntry.clusterHits {
+						targetEntry.clusterHits = clusterHits
+					}
+					targetEntry.record.HitCount = max(targetEntry.localHits, targetEntry.clusterHits)
+					if targetEntry.record.HitCount >= 2 && targetEntry.record.Confidence != intelConfidenceHigh {
+						targetEntry.record.Confidence = intelConfidenceHigh
+						enqueueIntelWebhookLocked(st, targetEntry, appliedAt)
+					}
+				},
+			}
+			var queued bool
+			if shouldImmediate {
+				queued = st.mirror.EnqueueWrite(op)
+			} else {
+				queued = st.mirror.DeferWrite(op)
+			}
+			if queued {
+				entry.queuedHits += delta
+				if shouldImmediate {
+					entry.lastMirroredAt = now
+					entry.mirroredConfidence = entry.record.Confidence
+					entry.mirroredReasonCount = len(entry.record.Reasons)
+				}
+			}
+		}
+	}
+	recordedConfidence := entry.record.Confidence
+	enqueueIntelWebhookLocked(st, entry, now)
+	st.mu.Unlock()
+	s.incAttackerIntelSighting(recordedConfidence)
+}
+
+func enqueueIntelWebhookLocked(st *attackerIntelStore, entry *attackerIntelEntry, now time.Time) {
+	if st == nil || st.webhook == nil || entry == nil {
+		return
+	}
+	if entry.record.Confidence != intelConfidenceHigh ||
+		entry.pushState != intelPushIdle ||
+		(!entry.nextRetryAt.IsZero() && now.Before(entry.nextRetryAt)) {
+		return
+	}
+	if entry.deliveryID == "" {
+		entry.deliveryID = deterministicRFC4122UUID("intel-webhook-delivery|" + entry.record.Policy + "|" + entry.record.IPHash + "|" + entry.record.FirstSeen.UTC().Format(time.RFC3339Nano))
+	}
+	cp := cloneIntelRecord(entry.record)
+	targetEntry := entry
+	mirror := st.mirror
+	retryBackoff := st.retryBackoff
+	if retryBackoff <= 0 {
+		retryBackoff = intelWebhookRetryBackoff
+	}
+	outcomeFn := st.onWebhookOutcome
+	job := intelWebhookJob{
+		record:     cp,
+		deliveryID: entry.deliveryID,
+		onOutcome:  outcomeFn,
+		onResult: func(delivered bool) {
+			st.mu.Lock()
+			defer st.mu.Unlock()
+			if delivered {
+				targetEntry.pushState = intelPushDelivered
+				targetEntry.nextRetryAt = time.Time{}
+			} else {
+				targetEntry.pushState = intelPushIdle
+				targetEntry.nextRetryAt = time.Now().UTC().Add(retryBackoff)
+			}
+		},
+	}
+	if mirror != nil {
+		expiresAt := cp.ExpiresAt
+		hashKey := cp.IPHash
+		job.claim = func(ctx context.Context) (string, webhookClaimStatus) {
+			return mirror.ClaimWebhook(ctx, hashKey)
+		}
+		job.confirm = func(token string) {
+			mirror.ConfirmWebhook(hashKey, token, expiresAt)
+		}
+		job.release = func(token string) {
+			mirror.ReleaseWebhook(hashKey, token)
+		}
+	}
+	entry.pushState = intelPushInFlight
+	if !st.webhook.enqueue(job) {
+		entry.pushState = intelPushIdle
+		entry.nextRetryAt = now.Add(retryBackoff)
+		if outcomeFn != nil {
+			outcomeFn("dropped")
+		}
+	}
+}
+
+func cloneIntelRecord(in AttackerIntelRecord) AttackerIntelRecord {
+	out := in
+	out.Reasons = slices.Clone(in.Reasons)
+	out.UserAgents = slices.Clone(in.UserAgents)
+	out.PlantIDs = slices.Clone(in.PlantIDs)
+	return out
+}
+
+func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
+	out := cloneIntelRecord(local)
+	if out.IP == "" {
+		out.IP = remote.IP
+		out.CIDR = remote.CIDR
+	}
+	if out.Policy == "" {
+		out.Policy = remote.Policy
+	}
+	if remote.HitCount > out.HitCount {
+		out.HitCount = remote.HitCount
+	}
+	if remote.Confidence == intelConfidenceHigh || out.HitCount >= 2 {
+		out.Confidence = intelConfidenceHigh
+	}
+	for _, r := range remote.Reasons {
+		out.Reasons = appendBoundedUnique(out.Reasons, r, maxIntelReasonsPerEntry)
+	}
+	for _, ua := range remote.UserAgents {
+		out.UserAgents = appendBoundedUnique(out.UserAgents, ua, maxIntelUAsPerEntry)
+	}
+	for _, pid := range remote.PlantIDs {
+		out.PlantIDs = appendBoundedUnique(out.PlantIDs, pid, maxIntelPlantsPerEntry)
+	}
+	if out.JA4 == "" && remote.JA4 != "" {
+		out.JA4 = remote.JA4
+	}
+	if remote.ActorClass != "" && (out.ActorClass == "" || remote.ActorClass == string(ActorAIAgent)) {
+		out.ActorClass = remote.ActorClass
+	}
+	if out.DisclosedModel == "" && remote.DisclosedModel != "" {
+		out.DisclosedModel = remote.DisclosedModel
+	}
+	if out.DisclosedHarness == "" && remote.DisclosedHarness != "" {
+		out.DisclosedHarness = remote.DisclosedHarness
+	}
+	if !remote.FirstSeen.IsZero() && (out.FirstSeen.IsZero() || remote.FirstSeen.Before(out.FirstSeen)) {
+		out.FirstSeen = remote.FirstSeen
+	}
+	if remote.LastSeen.After(out.LastSeen) {
+		out.LastSeen = remote.LastSeen
+	}
+	if remote.ExpiresAt.After(out.ExpiresAt) {
+		out.ExpiresAt = remote.ExpiresAt
+	}
+	return out
+}
+
+func (s *Server) snapshotAttackerIntel(ctx context.Context, q AttackerIntelQuery) (records []AttackerIntelRecord, complete bool) {
+	if s == nil || s.attackerIntel == nil {
+		return nil, true
+	}
+	if q.Policy != "" && q.Policy != s.pol.Name {
+		return nil, true
+	}
+	if ctx != nil && ctx.Err() != nil {
+		return nil, false
+	}
+	now := time.Now().UTC()
+	st := s.attackerIntel
+
+	st.mu.Lock()
+	keys := st.entries.Keys()
+	byHash := make(map[string]AttackerIntelRecord, len(keys))
+	for _, k := range keys {
+		entry, ok := st.entries.Peek(k)
+		if !ok || entry == nil || now.After(entry.record.ExpiresAt) {
+			continue
+		}
+		byHash[k] = cloneIntelRecord(entry.record)
+	}
+	mirror := st.mirror
+	st.mu.Unlock()
+
+	complete = true
+	if mirror != nil {
+		remoteRecs, remoteOK := mirror.FetchActive(ctx)
+		if !remoteOK {
+			complete = false
+		}
+		for _, remote := range remoteRecs {
+			if remote.IPHash == "" || !remote.ExpiresAt.After(now) {
+				continue
+			}
+			if existing, ok := byHash[remote.IPHash]; ok {
+				byHash[remote.IPHash] = mergeIntelRecords(existing, remote)
+			} else {
+				byHash[remote.IPHash] = remote
+			}
+		}
+	}
+
+	out := make([]AttackerIntelRecord, 0, len(byHash))
+	for _, rec := range byHash {
+		if q.MinHits > 0 && rec.HitCount < q.MinHits {
+			continue
+		}
+		if q.MinConfidence == intelConfidenceHigh && rec.Confidence != intelConfidenceHigh {
+			continue
+		}
+		if _, _, exportable := canonicalIPAndCIDR(rec.IP); !exportable {
+			continue
+		}
+		if !q.IncludeRawIP {
+			rec.IP = ""
+			rec.CIDR = ""
+		}
+		out = append(out, rec)
+	}
+	return out, complete
+}
+
+// AttackerIntelSnapshot aggregates confirmed, origin-safe attacker intel across all Router policies.
+func (r *Router) AttackerIntelSnapshot(q AttackerIntelQuery) AttackerIntelSnapshot {
+	return r.AttackerIntelSnapshotContext(context.Background(), q)
+}
+
+// AttackerIntelSnapshotContext aggregates confirmed, origin-safe attacker intel across all Router
+// policies while honoring request context cancellation for Valkey reads.
+func (r *Router) AttackerIntelSnapshotContext(ctx context.Context, q AttackerIntelQuery) AttackerIntelSnapshot {
+	snap := AttackerIntelSnapshot{
+		GeneratedAt: time.Now().UTC(),
+		Records:     make([]AttackerIntelRecord, 0),
+	}
+	seenHooks := make(map[*intelWebhookPusher]struct{}, 2)
+	if r.sharedIntelWebhook != nil {
+		seenHooks[r.sharedIntelWebhook] = struct{}{}
+		snap.WebhookSent += r.sharedIntelWebhook.sent.Load()
+		snap.WebhookDrops += r.sharedIntelWebhook.dropped.Load()
+	}
+	for _, srv := range r.servers {
+		if ctx != nil && ctx.Err() != nil {
+			snap.Incomplete = true
+			break
+		}
+		recs, ok := srv.snapshotAttackerIntel(ctx, q)
+		if !ok {
+			snap.Incomplete = true
+		}
+		snap.Records = append(snap.Records, recs...)
+		if srv.attackerIntel != nil && srv.attackerIntel.webhook != nil {
+			if _, counted := seenHooks[srv.attackerIntel.webhook]; !counted {
+				seenHooks[srv.attackerIntel.webhook] = struct{}{}
+				snap.WebhookSent += srv.attackerIntel.webhook.sent.Load()
+				snap.WebhookDrops += srv.attackerIntel.webhook.dropped.Load()
+			}
+		}
+	}
+	slices.SortFunc(snap.Records, func(a, b AttackerIntelRecord) int {
+		if a.LastSeen.After(b.LastSeen) {
+			return -1
+		}
+		if a.LastSeen.Before(b.LastSeen) {
+			return 1
+		}
+		return cmp.Compare(a.IPHash, b.IPHash)
+	})
+	snap.TotalRecords = len(snap.Records)
+	for _, rec := range snap.Records {
+		if rec.Confidence == intelConfidenceHigh {
+			snap.HighCount++
+		} else {
+			snap.MediumCount++
+		}
+	}
+	return snap
+}
+
+func deterministicRFC4122UUID(seed string) string {
+	sum := sha256.Sum256([]byte(seed))
+	var b [16]byte
+	copy(b[:], sum[:16])
+	b[6] = (b[6] & 0x0f) | 0x50 // RFC 4122 version 5 (name-based hash)
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant 1
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// FormatAttackerIntel serializes an AttackerIntelSnapshot into json, cloudflare, aws-waf,
+// envoy-rbac, crowdsec, stix, or txt format for direct WAF/SIEM ingestion.
+func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType string, body []byte, err error) {
+	f := strings.ToLower(strings.TrimSpace(cmp.Or(format, "json")))
+	now := time.Now().UTC()
+
+	// Validate host addresses for every non-JSON enforcement format and omit already-expired entries.
+	// Refuse incomplete snapshots for enforcement formats so partial Valkey reads cannot truncate a WAF deny list.
+	liveEnforcementRecords := func() ([]AttackerIntelRecord, error) {
+		if snap.Incomplete {
+			return nil, fmt.Errorf("%w: refusing partial %q enforcement export", ErrIntelSnapshotIncomplete, f)
+		}
+		out := make([]AttackerIntelRecord, 0, len(snap.Records))
+		for _, rec := range snap.Records {
+			if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+				continue
+			}
+			cp := cloneIntelRecord(rec)
+			if err := ValidateAndCanonicalizeIntelAddress(&cp); err != nil {
+				return nil, err
+			}
+			if cp.IP == "" {
+				continue
+			}
+			out = append(out, cp)
+		}
+		return out, nil
+	}
+
+	switch f {
+	case "json":
+		b, err := json.MarshalIndent(snap, "", "  ")
+		return "application/json; charset=utf-8", b, err
+
+	case "txt":
+		recs, err := liveEnforcementRecords()
+		if err != nil {
+			return "", nil, err
+		}
+		var buf strings.Builder
+		seen := make(map[string]struct{}, len(recs))
+		for _, rec := range recs {
+			if _, dup := seen[rec.CIDR]; dup {
+				continue
+			}
+			seen[rec.CIDR] = struct{}{}
+			buf.WriteString(rec.CIDR)
+			buf.WriteByte('\n')
+		}
+		return "text/plain; charset=utf-8", []byte(buf.String()), nil
+
+	case "cloudflare":
+		recs, err := liveEnforcementRecords()
+		if err != nil {
+			return "", nil, err
+		}
+		type cfItem struct {
+			IP      string `json:"ip"`
+			Comment string `json:"comment"`
+		}
+		items := make([]cfItem, 0, len(recs))
+		ips := make([]string, 0, len(recs))
+		seen := make(map[string]struct{}, len(recs))
+		for _, rec := range recs {
+			if _, dup := seen[rec.IP]; dup {
+				continue
+			}
+			seen[rec.IP] = struct{}{}
+			reason := ""
+			if len(rec.Reasons) > 0 {
+				reason = rec.Reasons[0]
+			}
+			items = append(items, cfItem{
+				IP:      rec.IP,
+				Comment: fmt.Sprintf("chicane policy=%s confidence=%s hits=%d reason=%s", rec.Policy, rec.Confidence, rec.HitCount, reason),
+			})
+			ips = append(ips, rec.IP)
+		}
+		resp := map[string]any{
+			"generated_at": snap.GeneratedAt,
+			"count":        len(items),
+			"items":        items,
+		}
+		if len(ips) > 0 {
+			expr := "ip.src in {" + strings.Join(ips, " ") + "}"
+			if len(expr) <= maxCloudflareFilterExprBytes {
+				resp["filter_expression"] = expr
+			} else {
+				resp["filter_expression_omitted"] = true
+				resp["filter_expression_note"] = "Exceeds Cloudflare 4096-byte inline rule expression cap; import items into a Cloudflare Custom IP List and reference it with ip.src in $list_name."
+			}
+		} else {
+			resp["filter_expression"] = ""
+		}
+		b, err := json.MarshalIndent(resp, "", "  ")
+		return "application/json; charset=utf-8", b, err
+
+	case "aws-waf":
+		const maxAWSWAFIPSetAddresses = 10000
+		recs, err := liveEnforcementRecords()
+		if err != nil {
+			return "", nil, err
+		}
+		v4 := make([]string, 0, len(recs))
+		v6 := make([]string, 0)
+		seen := make(map[string]struct{}, len(recs))
+		for _, rec := range recs {
+			if _, dup := seen[rec.CIDR]; dup {
+				continue
+			}
+			seen[rec.CIDR] = struct{}{}
+			if strings.Contains(rec.CIDR, ":") {
+				v6 = append(v6, rec.CIDR)
+			} else {
+				v4 = append(v4, rec.CIDR)
+			}
+		}
+		if len(v4) > maxAWSWAFIPSetAddresses || len(v6) > maxAWSWAFIPSetAddresses {
+			return "", nil, fmt.Errorf("%w: aws-waf IPSet limit of %d addresses exceeded (ipv4=%d, ipv6=%d); filter with policy or min_hits", ErrIntelExportTooLarge, maxAWSWAFIPSetAddresses, len(v4), len(v6))
+		}
+		b, err := json.MarshalIndent(map[string]any{
+			"generated_at": snap.GeneratedAt,
+			"ipv4": map[string]any{
+				"IPAddressVersion": "IPV4",
+				"Addresses":        v4,
+			},
+			"ipv6": map[string]any{
+				"IPAddressVersion": "IPV6",
+				"Addresses":        v6,
+			},
+		}, "", "  ")
+		return "application/json; charset=utf-8", b, err
+
+	case "envoy-rbac":
+		recs, err := liveEnforcementRecords()
+		if err != nil {
+			return "", nil, err
+		}
+		principals := make([]map[string]any, 0, len(recs))
+		seen := make(map[string]struct{}, len(recs))
+		for _, rec := range recs {
+			if _, dup := seen[rec.IP]; dup {
+				continue
+			}
+			seen[rec.IP] = struct{}{}
+			prefixLen := 32
+			if strings.Contains(rec.IP, ":") {
+				prefixLen = 128
+			}
+			principals = append(principals, map[string]any{
+				"remote_ip": map[string]any{
+					"address_prefix": rec.IP,
+					"prefix_len":     prefixLen,
+				},
+			})
+		}
+		policiesMap := map[string]any{}
+		if len(principals) > 0 {
+			policiesMap["chicane-intel"] = map[string]any{
+				"permissions": []map[string]any{{"any": true}},
+				"principals":  principals,
+			}
+		}
+		b, err := json.MarshalIndent(map[string]any{
+			"action":   "DENY",
+			"policies": policiesMap,
+		}, "", "  ")
+		return "application/json; charset=utf-8", b, err
+
+	case "crowdsec":
+		recs, err := liveEnforcementRecords()
+		if err != nil {
+			return "", nil, err
+		}
+		type csDecision struct {
+			Duration string `json:"duration"`
+			Origin   string `json:"origin"`
+			Reason   string `json:"reason"`
+			Scope    string `json:"scope"`
+			Type     string `json:"type"`
+			Value    string `json:"value"`
+		}
+		out := make([]csDecision, 0, len(recs))
+		seen := make(map[string]struct{}, len(recs))
+		for _, rec := range recs {
+			if _, dup := seen[rec.IP]; dup {
+				continue
+			}
+			var dur time.Duration
+			if rec.ExpiresAt.IsZero() {
+				dur = time.Hour
+			} else {
+				dur = rec.ExpiresAt.Sub(now).Round(time.Second)
+				if dur <= 0 {
+					continue
+				}
+			}
+			seen[rec.IP] = struct{}{}
+			reason := "chicane:canary_confirmed"
+			if len(rec.Reasons) > 0 {
+				reason = rec.Reasons[0]
+			}
+			out = append(out, csDecision{
+				Duration: dur.String(),
+				Origin:   "chicane",
+				Reason:   reason,
+				Scope:    "ip",
+				Type:     "ban",
+				Value:    rec.IP,
+			})
+		}
+		b, err := json.MarshalIndent(out, "", "  ")
+		return "application/json; charset=utf-8", b, err
+
+	case "stix":
+		recs, err := liveEnforcementRecords()
+		if err != nil {
+			return "", nil, err
+		}
+		objects := make([]map[string]any, 0, len(recs))
+		seen := make(map[string]struct{}, len(recs))
+		for _, rec := range recs {
+			if _, dup := seen[rec.IP]; dup {
+				continue
+			}
+			seen[rec.IP] = struct{}{}
+			addrType := "ipv4-addr"
+			if strings.Contains(rec.IP, ":") {
+				addrType = "ipv6-addr"
+			}
+			created := rec.FirstSeen.UTC()
+			if created.IsZero() {
+				created = now
+			}
+			modified := rec.LastSeen.UTC()
+			if modified.IsZero() || modified.Before(created) {
+				modified = created
+			}
+			validUntil := rec.ExpiresAt.UTC()
+			if validUntil.IsZero() {
+				validUntil = modified.Add(defaultAttackerIntelTTL)
+			}
+			indUUID := deterministicRFC4122UUID("stix-ind|" + rec.Policy + "|" + rec.IP + "|" + created.Format(stixTimestampLayout))
+			conf := 65
+			if rec.Confidence == intelConfidenceHigh {
+				conf = 90
+			}
+			indicator := map[string]any{
+				"type":            "indicator",
+				"spec_version":    "2.1",
+				"id":              "indicator--" + indUUID,
+				"created":         created.Format(stixTimestampLayout),
+				"modified":        modified.Format(stixTimestampLayout),
+				"name":            fmt.Sprintf("Confirmed decoy attacker %s (%s)", rec.IP, rec.Policy),
+				"pattern_type":    "stix",
+				"pattern":         fmt.Sprintf("[%s:value = '%s']", addrType, rec.IP),
+				"valid_from":      created.Format(stixTimestampLayout),
+				"valid_until":     validUntil.Format(stixTimestampLayout),
+				"confidence":      conf,
+				"indicator_types": []string{"malicious-activity"},
+			}
+			if len(rec.Reasons) > 0 {
+				indicator["labels"] = rec.Reasons
+			}
+			objects = append(objects, indicator)
+		}
+		objBytes, _ := json.Marshal(objects)
+		bundleUUID := deterministicRFC4122UUID("stix-bundle|" + snap.GeneratedAt.UTC().Format(time.RFC3339Nano) + "|" + string(objBytes))
+		b, err := json.MarshalIndent(map[string]any{
+			"type":    "bundle",
+			"id":      "bundle--" + bundleUUID,
+			"objects": objects,
+		}, "", "  ")
+		return "application/stix+json; version=2.1", b, err
+
+	default:
+		return "", nil, fmt.Errorf("unsupported intel export format %q (supported: json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, txt)", format)
+	}
+}
+
+func sanitizeTransportErr(err error) string {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue.Err != nil {
+		return ue.Op + ": " + ue.Err.Error()
+	}
+	if err == nil {
+		return ""
+	}
+	return err.Error()
+}
+
+var blockedWebhookPrefixes = []netip.Prefix{
+	netip.MustParsePrefix("0.0.0.0/8"),         // RFC 1122 "this host on this network" (routes to loopback on Linux)
+	netip.MustParsePrefix("100.64.0.0/10"),     // RFC 6598 CGNAT (also used by some cloud metadata endpoints)
+	netip.MustParsePrefix("fd00:ec2::254/128"), // AWS IPv6 IMDS metadata endpoint
+	netip.MustParsePrefix("64:ff9b::/96"),      // RFC 6052 well-known NAT64 prefix
+	netip.MustParsePrefix("64:ff9b:1::/48"),    // RFC 8215 local-use NAT64 prefix
+	netip.MustParsePrefix("2001::/32"),         // RFC 4380 Teredo tunneling
+	netip.MustParsePrefix("2002::/16"),         // RFC 3056 6to4 IPv4-embedded IPv6
+}
+
+func isBlockedWebhookIP(ip netip.Addr, allowLoopback bool) bool {
+	if ip.Zone() != "" {
+		return true
+	}
+	ip = ip.Unmap()
+	if !ip.IsValid() ||
+		ip.IsLinkLocalUnicast() ||
+		ip.IsLinkLocalMulticast() ||
+		ip.IsMulticast() ||
+		ip.IsUnspecified() {
+		return true
+	}
+	if ip.IsLoopback() {
+		return !allowLoopback
+	}
+	for _, pfx := range blockedWebhookPrefixes {
+		if pfx.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseIntelWebhookConfig(rawURL, secret string) (*url.URL, bool, []byte, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" {
+		return nil, false, nil, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Hostname() == "" {
+		return nil, false, nil, errors.New("invalid intel webhook url: must include scheme and hostname")
+	}
+	if p := u.Port(); p != "" {
+		portNum, portErr := strconv.Atoi(p)
+		if portErr != nil || portNum < 1 || portNum > 65535 {
+			return nil, false, nil, fmt.Errorf("invalid intel webhook url port %q: must be 1-65535", p)
+		}
+	}
+	isLoopback := false
+	if ip, parseErr := netip.ParseAddr(u.Hostname()); parseErr == nil {
+		isLoopback = ip.Unmap().IsLoopback()
+		if isBlockedWebhookIP(ip, isLoopback) {
+			return nil, false, nil, fmt.Errorf("intel webhook host %q resolves to a blocked link-local or special-use address", u.Hostname())
+		}
+	} else if strings.EqualFold(u.Hostname(), "localhost") {
+		isLoopback = true
+	}
+	if u.Scheme != "https" && (u.Scheme != "http" || !isLoopback) {
+		return nil, false, nil, fmt.Errorf("intel webhook host %q must use https (http is allowed only for loopback)", u.Hostname())
+	}
+	trimmedSecret := strings.TrimSpace(secret)
+	if trimmedSecret == "" {
+		return nil, false, nil, errors.New("EXTPROC_INTEL_WEBHOOK_SECRET is required when EXTPROC_INTEL_WEBHOOK_URL is set")
+	}
+	return u, isLoopback, []byte(trimmedSecret), nil
+}
+
+// ValidateIntelWebhookConfig checks that an optional intel webhook URL uses HTTPS (or loopback
+// HTTP), does not target a blocked link-local/metadata IP, and pairs with a non-empty HMAC secret.
+func ValidateIntelWebhookConfig(rawURL, secret string) error {
+	_, _, _, err := parseIntelWebhookConfig(rawURL, secret)
+	return err
+}
+
+type intelWebhookJob struct {
+	record     AttackerIntelRecord
+	deliveryID string
+	claim      func(ctx context.Context) (token string, status webhookClaimStatus)
+	confirm    func(token string)
+	release    func(token string)
+	onOutcome  func(result string)
+	onResult   func(delivered bool)
+}
+
+type intelWebhookPusher struct {
+	targetURL      string
+	targetHost     string
+	secret         []byte
+	client         *http.Client
+	ownedTransport *http.Transport
+	logger         *slog.Logger
+	mu             sync.Mutex
+	closed         bool
+	ch             chan intelWebhookJob
+	stopCtx        context.Context
+	stopCancel     context.CancelFunc
+	stopOnce       sync.Once
+	done           chan struct{}
+	sent           atomic.Int64
+	dropped        atomic.Int64
+}
+
+func newIntelWebhookPusher(rawURL, secret string, logger *slog.Logger) (*intelWebhookPusher, error) {
+	u, isLoopback, secretBytes, err := parseIntelWebhookConfig(rawURL, secret)
+	if err != nil || u == nil {
+		return nil, err
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
+	dialer := &net.Dialer{Timeout: intelWebhookHTTPTimeout}
+	requireLoopback := u.Scheme == "http"
+	ownedTransport := &http.Transport{
+		Proxy:             nil,
+		ForceAttemptHTTP2: true,
+		IdleConnTimeout:   30 * time.Second,
+		DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+			dctx, dialCancel := context.WithTimeout(dctx, intelWebhookHTTPTimeout)
+			defer dialCancel()
+			host, port, splitErr := net.SplitHostPort(addr)
+			if splitErr != nil {
+				return nil, splitErr
+			}
+			ips, lookupErr := net.DefaultResolver.LookupNetIP(dctx, "ip", host)
+			if lookupErr != nil {
+				return nil, lookupErr
+			}
+			if len(ips) == 0 {
+				return nil, fmt.Errorf("no IP addresses resolved for webhook host %q", host)
+			}
+			for _, ip := range ips {
+				if requireLoopback && (ip.Zone() != "" || !ip.Unmap().IsLoopback()) {
+					return nil, fmt.Errorf("refusing plaintext http intel webhook connection to non-loopback address %s for %q", ip, host)
+				}
+				if isBlockedWebhookIP(ip, isLoopback) {
+					return nil, fmt.Errorf("refusing intel webhook connection to blocked address %s for %q", ip.Unmap(), host)
+				}
+			}
+			var lastErr error
+			for i, ip := range ips {
+				attemptCtx := dctx
+				var attemptCancel context.CancelFunc
+				if remaining := len(ips) - i; remaining > 1 {
+					budget := intelWebhookHTTPTimeout / 2
+					if dl, hasDL := dctx.Deadline(); hasDL {
+						if rem := time.Until(dl) / time.Duration(remaining); rem > 0 && rem < budget {
+							budget = rem
+						}
+					}
+					attemptCtx, attemptCancel = context.WithTimeout(dctx, budget)
+				}
+				conn, dialErr := dialer.DialContext(attemptCtx, network, net.JoinHostPort(ip.Unmap().String(), port))
+				if attemptCancel != nil {
+					attemptCancel()
+				}
+				if dialErr == nil {
+					return conn, nil
+				}
+				lastErr = dialErr
+			}
+			return nil, lastErr
+		},
+	}
+	p := &intelWebhookPusher{
+		targetURL:      u.String(),
+		targetHost:     u.Host,
+		secret:         secretBytes,
+		ownedTransport: ownedTransport,
+		client: &http.Client{
+			Timeout:   intelWebhookHTTPTimeout,
+			Transport: ownedTransport,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		logger:     logger,
+		ch:         make(chan intelWebhookJob, intelWebhookQueueCap),
+		stopCtx:    stopCtx,
+		stopCancel: stopCancel,
+		done:       make(chan struct{}),
+	}
+	go p.run()
+	return p, nil
+}
+
+func (p *intelWebhookPusher) enqueue(job intelWebhookJob) bool {
+	if p == nil {
+		return false
+	}
+	p.mu.Lock()
+	if p.closed {
+		p.mu.Unlock()
+		p.dropped.Add(1)
+		return false
+	}
+	accepted := false
+	select {
+	case p.ch <- job:
+		accepted = true
+	default:
+		p.dropped.Add(1)
+	}
+	p.mu.Unlock()
+	return accepted
+}
+
+func (p *intelWebhookPusher) run() {
+	defer close(p.done)
+	for job := range p.ch {
+		if p.stopCtx.Err() != nil {
+			p.dropped.Add(1)
+			if job.onOutcome != nil {
+				job.onOutcome("dropped")
+			}
+			if job.onResult != nil {
+				job.onResult(false)
+			}
+			continue
+		}
+		if !job.record.ExpiresAt.IsZero() && !job.record.ExpiresAt.After(time.Now().UTC()) {
+			p.dropped.Add(1)
+			if job.onOutcome != nil {
+				job.onOutcome("dropped")
+			}
+			if job.onResult != nil {
+				job.onResult(false)
+			}
+			continue
+		}
+		var claimToken string
+		if job.claim != nil {
+			var status webhookClaimStatus
+			claimToken, status = job.claim(p.stopCtx)
+			switch status {
+			case webhookClaimDone:
+				// Another replica already completed a 2xx delivery for this IP within the dedup window.
+				if job.onOutcome != nil {
+					job.onOutcome("deduped")
+				}
+				if job.onResult != nil {
+					job.onResult(true)
+				}
+				continue
+			case webhookClaimContended:
+				// Another replica holds an in-flight lease; record contention and stay retryable after backoff.
+				if job.onOutcome != nil {
+					job.onOutcome("contended")
+				}
+				if job.onResult != nil {
+					job.onResult(false)
+				}
+				continue
+			}
+		}
+		delivered := p.deliver(job.record, job.deliveryID)
+		if claimToken != "" {
+			if delivered && job.confirm != nil {
+				job.confirm(claimToken)
+			} else if !delivered && job.release != nil {
+				job.release(claimToken)
+			}
+		}
+		if job.onOutcome != nil {
+			if delivered {
+				job.onOutcome("sent")
+			} else {
+				job.onOutcome("dropped")
+			}
+		}
+		if job.onResult != nil {
+			job.onResult(delivered)
+		}
+	}
+}
+
+func generateWebhookDeliveryID() string {
+	var b [16]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return deterministicRFC4122UUID(strconv.FormatInt(time.Now().UTC().UnixNano(), 10))
+	}
+	b[6] = (b[6] & 0x0f) | 0x40 // RFC 4122 version 4
+	b[8] = (b[8] & 0x3f) | 0x80 // RFC 4122 variant 1
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+func (p *intelWebhookPusher) deliver(rec AttackerIntelRecord, deliveryID string) bool {
+	payload, err := json.Marshal(map[string]any{
+		"event":  "attacker_intel_confirmed",
+		"record": rec,
+	})
+	if err != nil {
+		p.dropped.Add(1)
+		p.logger.Warn("attacker intel webhook marshal failed", "host", p.targetHost, "err", err)
+		return false
+	}
+	ctx, cancel := context.WithTimeout(p.stopCtx, intelWebhookHTTPTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, p.targetURL, bytes.NewReader(payload))
+	if err != nil {
+		p.dropped.Add(1)
+		p.logger.Warn("attacker intel webhook request build failed", "host", p.targetHost, "err", sanitizeTransportErr(err))
+		return false
+	}
+	ts := strconv.FormatInt(time.Now().UTC().Unix(), 10)
+	if deliveryID == "" {
+		deliveryID = generateWebhookDeliveryID()
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "chicane-intel/1.0")
+	req.Header.Set("X-Chicane-Timestamp", ts)
+	req.Header.Set("X-Chicane-Delivery-ID", deliveryID)
+	// Emit both body-only X-Chicane-Signature and versioned X-Chicane-Signature-V2 covering
+	// timestamp, delivery ID, and payload for replay + dedupe integrity.
+	macV1 := hmac.New(sha256.New, p.secret)
+	_, _ = macV1.Write(payload)
+	req.Header.Set("X-Chicane-Signature", "sha256="+hex.EncodeToString(macV1.Sum(nil)))
+	macV2 := hmac.New(sha256.New, p.secret)
+	_, _ = macV2.Write([]byte(ts))
+	_, _ = macV2.Write([]byte("."))
+	_, _ = macV2.Write([]byte(deliveryID))
+	_, _ = macV2.Write([]byte("."))
+	_, _ = macV2.Write(payload)
+	req.Header.Set("X-Chicane-Signature-V2", "sha256="+hex.EncodeToString(macV2.Sum(nil)))
+	resp, err := p.client.Do(req)
+	if err != nil {
+		p.dropped.Add(1)
+		p.logger.Warn("attacker intel webhook delivery failed", "host", p.targetHost, "err", sanitizeTransportErr(err))
+		return false
+	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, intelWebhookMaxRespBytes))
+	_ = resp.Body.Close()
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		p.sent.Add(1)
+		return true
+	}
+	p.dropped.Add(1)
+	p.logger.Warn("attacker intel webhook rejected", "host", p.targetHost, "status", resp.StatusCode)
+	return false
+}
+
+func (p *intelWebhookPusher) Close() {
+	if p == nil {
+		return
+	}
+	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		p.closed = true
+		close(p.ch)
+		p.mu.Unlock()
+		// Allow queued deliveries to drain within intelWebhookCloseDrainCap before canceling.
+		timer := time.NewTimer(intelWebhookCloseDrainCap)
+		defer timer.Stop()
+		select {
+		case <-p.done:
+			p.stopCancel()
+		case <-timer.C:
+			p.stopCancel()
+			<-p.done
+		}
+		if p.ownedTransport != nil {
+			p.ownedTransport.CloseIdleConnections()
+		}
+	})
+}

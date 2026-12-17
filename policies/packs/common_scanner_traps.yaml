@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Shared zero-false-positive scanner and credential-harvesting traps.
+# Normal visitors never fetch /.git/HEAD or WordPress/PHP admin scripts on non-PHP apps;
+# every hit marks the session tainted and funnels automated scanners into the site's
+# /api/v2/internal/audit-leases paginated labyrinth.
+description: Shared Git HEAD, CMS, and .env spray scanner traps with canary tokens and labyrinth funneling.
+
+rules:
+  # Trap nested/variant .env credential sprays (e.g. /2023/.env, /aws/.env, /.env.backup1) while
+  # allowing exact root .env paths to hit the site's dotenv-secrets canary decoy first.
+  - id: dotenv-spray-labyrinth
+    action: labyrinth
+    actor_type: classic_script
+    when: '(path.lowerAscii().endsWith("/.env") || path.lowerAscii().contains("/.env.")) && !(path in ["/.env", "/.env.local", "/.env.production", "/.env.staging", "/.env.backup"])'
+
+decoys:
+  - id: git-head-leak
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/HEAD
+    content_type: text/plain; charset=utf-8
+    body: |
+      ref: refs/heads/main
+
+  - id: cms-scanner-trap
+    type: text_template
+    paths:
+      - /wp-login.php
+      - /wp-admin/install.php
+      - /xmlrpc.php
+      - /phpinfo.php
+      - /admin/config.php
+    content_type: text/html; charset=utf-8
+    body: |
+      <!doctype html>
+      <html>
+        <head><title>Administration Login</title></head>
+        <body>
+          <form method="post" action="/wp-login.php">
+            <input name="log" type="text"/>
+            <input name="pwd" type="password"/>
+            <input type="hidden" name="nonce" value="wp_nonce_{{canary_token_lower}}"/>
+            <input type="submit" name="wp-submit" value="Log In"/>
+          </form>
+        </body>
+      </html>

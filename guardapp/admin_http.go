@@ -1,0 +1,342 @@
+package guardapp
+
+import (
+	"context"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"net/http"
+	"net/url"
+	"os"
+	"os/signal"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"time"
+
+	"github.com/manifold-security/chicane/config"
+	"github.com/manifold-security/chicane/processor"
+)
+
+func newHealthMux(ready *atomic.Bool) *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ok"))
+	})
+	mux.HandleFunc("GET /readyz", func(w http.ResponseWriter, _ *http.Request) {
+		if !ready.Load() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte("draining"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("ready"))
+	})
+	return mux
+}
+
+func newAdminAndHealthServers(
+	cfg *config.Config,
+	router *processor.Router,
+	ready *atomic.Bool,
+	logger *slog.Logger,
+) (net.Listener, *http.Server, net.Listener, *http.Server, error) {
+	adminLis, err := net.Listen("tcp", cfg.AdminAddr)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("listen admin %q: %w", cfg.AdminAddr, err)
+	}
+	var healthLis net.Listener
+	if strings.TrimSpace(cfg.HealthAddr) != "" {
+		healthLis, err = net.Listen("tcp", cfg.HealthAddr)
+		if err != nil {
+			return nil, nil, nil, nil, errors.Join(fmt.Errorf("listen health %q: %w", cfg.HealthAddr, err), adminLis.Close())
+		}
+	}
+
+	mux := newHealthMux(ready)
+	// /metrics and /_extproc/stats stay unauthenticated for Prometheus scrapers and local
+	// operational checks; EXTPROC_ADMIN_ADDR defaults to loopback (127.0.0.1:9090), and
+	// container/Kubernetes deployments binding non-loopback (e.g. :9090) rely on NetworkPolicy
+	// to isolate the admin port. Sensitive endpoints below (/canaries, /intel) require
+	// Bearer EXTPROC_ADMIN_TOKEN regardless of bind address.
+	metricsHandler := router.MetricsHandler()
+	mux.HandleFunc("GET /metrics", func(w http.ResponseWriter, r *http.Request) {
+		router.RefreshCanaryArmedMetrics()
+		metricsHandler.ServeHTTP(w, r)
+	})
+	mux.HandleFunc("GET /_extproc/stats", func(w http.ResponseWriter, _ *http.Request) {
+		payload, err := json.Marshal(router.StatsSnapshot())
+		if err != nil {
+			logger.Error("marshal extproc stats failed", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(payload); err != nil {
+			logger.Warn("write extproc stats response failed", "err", err)
+		}
+	})
+	adminToken := strings.TrimSpace(os.Getenv("EXTPROC_ADMIN_TOKEN"))
+	var adminTokenSum [sha256.Size]byte
+	if adminToken != "" {
+		adminTokenSum = sha256.Sum256([]byte(adminToken))
+	}
+	authorizeAdmin := func(w http.ResponseWriter, r *http.Request, disabledCode, endpointPath string) bool {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		if adminToken == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			_, _ = fmt.Fprintf(w, `{"error":%q,"message":"Set EXTPROC_ADMIN_TOKEN to authorize %s."}`, disabledCode, endpointPath)
+			return false
+		}
+		authz := strings.TrimSpace(r.Header.Get("Authorization"))
+		scheme, presented, ok := strings.Cut(authz, " ")
+		presentedSum := sha256.Sum256([]byte(strings.TrimSpace(presented)))
+		if !ok || !strings.EqualFold(scheme, "Bearer") || subtle.ConstantTimeCompare(presentedSum[:], adminTokenSum[:]) != 1 {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("WWW-Authenticate", `Bearer realm="extproc-admin"`)
+			w.WriteHeader(http.StatusUnauthorized)
+			_, _ = w.Write([]byte(`{"error":"unauthorized","message":"Valid Bearer EXTPROC_ADMIN_TOKEN required."}`))
+			return false
+		}
+		return true
+	}
+	mux.HandleFunc("GET /_extproc/canaries", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "canary_inventory_disabled", "/_extproc/canaries") {
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		payload, err := json.Marshal(router.CanaryInventorySnapshot(r.Context()))
+		if err != nil {
+			logger.Error("marshal extproc canaries failed", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(payload); err != nil {
+			logger.Warn("write extproc canaries response failed", "err", err)
+		}
+	})
+	mux.HandleFunc("GET /_extproc/intel", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "intel_export_disabled", "/_extproc/intel") {
+			return
+		}
+		q, queryErr := url.ParseQuery(r.URL.RawQuery)
+		if queryErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_query","message":"Malformed query string."}`))
+			return
+		}
+		var format string
+		switch strings.ToLower(strings.TrimSpace(q.Get("format"))) {
+		case "", "json":
+			format = "json"
+		case "cloudflare":
+			format = "cloudflare"
+		case "aws-waf":
+			format = "aws-waf"
+		case "envoy-rbac":
+			format = "envoy-rbac"
+		case "crowdsec":
+			format = "crowdsec"
+		case "stix":
+			format = "stix"
+		case "txt":
+			format = "txt"
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_format","message":"format must be json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, or txt."}`))
+			return
+		}
+		var minConf string
+		switch strings.ToLower(strings.TrimSpace(q.Get("min_confidence"))) {
+		case "":
+			minConf = ""
+		case "medium":
+			minConf = "medium"
+		case "high":
+			minConf = "high"
+		default:
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_min_confidence","message":"min_confidence must be medium or high."}`))
+			return
+		}
+		var minHits int64
+		if rawHits := strings.TrimSpace(q.Get("min_hits")); rawHits != "" {
+			parsed, parseErr := strconv.ParseInt(rawHits, 10, 64)
+			if parseErr != nil || parsed < 1 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_min_hits","message":"min_hits must be a positive integer."}`))
+				return
+			}
+			minHits = parsed
+		}
+		includeRawIP := true
+		if rawInc := strings.TrimSpace(q.Get("include_raw_ip")); rawInc != "" {
+			parsed, parseErr := strconv.ParseBool(rawInc)
+			if parseErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_include_raw_ip","message":"include_raw_ip must be true or false."}`))
+				return
+			}
+			includeRawIP = parsed
+		}
+		if !includeRawIP && format != "json" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_include_raw_ip","message":"include_raw_ip=false is only supported with format=json."}`))
+			return
+		}
+		snapCtx, snapCancel := context.WithTimeout(r.Context(), 5*time.Second)
+		defer snapCancel()
+		snap := router.AttackerIntelSnapshotContext(snapCtx, processor.AttackerIntelQuery{
+			Policy:        strings.TrimSpace(q.Get("policy")),
+			MinConfidence: minConf,
+			MinHits:       minHits,
+			IncludeRawIP:  includeRawIP,
+		})
+		ct, payload, err := processor.FormatAttackerIntel(snap, format)
+		if err != nil {
+			if errors.Is(err, processor.ErrIntelSnapshotIncomplete) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":   "intel_snapshot_incomplete",
+					"message": err.Error(),
+				})
+				return
+			}
+			if errors.Is(err, processor.ErrIntelExportTooLarge) {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusUnprocessableEntity)
+				_ = json.NewEncoder(w).Encode(map[string]string{
+					"error":   "intel_export_too_large",
+					"message": err.Error(),
+				})
+				return
+			}
+			logger.Error("format extproc intel failed", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", ct)
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(payload); err != nil {
+			logger.Warn("write extproc intel response failed", "err", err)
+		}
+	})
+	adminSrv := &http.Server{
+		Addr:              cfg.AdminAddr,
+		Handler:           mux,
+		ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout:       10 * time.Second,
+		WriteTimeout:      10 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}
+
+	var healthSrvHTTP *http.Server
+	if healthLis != nil {
+		healthSrvHTTP = &http.Server{
+			Addr:              cfg.HealthAddr,
+			Handler:           newHealthMux(ready),
+			ReadHeaderTimeout: 5 * time.Second,
+			ReadTimeout:       5 * time.Second,
+			WriteTimeout:      5 * time.Second,
+			IdleTimeout:       30 * time.Second,
+			MaxHeaderBytes:    1 << 14,
+		}
+	}
+	return adminLis, adminSrv, healthLis, healthSrvHTTP, nil
+}
+
+func shutdownHTTPServer(srv *http.Server, name string, timeout time.Duration, logger *slog.Logger) {
+	if srv == nil {
+		return
+	}
+	sctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := srv.Shutdown(sctx); err != nil {
+		logger.Warn(name+" server graceful shutdown failed; forcing close", "err", err)
+		if cerr := srv.Close(); cerr != nil {
+			logger.Warn(name+" server forced close failed", "err", cerr)
+		}
+	}
+}
+
+func runWithAdmin(
+	cfg *config.Config,
+	router *processor.Router,
+	primaryLis net.Listener,
+	logger *slog.Logger,
+	serve func() error,
+	shutdown func(),
+) error {
+	var ready atomic.Bool
+	ready.Store(true)
+
+	adminLis, adminSrv, healthLis, healthSrvHTTP, err := newAdminAndHealthServers(cfg, router, &ready, logger)
+	if err != nil {
+		return errors.Join(err, primaryLis.Close())
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	var httpErrMu sync.Mutex
+	var httpErr error
+	recordHTTPErr := func(err error) {
+		httpErrMu.Lock()
+		httpErr = errors.Join(httpErr, err)
+		httpErrMu.Unlock()
+		stop()
+	}
+
+	shutdownDone := make(chan struct{})
+	var httpWG sync.WaitGroup
+	httpWG.Go(func() {
+		if err := adminSrv.Serve(adminLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			recordHTTPErr(fmt.Errorf("serve admin http: %w", err))
+		}
+	})
+	if healthSrvHTTP != nil {
+		httpWG.Go(func() {
+			if err := healthSrvHTTP.Serve(healthLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				recordHTTPErr(fmt.Errorf("serve health http: %w", err))
+			}
+		})
+	}
+	go func() {
+		defer close(shutdownDone)
+		<-ctx.Done()
+		stop()
+		ready.Store(false)
+		shutdown()
+		shutdownHTTPServer(adminSrv, "admin", 3*time.Second, logger)
+		shutdownHTTPServer(healthSrvHTTP, "health", 3*time.Second, logger)
+	}()
+
+	serveErr := serve()
+	stop()
+	<-shutdownDone
+	httpWG.Wait()
+
+	httpErrMu.Lock()
+	defer httpErrMu.Unlock()
+	return errors.Join(serveErr, httpErr)
+}

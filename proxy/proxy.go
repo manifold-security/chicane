@@ -1,0 +1,595 @@
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"maps"
+	"net"
+	"net/http"
+	"net/http/httputil"
+	"net/url"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/manifold-security/chicane/processor"
+)
+
+const defaultUpstreamTimeout = 55 * time.Second
+
+type evalContextKey struct{}
+
+type evalState struct {
+	srv             *processor.Server
+	rc              *processor.RequestContext
+	removeHeaders   []string
+	headerMutations map[string]string
+}
+
+type stitchedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (s *stitchedReadCloser) Close() error {
+	if s.closer != nil {
+		return s.closer.Close()
+	}
+	return nil
+}
+
+// serverTrailerScrubBody deletes any upstream Server trailer populated at EOF so a normalized
+// proxy Server banner cannot be contradicted by an origin-injected trailer.
+type serverTrailerScrubBody struct {
+	io.ReadCloser
+	resp *http.Response
+}
+
+func (b *serverTrailerScrubBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	if err != nil && b.resp != nil && b.resp.Trailer != nil {
+		b.resp.Trailer.Del("Server")
+	}
+	return n, err
+}
+
+func (b *serverTrailerScrubBody) Close() error {
+	if b.resp != nil && b.resp.Trailer != nil {
+		b.resp.Trailer.Del("Server")
+	}
+	return b.ReadCloser.Close()
+}
+
+// serverHeaderResponseWriter normalizes the Server header on 1xx informational responses (e.g.
+// 103 Early Hints) forwarded by httputil.ReverseProxy before ModifyResponse runs.
+type serverHeaderResponseWriter struct {
+	http.ResponseWriter
+	serverHeader string
+}
+
+func (w *serverHeaderResponseWriter) Unwrap() http.ResponseWriter {
+	return w.ResponseWriter
+}
+
+func (w *serverHeaderResponseWriter) WriteHeader(statusCode int) {
+	if w.serverHeader != "" && statusCode >= 100 && statusCode < 200 {
+		w.Header().Set("Server", w.serverHeader)
+	}
+	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+// requestBindingTransport guarantees resp.Request is populated even when a caller supplies
+// a custom http.RoundTripper that omits Response.Request, so ModifyResponse always observes
+// the outbound request context.
+type requestBindingTransport struct {
+	base http.RoundTripper
+}
+
+func (t requestBindingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.base.RoundTrip(req)
+	if resp != nil && resp.Request == nil {
+		resp.Request = req
+	}
+	return resp, err
+}
+
+// Options configures optional standalone reverse-proxy behavior.
+type Options struct {
+	// PreserveHost forwards the incoming client Host header to the upstream instead of rewriting
+	// it to the upstream URL's host. Required when routing multiple policies to a virtual-hosted upstream.
+	PreserveHost bool
+	// TrustedProxy allows trusting inbound X-Forwarded-For, X-Forwarded-Proto, and
+	// X-Envoy-External-Address headers from an upstream CDN/load balancer. When false (default),
+	// client-supplied forwarding headers are stripped and peer identity is derived strictly from
+	// r.RemoteAddr and r.TLS.
+	TrustedProxy bool
+	// UpstreamTimeout bounds the total upstream round-trip including response-body streaming so a
+	// stalled origin cannot pin handler goroutines indefinitely. Defaults to 55s.
+	UpstreamTimeout time.Duration
+	// Transport optionally overrides the upstream HTTP RoundTripper (used in tests or custom TLS).
+	Transport http.RoundTripper
+	// ServerHeader optionally sets a uniform HTTP Server response header on both proxied upstream
+	// responses and synthetic deception responses so scanners cannot partition real origin vs.
+	// proxy-generated responses by Server banner presence or value.
+	ServerHeader string
+}
+
+// Handler is a standalone HTTP reverse proxy that runs the full processor.Router security pipeline
+// (KYA, CDN form proof, Token-Waster labyrinth, declarative canaries, shadow router, polymorphic
+// watermarks, 422 cognitive probe, settlement staging, and async LLM evaluator) without Envoy.
+type Handler struct {
+	router          *processor.Router
+	proxy           *httputil.ReverseProxy
+	logger          *slog.Logger
+	trustedProxy    bool
+	upstreamTimeout time.Duration
+	serverHeader    string
+}
+
+// NewHandler constructs a standalone HTTP reverse-proxy Handler forwarding permitted traffic to an
+// origin-only upstream URL (scheme + host only, no path prefix or query string).
+func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger, opts ...Options) (*Handler, error) {
+	if router == nil {
+		return nil, errors.New("router is required")
+	}
+	if upstream == nil {
+		return nil, errors.New("upstream URL is required")
+	}
+	if upstream.Scheme != "http" && upstream.Scheme != "https" {
+		return nil, fmt.Errorf("upstream scheme %q must be http or https", upstream.Scheme)
+	}
+	if upstream.Host == "" {
+		return nil, errors.New("upstream host is required")
+	}
+	if (upstream.Path != "" && upstream.Path != "/") || upstream.RawQuery != "" || upstream.Fragment != "" {
+		return nil, fmt.Errorf("upstream URL %q must be origin-only without a path prefix, query, or fragment", upstream.Redacted())
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+
+	var cfg Options
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
+	serverHeader := strings.TrimSpace(cfg.ServerHeader)
+	if serverHeader != "" {
+		if len(serverHeader) > 128 {
+			return nil, fmt.Errorf("ServerHeader length %d exceeds maximum of 128", len(serverHeader))
+		}
+		for i := range len(serverHeader) {
+			if b := serverHeader[i]; b < 0x20 || b > 0x7e {
+				return nil, fmt.Errorf("ServerHeader %q must contain printable ASCII characters only", serverHeader)
+			}
+		}
+	}
+	if len(router.PolicyNames()) > 1 && !cfg.PreserveHost {
+		return nil, errors.New("multi-policy standalone proxy requires PreserveHost=true so policy host selection stays bound to the upstream virtual host")
+	}
+
+	upstreamTimeout := cfg.UpstreamTimeout
+	if upstreamTimeout <= 0 {
+		upstreamTimeout = defaultUpstreamTimeout
+	}
+
+	transport := cfg.Transport
+	if transport == nil {
+		transport = &http.Transport{
+			Proxy: http.ProxyFromEnvironment,
+			DialContext: (&net.Dialer{
+				Timeout:   5 * time.Second,
+				KeepAlive: 30 * time.Second,
+			}).DialContext,
+			ForceAttemptHTTP2:     true,
+			MaxIdleConns:          128,
+			MaxIdleConnsPerHost:   64,
+			IdleConnTimeout:       90 * time.Second,
+			TLSHandshakeTimeout:   5 * time.Second,
+			ResponseHeaderTimeout: 30 * time.Second,
+			ExpectContinueTimeout: 1 * time.Second,
+		}
+	}
+
+	target := url.URL{Scheme: upstream.Scheme, Host: upstream.Host}
+	rp := &httputil.ReverseProxy{
+		Transport: requestBindingTransport{base: transport},
+		Rewrite: func(pr *httputil.ProxyRequest) {
+			// httputil.ReverseProxy strips Forwarded / X-Forwarded-* from pr.Out before Rewrite.
+			// When TrustedProxy is enabled, restore X-Forwarded-For before SetXForwarded() so
+			// SetXForwarded() appends the immediate peer to the trusted chain, and restore
+			// X-Forwarded-Proto / X-Forwarded-Host afterward since SetXForwarded() overwrites them
+			// from the local TCP/TLS leg.
+			if cfg.TrustedProxy {
+				for _, hdr := range []string{"X-Forwarded-For", "X-Envoy-External-Address"} {
+					if vals := pr.In.Header.Values(hdr); len(vals) > 0 {
+						pr.Out.Header[hdr] = append([]string(nil), vals...)
+					}
+				}
+			} else {
+				for _, hdr := range []string{"X-Envoy-External-Address", "X-JA4", "X-TLS-JA4", "CloudFront-Viewer-JA4-Fingerprint"} {
+					pr.Out.Header.Del(hdr)
+					if pr.Out.Trailer != nil {
+						pr.Out.Trailer.Del(hdr)
+					}
+				}
+			}
+			pr.SetURL(&target)
+			pr.SetXForwarded()
+			if cfg.TrustedProxy {
+				for _, hdr := range []string{"X-Forwarded-Proto", "X-Forwarded-Host"} {
+					if vals := pr.In.Header.Values(hdr); len(vals) > 0 {
+						pr.Out.Header[hdr] = append([]string(nil), vals...)
+					}
+				}
+			}
+			if cfg.PreserveHost && pr.In.Host != "" {
+				pr.Out.Host = pr.In.Host
+			}
+			// Apply processor-generated header removals and mutations AFTER ReverseProxy's
+			// hop-by-hop stripping so client Connection headers cannot suppress trusted guard signals.
+			if st, ok := pr.In.Context().Value(evalContextKey{}).(evalState); ok {
+				for _, k := range st.removeHeaders {
+					pr.Out.Header.Del(k)
+					if pr.Out.Trailer != nil {
+						pr.Out.Trailer.Del(k)
+					}
+				}
+				for k, v := range st.headerMutations {
+					pr.Out.Header.Set(k, v)
+				}
+			}
+		},
+		ModifyResponse: func(resp *http.Response) error {
+			if resp.Request != nil {
+				if st, ok := resp.Request.Context().Value(evalContextKey{}).(evalState); ok && st.srv != nil && st.rc != nil {
+					if vals := resp.Header.Values(processor.MutationCommittedHeader); len(vals) > 0 {
+						if slices.ContainsFunc(vals, processor.IsMutationStagedHeaderValue) {
+							st.rc.UpstreamMutationStaged = true
+						}
+						if !st.srv.DebugHeadersEnabled() {
+							resp.Header.Del(processor.MutationCommittedHeader)
+						}
+					}
+					muts, imm := st.srv.EvaluateHTTPResponseContext(resp.Request.Context(), st.rc, resp.StatusCode)
+					if imm != nil {
+						if resp.Body != nil {
+							_ = resp.Body.Close()
+						}
+						delay := imm.DeceptionDelay
+						if dl, hasDL := resp.Request.Context().Deadline(); hasDL {
+							// Leave headroom so pacing never pushes a near-deadline response into timeout.
+							const writeHeadroom = 500 * time.Millisecond
+							if rem := time.Until(dl) - writeHeadroom; rem <= 0 {
+								delay = 0
+							} else if delay > rem {
+								delay = rem
+							}
+						}
+						st.srv.WaitDeceptionDelay(resp.Request.Context(), delay)
+						resp.Header = make(http.Header, len(imm.Headers)+1)
+						for k, v := range imm.Headers {
+							if strings.EqualFold(k, "set-cookie") {
+								resp.Header.Add("Set-Cookie", v)
+								continue
+							}
+							resp.Header.Set(k, v)
+						}
+						if serverHeader != "" {
+							resp.Header.Set("Server", serverHeader)
+						}
+						code := imm.StatusCode
+						if code == 0 {
+							code = http.StatusOK
+						}
+						resp.StatusCode = code
+						resp.Status = fmt.Sprintf("%d %s", code, http.StatusText(code))
+						resp.TransferEncoding = nil
+						resp.Trailer = nil
+						if resp.Request.Method == http.MethodHead {
+							resp.Body = http.NoBody
+							resp.ContentLength = -1
+							resp.Header.Del("Content-Length")
+							return nil
+						}
+						resp.Body = io.NopCloser(bytes.NewReader(imm.Body))
+						resp.ContentLength = int64(len(imm.Body))
+						resp.Header.Set("Content-Length", strconv.Itoa(len(imm.Body)))
+						return nil
+					}
+					// Strip reserved guard-owned response headers (X-Defense-* and X-Decoy-Plugin) on
+					// upstream passthrough so origins can never spoof defense diagnostic/attestation headers.
+					for k := range resp.Header {
+						low := strings.ToLower(k)
+						if low == "x-decoy-plugin" || (strings.HasPrefix(low, "x-defense-") && (!st.srv.DebugHeadersEnabled() || !strings.EqualFold(k, processor.MutationCommittedHeader))) {
+							resp.Header.Del(k)
+						}
+					}
+					for k, v := range muts {
+						if resp.Header == nil {
+							resp.Header = make(http.Header, len(muts)+1)
+						}
+						resp.Header.Set(k, v)
+					}
+					if serverHeader != "" {
+						if resp.Header == nil {
+							resp.Header = make(http.Header, 1)
+						}
+						resp.Header.Set("Server", serverHeader)
+						if resp.Trailer != nil {
+							resp.Trailer.Del("Server")
+						}
+						if resp.StatusCode != http.StatusSwitchingProtocols && resp.Body != nil && resp.Body != http.NoBody {
+							resp.Body = &serverTrailerScrubBody{ReadCloser: resp.Body, resp: resp}
+						}
+					}
+				}
+			}
+			return nil
+		},
+		ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
+			if errors.Is(err, context.Canceled) {
+				return
+			}
+			logger.Warn("standalone proxy upstream error", "method", r.Method, "path", r.URL.Path, "err", err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			if serverHeader != "" {
+				w.Header().Set("Server", serverHeader)
+			}
+			if errors.Is(err, context.DeadlineExceeded) {
+				w.WriteHeader(http.StatusGatewayTimeout)
+				_, _ = w.Write([]byte(`{"error":"gateway_timeout","message":"Upstream response timed out."}`))
+				return
+			}
+			w.WriteHeader(http.StatusBadGateway)
+			_, _ = w.Write([]byte(`{"error":"bad_gateway","message":"Upstream service unavailable."}`))
+		},
+	}
+
+	return &Handler{
+		router:          router,
+		proxy:           rp,
+		logger:          logger,
+		trustedProxy:    cfg.TrustedProxy,
+		upstreamTimeout: upstreamTimeout,
+		serverHeader:    serverHeader,
+	}, nil
+}
+
+// ServeHTTP evaluates incoming requests through the policy pipeline and either serves a synthetic
+// immediate response (decoy, labyrinth, 422 probe, shadow CRUD, CDN form proof, 413) or forwards to upstream.
+func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	peekSrv := h.router.PeekServer(r.Host)
+	hdrs := normalizeRequestHeaders(r, h.trustedProxy)
+	dupOriginVerify := false
+	var candidateCFJA4 string
+	if ovHdr := peekSrv.OriginVerifyHeader(); ovHdr != "" {
+		dupOriginVerify = hasDuplicateHeader(r.Header, ovHdr)
+		// Pass CloudFront-Viewer-JA4-Fingerprint out-of-band when PROXY_TRUSTED_PROXY=false so
+		// DecisionBusStage can use it ONLY after constant-time origin verification passes, without
+		// exposing an unverified client header to CEL rules or forwarding it upstream.
+		if !h.trustedProxy {
+			if vals := r.Header.Values("CloudFront-Viewer-JA4-Fingerprint"); len(vals) > 0 {
+				candidateCFJA4 = vals[len(vals)-1]
+			}
+		}
+	}
+	rawPath := r.URL.RequestURI()
+	endOfStream := r.Body == nil || r.Body == http.NoBody || r.ContentLength == 0
+
+	synthJWTCands, synthJWTOverflow := processor.ExtractSyntheticAuthHeaderCandidatesFromHTTP(r.Header)
+	dupShadowHdrs, connShadowHdrs := peekSrv.ExtractShadowHeaderParityFromHTTP(r.Header)
+	srv, rc, hdrDec := h.router.EvaluateHTTPHeadersWithOptions(r.Host, r.Method, rawPath, hdrs, endOfStream, processor.HTTPRequestOptions{
+		Context:                     r.Context(),
+		DuplicateUserAgent:          hasDuplicateHeader(r.Header, "user-agent"),
+		DuplicateOriginVerify:       dupOriginVerify,
+		DuplicateHeaders:            dupShadowHdrs,
+		ConnectionHeaders:           connShadowHdrs,
+		CloudFrontJA4:               candidateCFJA4,
+		SyntheticAuthHeaderValues:   synthJWTCands,
+		SyntheticAuthHeaderOverflow: synthJWTOverflow,
+		ExpectUpstreamResponse:      true,
+	})
+	defer srv.ReleaseStreamInflight(rc)
+	if hdrDec.Action == processor.HTTPActionImmediate && hdrDec.Immediate != nil {
+		// Close HTTP/1 connections when responding at the header phase with an unread request body
+		// (e.g. headers_only multipart scan upload shadowing) so Go's server flushes immediately
+		// without draining a stalled or multi-MiB upload body.
+		h.writeImmediate(r.Context(), srv, w, hdrDec.Immediate, !endOfStream)
+		return
+	}
+	var removeHdrs []string
+	var headerMuts map[string]string
+	if len(hdrDec.RemoveHeaders) > 0 {
+		removeHdrs = append(removeHdrs, hdrDec.RemoveHeaders...)
+	}
+	if len(hdrDec.HeaderMutation) > 0 {
+		headerMuts = maps.Clone(hdrDec.HeaderMutation)
+	}
+
+	if hdrDec.BufferBody && r.Body != nil {
+		origBody := r.Body
+		limited := io.LimitReader(origBody, int64(processor.MaxInspectBodyBytes)+1)
+		buf, err := io.ReadAll(limited)
+		if err != nil {
+			h.logger.Warn("standalone proxy failed reading request body", "method", r.Method, "path", r.URL.Path, "err", err)
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			if h.serverHeader != "" {
+				w.Header().Set("Server", h.serverHeader)
+			}
+			w.Header().Set("Connection", "close")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"bad_request","message":"Failed to read request body."}`))
+			return
+		}
+		oversized := len(buf) > processor.MaxInspectBodyBytes
+		var inspectBuf []byte
+		if !oversized {
+			inspectBuf = buf
+		}
+		bodyDec := srv.EvaluateHTTPBody(rc, inspectBuf, oversized)
+		switch bodyDec.Action {
+		case processor.HTTPActionImmediate:
+			// For oversized unread bodies, avoid calling origBody.Close() synchronously (which can
+			// drain a stalled HTTP/1 upload); close the connection and let the server tear it down.
+			if !oversized {
+				_ = origBody.Close()
+			}
+			if bodyDec.Immediate != nil {
+				h.writeImmediate(r.Context(), srv, w, bodyDec.Immediate, oversized)
+			}
+			return
+		case processor.HTTPActionMutateBody:
+			_ = origBody.Close()
+			r.Body = io.NopCloser(bytes.NewReader(bodyDec.MutatedBody))
+			r.ContentLength = int64(len(bodyDec.MutatedBody))
+			r.TransferEncoding = nil
+		default:
+			if oversized {
+				r.Body = &stitchedReadCloser{
+					Reader: io.MultiReader(bytes.NewReader(buf), origBody),
+					closer: origBody,
+				}
+			} else {
+				_ = origBody.Close()
+				r.Body = io.NopCloser(bytes.NewReader(buf))
+				if len(r.Trailer) > 0 {
+					// Preserve chunked framing so Go's HTTP/1 transport forwards request trailers intact.
+					r.ContentLength = -1
+				} else {
+					r.ContentLength = int64(len(buf))
+					r.TransferEncoding = nil
+				}
+			}
+		}
+		if len(bodyDec.HeaderMutation) > 0 {
+			if headerMuts == nil {
+				headerMuts = make(map[string]string, len(bodyDec.HeaderMutation))
+			}
+			maps.Copy(headerMuts, bodyDec.HeaderMutation)
+		}
+	}
+
+	upCtx, cancel := context.WithTimeout(r.Context(), h.upstreamTimeout)
+	defer cancel()
+	reqWithEval := r.WithContext(context.WithValue(upCtx, evalContextKey{}, evalState{
+		srv:             srv,
+		rc:              rc,
+		removeHeaders:   removeHdrs,
+		headerMutations: headerMuts,
+	}))
+	outW := w
+	if h.serverHeader != "" {
+		outW = &serverHeaderResponseWriter{ResponseWriter: w, serverHeader: h.serverHeader}
+	}
+	h.proxy.ServeHTTP(outW, reqWithEval)
+}
+
+func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w http.ResponseWriter, imm *processor.HTTPImmediate, closeConn bool) {
+	if srv != nil && imm.DeceptionDelay > 0 {
+		srv.WaitDeceptionDelay(ctx, imm.DeceptionDelay)
+	}
+	if closeConn {
+		w.Header().Set("Connection", "close")
+	}
+	for k, v := range imm.Headers {
+		if strings.EqualFold(k, "set-cookie") {
+			w.Header().Add("Set-Cookie", v)
+			continue
+		}
+		w.Header().Set(k, v)
+	}
+	if h.serverHeader != "" {
+		w.Header().Set("Server", h.serverHeader)
+	}
+	code := imm.StatusCode
+	if code == 0 {
+		code = http.StatusOK
+	}
+	w.WriteHeader(code)
+	if len(imm.Body) > 0 {
+		if _, err := w.Write(imm.Body); err != nil {
+			h.logger.Debug("standalone proxy write immediate response failed", "err", err)
+		}
+	}
+}
+
+func hasDuplicateHeader(h http.Header, lowerKey string) bool {
+	count := 0
+	for k, vals := range h {
+		if strings.EqualFold(k, lowerKey) {
+			count += len(vals)
+			if count > 1 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// normalizeRequestHeaders matches Envoy headerMap semantics in internal/processor/grpc_adapter.go:
+// joins Cookie with "; " and X-Forwarded-For with ", ", drops any duplicate x-kya-* header to
+// prevent smuggling differentials, and uses last-value-wins for all other headers.
+func normalizeRequestHeaders(r *http.Request, trustedProxy bool) map[string]string {
+	return normalizeRequestHeadersCore(r, trustedProxy, false)
+}
+
+func normalizeRequestHeadersCore(r *http.Request, trustedProxy, forwardAuth bool) map[string]string {
+	out := make(map[string]string, len(r.Header)+4)
+	for k, vals := range r.Header {
+		if len(vals) == 0 {
+			continue
+		}
+		lk := strings.ToLower(k)
+		if !trustedProxy && (lk == "x-forwarded-for" || lk == "x-forwarded-proto" || lk == "x-envoy-external-address" || lk == "x-ja4" || lk == "x-tls-ja4" || lk == "cloudfront-viewer-ja4-fingerprint") {
+			continue
+		}
+		switch {
+		case lk == "cookie":
+			out[lk] = strings.Join(vals, "; ")
+		case lk == "x-forwarded-for", lk == "accept":
+			out[lk] = strings.Join(vals, ", ")
+		case strings.HasPrefix(lk, "x-kya-"), lk == processor.MonitorTokenHeader:
+			if len(vals) > 1 {
+				// Reject duplicate KYA / monitor auth headers identically to Envoy ext_proc headerMap.
+				continue
+			}
+			out[lk] = vals[0]
+		default:
+			out[lk] = vals[len(vals)-1]
+		}
+	}
+	// In ForwardAuth mode, host, scheme, and peer IP belong to the auth subrequest rather than
+	// the original client connection, so leave them to the ForwardAuth adapter's strict metadata
+	// extraction instead of inferring them from r.Host / r.TLS / r.RemoteAddr.
+	if forwardAuth {
+		delete(out, "host")
+		delete(out, ":authority")
+		return out
+	}
+	if r.Host != "" {
+		out["host"] = r.Host
+		out[":authority"] = r.Host
+	}
+	if _, ok := out["x-forwarded-proto"]; !ok {
+		if r.TLS != nil {
+			out["x-forwarded-proto"] = "https"
+		} else {
+			out["x-forwarded-proto"] = "http"
+		}
+	}
+	if _, ok := out["x-envoy-external-address"]; !ok && r.RemoteAddr != "" {
+		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
+			out["x-envoy-external-address"] = host
+		} else {
+			out["x-envoy-external-address"] = r.RemoteAddr
+		}
+	}
+	return out
+}

@@ -1,0 +1,327 @@
+{{- $depMode := .Values.deploymentMode | default "extproc" -}}
+{{- if not (has $depMode (list "extproc" "proxy" "forward-auth")) }}
+{{- fail (printf "deploymentMode %q must be extproc, proxy, or forward-auth" $depMode) }}
+{{- end }}
+{{- $customEnvNames := dict -}}
+{{- range .Values.envs }}
+{{- $_ := set $customEnvNames .name true -}}
+{{- end }}
+{{- if and (eq $depMode "proxy") (not .Values.proxy.upstreamUrl) (not (hasKey $customEnvNames "PROXY_UPSTREAM_URL")) }}
+{{- fail "deploymentMode=proxy requires proxy.upstreamUrl (for example http://my-app.default.svc.cluster.local:3000)" }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "chicane.fullname" . }}
+  labels:
+    {{- include "chicane.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  selector:
+    matchLabels:
+      {{- include "chicane.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      {{- $podAnns := .Values.podAnnotations | default dict }}
+      {{- $addCfgChecksum := and (not (empty .Values.extproc.customPolicyYaml)) (not (hasKey $podAnns "checksum/config")) }}
+      {{- $addSecChecksum := and .Values.secret .Values.secret.create (not (hasKey $podAnns "checksum/secret")) }}
+      {{- if or $addCfgChecksum $addSecChecksum .Values.podAnnotations }}
+      annotations:
+        {{- if $addCfgChecksum }}
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- if $addSecChecksum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+      labels:
+        {{- include "chicane.labels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      serviceAccountName: {{ include "chicane.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.serviceAccount.automountServiceAccountToken }}
+      terminationGracePeriodSeconds: 35
+      securityContext:
+        {{- toYaml .Values.podSecurityContext | nindent 8 }}
+      containers:
+        - name: {{ if eq $depMode "extproc" }}extproc{{ else }}chicane{{ end }}
+          securityContext:
+            {{- toYaml .Values.securityContext | nindent 12 }}
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag | default .Chart.AppVersion }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            {{- if eq $depMode "proxy" }}
+            - proxy
+            {{- else if eq $depMode "forward-auth" }}
+            - forward-auth
+            {{- else }}
+            - serve
+            {{- end }}
+          ports:
+            {{- if eq $depMode "proxy" }}
+            - name: http
+              containerPort: {{ .Values.service.proxyPort | default 8080 }}
+              protocol: TCP
+            {{- else if eq $depMode "forward-auth" }}
+            - name: forward-auth
+              containerPort: {{ .Values.service.forwardAuthPort | default 8082 }}
+              protocol: TCP
+            {{- else }}
+            - name: grpc
+              containerPort: {{ .Values.service.grpcPort }}
+              protocol: TCP
+            {{- end }}
+            - name: admin
+              containerPort: {{ .Values.service.adminPort }}
+              protocol: TCP
+            - name: health
+              containerPort: {{ .Values.service.healthPort | default 8081 }}
+              protocol: TCP
+          {{- if hasKey $customEnvNames "EXTPROC_MONITOR_GATEWAY_STRIP" }}
+          {{- fail "Set extproc.monitorGatewayStrip in Helm values instead of overriding EXTPROC_MONITOR_GATEWAY_STRIP in envs" }}
+          {{- end }}
+          {{- $hasK8sSecret := or (and .Values.secret .Values.secret.create) (and .Values.secret .Values.secret.existingSecret) -}}
+          {{- $hasIntelSecretRef := and .Values.intelWebhook .Values.intelWebhook.secretRef .Values.intelWebhook.secretRef.name -}}
+          {{- $hasIntelExtSecret := and .Values.intelWebhookSecret .Values.intelWebhookSecret.enabled -}}
+          {{- if and $hasIntelSecretRef $hasIntelExtSecret }}
+          {{- fail "Set either intelWebhook.secretRef.name or intelWebhookSecret.enabled, not both" }}
+          {{- end }}
+          {{- if and .Values.intelWebhook .Values.intelWebhook.url (not (or $hasIntelSecretRef $hasIntelExtSecret .Values.externalSecret.enabled $hasK8sSecret (hasKey $customEnvNames "EXTPROC_INTEL_WEBHOOK_SECRET"))) }}
+          {{- fail "intelWebhook.url requires EXTPROC_INTEL_WEBHOOK_SECRET via intelWebhook.secretRef.name, secret, intelWebhookSecret.enabled, or externalSecret.enabled" }}
+          {{- end }}
+          env:
+            {{- if eq $depMode "proxy" }}
+            {{- if not (hasKey $customEnvNames "PROXY_LISTEN_ADDR") }}
+            - name: PROXY_LISTEN_ADDR
+              value: ":{{ .Values.service.proxyPort | default 8080 }}"
+            {{- end }}
+            {{- if and .Values.proxy.upstreamUrl (not (hasKey $customEnvNames "PROXY_UPSTREAM_URL")) }}
+            - name: PROXY_UPSTREAM_URL
+              value: {{ .Values.proxy.upstreamUrl | quote }}
+            {{- end }}
+            {{- if and .Values.proxy.preserveHost (not (hasKey $customEnvNames "PROXY_PRESERVE_HOST")) }}
+            - name: PROXY_PRESERVE_HOST
+              value: "true"
+            {{- end }}
+            {{- if and .Values.proxy.trustedProxy (not (hasKey $customEnvNames "PROXY_TRUSTED_PROXY")) }}
+            - name: PROXY_TRUSTED_PROXY
+              value: "true"
+            {{- end }}
+            {{- else if eq $depMode "forward-auth" }}
+            {{- if not (hasKey $customEnvNames "FORWARD_AUTH_LISTEN_ADDR") }}
+            - name: FORWARD_AUTH_LISTEN_ADDR
+              value: "{{ if .Values.forwardAuth.allowNonLoopback }}0.0.0.0{{ else }}127.0.0.1{{ end }}:{{ .Values.service.forwardAuthPort | default 8082 }}"
+            {{- end }}
+            {{- if and .Values.forwardAuth.allowNonLoopback (not (hasKey $customEnvNames "FORWARD_AUTH_ALLOW_NON_LOOPBACK")) }}
+            - name: FORWARD_AUTH_ALLOW_NON_LOOPBACK
+              value: "true"
+            {{- end }}
+            {{- if and .Values.forwardAuth.blockStatus (not (hasKey $customEnvNames "FORWARD_AUTH_BLOCK_STATUS")) }}
+            - name: FORWARD_AUTH_BLOCK_STATUS
+              value: {{ .Values.forwardAuth.blockStatus | quote }}
+            {{- end }}
+            {{- if and .Values.forwardAuth.trustedXffHops (not (hasKey $customEnvNames "FORWARD_AUTH_TRUSTED_XFF_HOPS")) }}
+            - name: FORWARD_AUTH_TRUSTED_XFF_HOPS
+              value: {{ .Values.forwardAuth.trustedXffHops | quote }}
+            {{- end }}
+            {{- else }}
+            {{- if not (hasKey $customEnvNames "EXTPROC_GRPC_ADDR") }}
+            - name: EXTPROC_GRPC_ADDR
+              value: ":{{ .Values.service.grpcPort }}"
+            {{- end }}
+            {{- end }}
+            {{- if not (hasKey $customEnvNames "EXTPROC_ADMIN_ADDR") }}
+            - name: EXTPROC_ADMIN_ADDR
+              value: ":{{ .Values.service.adminPort }}"
+            {{- end }}
+            {{- if not (hasKey $customEnvNames "EXTPROC_HEALTH_ADDR") }}
+            - name: EXTPROC_HEALTH_ADDR
+              value: ":{{ .Values.service.healthPort | default 8081 }}"
+            {{- end }}
+            {{- if and .Values.extproc.mode (not (hasKey $customEnvNames "EXTPROC_MODE")) }}
+            - name: EXTPROC_MODE
+              value: {{ .Values.extproc.mode | quote }}
+            {{- end }}
+            {{- if and .Values.extproc.entityHoldAction (not (hasKey $customEnvNames "EXTPROC_ENTITY_HOLD_ACTION")) }}
+            - name: EXTPROC_ENTITY_HOLD_ACTION
+              value: {{ .Values.extproc.entityHoldAction | quote }}
+            {{- end }}
+            {{- if and .Values.extproc.requireFormRender (not (hasKey $customEnvNames "EXTPROC_REQUIRE_FORM_RENDER")) }}
+            - name: EXTPROC_REQUIRE_FORM_RENDER
+              value: "true"
+            {{- end }}
+            {{- if and .Values.extproc.allowUnverifiedOriginProof (not (hasKey $customEnvNames "EXTPROC_ALLOW_UNVERIFIED_ORIGIN_PROOF")) }}
+            - name: EXTPROC_ALLOW_UNVERIFIED_ORIGIN_PROOF
+              value: "true"
+            {{- end }}
+            - name: EXTPROC_MONITOR_GATEWAY_STRIP
+              value: {{ if .Values.extproc.monitorGatewayStrip }}"true"{{ else }}"false"{{ end }}
+            {{- if .Values.extproc.customPolicyYaml }}
+            {{- if not (hasKey $customEnvNames "POLICY_PATH") }}
+            - name: POLICY_PATH
+              value: "/etc/chicane/custom/policy.yaml"
+            {{- end }}
+            {{- else }}
+            {{- $policyPath := .Values.extproc.policyPath -}}
+            {{- if not $policyPath -}}
+            {{- if eq $depMode "forward-auth" -}}
+            {{- $policyPath = ((.Values.forwardAuth).policyPath | default "/etc/chicane/policies/forward_auth_example.yaml") -}}
+            {{- else -}}
+            {{- $policyPath = "/etc/chicane/policies/saas_scanner_site.yaml" -}}
+            {{- end -}}
+            {{- end -}}
+            {{- if and $policyPath (not (hasKey $customEnvNames "POLICY_PATH")) }}
+            - name: POLICY_PATH
+              value: {{ $policyPath | quote }}
+            {{- end }}
+            {{- if and .Values.extproc.extraPolicyPaths (not (hasKey $customEnvNames "EXTRA_POLICY_PATHS")) }}
+            - name: EXTRA_POLICY_PATHS
+              value: {{ join "," .Values.extproc.extraPolicyPaths | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.valkey .Values.valkey.addr (not (hasKey $customEnvNames "REDIS_ADDR")) }}
+            - name: REDIS_ADDR
+              value: {{ .Values.valkey.addr | quote }}
+            {{- end }}
+            {{- if and .Values.valkey .Values.valkey.tlsPqOnly (not (hasKey $customEnvNames "REDIS_TLS_PQ_ONLY")) }}
+            - name: REDIS_TLS_PQ_ONLY
+              value: "true"
+            {{- end }}
+            {{- if and .Values.logging .Values.logging.level (not (hasKey $customEnvNames "LOG_LEVEL")) }}
+            - name: LOG_LEVEL
+              value: {{ .Values.logging.level | quote }}
+            {{- end }}
+            {{- if and .Values.logging .Values.logging.format (not (hasKey $customEnvNames "LOG_FORMAT")) }}
+            - name: LOG_FORMAT
+              value: {{ .Values.logging.format | quote }}
+            {{- end }}
+            {{- if .Values.evaluator }}
+            {{- if and .Values.evaluator.mode (not (hasKey $customEnvNames "EVALUATOR_MODE")) }}
+            - name: EVALUATOR_MODE
+              value: {{ .Values.evaluator.mode | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.failOpen (not (hasKey $customEnvNames "EVALUATOR_FAIL_OPEN")) }}
+            - name: EVALUATOR_FAIL_OPEN
+              value: "true"
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.evaluator .Values.evaluator.provider (ne .Values.evaluator.provider "none") }}
+            {{- if not (hasKey $customEnvNames "EVALUATOR_PROVIDER") }}
+            - name: EVALUATOR_PROVIDER
+              value: {{ .Values.evaluator.provider | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.model (not (hasKey $customEnvNames "EVALUATOR_MODEL")) }}
+            - name: EVALUATOR_MODEL
+              value: {{ .Values.evaluator.model | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.fallbackModels (not (hasKey $customEnvNames "EVALUATOR_FALLBACK_MODELS")) }}
+            - name: EVALUATOR_FALLBACK_MODELS
+              value: {{ .Values.evaluator.fallbackModels | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.baseUrl (not (hasKey $customEnvNames "EVALUATOR_BASE_URL")) }}
+            - name: EVALUATOR_BASE_URL
+              value: {{ .Values.evaluator.baseUrl | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.reasoningEffort (not (hasKey $customEnvNames "EVALUATOR_REASONING_EFFORT")) }}
+            - name: EVALUATOR_REASONING_EFFORT
+              value: {{ .Values.evaluator.reasoningEffort | quote }}
+            {{- end }}
+            {{- if and (ne (toString .Values.evaluator.maxRetries) "") (not (hasKey $customEnvNames "EVALUATOR_MAX_RETRIES")) }}
+            - name: EVALUATOR_MAX_RETRIES
+              value: {{ .Values.evaluator.maxRetries | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.timeout (not (hasKey $customEnvNames "EVALUATOR_TIMEOUT")) }}
+            - name: EVALUATOR_TIMEOUT
+              value: {{ .Values.evaluator.timeout | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.rps (not (hasKey $customEnvNames "EVALUATOR_RPS")) }}
+            - name: EVALUATOR_RPS
+              value: {{ .Values.evaluator.rps | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.burst (not (hasKey $customEnvNames "EVALUATOR_BURST")) }}
+            - name: EVALUATOR_BURST
+              value: {{ .Values.evaluator.burst | quote }}
+            {{- end }}
+            {{- if and .Values.evaluator.maxPerHour (not (hasKey $customEnvNames "EVALUATOR_MAX_PER_HOUR")) }}
+            - name: EVALUATOR_MAX_PER_HOUR
+              value: {{ .Values.evaluator.maxPerHour | quote }}
+            {{- end }}
+            {{- end }}
+            {{- if and .Values.intelWebhook .Values.intelWebhook.url (not (hasKey $customEnvNames "EXTPROC_INTEL_WEBHOOK_URL")) }}
+            - name: EXTPROC_INTEL_WEBHOOK_URL
+              value: {{ .Values.intelWebhook.url | quote }}
+            {{- end }}
+            {{- if and $hasIntelSecretRef (not (hasKey $customEnvNames "EXTPROC_INTEL_WEBHOOK_SECRET")) }}
+            - name: EXTPROC_INTEL_WEBHOOK_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.intelWebhook.secretRef.name | quote }}
+                  key: {{ .Values.intelWebhook.secretRef.key | default "EXTPROC_INTEL_WEBHOOK_SECRET" | quote }}
+            {{- end }}
+            {{- with .Values.envs }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- if or $hasK8sSecret .Values.externalSecret.enabled (and .Values.valkeySecret .Values.valkeySecret.enabled) (and .Values.originVerifySecret .Values.originVerifySecret.enabled) $hasIntelExtSecret }}
+          envFrom:
+            {{- if and .Values.secret .Values.secret.existingSecret }}
+            - secretRef:
+                name: {{ .Values.secret.existingSecret | quote }}
+            {{- end }}
+            {{- if and .Values.secret .Values.secret.create }}
+            - secretRef:
+                name: {{ printf "%s-secret" (include "chicane.fullname" .) | quote }}
+            {{- end }}
+            {{- if .Values.externalSecret.enabled }}
+            - secretRef:
+                name: {{ include "chicane.fullname" . }}
+            {{- end }}
+            {{- if and .Values.valkeySecret .Values.valkeySecret.enabled }}
+            - secretRef:
+                name: {{ include "chicane.fullname" . }}-valkey
+            {{- end }}
+            {{- if and .Values.originVerifySecret .Values.originVerifySecret.enabled }}
+            - secretRef:
+                name: {{ include "chicane.fullname" . }}-origin-verify
+            {{- end }}
+            {{- if $hasIntelExtSecret }}
+            - secretRef:
+                name: {{ include "chicane.fullname" . }}-intel-webhook
+            {{- end }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: health
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /readyz
+              port: health
+            initialDelaySeconds: 3
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          {{- if .Values.extproc.customPolicyYaml }}
+          volumeMounts:
+            - name: custom-policy
+              mountPath: /etc/chicane/custom
+              readOnly: true
+          {{- end }}
+      {{- if .Values.extproc.customPolicyYaml }}
+      volumes:
+        - name: custom-policy
+          configMap:
+            name: {{ include "chicane.fullname" . }}-policy
+      {{- end }}

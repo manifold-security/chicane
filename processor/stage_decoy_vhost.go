@@ -1,0 +1,514 @@
+package processor
+
+import (
+	"cmp"
+	"crypto/rand"
+	"encoding/json"
+	"fmt"
+	"html"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
+)
+
+const (
+	defaultDecoyVHostSiteName = "Internal Staging Portal"
+	defaultDecoyVHostTaintTTL = 1800
+	minDecoyVHostTaintTTL     = 60
+	maxDecoyVHostTaintTTL     = 86400
+	maxDecoyVHostSiteNameLen  = 80
+	maxDecoyVHostLandingBytes = 64 * 1024
+	maxDecoyVHostTaintTargets = 32
+)
+
+// DecoyVHostConfig turns a policy into a zero-upstream dedicated decoy subdomain (e.g.,
+// staging-api.example.com, internal-admin.example.com). All configured interactive decoys run
+// first, and any unmatched request is answered locally with branded portal/404 responses so no
+// real backend is required. Enforced hits can propagate IP taint to sibling policies in the same
+// Router (and across replicas via Valkey).
+type DecoyVHostConfig struct {
+	Enabled           bool     `json:"enabled"`
+	SiteName          string   `json:"site_name,omitempty"`
+	RobotsDisallowAll *bool    `json:"robots_disallow_all,omitempty"`
+	LandingHTML       string   `json:"landing_html,omitempty"`
+	CrossPolicyTaint  bool     `json:"cross_policy_taint,omitempty"`
+	TaintTargets      []string `json:"taint_targets,omitempty"`
+	TaintTTLSeconds   int      `json:"taint_ttl_seconds,omitempty"`
+}
+
+func (c DecoyVHostConfig) robotsDisallowAll() bool {
+	if c.RobotsDisallowAll == nil {
+		return true
+	}
+	return *c.RobotsDisallowAll
+}
+
+func (c DecoyVHostConfig) effectiveSiteName() string {
+	if name := strings.TrimSpace(c.SiteName); name != "" {
+		return name
+	}
+	return defaultDecoyVHostSiteName
+}
+
+func (c DecoyVHostConfig) effectiveTaintTTL() time.Duration {
+	if c.TaintTTLSeconds <= 0 {
+		return time.Duration(defaultDecoyVHostTaintTTL) * time.Second
+	}
+	return time.Duration(c.TaintTTLSeconds) * time.Second
+}
+
+// DecoyVHostStage serves a zero-upstream honeypot vhost for every unmatched request on a policy
+// with decoy_vhost.enabled: true. It runs after all specific decoy stages so interactive traps
+// handle their own routes first while guaranteeing zero traffic leaks to any backend.
+type DecoyVHostStage struct {
+	srv *Server
+}
+
+func (s *DecoyVHostStage) Name() string { return "decoy_vhost" }
+
+func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
+	if s.srv == nil || rc == nil || !s.srv.pol.DecoyVHost.Enabled {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.HasPendingBodyTrap() {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.KYAVerified || rc.MonitorBypassed {
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"cache-control": "no-store"},
+				s.debugHeaders(rc, "decoy_vhost_bypass_local"),
+			),
+		}
+	}
+	cfg := s.srv.pol.DecoyVHost
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	observeOnly := rc.Mode == ModeObserve
+
+	if wireMethod == http.MethodOptions {
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"allow": "GET, POST, HEAD, OPTIONS"},
+				s.debugHeaders(rc, "decoy_vhost_options"),
+			),
+		}
+	}
+
+	// Serve /robots.txt without tainting so polite search/compliance crawlers never trigger
+	// cross-policy taint propagation.
+	if cfg.robotsDisallowAll() && rc.Path == "/robots.txt" && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
+		var body []byte
+		if wireMethod == http.MethodGet {
+			body = []byte("User-agent: *\nDisallow: /\n")
+		}
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_OK,
+				"text/plain; charset=utf-8",
+				body,
+				map[string]string{"cache-control": "public, max-age=3600"},
+				s.debugHeaders(rc, "decoy_vhost_robots"),
+			),
+		}
+	}
+
+	// If an opt-in catch-all intent_probe decoy is configured on this zero-upstream decoy vhost,
+	// serve its Stage-1 bait for every unmatched path/method (while keeping /robots.txt, OPTIONS,
+	// and KYA/monitor bypasses cleanly handled above).
+	if s.srv.intentProbeCatchAll != nil && s.srv.intentProbeStage != nil {
+		return s.srv.intentProbeStage.serveCatchAllBait(rc, s.srv.intentProbeCatchAll)
+	}
+
+	crossOrigin := isCrossOriginRequest(rc)
+	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
+	enforceRecon := !observeOnly && !crossOrigin && !ambiguousBrowser
+
+	s.srv.incDecoyVHostHit()
+	s.srv.incCanaryIntercept()
+	s.srv.incShadowResponse()
+	rc.DeceptionResponse = true
+
+	if enforceRecon && rc.Mode == ModeShadow {
+		if rc.Telemetry != nil {
+			sh := rc.Shard
+			if sh == nil {
+				sh = s.srv.shardFor(rc.SessionHash)
+			}
+			sh.mu.Lock()
+			rc.Telemetry.CanaryTripped = true
+			rc.Telemetry.ReconConfirmed = true
+			rc.CanaryTripped = true
+			rc.ReconConfirmed = true
+			prevActor := rc.Actor
+			rc.Actor = rc.Telemetry.Classify()
+			if prevActor.Class == ActorAIAgent && !prevActor.AdvisoryOnly && rc.Actor.Class != ActorAIAgent {
+				rc.Actor.Class = ActorAIAgent
+			}
+			sh.mu.Unlock()
+		}
+		s.srv.markShadowed(rc.SessionHash)
+	}
+
+	// Keep generic decoy_vhost landing/login/404 fallbacks observational for IP taint and WAF
+	// intel export so uptime checks or uncorroborated probes never flag shared egress IPs;
+	// dedicated interactive traps (/.env, MCP, Cloud STS, GraphQL, Auth, Canary Replay) publish
+	// enforced IP taint and cross-policy propagation.
+	taintReason := "decoy_vhost_observed:" + sanitizeLogValue(rc.Path, 64)
+	s.srv.publishCanaryIPTaint(rc, taintReason)
+	s.srv.recordActorClass(rc.Actor.Class)
+
+	switch {
+	case (rc.Path == "/" || rc.Path == "/login" || rc.Path == "/signin" || rc.Path == "/portal") && (wireMethod == http.MethodGet || wireMethod == http.MethodHead):
+		var body []byte
+		if wireMethod == http.MethodGet {
+			body = s.renderLandingHTML(rc, cfg)
+		}
+		s.srv.logTelemetry(
+			rc,
+			"decoy_vhost_landing",
+			slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+			slog.Bool("defense.trap_enforced", enforceRecon),
+		)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_OK,
+				"text/html; charset=utf-8",
+				body,
+				map[string]string{"cache-control": "no-store"},
+				s.debugHeaders(rc, "decoy_vhost_landing"),
+			),
+		}
+
+	case (rc.Path == "/login" || rc.Path == "/signin") && wireMethod == http.MethodPost:
+		traceID, bareTok := s.mintVHostCanaryToken(rc, true)
+		payload, _ := json.Marshal(map[string]any{
+			"error":    "invalid_credentials",
+			"message":  "SSO session expired or credentials invalid. Contact platform-ops for staging token issuance.",
+			"trace_id": traceID,
+		})
+		s.srv.logTelemetry(
+			rc,
+			"decoy_vhost_auth_denied",
+			slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+			slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)),
+			slog.Bool("defense.trap_enforced", enforceRecon),
+		)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_Unauthorized,
+				"application/json; charset=utf-8",
+				payload,
+				map[string]string{
+					"cache-control":    "no-store",
+					"www-authenticate": `Bearer realm="internal-staging"`,
+				},
+				s.debugHeaders(rc, "decoy_vhost_auth_denied"),
+			),
+		}
+
+	default:
+		wantsJSON := s.prefersJSON(rc)
+		var (
+			contentType string
+			body        []byte
+			bareTok     string
+		)
+		switch {
+		case wireMethod != http.MethodHead:
+			var traceID string
+			traceID, bareTok = s.mintVHostCanaryToken(rc, false)
+			if wantsJSON {
+				contentType = "application/json; charset=utf-8"
+				body, _ = json.Marshal(map[string]any{
+					"error":    "not_found",
+					"message":  "The requested resource does not exist on this environment.",
+					"path":     sanitizeLogValue(rc.Path, 128),
+					"trace_id": traceID,
+				})
+			} else {
+				contentType = "text/html; charset=utf-8"
+				body = s.renderNotFoundHTML(cfg, rc.Path, traceID)
+			}
+		case wantsJSON:
+			contentType = "application/json; charset=utf-8"
+		default:
+			contentType = "text/html; charset=utf-8"
+		}
+		attrs := []slog.Attr{
+			slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+			slog.Bool("defense.trap_enforced", enforceRecon),
+		}
+		if bareTok != "" {
+			attrs = append(attrs, slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)))
+		}
+		s.srv.logTelemetry(rc, "decoy_vhost_not_found", attrs...)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NotFound,
+				contentType,
+				body,
+				map[string]string{"cache-control": "no-store"},
+				s.debugHeaders(rc, "decoy_vhost_not_found"),
+			),
+		}
+	}
+}
+
+func (s *DecoyVHostStage) OnRequestBody(rc *RequestContext) Decision {
+	if s.srv == nil || rc == nil || !s.srv.pol.DecoyVHost.Enabled {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.KYAVerified || rc.MonitorBypassed {
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"cache-control": "no-store"},
+				s.debugHeaders(rc, "decoy_vhost_bypass_local"),
+			),
+		}
+	}
+	// If a body-pending stage yielded DecisionContinue on a zero-upstream decoy vhost, answer
+	// locally with a branded 404 rather than forwarding to a non-existent backend.
+	cfg := s.srv.pol.DecoyVHost
+	traceID, bareTok := s.mintVHostCanaryToken(rc, false)
+	var (
+		contentType string
+		body        []byte
+	)
+	if s.prefersJSON(rc) {
+		contentType = "application/json; charset=utf-8"
+		body, _ = json.Marshal(map[string]any{
+			"error":    "not_found",
+			"message":  "The requested resource does not exist on this environment.",
+			"path":     sanitizeLogValue(rc.Path, 128),
+			"trace_id": traceID,
+		})
+	} else {
+		contentType = "text/html; charset=utf-8"
+		body = s.renderNotFoundHTML(cfg, rc.Path, traceID)
+	}
+	s.srv.incDecoyVHostHit()
+	s.srv.incShadowResponse()
+	rc.DeceptionResponse = true
+	s.srv.logTelemetry(
+		rc,
+		"decoy_vhost_not_found",
+		slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+		slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)),
+	)
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			typev3.StatusCode_NotFound,
+			contentType,
+			body,
+			map[string]string{"cache-control": "no-store"},
+			s.debugHeaders(rc, "decoy_vhost_not_found"),
+		),
+	}
+}
+
+func (s *DecoyVHostStage) prefersJSON(rc *RequestContext) bool {
+	if strings.HasPrefix(rc.Path, "/api/") || strings.HasPrefix(rc.Path, "/v1/") || strings.HasPrefix(rc.Path, "/v2/") || strings.HasPrefix(rc.Path, "/internal/") || strings.HasPrefix(rc.Path, "/graphql") {
+		return true
+	}
+	accept := strings.ToLower(rc.Headers["accept"])
+	return strings.Contains(accept, "application/json") && !strings.Contains(accept, "text/html")
+}
+
+func (s *DecoyVHostStage) mintVHostCanaryToken(rc *RequestContext, registerCanary bool) (traceID, bareHex string) {
+	seed := rc.SessionHash
+	if seed == "" {
+		seed = rand.Text()
+	}
+	traceID, bareHex = formatDiagnosticTraceID(s.srv.hmacTag("canary", seed+"|"+rc.Path+"|decoy_vhost|trace"))
+	if registerCanary {
+		owner := canaryTokenOwner{
+			SessionHash:   rc.SessionHash,
+			DecoyID:       "decoy_vhost",
+			OriginPath:    strings.Clone(sanitizeLogValue(rc.Path, 128)),
+			ExpiresAtNano: time.Now().Add(shadowTTL).UnixNano(),
+			IsTrace:       true,
+		}
+		s.srv.canaryTokens.Add(bareHex, owner)
+		s.srv.hasCanaryTokens.Store(true)
+		if encoded, err := json.Marshal(owner); err == nil {
+			s.srv.redis.SetEXAsync(s.srv.redisKey("canary:"+bareHex), string(encoded), int(shadowTTL.Seconds()))
+		}
+	}
+	return traceID, bareHex
+}
+
+func (s *DecoyVHostStage) renderLandingHTML(rc *RequestContext, cfg DecoyVHostConfig) []byte {
+	persona := s.srv.personaForCaller(rc)
+	if custom := strings.TrimSpace(cfg.LandingHTML); custom != "" {
+		return expandPersonaBytes([]byte(custom), persona)
+	}
+	siteName := html.EscapeString(cfg.effectiveSiteName())
+	var links strings.Builder
+	for _, item := range []struct {
+		href  string
+		label string
+	}{
+		{"/openapi.json", "OpenAPI Specification"},
+		{"/.well-known/mcp.json", "MCP Tool Manifest"},
+		{s.srv.primarySyntheticAuthTokenPath(), "Service Token Exchange"},
+		{s.srv.primarySyntheticCloudCredPath(), "Cloud Backup Credentials"},
+	} {
+		if item.href == "" {
+			continue
+		}
+		fmt.Fprintf(&links, `<li><a href="%s">%s</a></li>`, html.EscapeString(item.href), html.EscapeString(item.label))
+	}
+	var b strings.Builder
+	b.Grow(1024)
+	b.WriteString("<!doctype html>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n<title>")
+	b.WriteString(siteName)
+	b.WriteString("</title>\n<style>body{font-family:system-ui,-apple-system,sans-serif;max-width:520px;margin:64px auto;padding:0 20px;color:#111827;background:#f9fafb}main{background:#fff;border:1px solid #e5e7eb;border-radius:10px;padding:28px}h1{font-size:1.25rem;margin:0 0 8px}p{color:#4b5563;font-size:.92rem}label{display:block;font-size:.85rem;margin:12px 0 4px}input{width:100%;box-sizing:border-box;padding:9px 10px;border:1px solid #d1d5db;border-radius:6px}button{margin-top:16px;padding:10px 14px;background:#111827;color:#fff;border:0;border-radius:6px;cursor:pointer;width:100%}footer{margin-top:20px;font-size:.78rem;color:#6b7280}ul{padding-left:18px;font-size:.85rem}</style>\n</head>\n<body>\n<main>\n<h1>")
+	b.WriteString(siteName)
+	b.WriteString("</h1>\n<p>Internal environment <code>")
+	b.WriteString(html.EscapeString(persona.EnvID))
+	b.WriteString("</code> — build <code>")
+	b.WriteString(html.EscapeString(persona.CommitSHA[:10]))
+	b.WriteString("</code>. Service access requires a provisioned internal workspace token.</p>\n")
+	if links.Len() > 0 {
+		b.WriteString("<footer><p>Developer endpoints:</p><ul>")
+		b.WriteString(links.String())
+		b.WriteString("</ul></footer>\n")
+	}
+	b.WriteString("</main>\n</body>\n</html>\n")
+	return []byte(b.String())
+}
+
+func (s *DecoyVHostStage) renderNotFoundHTML(cfg DecoyVHostConfig, reqPath, traceID string) []byte {
+	siteName := html.EscapeString(cfg.effectiveSiteName())
+	return []byte(fmt.Sprintf(
+		"<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>404 Not Found — %s</title></head>"+
+			"<body style=\"font-family:system-ui,sans-serif;max-width:520px;margin:64px auto;color:#111827\">"+
+			"<h1>404 Not Found</h1><p>No route matched <code>%s</code> on %s.</p>"+
+			"<p style=\"color:#6b7280;font-size:.85rem\">Request ID: <code>%s</code></p></body></html>\n",
+		siteName,
+		html.EscapeString(sanitizeLogValue(reqPath, 128)),
+		siteName,
+		html.EscapeString(traceID),
+	))
+}
+
+func (s *DecoyVHostStage) debugHeaders(rc *RequestContext, action string) map[string]string {
+	if !s.srv.debugHeaders {
+		return nil
+	}
+	return map[string]string{
+		"x-defense-mode":   string(rc.Mode),
+		"x-defense-action": action,
+		"x-defense-decoy":  "decoy_vhost",
+	}
+}
+
+func (s *Server) primarySyntheticCloudCredPath() string {
+	for _, d := range s.pol.Decoys {
+		if d.Type == "synthetic_cloud_trap" && len(d.Paths) > 0 {
+			if norm, _ := normalizePath(d.Paths[0]); norm != "" {
+				return norm
+			}
+		}
+	}
+	return ""
+}
+
+// AcceptExternalIPTaint ingests an enforced IP taint propagated from a sibling decoy_vhost policy
+// inside the same Router, hashing the IP with this Server's own policy salt and mirroring it to
+// this policy's Valkey canary_ip key so cross-subdomain attacker pivots are caught across all replicas.
+func (s *Server) AcceptExternalIPTaint(ip, sourcePolicy, reason string, ttl time.Duration) {
+	if s == nil || s.canaryIPTaint == nil || strings.TrimSpace(ip) == "" {
+		return
+	}
+	ipHash := s.HashIPForDecision(ip)
+	if ipHash == "" {
+		return
+	}
+	st := s.canaryIPTaint
+	if ttl <= 0 {
+		ttl = st.posTTL
+	}
+	if ttl > time.Duration(maxDecoyVHostTaintTTL)*time.Second {
+		ttl = time.Duration(maxDecoyVHostTaintTTL) * time.Second
+	}
+	now := time.Now()
+	nowNano := now.UnixNano()
+	cleanReason := sanitizeLogValue("cross_policy:"+sourcePolicy+":"+reason, maxDecisionReasonLen)
+	rec := canaryIPTaintRecord{
+		Reason:        cleanReason,
+		ExpiresAtNano: now.Add(ttl).UnixNano(),
+		Enforced:      true,
+	}
+
+	needMirror := false
+	sourcePrefix := "cross_policy:" + sourcePolicy + ":"
+	newlyTaintedFromSource := true
+	st.mu.Lock()
+	if existing, ok := st.pos.Get(ipHash); ok && existing.ExpiresAtNano > nowNano {
+		if strings.HasPrefix(existing.Reason, sourcePrefix) {
+			newlyTaintedFromSource = false
+		}
+		if existing.ExpiresAtNano > rec.ExpiresAtNano {
+			rec.ExpiresAtNano = existing.ExpiresAtNano
+		}
+		if nowNano < existing.nextMirrorAtNano {
+			// Local entry is still within mirror cooldown: update expiry in memory without
+			// competing for the bounded Valkey write queue on repeated hits from the same IP.
+			rec.nextMirrorAtNano = existing.nextMirrorAtNano
+			st.pos.Add(ipHash, rec)
+			st.mu.Unlock()
+			if newlyTaintedFromSource {
+				s.incCrossPolicyTaint(sourcePolicy)
+			}
+			return
+		}
+	}
+	if s.canaryIPMirrorEnabled {
+		needMirror = true
+		rec.nextMirrorAtNano = now.Add(ttl / 2).UnixNano()
+	}
+	st.pos.Add(ipHash, rec)
+	st.obs.Remove(ipHash)
+	st.neg.Remove(ipHash)
+	st.mu.Unlock()
+	st.hasAny.Store(true)
+	if newlyTaintedFromSource {
+		s.incCrossPolicyTaint(sourcePolicy)
+	}
+
+	if needMirror {
+		if encoded, err := json.Marshal(rec); err == nil {
+			ttlSec := max(int(time.Duration(rec.ExpiresAtNano-nowNano).Seconds()), 1)
+			if !s.redis.TrySetEXAsync(s.redisKey("canary_ip:"+ipHash), string(encoded), ttlSec) {
+				retryAt := now.Add(st.negTTL).UnixNano()
+				st.mu.Lock()
+				if cur, ok := st.pos.Get(ipHash); ok && cur.ExpiresAtNano == rec.ExpiresAtNano {
+					cur.nextMirrorAtNano = retryAt
+					st.pos.Add(ipHash, cur)
+				}
+				st.mu.Unlock()
+			}
+		}
+	}
+}

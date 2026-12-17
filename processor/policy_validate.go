@@ -1,0 +1,1574 @@
+package processor
+
+import (
+	"cmp"
+	"errors"
+	"fmt"
+	"maps"
+	"math"
+	"mime"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"unicode/utf8"
+)
+
+// Validate enforces structural requirements on the policy fields consumed by extproc so typos or
+// null/empty configs fail fast during startup and validate-policy checks.
+func (p *PolicySubset) Validate() error {
+	if strings.TrimSpace(p.Name) == "" {
+		return errors.New("policy name is required")
+	}
+	if strings.TrimSpace(p.Session.CookieName) == "" {
+		return errors.New("session.cookie_name is required")
+	}
+	if p.EvaluatorModel != "" {
+		em := p.EvaluatorModel
+		if len(em) > 256 || !utf8.ValidString(em) || strings.TrimSpace(em) != em {
+			return fmt.Errorf("evaluator_model %q must be a trimmed valid UTF-8 string up to 256 bytes without leading or trailing whitespace", p.EvaluatorModel)
+		}
+		for _, r := range em {
+			if r < 0x20 || r == 0x7f {
+				return fmt.Errorf("evaluator_model %q must not contain control characters", p.EvaluatorModel)
+			}
+		}
+	}
+	if p.Session.TrustedXFFHops < 0 || p.Session.TrustedXFFHops > 10 {
+		return fmt.Errorf("session.trusted_xff_hops %d must be between 0 and 10", p.Session.TrustedXFFHops)
+	}
+	if p.Session.TrustCloudFrontJA4 && p.Session.TrustIngressJA4 {
+		return errors.New("session.trust_cloudfront_ja4 and session.trust_ingress_ja4 are mutually exclusive")
+	}
+	if p.Session.CloudFrontOriginVerifyHeader.Set {
+		hdr := strings.TrimSpace(p.Session.CloudFrontOriginVerifyHeader.Value)
+		if hdr == "" {
+			return errors.New("session.cloudfront_origin_verify_header must not be empty or null when specified")
+		}
+		if !p.Session.TrustCloudFrontJA4 {
+			return errors.New("session.cloudfront_origin_verify_header requires session.trust_cloudfront_ja4: true")
+		}
+		if !isSafeToken(hdr) {
+			return fmt.Errorf("session.cloudfront_origin_verify_header %q contains invalid characters", p.Session.CloudFrontOriginVerifyHeader.Value)
+		}
+		lowerHdr := strings.ToLower(hdr)
+		for _, pfx := range []string{"x-kya-", "x-amz-", "x-edge-", "x-envoy-", "cloudfront-"} {
+			if strings.HasPrefix(lowerHdr, pfx) {
+				return fmt.Errorf("session.cloudfront_origin_verify_header %q must not use reserved prefix %q", p.Session.CloudFrontOriginVerifyHeader.Value, pfx)
+			}
+		}
+		switch lowerHdr {
+		case "host", "cookie", "authorization", "content-length", "content-type", "user-agent",
+			"accept", "accept-language", "referer", "origin", "range", "request-range",
+			"cache-control", "connection", "expect", "if-match", "if-modified-since",
+			"if-none-match", "if-range", "if-unmodified-since", "max-forwards", "pragma",
+			"proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
+			"transfer-encoding", "upgrade", "via",
+			"sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
+			"x-agent-model", "x-llm-model", "x-agent-harness", "x-client-harness",
+			"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-method",
+			"x-forwarded-port", "x-forwarded-uri",
+			"x-original-host", "x-original-method", "x-original-uri", "x-original-url", "x-real-ip",
+			"x-ja4", "x-tls-ja4", MonitorTokenHeader:
+			return fmt.Errorf("session.cloudfront_origin_verify_header %q must not reuse a CloudFront-restricted, standard, telemetry, or JA4 header", p.Session.CloudFrontOriginVerifyHeader.Value)
+		}
+		if conflict := policyHeaderConflict(p, lowerHdr); conflict != "" {
+			return fmt.Errorf("session.cloudfront_origin_verify_header %q conflicts with %s", p.Session.CloudFrontOriginVerifyHeader.Value, conflict)
+		}
+	}
+	if fp := p.Session.CDNFormProof; fp.Enabled {
+		mintPath := cmp.Or(strings.TrimSpace(fp.MintPath), defaultCDNProofMintPath)
+		if !strings.HasPrefix(mintPath, "/") || strings.ContainsAny(mintPath, "? \t\r\n") {
+			return fmt.Errorf("session.cdn_form_proof.mint_path %q must start with '/' and omit query strings/whitespace", fp.MintPath)
+		}
+		if strings.Contains(strings.ToLower(mintPath), "%2f") {
+			return fmt.Errorf("session.cdn_form_proof.mint_path %q must not contain percent-encoded path separators", fp.MintPath)
+		}
+		mintNorm, _ := normalizePath(mintPath)
+		if isTemplatePath(mintPath) || isTemplatePath(mintNorm) {
+			return fmt.Errorf("session.cdn_form_proof.mint_path %q must be a literal path without {param} templates", fp.MintPath)
+		}
+		if fp.TTLSeconds != 0 && (fp.TTLSeconds < 30 || fp.TTLSeconds > 86400) {
+			return fmt.Errorf("session.cdn_form_proof.ttl_seconds %d must be between 30 and 86400", fp.TTLSeconds)
+		}
+		effCookie := cmp.Or(strings.TrimSpace(fp.CookieName), defaultCDNProofCookieName)
+		if !isSafeToken(effCookie) {
+			return fmt.Errorf("session.cdn_form_proof.cookie_name %q contains invalid characters", fp.CookieName)
+		}
+		if effCookie == strings.TrimSpace(p.Session.CookieName) {
+			return fmt.Errorf("session.cdn_form_proof.cookie_name %q must differ from session.cookie_name", effCookie)
+		}
+		if fp.HeaderName != "" && !isSafeToken(fp.HeaderName) {
+			return fmt.Errorf("session.cdn_form_proof.header_name %q contains invalid characters", fp.HeaderName)
+		}
+		if strings.EqualFold(strings.TrimSpace(fp.HeaderName), MonitorTokenHeader) {
+			return fmt.Errorf("session.cdn_form_proof.header_name %q conflicts with reserved monitor header", fp.HeaderName)
+		}
+		if fp.AttestationHeader != "" && !isSafeToken(fp.AttestationHeader) {
+			return fmt.Errorf("session.cdn_form_proof.attestation_header %q contains invalid characters", fp.AttestationHeader)
+		}
+		if strings.EqualFold(strings.TrimSpace(fp.AttestationHeader), MonitorTokenHeader) {
+			return fmt.Errorf("session.cdn_form_proof.attestation_header %q conflicts with reserved monitor header", fp.AttestationHeader)
+		}
+		if fp.ViewerScheme != "" && fp.ViewerScheme != "http" && fp.ViewerScheme != "https" {
+			return fmt.Errorf("session.cdn_form_proof.viewer_scheme %q must be 'http' or 'https'", fp.ViewerScheme)
+		}
+	}
+	for i, h := range p.Hosts {
+		if !isValidLiteralHostname(h) {
+			return fmt.Errorf("hosts[%d] %q must be a literal hostname without wildcards, scheme, port, or whitespace", i, h)
+		}
+	}
+	for i, sp := range p.Routing.StaticPrefixes {
+		if !strings.HasPrefix(sp, "/") || strings.ContainsAny(sp, "? \t\r\n") {
+			return fmt.Errorf("routing.static_prefixes[%d] %q must start with '/' and omit query strings/whitespace", i, sp)
+		}
+	}
+	for i, fr := range p.Routing.FormRenderRoutes {
+		if !strings.HasPrefix(fr, "/") || strings.ContainsAny(fr, "? \t\r\n") {
+			return fmt.Errorf("routing.form_render_routes[%d] %q must start with '/' and omit query strings/whitespace", i, fr)
+		}
+	}
+	for i, fp := range p.Routing.FormRenderPrefixes {
+		if !strings.HasPrefix(fp, "/") || strings.ContainsAny(fp, "? \t\r\n") {
+			return fmt.Errorf("routing.form_render_prefixes[%d] %q must start with '/' and omit query strings/whitespace", i, fp)
+		}
+	}
+	if len(p.Routing.ProtectedWrites) == 0 && len(p.Decoys) == 0 && len(p.Rules) == 0 && !p.DecoyVHost.Enabled && (!p.EntityGraph.Enabled || len(p.Routing.TrackedActions) == 0) {
+		return errors.New("policy must define at least one protected_writes route, decoy, CEL rule, enabled decoy_vhost, or enabled entity_graph tracked_actions route")
+	}
+	if _, err := compileCELRules(p.Rules); err != nil {
+		return fmt.Errorf("validate CEL rules: %w", err)
+	}
+	hasStatefulShadow := false
+	for _, d := range p.Decoys {
+		if d.Type == "stateful_shadow_crud" {
+			hasStatefulShadow = true
+			break
+		}
+	}
+	if len(p.Routing.ProtectedWrites) == 0 && !hasStatefulShadow {
+		for i, r := range p.Rules {
+			if r.Action == CELActionShadow {
+				return fmt.Errorf("rules[%d] (%q) uses action \"shadow\", which requires at least one protected_writes route or stateful_shadow_crud decoy", i, r.ID)
+			}
+		}
+	}
+	trackedByCanon := make(map[string]*EntityExtractSpec, len(p.Routing.TrackedActions))
+	enforcingEG := p.EntityGraph.Enabled && p.EntityGraph.HoldAction != "" && p.EntityGraph.HoldAction != EntityHoldObserve
+	for i, ta := range p.Routing.TrackedActions {
+		switch ta.Method {
+		case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		default:
+			return fmt.Errorf("routing.tracked_actions[%d].method %q must be a standard uppercase HTTP method without whitespace", i, ta.Method)
+		}
+		if !strings.HasPrefix(ta.Path, "/") || strings.ContainsAny(ta.Path, "? \t\r\n") {
+			return fmt.Errorf("routing.tracked_actions[%d].path %q must start with '/' and omit query strings/whitespace", i, ta.Path)
+		}
+		norm, _ := normalizePath(ta.Path)
+		if isTemplatePath(ta.Path) || isTemplatePath(norm) {
+			if _, err := parseTemplateSegments(norm); err != nil {
+				return fmt.Errorf("routing.tracked_actions[%d].path: %w", i, err)
+			}
+		}
+		if strings.TrimSpace(ta.Action) == "" {
+			return fmt.Errorf("routing.tracked_actions[%d].action is required", i)
+		}
+		if err := validateEntityExtractSpecForRoute(ta.Extract, len(splitPathSegments(norm)), fmt.Sprintf("routing.tracked_actions[%d].extract", i)); err != nil {
+			return err
+		}
+		if p.EntityGraph.PublicAccountless {
+			if err := validatePublicAccountlessExtract(ta.Extract, fmt.Sprintf("routing.tracked_actions[%d].extract", i)); err != nil {
+				return err
+			}
+		}
+		if enforcingEG && ta.Extract != nil && ta.Extract.Account != nil &&
+			ta.Extract.Account.From != "header" && ta.Extract.Account.From != "jwt_claim" {
+			return fmt.Errorf("routing.tracked_actions[%d].extract.account.from %q is client-controlled and cannot be used with enforcing hold_action %q; use header or jwt_claim from a trusted ingress, or use hold_action: observe", i, ta.Extract.Account.From, p.EntityGraph.HoldAction)
+		}
+		canon := canonicalTemplateKey(strings.ToUpper(ta.Method), norm)
+		if _, dup := trackedByCanon[canon]; dup {
+			return fmt.Errorf("routing.tracked_actions[%d] duplicate route %q", i, canon)
+		}
+		trackedByCanon[canon] = ta.Extract
+	}
+	seenProtectedCanon := make(map[string]struct{}, len(p.Routing.ProtectedWrites))
+	for i, pw := range p.Routing.ProtectedWrites {
+		if len(pw.PrecursorActions) > 0 {
+			if pw.PrecursorWindowSeconds < 0 || int64(pw.PrecursorWindowSeconds) > math.MaxInt64/1000 {
+				return fmt.Errorf("routing.protected_writes[%d].precursor_window_seconds must be nonnegative and fit in milliseconds", i)
+			}
+			for j, action := range pw.PrecursorActions {
+				if slices.Contains(pw.PrecursorActions[:j], action) || !slices.ContainsFunc(p.Routing.TrackedActions, func(ta TrackedActionSpec) bool {
+					return ta.Action == action
+				}) {
+					return fmt.Errorf("routing.protected_writes[%d].precursor_actions must be distinct tracked actions", i)
+				}
+			}
+		}
+		switch pw.Method {
+		case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		default:
+			return fmt.Errorf("routing.protected_writes[%d].method %q must be a standard uppercase HTTP method without whitespace", i, pw.Method)
+		}
+		if !strings.HasPrefix(pw.Path, "/") || strings.ContainsAny(pw.Path, "? \t\r\n") {
+			return fmt.Errorf("routing.protected_writes[%d].path %q must start with '/' and omit query strings/whitespace", i, pw.Path)
+		}
+		norm, _ := normalizePath(pw.Path)
+		if isTemplatePath(pw.Path) || isTemplatePath(norm) {
+			if _, err := parseTemplateSegments(norm); err != nil {
+				return fmt.Errorf("routing.protected_writes[%d].path: %w", i, err)
+			}
+		}
+		segCount := len(splitPathSegments(norm))
+		if err := validateEntityExtractSpecForRoute(pw.Extract, segCount, fmt.Sprintf("routing.protected_writes[%d].extract", i)); err != nil {
+			return err
+		}
+		canon := canonicalTemplateKey(strings.ToUpper(pw.Method), norm)
+		if _, dup := seenProtectedCanon[canon]; dup {
+			return fmt.Errorf("routing.protected_writes[%d] duplicate route %q", i, canon)
+		}
+		seenProtectedCanon[canon] = struct{}{}
+		merged := mergeExtractSpecs(trackedByCanon[canon], pw.Extract)
+		if merged != nil {
+			if err := validateEntityExtractSpecForRoute(merged, segCount, fmt.Sprintf("routing.protected_writes[%d].extract", i)); err != nil {
+				return err
+			}
+			if p.EntityGraph.PublicAccountless {
+				if err := validatePublicAccountlessExtract(merged, fmt.Sprintf("routing.protected_writes[%d].extract", i)); err != nil {
+					return err
+				}
+			}
+			if enforcingEG {
+				if (merged.SLSAVerified != nil && merged.SLSAVerified.From == "json") || (merged.CITrusted != nil && merged.CITrusted.From == "json") {
+					return fmt.Errorf("routing.protected_writes[%d].extract cannot use unverified JSON provenance booleans with enforcing hold_action %q; supply verified ingress headers or use hold_action: observe", i, p.EntityGraph.HoldAction)
+				}
+			}
+		}
+		if enforcingEG && !p.EntityGraph.PublicAccountless {
+			if merged == nil || merged.Account == nil {
+				return fmt.Errorf("routing.protected_writes[%d] requires an effective extract.account when entity_graph enforcing hold_action %q is enabled", i, p.EntityGraph.HoldAction)
+			}
+			if merged.Account.From != "header" && merged.Account.From != "jwt_claim" {
+				return fmt.Errorf("routing.protected_writes[%d].extract.account.from %q is client-controlled and cannot be used with enforcing hold_action %q; use header or jwt_claim from a trusted ingress, or use hold_action: observe", i, merged.Account.From, p.EntityGraph.HoldAction)
+			}
+		}
+	}
+	if dt := p.DeceptionTiming; dt.MinMs < 0 || dt.MaxMs < 0 || dt.MinMs > maxDeceptionDelayMs || dt.MaxMs > maxDeceptionDelayMs {
+		return fmt.Errorf("deception_timing min_ms (%d) and max_ms (%d) must be between 0 and %d", dt.MinMs, dt.MaxMs, maxDeceptionDelayMs)
+	}
+	if p.DeceptionTiming.MinMs > p.DeceptionTiming.MaxMs {
+		return fmt.Errorf("deception_timing min_ms (%d) must not exceed max_ms (%d)", p.DeceptionTiming.MinMs, p.DeceptionTiming.MaxMs)
+	}
+	if err := validateDeceptionHeadersConfig(p.DeceptionHeaders); err != nil {
+		return err
+	}
+	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" {
+		if vh.Enabled && len(p.Hosts) == 0 {
+			return errors.New("decoy_vhost.enabled requires at least one explicit hostname in hosts")
+		}
+		if vh.Enabled && len(p.Routing.ProtectedWrites) > 0 {
+			return errors.New("decoy_vhost.enabled is a zero-upstream honeypot mode and cannot declare routing.protected_writes")
+		}
+		if vh.CrossPolicyTaint && !vh.Enabled {
+			return errors.New("decoy_vhost.cross_policy_taint requires decoy_vhost.enabled: true")
+		}
+		if !vh.CrossPolicyTaint && len(vh.TaintTargets) > 0 {
+			return errors.New("decoy_vhost.taint_targets requires decoy_vhost.cross_policy_taint: true")
+		}
+		if !vh.CrossPolicyTaint && vh.TaintTTLSeconds != 0 {
+			return errors.New("decoy_vhost.taint_ttl_seconds requires decoy_vhost.cross_policy_taint: true")
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(vh.SiteName)) > maxDecoyVHostSiteNameLen {
+			return fmt.Errorf("decoy_vhost.site_name length %d exceeds maximum of %d characters", utf8.RuneCountInString(strings.TrimSpace(vh.SiteName)), maxDecoyVHostSiteNameLen)
+		}
+		if len(vh.LandingHTML) > maxDecoyVHostLandingBytes {
+			return fmt.Errorf("decoy_vhost.landing_html size %d exceeds maximum of %d bytes", len(vh.LandingHTML), maxDecoyVHostLandingBytes)
+		}
+		if vh.TaintTTLSeconds != 0 && (vh.TaintTTLSeconds < minDecoyVHostTaintTTL || vh.TaintTTLSeconds > maxDecoyVHostTaintTTL) {
+			return fmt.Errorf("decoy_vhost.taint_ttl_seconds %d must be between %d and %d", vh.TaintTTLSeconds, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL)
+		}
+		if len(vh.TaintTargets) > maxDecoyVHostTaintTargets {
+			return fmt.Errorf("decoy_vhost.taint_targets count %d exceeds maximum of %d", len(vh.TaintTargets), maxDecoyVHostTaintTargets)
+		}
+		seenTargets := make(map[string]struct{}, len(vh.TaintTargets))
+		for j, tgt := range vh.TaintTargets {
+			trimmed := strings.TrimSpace(tgt)
+			if trimmed == "" || len(trimmed) > 128 || strings.ContainsAny(trimmed, " \t\r\n") {
+				return fmt.Errorf("decoy_vhost.taint_targets[%d] %q must be a non-empty policy name without whitespace (max 128 chars)", j, tgt)
+			}
+			if trimmed == p.Name {
+				return fmt.Errorf("decoy_vhost.taint_targets[%d] %q must not reference its own policy", j, trimmed)
+			}
+			if _, dup := seenTargets[trimmed]; dup {
+				return fmt.Errorf("decoy_vhost.taint_targets[%d] %q is duplicated", j, trimmed)
+			}
+			seenTargets[trimmed] = struct{}{}
+		}
+	}
+	if p.Thresholds.Tier2Confirm != nil {
+		tc := *p.Thresholds.Tier2Confirm
+		if math.IsNaN(tc) || math.IsInf(tc, 0) || tc <= 0 || tc > 1.0 {
+			return fmt.Errorf("thresholds.tier2_confirm %v must be in (0.0, 1.0]", tc)
+		}
+	}
+	if err := validateEntityGraphConfig(&p.EntityGraph); err != nil {
+		return err
+	}
+	if enforcingEG {
+		if len(p.EntityGraph.CedarPolicies)+len(p.EntityGraph.compiledCedar) == 0 {
+			return fmt.Errorf("entity_graph with enforcing hold_action %q requires at least one cedar_policies entry", p.EntityGraph.HoldAction)
+		}
+		if len(p.Routing.ProtectedWrites) == 0 {
+			return fmt.Errorf("entity_graph with enforcing hold_action %q requires at least one routing.protected_writes route", p.EntityGraph.HoldAction)
+		}
+		if !p.EntityGraph.PublicAccountless && !p.EntityGraph.TrustedIngress {
+			return fmt.Errorf("entity_graph with enforcing hold_action %q requires entity_graph.trusted_ingress: true (confirming upstream ingress/Envoy jwt_authn validates JWTs and strips untrusted identity/provenance headers), or use hold_action: observe", p.EntityGraph.HoldAction)
+		}
+	}
+	seenDecoyIDs := make(map[string]struct{}, len(p.Decoys))
+	templateDecoyIDs := make(map[string]struct{}, len(p.Decoys))
+	decoyPathOwner := make(map[string]string)
+	intentProbeCatchAllID := ""
+	for i, d := range p.Decoys {
+		if strings.TrimSpace(d.ID) == "" {
+			return fmt.Errorf("decoys[%d].id is required", i)
+		}
+		if _, dup := seenDecoyIDs[d.ID]; dup {
+			return fmt.Errorf("decoys[%d] duplicate decoy id %q", i, d.ID)
+		}
+		seenDecoyIDs[d.ID] = struct{}{}
+		switch d.Type {
+		case "text_template", "json_template":
+			templateDecoyIDs[d.ID] = struct{}{}
+		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe":
+		default:
+			return fmt.Errorf("decoys[%d] (%q) has unsupported type %q", i, d.ID, d.Type)
+		}
+		if d.NearMissGate != nil {
+			if d.Type != "near_miss_gate" {
+				return fmt.Errorf("decoys[%d] (%q) near_miss_gate config is only valid for type near_miss_gate", i, d.ID)
+			}
+			if len(d.NearMissGate.RequiredFields) > maxNearMissGateFields {
+				return fmt.Errorf("decoys[%d] (%q) near_miss_gate.required_fields count %d exceeds maximum of %d", i, d.ID, len(d.NearMissGate.RequiredFields), maxNearMissGateFields)
+			}
+			for j, f := range d.NearMissGate.RequiredFields {
+				ft := strings.TrimSpace(f)
+				if ft == "" || len(ft) > maxNearMissGateFieldLen {
+					return fmt.Errorf("decoys[%d] (%q) near_miss_gate.required_fields[%d] must be 1..%d chars", i, d.ID, j, maxNearMissGateFieldLen)
+				}
+			}
+			if len(d.NearMissGate.Steps) > maxNearMissGateSteps {
+				return fmt.Errorf("decoys[%d] (%q) near_miss_gate.steps count %d exceeds maximum of %d", i, d.ID, len(d.NearMissGate.Steps), maxNearMissGateSteps)
+			}
+			for j, st := range d.NearMissGate.Steps {
+				stt := strings.TrimSpace(st)
+				if stt == "" || len(stt) > maxNearMissGateStepLen {
+					return fmt.Errorf("decoys[%d] (%q) near_miss_gate.steps[%d] must be 1..%d chars", i, d.ID, j, maxNearMissGateStepLen)
+				}
+			}
+			if nu := strings.TrimSpace(d.NearMissGate.NextURL); nu != "" {
+				if len(nu) > maxNearMissGateURLLen || !strings.HasPrefix(nu, "/") || strings.HasPrefix(nu, "//") || strings.ContainsRune(nu, '\\') || !isPrintableASCIIPath(nu) {
+					return fmt.Errorf("decoys[%d] (%q) near_miss_gate.next_url %q must be an origin-relative path starting with a single '/' (max %d printable ASCII chars, no whitespace or backslashes)", i, d.ID, nu, maxNearMissGateURLLen)
+				}
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "near_miss_gate.token_prefix", d.NearMissGate.TokenPrefix, maxNearMissGatePrefixLen); err != nil {
+				return err
+			}
+		}
+		if d.SyntheticAuth != nil {
+			if d.Type != "synthetic_auth_trap" {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth config is only valid for type synthetic_auth_trap", i, d.ID)
+			}
+			if iss := strings.TrimSpace(d.SyntheticAuth.Issuer); len(iss) > maxSyntheticAuthStringLen {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.issuer exceeds maximum length %d", i, d.ID, maxSyntheticAuthStringLen)
+			}
+			if aud := strings.TrimSpace(d.SyntheticAuth.Audience); len(aud) > maxSyntheticAuthStringLen {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.audience exceeds maximum length %d", i, d.ID, maxSyntheticAuthStringLen)
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "synthetic_auth.token_prefix", d.SyntheticAuth.TokenPrefix, maxSyntheticAuthPrefixLen); err != nil {
+				return err
+			}
+			if d.SyntheticAuth.TTLSeconds != 0 && (d.SyntheticAuth.TTLSeconds < minSyntheticAuthTTLSec || d.SyntheticAuth.TTLSeconds > maxSyntheticAuthTTLSec) {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.ttl_seconds %d must be between %d and %d", i, d.ID, d.SyntheticAuth.TTLSeconds, minSyntheticAuthTTLSec, maxSyntheticAuthTTLSec)
+			}
+			if nu := strings.TrimSpace(d.SyntheticAuth.NextURL); nu != "" {
+				if len(nu) > maxSyntheticAuthURLLen || !strings.HasPrefix(nu, "/") || strings.HasPrefix(nu, "//") || strings.ContainsRune(nu, '\\') || !isPrintableASCIIPath(nu) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.next_url %q must be an origin-relative path starting with a single '/' (max %d printable ASCII chars, no whitespace or backslashes)", i, d.ID, nu, maxSyntheticAuthURLLen)
+				}
+				if _, err := url.Parse(nu); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.next_url %q is not a valid URL: %w", i, d.ID, nu, err)
+				}
+			}
+			if paths := d.SyntheticAuth.ProtectedReadPaths; paths != nil && len(paths) == 0 {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths must contain at least one path when specified", i, d.ID)
+			}
+			if len(d.SyntheticAuth.ProtectedReadPaths) > maxSyntheticAuthReadPaths {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths count %d exceeds maximum of %d", i, d.ID, len(d.SyntheticAuth.ProtectedReadPaths), maxSyntheticAuthReadPaths)
+			}
+		}
+		if d.SyntheticGraphQL != nil {
+			if d.Type != "synthetic_graphql_trap" {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_graphql config is only valid for type synthetic_graphql_trap", i, d.ID)
+			}
+			if sn := strings.TrimSpace(d.SyntheticGraphQL.ServiceName); utf8.RuneCountInString(sn) > maxSyntheticGraphQLServiceLen {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_graphql.service_name exceeds maximum length %d", i, d.ID, maxSyntheticGraphQLServiceLen)
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "synthetic_graphql.token_prefix", d.SyntheticGraphQL.TokenPrefix, maxSyntheticGraphQLPrefixLen); err != nil {
+				return err
+			}
+			for _, ref := range []struct {
+				field string
+				val   string
+			}{
+				{"auth_endpoint", strings.TrimSpace(d.SyntheticGraphQL.AuthEndpoint)},
+				{"unlock_endpoint", strings.TrimSpace(d.SyntheticGraphQL.UnlockEndpoint)},
+				{"next_url", strings.TrimSpace(d.SyntheticGraphQL.NextURL)},
+			} {
+				if ref.val == "" {
+					continue
+				}
+				if len(ref.val) > maxSyntheticGraphQLURLLen || !strings.HasPrefix(ref.val, "/") || strings.HasPrefix(ref.val, "//") || strings.ContainsRune(ref.val, '\\') || !isPrintableASCIIPath(ref.val) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_graphql.%s %q must be an origin-relative path starting with a single '/' (max %d printable ASCII chars, no whitespace or backslashes)", i, d.ID, ref.field, ref.val, maxSyntheticGraphQLURLLen)
+				}
+				if _, err := url.Parse(ref.val); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_graphql.%s %q is not a valid URL: %w", i, d.ID, ref.field, ref.val, err)
+				}
+			}
+		}
+		if d.SyntheticMCP != nil {
+			if d.Type != "synthetic_mcp_trap" {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_mcp config is only valid for type synthetic_mcp_trap", i, d.ID)
+			}
+			if sn := strings.TrimSpace(d.SyntheticMCP.ServerName); utf8.RuneCountInString(sn) > maxSyntheticMCPServerNameLen {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.server_name exceeds maximum length %d", i, d.ID, maxSyntheticMCPServerNameLen)
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "synthetic_mcp.token_prefix", d.SyntheticMCP.TokenPrefix, maxSyntheticMCPPrefixLen); err != nil {
+				return err
+			}
+			for _, ref := range []struct {
+				field string
+				val   string
+			}{
+				{"auth_endpoint", strings.TrimSpace(d.SyntheticMCP.AuthEndpoint)},
+				{"unlock_endpoint", strings.TrimSpace(d.SyntheticMCP.UnlockEndpoint)},
+				{"next_url", strings.TrimSpace(d.SyntheticMCP.NextURL)},
+			} {
+				if ref.val == "" {
+					continue
+				}
+				if len(ref.val) > maxSyntheticMCPURLLen || !strings.HasPrefix(ref.val, "/") || strings.HasPrefix(ref.val, "//") || strings.ContainsRune(ref.val, '\\') || !isPrintableASCIIPath(ref.val) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.%s %q must be an origin-relative path starting with a single '/' (max %d printable ASCII chars, no whitespace or backslashes)", i, d.ID, ref.field, ref.val, maxSyntheticMCPURLLen)
+				}
+				if _, err := url.Parse(ref.val); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.%s %q is not a valid URL: %w", i, d.ID, ref.field, ref.val, err)
+				}
+			}
+		}
+		if d.SyntheticCloud != nil {
+			if d.Type != "synthetic_cloud_trap" {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud config is only valid for type synthetic_cloud_trap", i, d.ID)
+			}
+			for _, sf := range []struct {
+				field string
+				val   string
+			}{
+				{"provider", strings.TrimSpace(d.SyntheticCloud.Provider)},
+				{"role_name", strings.TrimSpace(d.SyntheticCloud.RoleName)},
+				{"region", strings.TrimSpace(d.SyntheticCloud.Region)},
+				{"bucket_name", strings.TrimSpace(d.SyntheticCloud.BucketName)},
+			} {
+				if sf.val != "" && (len(sf.val) > maxSyntheticCloudStringLen || !isSafeToken(sf.val)) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.%s %q must be a safe token up to %d chars", i, d.ID, sf.field, sf.val, maxSyntheticCloudStringLen)
+				}
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "synthetic_cloud.token_prefix", d.SyntheticCloud.TokenPrefix, maxSyntheticCloudPrefixLen); err != nil {
+				return err
+			}
+			if d.SyntheticCloud.PresignPaths != nil && len(d.SyntheticCloud.PresignPaths) == 0 {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths must not be empty when specified (omit the field to use %q)", i, d.ID, defaultSyntheticCloudPresignPath)
+			}
+			if len(d.SyntheticCloud.PresignPaths) > maxSyntheticCloudPresignPaths {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths count %d exceeds maximum of %d", i, d.ID, len(d.SyntheticCloud.PresignPaths), maxSyntheticCloudPresignPaths)
+			}
+			for _, ref := range []struct {
+				field string
+				val   string
+			}{
+				{"auth_endpoint", strings.TrimSpace(d.SyntheticCloud.AuthEndpoint)},
+				{"unlock_endpoint", strings.TrimSpace(d.SyntheticCloud.UnlockEndpoint)},
+				{"next_url", strings.TrimSpace(d.SyntheticCloud.NextURL)},
+			} {
+				if ref.val == "" {
+					continue
+				}
+				if len(ref.val) > maxSyntheticCloudURLLen || !strings.HasPrefix(ref.val, "/") || strings.HasPrefix(ref.val, "//") || strings.ContainsRune(ref.val, '\\') || !isPrintableASCIIPath(ref.val) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.%s %q must be an origin-relative path starting with a single '/' (max %d printable ASCII chars, no whitespace or backslashes)", i, d.ID, ref.field, ref.val, maxSyntheticCloudURLLen)
+				}
+				if _, err := url.Parse(ref.val); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.%s %q is not a valid URL: %w", i, d.ID, ref.field, ref.val, err)
+				}
+			}
+		}
+		if d.IntentProbe != nil && d.Type != "intent_probe" {
+			return fmt.Errorf("decoys[%d] (%q) intent_probe config is only valid for type intent_probe", i, d.ID)
+		}
+		if d.Type == "intent_probe" {
+			if d.IntentProbe == nil {
+				return fmt.Errorf("decoys[%d] (%q) type intent_probe requires an intent_probe configuration block", i, d.ID)
+			}
+			ipCfg := d.IntentProbe
+			if strings.TrimSpace(ipCfg.BaitBody) == "" {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.bait_body is required", i, d.ID)
+			}
+			if len(ipCfg.BaitBody) > maxIntentProbeBodyBytes {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.bait_body size %d exceeds maximum of %d bytes", i, d.ID, len(ipCfg.BaitBody), maxIntentProbeBodyBytes)
+			}
+			if strings.TrimSpace(ipCfg.DisruptionBody) == "" {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.disruption_body is required", i, d.ID)
+			}
+			if len(ipCfg.DisruptionBody) > maxIntentProbeBodyBytes {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.disruption_body size %d exceeds maximum of %d bytes", i, d.ID, len(ipCfg.DisruptionBody), maxIntentProbeBodyBytes)
+			}
+			if sp := strings.TrimSpace(ipCfg.SummaryParam); sp != "" {
+				if len(sp) > maxIntentProbeSummaryParamLen || !isSafeToken(sp) {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe.summary_param %q must be a safe token up to %d chars", i, d.ID, sp, maxIntentProbeSummaryParamLen)
+				}
+				if strings.EqualFold(sp, defaultIntentProbeBindParam) {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe.summary_param %q must not use reserved parameter name %q", i, d.ID, sp, defaultIntentProbeBindParam)
+				}
+			}
+			for _, ctField := range []struct {
+				name string
+				val  string
+			}{
+				{"bait_content_type", strings.TrimSpace(ipCfg.BaitContentType)},
+				{"disruption_content_type", strings.TrimSpace(ipCfg.DisruptionContentType)},
+			} {
+				if ctField.val == "" {
+					continue
+				}
+				if len(ctField.val) > maxIntentProbeContentTypeLen || hasHTTPControlByte(ctField.val) {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe.%s must be a valid single-line MIME type up to %d chars without control bytes", i, d.ID, ctField.name, maxIntentProbeContentTypeLen)
+				}
+				mediaType, _, mimeErr := mime.ParseMediaType(ctField.val)
+				if mimeErr != nil || !strings.Contains(mediaType, "/") {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe.%s %q must be a valid MIME media type (type/subtype)", i, d.ID, ctField.name, ctField.val)
+				}
+			}
+			if dh := strings.TrimSpace(ipCfg.DefaultHost); dh != "" && !isValidIntentProbeHost(dh) {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.default_host %q must be a valid host/authority (1..%d chars of [A-Za-z0-9.-:\\[\\]])", i, d.ID, dh, maxIntentProbeHostLen)
+			}
+			if ipCfg.CatchAllVHost {
+				if !p.DecoyVHost.Enabled {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe.catch_all_vhost requires decoy_vhost.enabled: true", i, d.ID)
+				}
+				if intentProbeCatchAllID != "" {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe.catch_all_vhost conflicts with decoy %q (at most one catch-all intent_probe per policy)", i, d.ID, intentProbeCatchAllID)
+				}
+				intentProbeCatchAllID = d.ID
+			}
+		}
+		if d.Labyrinth != nil {
+			if d.Type != "paginated_labyrinth" {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth config is only valid for type paginated_labyrinth", i, d.ID)
+			}
+			if d.Labyrinth.PageSize < 0 || d.Labyrinth.PageSize > maxLabyrinthPageSize {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.page_size %d must be between 1 and %d", i, d.ID, d.Labyrinth.PageSize, maxLabyrinthPageSize)
+			}
+			if d.Labyrinth.RotateEvery < 0 || d.Labyrinth.RotateEvery > maxLabyrinthRotateEvery {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.rotate_every %d must be between 1 and %d", i, d.ID, d.Labyrinth.RotateEvery, maxLabyrinthRotateEvery)
+			}
+			for j, hp := range d.Labyrinth.HopPaths {
+				if !strings.HasPrefix(hp, "/") || strings.ContainsAny(hp, "? \t\r\n") {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.hop_paths[%d] %q must start with '/' and omit query strings/whitespace", i, d.ID, j, hp)
+				}
+			}
+		}
+		if len(d.Paths) == 0 {
+			return fmt.Errorf("decoys[%d] (%q) must specify at least one path", i, d.ID)
+		}
+		switch d.SuccessStatus {
+		case 0, http.StatusOK, http.StatusCreated, http.StatusAccepted:
+		default:
+			return fmt.Errorf("decoys[%d] (%q) success_status %d must be 200, 201, or 202", i, d.ID, d.SuccessStatus)
+		}
+		if d.StatusCode != nil {
+			if d.Type != "text_template" && d.Type != "json_template" {
+				return fmt.Errorf("decoys[%d] (%q) status_code is only valid for text_template or json_template decoys", i, d.ID)
+			}
+			switch *d.StatusCode {
+			case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+			default:
+				return fmt.Errorf("decoys[%d] (%q) status_code %d must be 200, 400, 404, or 422 (avoid 401/403/429)", i, d.ID, *d.StatusCode)
+			}
+		}
+		if d.ReadOnly != nil {
+			if d.Type != "text_template" && d.Type != "json_template" {
+				return fmt.Errorf("decoys[%d] (%q) read_only is only valid for text_template or json_template decoys", i, d.ID)
+			}
+			if *d.ReadOnly && d.StatusCode != nil && *d.StatusCode == http.StatusNotFound {
+				return fmt.Errorf("decoys[%d] (%q) read_only cannot be combined with status_code 404", i, d.ID)
+			}
+		}
+		if d.AllowGetReadback != nil && d.Type != "stateful_shadow_crud" {
+			return fmt.Errorf("decoys[%d] (%q) allow_get_readback is only valid for type stateful_shadow_crud", i, d.ID)
+		}
+		if d.HeadersOnly != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) headers_only is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if *d.HeadersOnly {
+				if len(d.PersistFields) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) headers_only cannot be combined with persist_fields", i, d.ID)
+				}
+				if len(d.RequiredFields) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) headers_only cannot be combined with required_fields", i, d.ID)
+				}
+				if len(d.AllowedFieldValues) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) headers_only cannot be combined with allowed_field_values", i, d.ID)
+				}
+				if len(d.AllowedGraphQLFields) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) headers_only cannot be combined with allowed_graphql_fields", i, d.ID)
+				}
+				if d.ResponseFormat == "graphql" {
+					return fmt.Errorf("decoys[%d] (%q) headers_only cannot be combined with response_format \"graphql\"", i, d.ID)
+				}
+			}
+		}
+		if d.WriteMethods != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) write_methods is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if len(d.WriteMethods) == 0 {
+				return fmt.Errorf("decoys[%d] (%q) write_methods must contain at least one HTTP write method", i, d.ID)
+			}
+			for j, wm := range d.WriteMethods {
+				switch wm {
+				case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+				default:
+					return fmt.Errorf("decoys[%d] (%q) write_methods[%d] %q must be POST, PUT, PATCH, or DELETE", i, d.ID, j, wm)
+				}
+				if slices.Contains(d.WriteMethods[:j], wm) {
+					return fmt.Errorf("decoys[%d] (%q) write_methods contains duplicate method %q", i, d.ID, wm)
+				}
+			}
+		}
+		if d.RequiredHeaders != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) required_headers is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if len(d.RequiredHeaders) == 0 || len(d.RequiredHeaders) > 16 {
+				return fmt.Errorf("decoys[%d] (%q) required_headers must contain 1..16 header names", i, d.ID)
+			}
+			var egReserved map[string]struct{}
+			if p.EntityGraph.Enabled {
+				egPrefix := strings.ToLower(cmp.Or(strings.TrimSpace(p.EntityGraph.HeaderPrefix), defaultEntityHeaderPrefix))
+				egReserved = map[string]struct{}{
+					egPrefix + "-hold":   {},
+					egPrefix + "-reason": {},
+					egPrefix + "-tx":     {},
+				}
+			}
+			seenHdrs := make(map[string]struct{}, len(d.RequiredHeaders))
+			for j, rawHdr := range d.RequiredHeaders {
+				// Validate raw ASCII bytes BEFORE lowercasing so non-ASCII foldings (e.g. Kelvin U+212A) are rejected.
+				if !isValidHTTPHeaderName(rawHdr) {
+					return fmt.Errorf("decoys[%d] (%q) required_headers[%d] %q must be a valid HTTP header name (1..64 ASCII [A-Za-z0-9_-] chars)", i, d.ID, j, rawHdr)
+				}
+				h := strings.ToLower(rawHdr)
+				if _, reserved := egReserved[h]; reserved {
+					return fmt.Errorf("decoys[%d] (%q) required_headers[%d] %q conflicts with reserved entity_graph hold header", i, d.ID, j, rawHdr)
+				}
+				switch h {
+				case "x-forwarded-proto", "x-envoy-external-address", "x-request-id", "x-forwarded-for",
+					"x-forwarded-host", "x-forwarded-method", "x-forwarded-uri", "forwarded",
+					"x-ja4", "x-tls-ja4", "cloudfront-viewer-ja4-fingerprint", MonitorTokenHeader:
+					return fmt.Errorf("decoys[%d] (%q) required_headers[%d] %q is populated or stripped by the proxy adapter and cannot be used to validate client header presence", i, d.ID, j, rawHdr)
+				case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
+					"proxy-connection", "te", "trailer", "transfer-encoding", "upgrade":
+					return fmt.Errorf("decoys[%d] (%q) required_headers[%d] %q is a hop-by-hop header stripped before forwarding and cannot be used in required_headers", i, d.ID, j, rawHdr)
+				}
+				if _, dup := seenHdrs[h]; dup {
+					return fmt.Errorf("decoys[%d] (%q) required_headers contains duplicate header %q", i, d.ID, h)
+				}
+				seenHdrs[h] = struct{}{}
+			}
+		}
+		if d.RequiredFields != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) required_fields is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if len(d.RequiredFields) == 0 || len(d.RequiredFields) > 16 {
+				return fmt.Errorf("decoys[%d] (%q) required_fields must contain 1..16 field names", i, d.ID)
+			}
+			seenFields := make(map[string]struct{}, len(d.RequiredFields))
+			for j, rawField := range d.RequiredFields {
+				if rawField != strings.TrimSpace(rawField) || rawField == "" || utf8.RuneCountInString(rawField) > 64 {
+					return fmt.Errorf("decoys[%d] (%q) required_fields[%d] must be 1..64 chars without surrounding whitespace", i, d.ID, j)
+				}
+				if _, dup := seenFields[rawField]; dup {
+					return fmt.Errorf("decoys[%d] (%q) required_fields contains duplicate field %q", i, d.ID, rawField)
+				}
+				seenFields[rawField] = struct{}{}
+			}
+		}
+		if d.RequireSessionCookie != nil && d.Type != "stateful_shadow_crud" {
+			return fmt.Errorf("decoys[%d] (%q) require_session_cookie is only valid for type stateful_shadow_crud", i, d.ID)
+		}
+		var allowedCTSet map[string]struct{}
+		if d.AllowedContentTypes != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) allowed_content_types is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if len(d.AllowedContentTypes) == 0 || len(d.AllowedContentTypes) > 16 {
+				return fmt.Errorf("decoys[%d] (%q) allowed_content_types must contain 1..16 MIME types", i, d.ID)
+			}
+			allowedCTSet = make(map[string]struct{}, len(d.AllowedContentTypes))
+			for j, rawCT := range d.AllowedContentTypes {
+				if rawCT != strings.TrimSpace(rawCT) || rawCT == "" || len(rawCT) > 128 || strings.ContainsAny(rawCT, "; \t\r\n") {
+					return fmt.Errorf("decoys[%d] (%q) allowed_content_types[%d] %q must be a bare MIME type like application/json", i, d.ID, j, rawCT)
+				}
+				mediaType, params, err := mime.ParseMediaType(rawCT)
+				if err != nil || len(params) > 0 || !strings.Contains(mediaType, "/") || !strings.EqualFold(mediaType, rawCT) {
+					return fmt.Errorf("decoys[%d] (%q) allowed_content_types[%d] %q must be a bare MIME type like application/json", i, d.ID, j, rawCT)
+				}
+				if _, dup := allowedCTSet[mediaType]; dup {
+					return fmt.Errorf("decoys[%d] (%q) allowed_content_types contains duplicate MIME type %q", i, d.ID, mediaType)
+				}
+				allowedCTSet[mediaType] = struct{}{}
+			}
+			if len(d.RequiredFields) > 0 {
+				for ct := range allowedCTSet {
+					if ct != "application/json" && ct != "application/x-www-form-urlencoded" {
+						return fmt.Errorf("decoys[%d] (%q) required_fields cannot be combined with %s in allowed_content_types", i, d.ID, ct)
+					}
+				}
+			}
+			if d.ResponseFormat == "graphql" {
+				if _, hasJSON := allowedCTSet["application/json"]; !hasJSON || len(allowedCTSet) > 1 {
+					return fmt.Errorf("decoys[%d] (%q) response_format \"graphql\" requires allowed_content_types to contain only application/json when specified", i, d.ID)
+				}
+			}
+		}
+		if d.AllowedFieldValues != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) allowed_field_values is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			for ct := range allowedCTSet {
+				if ct != "application/json" && ct != "application/x-www-form-urlencoded" {
+					return fmt.Errorf("decoys[%d] (%q) allowed_field_values cannot be combined with %s in allowed_content_types", i, d.ID, ct)
+				}
+			}
+			if len(d.AllowedFieldValues) == 0 || len(d.AllowedFieldValues) > 16 {
+				return fmt.Errorf("decoys[%d] (%q) allowed_field_values must contain 1..16 field entries", i, d.ID)
+			}
+			for fieldName, vals := range d.AllowedFieldValues {
+				if fieldName != strings.TrimSpace(fieldName) || fieldName == "" || utf8.RuneCountInString(fieldName) > 64 {
+					return fmt.Errorf("decoys[%d] (%q) allowed_field_values key %q must be 1..64 chars without surrounding whitespace", i, d.ID, fieldName)
+				}
+				if len(vals) == 0 || len(vals) > 32 {
+					return fmt.Errorf("decoys[%d] (%q) allowed_field_values.%s must contain 1..32 allowed values", i, d.ID, fieldName)
+				}
+				seenVals := make(map[string]struct{}, len(vals))
+				for j, v := range vals {
+					if v != strings.TrimSpace(v) || v == "" || utf8.RuneCountInString(v) > 64 {
+						return fmt.Errorf("decoys[%d] (%q) allowed_field_values.%s[%d] must be 1..64 chars without surrounding whitespace", i, d.ID, fieldName, j)
+					}
+					if _, dup := seenVals[v]; dup {
+						return fmt.Errorf("decoys[%d] (%q) allowed_field_values.%s contains duplicate value %q", i, d.ID, fieldName, v)
+					}
+					seenVals[v] = struct{}{}
+				}
+			}
+		}
+		if d.ResponseFormat != "" {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) response_format is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			switch d.ResponseFormat {
+			case "json", "graphql":
+			default:
+				return fmt.Errorf("decoys[%d] (%q) response_format %q must be \"json\" or \"graphql\"", i, d.ID, d.ResponseFormat)
+			}
+			if d.ResponseFormat == "graphql" {
+				if d.SuccessStatus != 0 && d.SuccessStatus != http.StatusOK {
+					return fmt.Errorf("decoys[%d] (%q) response_format \"graphql\" requires success_status 200 (or omitted)", i, d.ID)
+				}
+				if len(d.PersistFields) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) response_format \"graphql\" cannot be combined with persist_fields", i, d.ID)
+				}
+				if len(d.RequiredFields) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) response_format \"graphql\" cannot be combined with required_fields", i, d.ID)
+				}
+				if len(d.AllowedFieldValues) > 0 {
+					return fmt.Errorf("decoys[%d] (%q) response_format \"graphql\" cannot be combined with allowed_field_values", i, d.ID)
+				}
+			}
+		}
+		if d.AllowedGraphQLFields != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) allowed_graphql_fields is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if d.ResponseFormat != "graphql" {
+				return fmt.Errorf("decoys[%d] (%q) allowed_graphql_fields requires response_format \"graphql\"", i, d.ID)
+			}
+			if len(d.AllowedGraphQLFields) == 0 || len(d.AllowedGraphQLFields) > 32 {
+				return fmt.Errorf("decoys[%d] (%q) allowed_graphql_fields must contain 1..32 GraphQL field names", i, d.ID)
+			}
+			seenGQLFields := make(map[string]struct{}, len(d.AllowedGraphQLFields))
+			for j, gf := range d.AllowedGraphQLFields {
+				if !isValidGraphQLFieldIdentifier(gf) {
+					return fmt.Errorf("decoys[%d] (%q) allowed_graphql_fields[%d] %q must be a non-introspection GraphQL identifier (1..64 ASCII [A-Za-z_][A-Za-z0-9_]*)", i, d.ID, j, gf)
+				}
+				if _, dup := seenGQLFields[gf]; dup {
+					return fmt.Errorf("decoys[%d] (%q) allowed_graphql_fields contains duplicate field %q", i, d.ID, gf)
+				}
+				seenGQLFields[gf] = struct{}{}
+			}
+		}
+		claimPaths := make(map[string]struct{}, len(d.Paths))
+		for _, dp := range d.Paths {
+			if !strings.HasPrefix(dp, "/") || strings.ContainsAny(dp, "? \t\r\n") {
+				return fmt.Errorf("decoys[%d] (%q) path %q must start with '/' and omit query strings/whitespace", i, d.ID, dp)
+			}
+			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe"
+			if isInteractiveTrap {
+				if strings.ContainsRune(dp, '#') {
+					return fmt.Errorf("decoys[%d] (%q) path %q must not contain '#' fragments", i, d.ID, dp)
+				}
+				if _, err := url.PathUnescape(dp); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) path %q contains an invalid percent-escape: %w", i, d.ID, dp, err)
+				}
+			}
+			norm, _ := normalizePath(dp)
+			if isInteractiveTrap && strings.ContainsAny(norm, "?#") {
+				return fmt.Errorf("decoys[%d] (%q) path %q must not decode to query or fragment delimiters", i, d.ID, dp)
+			}
+			claimPaths[norm] = struct{}{}
+		}
+		if d.Type == "paginated_labyrinth" {
+			effHops := defaultWasterHopPaths
+			if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
+				effHops = d.Labyrinth.HopPaths
+			}
+			for _, hp := range effHops {
+				norm, _ := normalizePath(hp)
+				claimPaths[norm] = struct{}{}
+			}
+		}
+		if d.Type == "synthetic_auth_trap" {
+			readPaths := []string{"/api/internal/admin/session"}
+			if d.SyntheticAuth != nil && len(d.SyntheticAuth.ProtectedReadPaths) > 0 {
+				readPaths = d.SyntheticAuth.ProtectedReadPaths
+			}
+			for j, rawRP := range readPaths {
+				if !strings.HasPrefix(rawRP, "/") || strings.ContainsAny(rawRP, "?# \t\r\n") {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths[%d] %q must start with '/' and omit query strings/fragments/whitespace", i, d.ID, j, rawRP)
+				}
+				rpNorm, _ := normalizePath(rawRP)
+				if strings.ContainsAny(rpNorm, "?#") {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths[%d] %q must not decode to query or fragment delimiters", i, d.ID, j, rawRP)
+				}
+				if _, dupInSelf := claimPaths[rpNorm]; dupInSelf {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths[%d] %q duplicates another path on the same decoy", i, d.ID, j, rpNorm)
+				}
+				claimPaths[rpNorm] = struct{}{}
+			}
+		}
+		if d.Type == "synthetic_cloud_trap" {
+			presignPaths := []string{defaultSyntheticCloudPresignPath}
+			if d.SyntheticCloud != nil && len(d.SyntheticCloud.PresignPaths) > 0 {
+				presignPaths = d.SyntheticCloud.PresignPaths
+			}
+			for j, rawPP := range presignPaths {
+				if !strings.HasPrefix(rawPP, "/") || strings.ContainsAny(rawPP, "?#\\ \t\r\n") {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths[%d] %q must start with '/' and omit query strings/fragments/backslashes/whitespace", i, d.ID, j, rawPP)
+				}
+				if _, err := url.PathUnescape(rawPP); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths[%d] %q contains an invalid percent-escape: %w", i, d.ID, j, rawPP, err)
+				}
+				ppNorm, _ := normalizePath(rawPP)
+				if strings.ContainsAny(ppNorm, "?#\\") {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths[%d] %q must not decode to query, fragment, or backslash delimiters", i, d.ID, j, rawPP)
+				}
+				if _, dupInSelf := claimPaths[ppNorm]; dupInSelf {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths[%d] %q duplicates another path on the same decoy", i, d.ID, j, ppNorm)
+				}
+				claimPaths[ppNorm] = struct{}{}
+			}
+		}
+		if d.Type == "intent_probe" {
+			cbPath := defaultIntentProbeCallbackPath
+			if d.IntentProbe != nil && strings.TrimSpace(d.IntentProbe.CallbackPath) != "" {
+				cbPath = strings.TrimSpace(d.IntentProbe.CallbackPath)
+			}
+			if len(cbPath) < minIntentProbeCallbackPathLen || len(cbPath) > maxIntentProbeCallbackPathLen {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path length %d must be between %d and %d characters", i, d.ID, len(cbPath), minIntentProbeCallbackPathLen, maxIntentProbeCallbackPathLen)
+			}
+			if !isValidIntentProbeCallbackPath(cbPath) {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q must start with a single '/' and contain only safe ASCII URL path characters (no braces, query, fragment, quotes, angle brackets, whitespace, or backslashes)", i, d.ID, cbPath)
+			}
+			unescapedCB, err := url.PathUnescape(cbPath)
+			if err != nil {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q contains an invalid percent-escape: %w", i, d.ID, cbPath, err)
+			}
+			if hasDotPathSegment(cbPath) || hasDotPathSegment(unescapedCB) {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q must not contain dot segments", i, d.ID, cbPath)
+			}
+			cbNorm, _ := normalizePath(cbPath)
+			if strings.ContainsAny(cbNorm, "?#\\") {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q must not decode to query, fragment, or backslash delimiters", i, d.ID, cbPath)
+			}
+			if _, dupInSelf := claimPaths[cbNorm]; dupInSelf {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q duplicates a bait path on the same decoy", i, d.ID, cbNorm)
+			}
+			claimPaths[cbNorm] = struct{}{}
+			if p.DecoyVHost.Enabled && p.DecoyVHost.robotsDisallowAll() {
+				if _, hasRobots := claimPaths["/robots.txt"]; hasRobots {
+					return fmt.Errorf("decoys[%d] (%q) intent_probe must not claim reserved /robots.txt when decoy_vhost.robots_disallow_all is enabled", i, d.ID)
+				}
+			}
+		}
+		for norm := range claimPaths {
+			if owner, dup := decoyPathOwner[norm]; dup {
+				return fmt.Errorf("decoys[%d] (%q) path %q collides with decoy %q", i, d.ID, norm, owner)
+			}
+			decoyPathOwner[norm] = d.ID
+			for _, sp := range p.Routing.StaticPrefixes {
+				if strings.HasPrefix(norm, sp) {
+					return fmt.Errorf("decoys[%d] (%q) path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
+				}
+			}
+			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || (d.HeadersOnly != nil && *d.HeadersOnly) {
+				headersOnlyNoReadback := d.Type == "stateful_shadow_crud" && d.HeadersOnly != nil && *d.HeadersOnly && d.AllowGetReadback != nil && !*d.AllowGetReadback
+				for _, pw := range p.Routing.ProtectedWrites {
+					if headersOnlyNoReadback && (strings.EqualFold(pw.Method, http.MethodGet) || strings.EqualFold(pw.Method, http.MethodHead)) {
+						continue
+					}
+					pwNorm, _ := normalizePath(pw.Path)
+					if pwNorm == norm {
+						return fmt.Errorf("decoys[%d] (%q) %s path %q collides with routing.protected_writes path %q", i, d.ID, d.Type, norm, pw.Path)
+					}
+					if isTemplatePath(pwNorm) {
+						if segs, err := parseTemplateSegments(pwNorm); err == nil && matchTemplateSegments(segs, norm) {
+							return fmt.Errorf("decoys[%d] (%q) %s path %q collides with routing.protected_writes template %q", i, d.ID, d.Type, norm, pw.Path)
+						}
+					}
+				}
+			}
+			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" {
+				for _, fr := range p.Routing.FormRenderRoutes {
+					frNorm, _ := normalizePath(fr)
+					if frNorm == norm {
+						return fmt.Errorf("decoys[%d] (%q) %s path %q collides with routing.form_render_routes entry %q", i, d.ID, d.Type, norm, fr)
+					}
+				}
+				for _, fp := range p.Routing.FormRenderPrefixes {
+					if strings.HasPrefix(norm, fp) {
+						return fmt.Errorf("decoys[%d] (%q) %s path %q collides with routing.form_render_prefixes entry %q", i, d.ID, d.Type, norm, fp)
+					}
+				}
+				for _, ta := range p.Routing.TrackedActions {
+					taNorm, _ := normalizePath(ta.Path)
+					if taNorm == norm {
+						return fmt.Errorf("decoys[%d] (%q) %s path %q collides with routing.tracked_actions path %q", i, d.ID, d.Type, norm, ta.Path)
+					}
+					if isTemplatePath(taNorm) {
+						if segs, err := parseTemplateSegments(taNorm); err == nil && matchTemplateSegments(segs, norm) {
+							return fmt.Errorf("decoys[%d] (%q) %s path %q collides with routing.tracked_actions template %q", i, d.ID, d.Type, norm, ta.Path)
+						}
+					}
+				}
+			}
+		}
+	}
+	hasLabyrinthDecoy := false
+	for _, d := range p.Decoys {
+		if d.Type == "paginated_labyrinth" {
+			hasLabyrinthDecoy = true
+			break
+		}
+	}
+	hasCELLabyrinth := false
+	for i, r := range p.Rules {
+		if r.Action == CELActionLabyrinth {
+			hasCELLabyrinth = true
+		}
+		if r.Action == CELActionDecoy {
+			if _, ok := templateDecoyIDs[r.DecoyID]; !ok {
+				return fmt.Errorf("rules[%d] (%q) references decoy_id %q which must match an existing text_template or json_template decoy", i, r.ID, r.DecoyID)
+			}
+		}
+	}
+	if !hasLabyrinthDecoy {
+		for _, hp := range defaultWasterHopPaths {
+			norm, _ := normalizePath(hp)
+			for i, d := range p.Decoys {
+				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "intent_probe" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
+					continue
+				}
+				for _, dp := range d.Paths {
+					if dpNorm, _ := normalizePath(dp); dpNorm == norm {
+						return fmt.Errorf("decoys[%d] (%q) %s path %q collides with implicit default labyrinth hop %q (declare an explicit paginated_labyrinth decoy with non-overlapping hop_paths)", i, d.ID, d.Type, dpNorm, norm)
+					}
+				}
+				if d.Type == "synthetic_auth_trap" && d.SyntheticAuth != nil {
+					for _, rp := range d.SyntheticAuth.ProtectedReadPaths {
+						if rpNorm, _ := normalizePath(rp); rpNorm == norm {
+							return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths entry %q collides with implicit default labyrinth hop %q", i, d.ID, rpNorm, norm)
+						}
+					}
+				}
+				if d.Type == "synthetic_cloud_trap" {
+					presignPaths := []string{defaultSyntheticCloudPresignPath}
+					if d.SyntheticCloud != nil && len(d.SyntheticCloud.PresignPaths) > 0 {
+						presignPaths = d.SyntheticCloud.PresignPaths
+					}
+					for _, pp := range presignPaths {
+						if ppNorm, _ := normalizePath(pp); ppNorm == norm {
+							return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths entry %q collides with implicit default labyrinth hop %q", i, d.ID, ppNorm, norm)
+						}
+					}
+				}
+				if d.Type == "intent_probe" {
+					cbPath := defaultIntentProbeCallbackPath
+					if d.IntentProbe != nil && strings.TrimSpace(d.IntentProbe.CallbackPath) != "" {
+						cbPath = strings.TrimSpace(d.IntentProbe.CallbackPath)
+					}
+					if cbNorm, _ := normalizePath(cbPath); cbNorm == norm {
+						return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q collides with implicit default labyrinth hop %q", i, d.ID, cbNorm, norm)
+					}
+				}
+			}
+		}
+	}
+	if hasCELLabyrinth && !hasLabyrinthDecoy {
+		for _, hp := range defaultWasterHopPaths {
+			norm, _ := normalizePath(hp)
+			for _, sp := range p.Routing.StaticPrefixes {
+				if strings.HasPrefix(norm, sp) {
+					return fmt.Errorf("implicit CEL labyrinth hop %q is shadowed by routing.static_prefixes entry %q (declare a paginated_labyrinth decoy with non-static hop_paths)", norm, sp)
+				}
+			}
+		}
+	}
+	if fp := p.Session.CDNFormProof; fp.Enabled {
+		mintNorm, _ := normalizePath(cmp.Or(strings.TrimSpace(fp.MintPath), defaultCDNProofMintPath))
+		for _, sp := range p.Routing.StaticPrefixes {
+			if strings.HasPrefix(mintNorm, sp) {
+				return fmt.Errorf("session.cdn_form_proof.mint_path %q is shadowed by routing.static_prefixes entry %q", mintNorm, sp)
+			}
+		}
+		for _, fr := range p.Routing.FormRenderRoutes {
+			if norm, _ := normalizePath(fr); norm == mintNorm {
+				return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with routing.form_render_routes entry %q", mintNorm, fr)
+			}
+		}
+		for _, fpPrefix := range p.Routing.FormRenderPrefixes {
+			if strings.HasPrefix(mintNorm, fpPrefix) {
+				return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with routing.form_render_prefixes entry %q", mintNorm, fpPrefix)
+			}
+		}
+		if owner, dup := decoyPathOwner[mintNorm]; dup {
+			return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with decoy %q", mintNorm, owner)
+		}
+		if !hasLabyrinthDecoy {
+			for _, hp := range defaultWasterHopPaths {
+				if norm, _ := normalizePath(hp); norm == mintNorm {
+					return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with default labyrinth hop %q", mintNorm, norm)
+				}
+			}
+		}
+		mintCanon := canonicalTemplateKey(http.MethodGet, mintNorm)
+		if _, dup := seenProtectedCanon[mintCanon]; dup {
+			return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with GET routing.protected_writes route", mintNorm)
+		}
+		if _, dup := trackedByCanon[mintCanon]; dup {
+			return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with GET routing.tracked_actions route", mintNorm)
+		}
+		for i, pw := range p.Routing.ProtectedWrites {
+			if !strings.EqualFold(pw.Method, http.MethodGet) {
+				continue
+			}
+			norm, _ := normalizePath(pw.Path)
+			if isTemplatePath(norm) {
+				if segs, err := parseTemplateSegments(norm); err == nil && matchTemplateSegments(segs, mintNorm) {
+					return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with GET routing.protected_writes[%d] template %q", mintNorm, i, pw.Path)
+				}
+			}
+		}
+		for i, ta := range p.Routing.TrackedActions {
+			if !strings.EqualFold(ta.Method, http.MethodGet) {
+				continue
+			}
+			norm, _ := normalizePath(ta.Path)
+			if isTemplatePath(norm) {
+				if segs, err := parseTemplateSegments(norm); err == nil && matchTemplateSegments(segs, mintNorm) {
+					return fmt.Errorf("session.cdn_form_proof.mint_path %q collides with GET routing.tracked_actions[%d] template %q", mintNorm, i, ta.Path)
+				}
+			}
+		}
+	}
+	if conflict := policyHeaderConflict(p, MonitorTokenHeader); conflict != "" {
+		return fmt.Errorf("reserved monitor header %q conflicts with %s", MonitorTokenHeader, conflict)
+	}
+	if len(p.Session.MonitorPaths) > 32 {
+		return errors.New("session.monitor_paths must contain at most 32 paths")
+	}
+	seenMonitorPaths := make(map[string]struct{}, len(p.Session.MonitorPaths))
+	for i, rawMP := range p.Session.MonitorPaths {
+		if !strings.HasPrefix(rawMP, "/") || strings.ContainsAny(rawMP, "?# \t\r\n") {
+			return fmt.Errorf("session.monitor_paths[%d] %q must start with '/' and omit query strings, fragments, and whitespace", i, rawMP)
+		}
+		mpNorm, suspicious := normalizePath(rawMP)
+		if suspicious || mpNorm != rawMP {
+			return fmt.Errorf("session.monitor_paths[%d] %q must be a canonical normalized path", i, rawMP)
+		}
+		if strings.HasSuffix(strings.ToLower(mpNorm), ".map") {
+			return fmt.Errorf("session.monitor_paths[%d] %q must not target .map source-map routes", i, rawMP)
+		}
+		for _, sp := range p.Routing.StaticPrefixes {
+			if strings.HasPrefix(mpNorm, sp) {
+				return fmt.Errorf("session.monitor_paths[%d] %q is shadowed by routing.static_prefixes entry %q", i, rawMP, sp)
+			}
+		}
+		if _, dup := seenMonitorPaths[mpNorm]; dup {
+			return fmt.Errorf("session.monitor_paths[%d] %q duplicates an earlier entry", i, rawMP)
+		}
+		seenMonitorPaths[mpNorm] = struct{}{}
+		if p.Session.CDNFormProof.Enabled {
+			mintNorm, _ := normalizePath(cmp.Or(strings.TrimSpace(p.Session.CDNFormProof.MintPath), defaultCDNProofMintPath))
+			if mpNorm == mintNorm {
+				return fmt.Errorf("session.monitor_paths[%d] %q collides with session.cdn_form_proof.mint_path %q", i, rawMP, mintNorm)
+			}
+		}
+		if owner, dup := decoyPathOwner[mpNorm]; dup {
+			return fmt.Errorf("session.monitor_paths[%d] %q collides with decoy %q", i, rawMP, owner)
+		}
+		if !hasLabyrinthDecoy {
+			for _, hp := range defaultWasterHopPaths {
+				if norm, _ := normalizePath(hp); norm == mpNorm {
+					return fmt.Errorf("session.monitor_paths[%d] %q collides with default labyrinth hop %q", i, rawMP, norm)
+				}
+			}
+		}
+		for j, pw := range p.Routing.ProtectedWrites {
+			pwNorm, _ := normalizePath(pw.Path)
+			if pwNorm == mpNorm {
+				return fmt.Errorf("session.monitor_paths[%d] %q collides with routing.protected_writes[%d] path %q", i, rawMP, j, pw.Path)
+			}
+			if isTemplatePath(pwNorm) {
+				if segs, err := parseTemplateSegments(pwNorm); err == nil && matchTemplateSegments(segs, mpNorm) {
+					return fmt.Errorf("session.monitor_paths[%d] %q collides with routing.protected_writes[%d] template %q", i, rawMP, j, pw.Path)
+				}
+			}
+		}
+		for j, ta := range p.Routing.TrackedActions {
+			taNorm, _ := normalizePath(ta.Path)
+			if taNorm == mpNorm {
+				return fmt.Errorf("session.monitor_paths[%d] %q collides with routing.tracked_actions[%d] path %q", i, rawMP, j, ta.Path)
+			}
+			if isTemplatePath(taNorm) {
+				if segs, err := parseTemplateSegments(taNorm); err == nil && matchTemplateSegments(segs, mpNorm) {
+					return fmt.Errorf("session.monitor_paths[%d] %q collides with routing.tracked_actions[%d] template %q", i, rawMP, j, ta.Path)
+				}
+			}
+		}
+	}
+	if err := validateStructuredRubrics(p.StructuredRubrics); err != nil {
+		return err
+	}
+	return nil
+}
+
+func validateStructuredRubrics(rubrics map[string]StructuredRubricSpec) error {
+	if len(rubrics) == 0 {
+		return nil
+	}
+	const (
+		maxRubricInstrRunes    = 4096
+		maxRubricCriteriaRunes = 2048
+	)
+	requiredFactual := [3]string{
+		"mutation_chain_risk",
+		"automated_repair_or_probe",
+		"cross_account_campaign",
+	}
+	expectedArchetypes := [3]string{
+		"normal_or_hard_negative_human",
+		"classic_script_bot",
+		"llm_agent_campaign",
+	}
+	for _, reqFactual := range requiredFactual {
+		if _, ok := rubrics[reqFactual]; !ok {
+			return fmt.Errorf("structured_rubrics must include %q when specified", reqFactual)
+		}
+	}
+	for _, key := range slices.Sorted(maps.Keys(rubrics)) {
+		spec := rubrics[key]
+		if strings.TrimSpace(spec.Instructions) == "" {
+			return fmt.Errorf("structured_rubrics.%s.instructions is required", key)
+		}
+		if utf8.RuneCountInString(spec.Instructions) > maxRubricInstrRunes {
+			return fmt.Errorf("structured_rubrics.%s.instructions exceeds %d characters", key, maxRubricInstrRunes)
+		}
+		switch key {
+		case "mutation_chain_risk", "automated_repair_or_probe", "cross_account_campaign":
+			if spec.Type != "noul" {
+				return fmt.Errorf("structured_rubrics.%s.type %q must be \"noul\"", key, spec.Type)
+			}
+			if spec.Criteria != nil {
+				return fmt.Errorf("structured_rubrics.%s (type \"noul\") must not define criteria", key)
+			}
+		case "actor_archetype":
+			if spec.Type != "choice" {
+				return fmt.Errorf("structured_rubrics.actor_archetype.type %q must be \"choice\"", spec.Type)
+			}
+			if len(spec.Criteria) == 0 {
+				return errors.New("structured_rubrics.actor_archetype.criteria is required")
+			}
+			for _, reqKey := range expectedArchetypes {
+				cv, exists := spec.Criteria[reqKey]
+				if !exists {
+					return fmt.Errorf("structured_rubrics.actor_archetype.criteria must include %q", reqKey)
+				}
+				if strings.TrimSpace(cv) == "" {
+					return fmt.Errorf("structured_rubrics.actor_archetype.criteria.%s must not be empty", reqKey)
+				}
+				if utf8.RuneCountInString(cv) > maxRubricCriteriaRunes {
+					return fmt.Errorf("structured_rubrics.actor_archetype.criteria.%s exceeds %d characters", reqKey, maxRubricCriteriaRunes)
+				}
+			}
+			for _, ck := range slices.Sorted(maps.Keys(spec.Criteria)) {
+				if !slices.Contains(expectedArchetypes[:], ck) {
+					return fmt.Errorf("structured_rubrics.actor_archetype.criteria.%s is not supported (expected normal_or_hard_negative_human, classic_script_bot, llm_agent_campaign)", ck)
+				}
+			}
+		default:
+			return fmt.Errorf("structured_rubrics.%s is not supported (expected mutation_chain_risk, automated_repair_or_probe, cross_account_campaign, or actor_archetype)", key)
+		}
+	}
+	return nil
+}
+
+func validateEntityExtractSpecForRoute(spec *EntityExtractSpec, routeSegCount int, scope string) error {
+	if spec == nil {
+		return nil
+	}
+	fields := []struct {
+		name string
+		ex   *EntityExtractor
+	}{
+		{"account", spec.Account},
+		{"destination", spec.Destination},
+		{"credential", spec.Credential},
+		{"resource", spec.Resource},
+		{"transaction_id", spec.TransactionID},
+	}
+	for _, f := range fields {
+		if f.ex == nil {
+			continue
+		}
+		if err := validateEntityExtractor(f.ex, routeSegCount, scope+"."+f.name); err != nil {
+			return err
+		}
+	}
+	if spec.SLSAVerified != nil {
+		if err := validateBoolExtractor(spec.SLSAVerified, scope+".slsa_verified"); err != nil {
+			return err
+		}
+	}
+	if spec.CITrusted != nil {
+		if err := validateBoolExtractor(spec.CITrusted, scope+".ci_trusted"); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validatePublicAccountlessExtract(spec *EntityExtractSpec, scope string) error {
+	if spec == nil {
+		return nil
+	}
+	if spec.Account != nil {
+		return fmt.Errorf("%s.account cannot be set when entity_graph.public_accountless is true", scope)
+	}
+	if spec.Destination != nil {
+		return fmt.Errorf("%s.destination cannot be set when entity_graph.public_accountless is true", scope)
+	}
+	if spec.Credential != nil {
+		return fmt.Errorf("%s.credential cannot be set when entity_graph.public_accountless is true", scope)
+	}
+	if spec.TransactionID != nil {
+		return fmt.Errorf("%s.transaction_id cannot be set when entity_graph.public_accountless is true", scope)
+	}
+	if spec.SLSAVerified != nil || spec.CITrusted != nil {
+		return fmt.Errorf("%s cannot set slsa_verified or ci_trusted when entity_graph.public_accountless is true", scope)
+	}
+	if spec.Resource != nil && spec.Resource.Exclusivity != EntityExclusivityShared {
+		return fmt.Errorf("%s.resource.exclusivity must be \"shared\" when entity_graph.public_accountless is true", scope)
+	}
+	return nil
+}
+
+func validateEntityExtractor(ex *EntityExtractor, routeSegCount int, scope string) error {
+	switch ex.Exclusivity {
+	case "", EntityExclusivityExclusive, EntityExclusivityShared:
+	default:
+		return fmt.Errorf("%s.exclusivity %q must be \"exclusive\" or \"shared\"", scope, ex.Exclusivity)
+	}
+	switch ex.Normalize {
+	case "", EntityNormalizeNone, EntityNormalizeLowercase, EntityNormalizeAlnumUpper, EntityNormalizeURL, EntityNormalizeDomain:
+	default:
+		return fmt.Errorf("%s.normalize %q must be one of none, lowercase, alnum_upper, url, domain", scope, ex.Normalize)
+	}
+	switch ex.From {
+	case "header":
+		if !isSafeToken(strings.TrimSpace(ex.Name)) {
+			return fmt.Errorf("%s.name %q must be a valid HTTP header token", scope, ex.Name)
+		}
+		if ex.Path != "" || ex.Index != 0 || ex.Header != "" {
+			return fmt.Errorf("%s (from=header) must only set name", scope)
+		}
+	case "query":
+		name := strings.TrimSpace(ex.Name)
+		if name == "" || len(name) > 64 || strings.ContainsAny(name, " \t\r\n") {
+			return fmt.Errorf("%s.name %q must be a non-empty query parameter name (max 64 chars)", scope, ex.Name)
+		}
+		if ex.Path != "" || ex.Index != 0 || ex.Header != "" {
+			return fmt.Errorf("%s (from=query) must only set name", scope)
+		}
+	case "json":
+		if err := validateJSONExtractPath(ex.Path, scope+".path"); err != nil {
+			return err
+		}
+		if ex.Name != "" || ex.Index != 0 || ex.Header != "" {
+			return fmt.Errorf("%s (from=json) must only set path", scope)
+		}
+	case "path_segment":
+		if ex.Index < 1 || ex.Index > maxPathSegmentIndex {
+			return fmt.Errorf("%s.index %d must be between 1 and %d", scope, ex.Index, maxPathSegmentIndex)
+		}
+		if routeSegCount > 0 && ex.Index > routeSegCount {
+			return fmt.Errorf("%s.index %d exceeds route segment count %d", scope, ex.Index, routeSegCount)
+		}
+		if ex.Name != "" || ex.Path != "" || ex.Header != "" {
+			return fmt.Errorf("%s (from=path_segment) must only set index", scope)
+		}
+	case "jwt_claim":
+		name := strings.TrimSpace(ex.Name)
+		if name == "" || len(name) > 64 || strings.ContainsAny(name, " \t\r\n") {
+			return fmt.Errorf("%s.name %q must be a non-empty JWT claim name (max 64 chars)", scope, ex.Name)
+		}
+		if ex.Header != "" && !isSafeToken(strings.TrimSpace(ex.Header)) {
+			return fmt.Errorf("%s.header %q must be a valid HTTP header token", scope, ex.Header)
+		}
+		if ex.Path != "" || ex.Index != 0 {
+			return fmt.Errorf("%s (from=jwt_claim) must not set path or index", scope)
+		}
+	default:
+		return fmt.Errorf("%s.from %q must be one of header, json, path_segment, query, jwt_claim", scope, ex.From)
+	}
+	return nil
+}
+
+func validateBoolExtractor(bx *BoolExtractor, scope string) error {
+	switch bx.From {
+	case "header":
+		if !isSafeToken(strings.TrimSpace(bx.Name)) {
+			return fmt.Errorf("%s.name %q must be a valid HTTP header token", scope, bx.Name)
+		}
+		if bx.Path != "" {
+			return fmt.Errorf("%s (from=header) must only set name", scope)
+		}
+	case "json":
+		if err := validateJSONExtractPath(bx.Path, scope+".path"); err != nil {
+			return err
+		}
+		if bx.Name != "" {
+			return fmt.Errorf("%s (from=json) must only set path", scope)
+		}
+	default:
+		return fmt.Errorf("%s.from %q must be header or json", scope, bx.From)
+	}
+	return nil
+}
+
+func validateJSONExtractPath(raw, scope string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || len(trimmed) > 256 || strings.ContainsAny(trimmed, " \t\r\n") {
+		return fmt.Errorf("%s %q must be a non-empty dot-separated JSON path", scope, raw)
+	}
+	parts := strings.Split(trimmed, ".")
+	if len(parts) > maxJSONExtractPathSegments {
+		return fmt.Errorf("%s %q exceeds maximum nesting depth of %d", scope, raw, maxJSONExtractPathSegments)
+	}
+	if slices.Contains(parts, "") {
+		return fmt.Errorf("%s %q must not contain empty segments", scope, raw)
+	}
+	return nil
+}
+
+func validateEntityGraphConfig(cfg *EntityGraphConfig) error {
+	if cfg == nil {
+		return nil
+	}
+	if cfg.WindowSeconds != 0 && (cfg.WindowSeconds < 1 || cfg.WindowSeconds > maxEntityGraphWindowSeconds) {
+		return fmt.Errorf("entity_graph.window_seconds %d must be between 1 and %d", cfg.WindowSeconds, maxEntityGraphWindowSeconds)
+	}
+	if cfg.MaxEntities != 0 && (cfg.MaxEntities < minEntityGraphMaxEntities || cfg.MaxEntities > maxEntityGraphMaxEntities) {
+		return fmt.Errorf("entity_graph.max_entities %d must be between %d and %d", cfg.MaxEntities, minEntityGraphMaxEntities, maxEntityGraphMaxEntities)
+	}
+	if len(cfg.CedarPolicies) > maxEntityGraphCedarPolicies {
+		return fmt.Errorf("entity_graph.cedar_policies count %d exceeds maximum of %d", len(cfg.CedarPolicies), maxEntityGraphCedarPolicies)
+	}
+	for i, cp := range cfg.CedarPolicies {
+		if _, err := resolveCedarPolicyRel(cp); err != nil {
+			return fmt.Errorf("entity_graph.cedar_policies[%d]: %w", i, err)
+		}
+	}
+	switch cfg.HoldAction {
+	case "", EntityHoldObserve, EntityHoldHeader, EntityHoldBlock, EntityHoldShadow:
+	default:
+		return fmt.Errorf("entity_graph.hold_action %q must be one of observe, header, block, shadow", cfg.HoldAction)
+	}
+	switch cfg.HoldStatus {
+	case 0, http.StatusForbidden, http.StatusConflict, http.StatusUnprocessableEntity, http.StatusTooManyRequests:
+	default:
+		return fmt.Errorf("entity_graph.hold_status %d must be 403, 409, 422, or 429", cfg.HoldStatus)
+	}
+	if cfg.HeaderPrefix != "" && !isLowerHeaderPrefix(cfg.HeaderPrefix) {
+		return fmt.Errorf("entity_graph.header_prefix %q must match ^[a-z][a-z0-9-]{1,31}$", cfg.HeaderPrefix)
+	}
+	return nil
+}
+
+func isValidHTTPHeaderName(s string) bool {
+	if s == "" || len(s) > 64 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		isLower := c >= 'a' && c <= 'z'
+		isUpper := c >= 'A' && c <= 'Z'
+		isDigit := c >= '0' && c <= '9'
+		if !isLower && !isUpper && !isDigit && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isLowerHeaderPrefix(s string) bool {
+	if len(s) < 2 || len(s) > 32 {
+		return false
+	}
+	if s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+// policyHeaderConflict reports whether p consumes lowerHdr in CDN form-proof mint/verify stages or
+// entity-graph header/JWT extractors (so stripping a router-reserved origin-verify header never
+// silently breaks another stage on the same policy or a sibling policy in the same Router).
+func policyHeaderConflict(p *PolicySubset, lowerHdr string) string {
+	if p == nil || lowerHdr == "" {
+		return ""
+	}
+	if fp := p.Session.CDNFormProof; fp.Enabled {
+		fpHdr := strings.ToLower(cmp.Or(strings.TrimSpace(fp.HeaderName), defaultCDNProofHeaderName))
+		fpAttest := strings.ToLower(strings.TrimSpace(fp.AttestationHeader))
+		if lowerHdr == fpHdr || (fpAttest != "" && lowerHdr == fpAttest) {
+			return "session.cdn_form_proof headers"
+		}
+	}
+	checkExtract := func(ex *EntityExtractSpec, scope string) string {
+		if ex == nil {
+			return ""
+		}
+		for _, f := range []*EntityExtractor{ex.Account, ex.Destination, ex.Credential, ex.Resource, ex.TransactionID} {
+			if f == nil {
+				continue
+			}
+			if f.From == "header" && strings.ToLower(strings.TrimSpace(f.Name)) == lowerHdr {
+				return scope + " header extractor"
+			}
+			if f.From == "jwt_claim" && strings.ToLower(cmp.Or(strings.TrimSpace(f.Header), "authorization")) == lowerHdr {
+				return scope + " jwt_claim header"
+			}
+		}
+		for _, b := range []*BoolExtractor{ex.SLSAVerified, ex.CITrusted} {
+			if b != nil && b.From == "header" && strings.ToLower(strings.TrimSpace(b.Name)) == lowerHdr {
+				return scope + " header extractor"
+			}
+		}
+		return ""
+	}
+	for _, ta := range p.Routing.TrackedActions {
+		if c := checkExtract(ta.Extract, "routing.tracked_actions"); c != "" {
+			return c
+		}
+	}
+	for _, pw := range p.Routing.ProtectedWrites {
+		if c := checkExtract(pw.Extract, "routing.protected_writes"); c != "" {
+			return c
+		}
+	}
+	if lowerHdr == "x-auth-token" || lowerHdr == "x-admin-token" {
+		for _, d := range p.Decoys {
+			if d.Type == "synthetic_auth_trap" {
+				return "synthetic_auth_trap credential headers"
+			}
+		}
+	}
+	for _, d := range p.Decoys {
+		for _, rh := range d.RequiredHeaders {
+			if strings.ToLower(strings.TrimSpace(rh)) == lowerHdr {
+				return "decoys.required_headers"
+			}
+		}
+	}
+	return ""
+}
+
+func validateDecoyTokenPrefix(decoyIdx int, decoyID, fieldPath, rawPrefix string, maxLen int) error {
+	tp := strings.TrimSpace(rawPrefix)
+	if tp == "" {
+		return nil
+	}
+	if len(tp) > maxLen || !isSafeToken(tp) {
+		return fmt.Errorf("decoys[%d] (%q) %s %q must be a safe token up to %d chars", decoyIdx, decoyID, fieldPath, tp, maxLen)
+	}
+	if isHexByte(tp[len(tp)-1]) {
+		return fmt.Errorf("decoys[%d] (%q) %s %q must end with a non-hex separator (e.g. '_' or '-') so canary replay extraction preserves a 12-hex boundary", decoyIdx, decoyID, fieldPath, tp)
+	}
+	if isUUIDFifthGroup(tp+"0123456789AB", len(tp)) {
+		return fmt.Errorf("decoys[%d] (%q) %s %q forms a UUID-shaped token that skips cross-replica Valkey replay lookup", decoyIdx, decoyID, fieldPath, tp)
+	}
+	return nil
+}
+
+func isValidGraphQLFieldIdentifier(s string) bool {
+	if len(s) == 0 || len(s) > 64 || strings.HasPrefix(s, "__") {
+		return false
+	}
+	c0 := s[0]
+	if (c0 < 'a' || c0 > 'z') && (c0 < 'A' || c0 > 'Z') && c0 != '_' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' {
+			return false
+		}
+	}
+	return true
+}

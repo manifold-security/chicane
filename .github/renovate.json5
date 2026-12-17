@@ -1,0 +1,36 @@
+{
+  $schema: 'https://docs.renovatebot.com/renovate-schema.json',
+
+  // Bumps the digest-pinned moby/buildkit image in setup-buildx-action driver-opts
+  // (the stock github-actions manager does not parse driver-opts image refs).
+  customManagers: [
+    {
+      customType: 'regex',
+      managerFilePatterns: ['/^\\.github/workflows/.+\\.ya?ml$/'],
+      matchStrings: [
+        'driver-opts:\\s*image=(?<depName>moby/buildkit):(?<currentValue>[^@\\s]+)@(?<currentDigest>sha256:[a-f0-9]{64})',
+      ],
+      datasourceTemplate: 'docker',
+      versioningTemplate: 'docker',
+    },
+  ],
+
+  packageRules: [
+    {
+      description: ['3-day cooldown for Go modules, Docker digests, and Actions.'],
+      matchManagers: ['gomod', 'dockerfile', 'docker-compose', 'github-actions', 'custom.regex'],
+      minimumReleaseAge: '3 days',
+    },
+    {
+      description: ['Hold the go directive at the consumer floor unless bumped deliberately.'],
+      matchManagers: ['gomod'],
+      matchDepTypes: ['golang'],
+      enabled: false,
+    },
+    {
+      description: ['Nothing automerges here; a maintainer merges every PR.'],
+      matchPackageNames: ['*'],
+      automerge: false,
+    },
+  ],
+}

@@ -1,0 +1,17 @@
+{{- if .Values.monitoring.podMonitor.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: {{ include "chicane.fullname" . }}
+  labels:
+    {{- include "chicane.labels" . | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "chicane.selectorLabels" . | nindent 6 }}
+  podMetricsEndpoints:
+    - port: admin
+      path: /metrics
+      interval: {{ .Values.monitoring.podMonitor.interval }}
+      scrapeTimeout: {{ .Values.monitoring.podMonitor.scrapeTimeout }}
+{{- end }}

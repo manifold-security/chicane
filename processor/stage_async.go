@@ -1,0 +1,706 @@
+package processor
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"runtime/debug"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/sony/gobreaker/v2"
+	"golang.org/x/time/rate"
+)
+
+const (
+	maxEvaluatedClusters    = 20_000
+	clusterEvalDedupTTL     = 5 * time.Minute
+	defaultAsyncEvalTimeout = 20 * time.Second
+)
+
+// HourlyBudget enforces a shared replica-wide Denial-of-Wallet ceiling on async LLM evaluations
+// across all policies loaded in a Router.
+type HourlyBudget struct {
+	mu         sync.Mutex
+	start      time.Time
+	used       int
+	maxPerHour int
+}
+
+// NewHourlyBudget creates a concurrency-safe hourly evaluation budget capped at maxPerHour.
+func NewHourlyBudget(maxPerHour int) *HourlyBudget {
+	if maxPerHour <= 0 {
+		maxPerHour = defaultAsyncEvalMaxPerHour
+	}
+	return &HourlyBudget{
+		start:      time.Now(),
+		maxPerHour: maxPerHour,
+	}
+}
+
+// Available reports whether the current hourly window still has remaining capacity.
+func (b *HourlyBudget) Available(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if now.Sub(b.start) >= time.Hour {
+		return true
+	}
+	return b.used < b.maxPerHour
+}
+
+// Claim atomically consumes one evaluation slot in the current hourly window.
+func (b *HourlyBudget) Claim(now time.Time) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if now.Sub(b.start) >= time.Hour {
+		b.start = now
+		b.used = 0
+	}
+	if b.used >= b.maxPerHour {
+		return false
+	}
+	b.used++
+	return true
+}
+
+// Refund returns a previously claimed slot (e.g. when a concurrent circuit breaker opens
+// between Claim and Execute).
+func (b *HourlyBudget) Refund() {
+	b.mu.Lock()
+	if b.used > 0 {
+		b.used--
+	}
+	b.mu.Unlock()
+}
+
+type queuedClusterSnapshot struct {
+	snap         ClusterSnapshot
+	token        uint64
+	bucketKey    string
+	advisoryOnly bool // review only, never shadow or void
+}
+
+// AsyncDecisionStage submits elevated non-human sessions asynchronously to an AsyncEvaluator
+// behind admission + worker-side dispatch rate limiters, separate in-flight/cooldown dedup tracking,
+// an hourly Denial-of-Wallet budget, and a circuit breaker.
+type AsyncDecisionStage struct {
+	srv             *Server
+	ch              chan queuedClusterSnapshot
+	admitLimiter    *rate.Limiter
+	dispatchLimiter *rate.Limiter
+	mu              sync.Mutex
+	closed          bool
+	inFlight        map[string]uint64
+	nextToken       atomic.Uint64
+	pendingItems    atomic.Int64
+	cooldown        *ttlCache[string, struct{}]
+	breaker         *gobreaker.CircuitBreaker[EvaluatorVerdict]
+	budget          *HourlyBudget
+	evalTimeout     time.Duration
+	ctx             context.Context
+	cancel          context.CancelFunc
+	closeOnce       sync.Once
+	wg              sync.WaitGroup
+}
+
+func NewAsyncDecisionStage(srv *Server, eval AsyncEvaluator, rps rate.Limit, burst int) *AsyncDecisionStage {
+	return NewAsyncDecisionStageWithBudget(srv, eval, rps, burst, NewHourlyBudget(defaultAsyncEvalMaxPerHour))
+}
+
+func NewAsyncDecisionStageWithBudget(srv *Server, eval AsyncEvaluator, rps rate.Limit, burst int, budget *HourlyBudget) *AsyncDecisionStage {
+	if budget == nil {
+		budget = NewHourlyBudget(defaultAsyncEvalMaxPerHour)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cb := gobreaker.NewCircuitBreaker[EvaluatorVerdict](gobreaker.Settings{
+		Name:        "async_decision_evaluator",
+		MaxRequests: 2,
+		Interval:    0, // keep consecutive-failure counts across slow 15s timeouts until success or trip
+		Timeout:     30 * time.Second,
+		ReadyToTrip: func(counts gobreaker.Counts) bool {
+			return counts.ConsecutiveFailures >= 5
+		},
+		IsSuccessful: func(err error) bool {
+			return err == nil || (errors.Is(err, context.Canceled) && ctx.Err() != nil)
+		},
+	})
+	st := &AsyncDecisionStage{
+		srv:             srv,
+		ch:              make(chan queuedClusterSnapshot, 512),
+		admitLimiter:    rate.NewLimiter(rps, burst),
+		dispatchLimiter: rate.NewLimiter(rps, burst),
+		inFlight:        make(map[string]uint64),
+		cooldown:        mustNewTTLCache[string, struct{}](maxEvaluatedClusters, clusterEvalDedupTTL),
+		breaker:         cb,
+		budget:          budget,
+		evalTimeout:     defaultAsyncEvalTimeout,
+		ctx:             ctx,
+		cancel:          cancel,
+	}
+	if eval != nil {
+		st.wg.Go(func() { st.worker(eval) })
+	}
+	return st
+}
+
+func (s *AsyncDecisionStage) claimInFlight(clusterKey string) (uint64, bool) {
+	return s.claimInFlightWithBucket(clusterKey, "", false)
+}
+
+func (s *AsyncDecisionStage) claimInFlightWithBucket(clusterKey, bucketKey string, advisoryOnly bool) (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return 0, false
+	}
+	if _, active := s.inFlight[clusterKey]; active {
+		return 0, false
+	}
+	if _, cooling := s.cooldown.Peek(clusterKey); cooling {
+		return 0, false
+	}
+	if bucketKey != "" {
+		if _, active := s.inFlight[bucketKey]; active {
+			return 0, false
+		}
+		if _, cooling := s.cooldown.Peek(bucketKey); cooling {
+			return 0, false
+		}
+	}
+	tok := s.nextToken.Add(1)
+	// For advisory-only admissions with a bucket key, reserve only the bucket so a
+	// concurrent or subsequent enforced admission (after decoy/replay taint) on this same session
+	// is never blocked by the advisory run.
+	if !advisoryOnly || bucketKey == "" {
+		s.inFlight[clusterKey] = tok
+	}
+	if bucketKey != "" {
+		s.inFlight[bucketKey] = tok
+	}
+	return tok, true
+}
+
+func (s *AsyncDecisionStage) releaseInFlight(clusterKey string, token uint64) {
+	s.releaseInFlightWithBucket(clusterKey, "", token)
+}
+
+func (s *AsyncDecisionStage) releaseInFlightWithBucket(clusterKey, bucketKey string, token uint64) {
+	s.mu.Lock()
+	if cur, ok := s.inFlight[clusterKey]; ok && cur == token {
+		delete(s.inFlight, clusterKey)
+	}
+	if bucketKey != "" {
+		if cur, ok := s.inFlight[bucketKey]; ok && cur == token {
+			delete(s.inFlight, bucketKey)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *AsyncDecisionStage) completeInFlight(clusterKey string, token uint64) {
+	s.completeInFlightWithBucket(clusterKey, "", token)
+}
+
+func (s *AsyncDecisionStage) completeInFlightWithBucket(clusterKey, bucketKey string, token uint64) {
+	s.mu.Lock()
+	if cur, ok := s.inFlight[clusterKey]; ok && cur == token {
+		s.cooldown.Add(clusterKey, struct{}{})
+		delete(s.inFlight, clusterKey)
+	}
+	if bucketKey != "" {
+		if cur, ok := s.inFlight[bucketKey]; ok && cur == token {
+			s.cooldown.Add(bucketKey, struct{}{})
+			delete(s.inFlight, bucketKey)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *AsyncDecisionStage) releaseSessionKeepBucketCooldown(clusterKey, bucketKey string, token uint64) {
+	s.mu.Lock()
+	if cur, ok := s.inFlight[clusterKey]; ok && cur == token {
+		delete(s.inFlight, clusterKey)
+	}
+	if bucketKey != "" {
+		if cur, ok := s.inFlight[bucketKey]; ok && cur == token {
+			s.cooldown.Add(bucketKey, struct{}{})
+			delete(s.inFlight, bucketKey)
+		}
+	}
+	s.mu.Unlock()
+}
+
+func (s *AsyncDecisionStage) Name() string { return "async_decision_evaluator" }
+
+// PendingCount reports the exact number of accepted async evaluations currently queued or executing
+// (including verdict publication and observer hooks). Guaranteed 0 once Close returns.
+func (s *AsyncDecisionStage) PendingCount() int {
+	return int(max(int64(0), s.pendingItems.Load()))
+}
+
+func (s *AsyncDecisionStage) Close() {
+	s.closeOnce.Do(func() {
+		s.mu.Lock()
+		s.closed = true
+		s.mu.Unlock()
+		s.cancel()
+		s.wg.Wait()
+		for {
+			select {
+			case item := <-s.ch:
+				s.releaseInFlightWithBucket(item.snap.ClusterKey, item.bucketKey, item.token)
+				s.pendingItems.Add(-1)
+			default:
+				return
+			}
+		}
+	})
+}
+
+func (s *AsyncDecisionStage) OnRequestHeaders(rc *RequestContext) Decision {
+	// Defer KYA-pending requests until KYAStage.OnRequestBody + CanaryReplayStage.OnRequestBody
+	// finish so verified KYA requests bypass cleanly and failed KYA writes carry resolved swarm
+	// breadth and canary taint. Non-KYA requests enqueue in headers (preserving headers-only
+	// observe-mode Envoy listeners where no body callback runs), and CanaryReplayStage.OnRequestBody
+	// triggers enqueueIfEligible if a body-only replay newly taints a previously exempt session.
+	if rc.KYABodySHA256 != "" {
+		return Decision{Kind: DecisionContinue}
+	}
+	s.enqueueIfEligible(rc)
+	return Decision{Kind: DecisionContinue}
+}
+
+func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
+	// Skip static assets and confirmed humans unless same-JA4 concurrent swarm breadth is elevated
+	// on a cookie-bound session (catching Strix-style parallel Playwright fleets sharing one
+	// Chromium JA4 while never allowing a cookie-less IP+UA fallback session to be shadowed/voided
+	// across unrelated NAT peers). Every confirmed-human admission via the swarm override shares
+	// a per-bucket 5m cooldown so a managed-browser corporate NAT cannot drain the hourly budget.
+	ja4SwarmElevated := rc.EffectiveSwarmElevated(time.Now().UnixMilli()) && rc.SwarmScope == "ip_ja4" && rc.SessionCookieBound
+	isConfirmedHuman := rc.Actor.Class == ActorHuman && !rc.Actor.AdvisoryOnly
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || (isConfirmedHuman && !ja4SwarmElevated) || rc.DynamicCount < 3 {
+		return
+	}
+	bucketKey := ""
+	advisoryOnly := false
+	if isConfirmedHuman && ja4SwarmElevated {
+		// Breadth-only confirmed-human admissions share a per-bucket 5m cooldown and stay
+		// advisory-only unless the session already carries session-confirmed recon taint, so a
+		// managed-browser corporate NAT can never be false-positive shadowed/voided and an
+		// enforced tainted session is never blocked by the advisory bucket cooldown.
+		advisoryOnly = !rc.HasSessionConfirmedReconTaint()
+		if advisoryOnly && rc.SwarmBucketKey != "" {
+			bucketKey = "swarm_human:" + rc.SwarmBucketKey
+		}
+	}
+	s.enqueue(rc, bucketKey, advisoryOnly)
+}
+
+func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advisoryOnly bool) {
+	// 1. Skip enqueueing when the circuit breaker is open during an upstream evaluator outage.
+	if s.breaker.State() == gobreaker.StateOpen {
+		s.srv.incAsyncCircuitOpen()
+		return
+	}
+	// 2. Fast-shed before enqueueing if the shared replica hourly budget is already exhausted.
+	if !s.budget.Available(time.Now()) {
+		s.srv.incAsyncRateLimited()
+		return
+	}
+	// 3. Atomically claim per-cluster (and optional per-bucket) in-flight slot before spending an
+	// admission rate-limiter token or enqueueing.
+	if rc.SessionHash == "" {
+		return
+	}
+	// A prior generic classification lacks the subsequent confirmed action evidence.
+	reservation := rc.SessionHash
+	if advisoryOnly && rc.Trajectory.Score > 0 && bucketKey != "" {
+		reservation = bucketKey
+	}
+	tok, claimed := s.claimInFlightWithBucket(reservation, bucketKey, advisoryOnly)
+	if !claimed {
+		return
+	}
+	// 4. Fast-shed admission bursts (worker additionally enforces dispatchLimiter right before Evaluate).
+	res := s.admitLimiter.Reserve()
+	if !res.OK() || res.Delay() > 0 {
+		res.Cancel()
+		s.releaseInFlightWithBucket(rc.SessionHash, bucketKey, tok)
+		s.srv.incAsyncRateLimited()
+		return
+	}
+	total := rc.StaticCount + rc.DynamicCount
+	var samplePaths []string
+	if len(rc.SamplePaths) > 0 {
+		samplePaths = slices.Clone(rc.SamplePaths)
+	} else {
+		samplePaths = []string{s.srv.canonicalSampleEntry(rc)}
+	}
+	actorClass := rc.Actor.Class
+	if rc.Actor.AdvisoryOnly {
+		actorClass = ActorUnknown
+	}
+	enqueued := false
+	s.mu.Lock()
+	if !s.closed {
+		s.pendingItems.Add(1)
+		select {
+		case s.ch <- queuedClusterSnapshot{
+			token:        tok,
+			bucketKey:    bucketKey,
+			advisoryOnly: advisoryOnly,
+			snap: ClusterSnapshot{
+				Trajectory:         rc.Trajectory,
+				ClusterKey:         rc.SessionHash,
+				SessionCount:       1, // snapshot carries telemetry for this single session; breadth is sent separately
+				SamplePaths:        samplePaths,
+				UserAgent:          sanitizeLogValue(rc.Headers["user-agent"], 256),
+				ActorClass:         string(actorClass),
+				StaticRatio:        float64(rc.StaticCount) / float64(max(total, 1)),
+				SwarmSessions:      rc.SwarmSessionCount,
+				SwarmScope:         rc.SwarmScope,
+				SessionCookieBound: rc.SessionCookieBound,
+				ReconTainted:       rc.HasSessionConfirmedReconTaint(),
+				CanaryIPTainted:    rc.HasEnforcedCanaryIPTaint(),
+			},
+		}:
+			enqueued = true
+		default:
+			s.pendingItems.Add(-1)
+		}
+	}
+	s.mu.Unlock()
+	if !enqueued {
+		res.Cancel()
+		s.releaseInFlightWithBucket(rc.SessionHash, bucketKey, tok)
+	}
+}
+
+func (s *AsyncDecisionStage) waitDispatchSlot() (ok bool, canceled bool) {
+	return s.waitDispatchSlotCtx(s.ctx)
+}
+
+func (s *AsyncDecisionStage) waitDispatchSlotCtx(ctx context.Context) (ok bool, canceled bool) {
+	for {
+		if s.ctx.Err() != nil || ctx.Err() != nil {
+			return false, true
+		}
+		if s.dispatchLimiter.Allow() {
+			if s.ctx.Err() != nil || ctx.Err() != nil {
+				return false, true
+			}
+			return true, false
+		}
+		res := s.dispatchLimiter.Reserve()
+		if !res.OK() {
+			return false, false
+		}
+		delay := res.Delay()
+		// Cancel immediately rather than pre-consuming so the token is only claimed via Allow()
+		// upon waking right before Evaluate, preventing bursts after late scheduler wakeups.
+		res.Cancel()
+		if delay <= 0 {
+			continue
+		}
+		if dl, hasDL := ctx.Deadline(); hasDL && delay >= time.Until(dl) {
+			return false, false
+		}
+		timer := time.NewTimer(delay)
+		select {
+		case <-s.ctx.Done():
+			timer.Stop()
+			return false, true
+		case <-ctx.Done():
+			timer.Stop()
+			return false, true
+		case <-timer.C:
+		}
+	}
+}
+
+func (s *AsyncDecisionStage) admitAdditionalAttempt(attemptCtx context.Context) error {
+	if !s.budget.Available(time.Now()) {
+		s.srv.incAsyncRateLimited()
+		return ErrEvalBudgetExhausted
+	}
+	allowed, canceled := s.waitDispatchSlotCtx(attemptCtx)
+	if canceled {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		if err := attemptCtx.Err(); err != nil {
+			return err
+		}
+		return context.Canceled
+	}
+	if !allowed {
+		s.srv.incAsyncRateLimited()
+		return ErrEvalBudgetExhausted
+	}
+	if !s.budget.Claim(time.Now()) {
+		s.srv.incAsyncRateLimited()
+		return ErrEvalBudgetExhausted
+	}
+	return nil
+}
+
+func (s *AsyncDecisionStage) executeSafe(eval AsyncEvaluator, snap ClusterSnapshot) (verdict EvaluatorVerdict, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			s.srv.logger.Error("async evaluator panic recovered",
+				"cluster", snap.ClusterKey,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+			err = errors.New("async evaluator panicked")
+		}
+	}()
+	timeout := s.evalTimeout
+	if timeout <= 0 {
+		timeout = defaultAsyncEvalTimeout
+	}
+	return s.breaker.Execute(func() (EvaluatorVerdict, error) {
+		ctx, cancel := context.WithTimeout(s.ctx, timeout)
+		defer cancel()
+		ctx = WithEvalAttemptAdmitter(ctx, s.admitAdditionalAttempt)
+		return eval.Evaluate(ctx, snap)
+	})
+}
+
+func (s *AsyncDecisionStage) invokeVerdictHookSafe(snap ClusterSnapshot, verdict EvaluatorVerdict, enforced bool) {
+	if s.srv == nil || s.srv.onAsyncVerdict == nil {
+		return
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			s.srv.logger.Error("async verdict observer hook panic recovered",
+				"cluster", snap.ClusterKey,
+				"panic", r,
+				"stack", string(debug.Stack()),
+			)
+		}
+	}()
+	hookCtx, cancel := context.WithTimeout(s.ctx, 2*time.Second)
+	defer cancel()
+	s.srv.onAsyncVerdict(hookCtx, snap, verdict, enforced)
+}
+
+func (s *AsyncDecisionStage) worker(eval AsyncEvaluator) {
+	for {
+		select {
+		case <-s.ctx.Done():
+			return
+		case item := <-s.ch:
+			if s.processItem(eval, item) {
+				return
+			}
+		}
+	}
+}
+
+func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedClusterSnapshot) (stopWorker bool) {
+	defer s.pendingItems.Add(-1)
+	snap := item.snap
+	if s.breaker.State() == gobreaker.StateOpen {
+		s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+		s.srv.incAsyncCircuitOpen()
+		return false
+	}
+	// Fast-shed queued items before waiting on dispatchLimiter when the shared hourly budget
+	// is already exhausted so backlogs do not sit in the dispatch pacer for minutes.
+	if !s.budget.Available(time.Now()) {
+		s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+		s.srv.incAsyncRateLimited()
+		return false
+	}
+	// Enforce configured RPS/burst immediately before provider dispatch so queued work
+	// accumulated during slow evaluations never drains faster than EVALUATOR_RPS/BURST.
+	allowed, canceled := s.waitDispatchSlot()
+	if canceled {
+		s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+		return true
+	}
+	if !allowed {
+		s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+		s.srv.incAsyncRateLimited()
+		return false
+	}
+	if s.breaker.State() == gobreaker.StateOpen {
+		s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+		s.srv.incAsyncCircuitOpen()
+		return false
+	}
+	// Claim shared replica hourly budget OUTSIDE breaker.Execute so budget exhaustion
+	// never counts as a breaker success/failure or closes a half-open breaker.
+	if !s.budget.Claim(time.Now()) {
+		s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+		s.srv.incAsyncRateLimited()
+		return false
+	}
+	observeOnly := s.srv.evaluatorMode == EvaluatorModeObserve
+	evalStart := time.Now()
+	verdict, err := s.executeSafe(eval, snap)
+	evalElapsed := time.Since(evalStart)
+	evalLatencyMs := evalElapsed.Milliseconds()
+	if err != nil {
+		if errors.Is(err, gobreaker.ErrOpenState) {
+			s.releaseInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+			s.budget.Refund()
+			s.srv.incAsyncCircuitOpen()
+		} else {
+			if attemptMeta, ok := errors.AsType[EvalAttemptStats](err); ok {
+				retries, fallbackUsed := attemptMeta.EvalAttemptMetadata()
+				s.srv.addAsyncEvalRetries(retries)
+				if fallbackUsed {
+					s.srv.incAsyncEvalFallback()
+				}
+			}
+			// Keep the human-swarm bucket in cooldown when an hourly slot was spent, while
+			// releasing the session reservation so it can retry once upstream recovers.
+			s.releaseSessionKeepBucketCooldown(snap.ClusterKey, item.bucketKey, item.token)
+			if !errors.Is(err, context.Canceled) || s.ctx.Err() == nil {
+				s.srv.observeAsyncEvalDuration(evalElapsed.Seconds())
+				s.srv.incAsyncEvalError()
+				if s.srv.logger != nil {
+					s.srv.logger.Warn("async evaluator failed", "cluster", snap.ClusterKey, "err", err)
+				}
+			}
+		}
+		return false
+	}
+	s.srv.addAsyncEvalRetries(verdict.Retries)
+	if verdict.FallbackUsed {
+		s.srv.incAsyncEvalFallback()
+	}
+	s.srv.observeAsyncEvalDuration(evalElapsed.Seconds())
+	// Validate unscored 202/204 acknowledgements outside breaker.Execute so a healthy ack-only
+	// webhook cannot trip the circuit breaker into looking like a transport outage, while still
+	// failing closed under enforce mode and releasing the session reservation for retry on recovery.
+	if !observeOnly && verdict.AcknowledgedOnly {
+		s.releaseSessionKeepBucketCooldown(snap.ClusterKey, item.bucketKey, item.token)
+		s.srv.incAsyncEvalError()
+		if s.srv.logger != nil {
+			s.srv.logger.Warn(
+				"async evaluator returned unscored acknowledgement in enforce mode; ignoring verdict",
+				"cluster", snap.ClusterKey,
+				"source", sanitizeLogValue(verdict.Source, 128),
+			)
+		}
+		return false
+	}
+	if item.advisoryOnly {
+		// Keep only the shared swarm bucket in cooldown so a subsequent canary/replay
+		// taint on this same session can immediately trigger an enforced evaluation.
+		s.releaseSessionKeepBucketCooldown(snap.ClusterKey, item.bucketKey, item.token)
+	} else {
+		s.completeInFlightWithBucket(snap.ClusterKey, item.bucketKey, item.token)
+	}
+	confirmThreshold := s.srv.tier2ConfirmThreshold()
+	enforced := false
+	switch {
+	case verdict.AcknowledgedOnly:
+		s.srv.incAsyncEvalAcknowledged()
+	case verdict.MeanRisk >= confirmThreshold:
+		s.srv.incAsyncConfirmation()
+		switch {
+		case item.advisoryOnly || observeOnly:
+			s.srv.incAsyncEvalAdvisory()
+			if s.srv.logger != nil {
+				event := "async_evaluator_observe"
+				switch {
+				case item.advisoryOnly && snap.Trajectory.Score > 0:
+					event = "async_evaluator_trajectory_advisory"
+				case item.advisoryOnly:
+					event = "async_evaluator_swarm_advisory"
+				}
+				s.srv.logger.Info(
+					"defense telemetry",
+					slog.String("event", event),
+					slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
+					slog.Int("trajectory.score", snap.Trajectory.Score),
+					slog.String("policy", s.srv.pol.Name),
+					slog.String("session_hash", snap.ClusterKey),
+					slog.Bool("session_cookie_bound", snap.SessionCookieBound),
+					slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
+					slog.Float64("evaluator.confirm_threshold", confirmThreshold),
+					slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
+					slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
+					slog.Int("evaluator.retries", verdict.Retries),
+					slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
+					slog.Int64("evaluator.latency_ms", evalLatencyMs),
+					slog.Int("defense.swarm_sessions", snap.SwarmSessions),
+					slog.String("defense.swarm_scope", snap.SwarmScope),
+				)
+			}
+		case s.srv.mode == ModeShadow:
+			enforced = true
+			s.srv.incAsyncEvalEnforced()
+			s.srv.markShadowed(snap.ClusterKey)
+			s.srv.PublishDecision(ActiveDecision{
+				Scope:     ScopeSession,
+				Value:     snap.ClusterKey,
+				Action:    ActionShadow,
+				ActorType: actorClassFromArchetype(verdict.Archetype),
+				Reason:    "async_evaluator_confirmed",
+				Source:    "async_evaluator:" + verdict.Source,
+			})
+			voided := s.srv.voidSession(snap.ClusterKey, "async_evaluator:"+verdict.Source)
+			s.srv.addPatientZeroVoided(voided)
+			if s.srv.logger != nil {
+				s.srv.logger.Info(
+					"defense telemetry",
+					slog.String("event", "async_evaluator_confirmed"),
+					slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
+					slog.String("policy", s.srv.pol.Name),
+					slog.String("session_hash", snap.ClusterKey),
+					slog.Bool("session_cookie_bound", snap.SessionCookieBound),
+					slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
+					slog.Float64("evaluator.confirm_threshold", confirmThreshold),
+					slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
+					slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
+					slog.Int("evaluator.retries", verdict.Retries),
+					slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
+					slog.Int64("evaluator.latency_ms", evalLatencyMs),
+					slog.Int("defense.voided_writes", voided),
+				)
+			}
+		default:
+			s.srv.incAsyncEvalAdvisory()
+		}
+	default:
+		s.srv.incAsyncEvalBenign()
+		if observeOnly && s.srv.logger != nil {
+			s.srv.logger.Info(
+				"defense telemetry",
+				slog.String("event", "async_evaluator_observe_below_threshold"),
+				slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
+				slog.String("policy", s.srv.pol.Name),
+				slog.String("session_hash", snap.ClusterKey),
+				slog.Bool("session_cookie_bound", snap.SessionCookieBound),
+				slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
+				slog.Float64("evaluator.confirm_threshold", confirmThreshold),
+				slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
+				slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
+				slog.Int("evaluator.retries", verdict.Retries),
+				slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
+				slog.Int64("evaluator.latency_ms", evalLatencyMs),
+			)
+		}
+	}
+	s.invokeVerdictHookSafe(snap, verdict, enforced)
+	return false
+}
+
+func actorClassFromArchetype(archetype string) ActorClass {
+	switch strings.ToLower(strings.TrimSpace(archetype)) {
+	case "llm_agent_campaign", string(ActorAIAgent):
+		return ActorAIAgent
+	case "classic_script_bot", string(ActorClassicScript):
+		return ActorClassicScript
+	default:
+		return ""
+	}
+}

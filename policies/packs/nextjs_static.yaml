@@ -1,0 +1,14 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Shared static asset prefixes for Next.js applications.
+# Imported by site policies so static subresources are excluded from write scoring
+# and counted accurately toward browser subresource telemetry.
+description: Shared Next.js static asset prefixes excluded from behavioral write scoring.
+
+routing:
+  static_prefixes:
+    - /_next/
+    - /static/
+    - /favicon
+    - /robots.txt
+    - /sitemap
+    - /icon-

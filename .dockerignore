@@ -1,0 +1,17 @@
+.git
+.github
+charts
+deploy
+docs
+envoytest
+processor/testdata
+README.md
+CONTRIBUTING.md
+CODE_OF_CONDUCT.md
+SECURITY.md
+Taskfile.yml
+.golangci.yml
+.env*
+**/.env*
+.envrc*
+**/.envrc*

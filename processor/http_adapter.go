@@ -1,0 +1,456 @@
+package processor
+
+import (
+	"cmp"
+	"context"
+	"net/http"
+	"strconv"
+	"strings"
+	"time"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+)
+
+// MaxInspectBodyBytes is the bounded request body inspection limit shared by Envoy ext_proc
+// and the standalone HTTP reverse-proxy adapter.
+const MaxInspectBodyBytes = maxInspectBodyBytes
+
+// HTTPAction tells an HTTP middleware or reverse-proxy adapter how to handle a request phase.
+type HTTPAction int
+
+const (
+	HTTPActionContinue HTTPAction = iota
+	HTTPActionBypass
+	HTTPActionImmediate
+	HTTPActionMutateBody
+)
+
+// HTTPImmediate represents a synthetic short-circuit response (decoy, labyrinth, 422 probe, shadow, 413).
+type HTTPImmediate struct {
+	StatusCode     int
+	Headers        map[string]string
+	Body           []byte
+	DeceptionDelay time.Duration
+}
+
+// HTTPDecision is the transport-neutral decision returned by EvaluateHTTPHeaders and EvaluateHTTPBody.
+type HTTPDecision struct {
+	Action         HTTPAction
+	Immediate      *HTTPImmediate
+	HeaderMutation map[string]string
+	RemoveHeaders  []string
+	MutatedBody    []byte
+	// BufferBody is true when headers-phase evaluation indicates the adapter should buffer up to
+	// MaxInspectBodyBytes+1 and call EvaluateHTTPBody before forwarding upstream.
+	BufferBody bool
+}
+
+// PeekServer returns the policy Server that matches host (or defaultSrv) without incrementing
+// host-fallback telemetry, allowing HTTP adapters to inspect policy header config before calling
+// Router.EvaluateHTTPHeadersWithOptions.
+func (r *Router) PeekServer(host string) *Server {
+	if len(r.servers) == 1 || len(r.byHost) == 0 {
+		return r.defaultSrv
+	}
+	if norm := normalizeHost(host); norm != "" {
+		if matched, ok := r.byHost[norm]; ok {
+			return matched
+		}
+	}
+	return r.defaultSrv
+}
+
+// SelectServer resolves the policy Server matching the normalized Host header (or default fallback),
+// incrementing host-fallback telemetry identically to Envoy ext_proc gRPC routing.
+func (r *Router) SelectServer(host string) *Server {
+	if len(r.servers) == 1 || len(r.byHost) == 0 {
+		return r.defaultSrv
+	}
+	norm := normalizeHost(host)
+	if norm != "" {
+		if matched, ok := r.byHost[norm]; ok {
+			return matched
+		}
+	}
+	n := r.hostFallbacks.Add(1)
+	if r.hostFallbackMetric != nil {
+		r.hostFallbackMetric.Inc()
+	}
+	if r.fallbackLogLimiter.Allow() {
+		r.logger.Warn(
+			"http proxy host did not match any configured policy; falling back to default policy",
+			"http.host", sanitizeLogValue(norm, 128),
+			"default_policy", r.defaultSrv.pol.Name,
+			"total_fallbacks", n,
+		)
+	}
+	return r.defaultSrv
+}
+
+// HTTPRequestOptions carries optional adapter-resolved metadata for HTTP evaluation
+// (such as a client IP resolved by the ForwardAuth adapter's own proxy/hop trust boundary).
+type HTTPRequestOptions struct {
+	Context                     context.Context
+	ClientIP                    string
+	ClientIPResolved            bool
+	DuplicateUserAgent          bool
+	DuplicateOriginVerify       bool
+	DuplicateHeaders            map[string]struct{}
+	ConnectionHeaders           map[string]struct{}
+	CloudFrontJA4               string
+	SyntheticAuthHeaderValues   []string
+	SyntheticAuthHeaderOverflow bool
+	// ExpectUpstreamResponse should be set true by adapters that invoke EvaluateHTTPResponse /
+	// EvaluateHTTPResponseHeaders after forwarding upstream (e.g. standalone reverse proxy).
+	// Headers-only adapters such as ForwardAuth leave it false so static .map credit is not deferred.
+	ExpectUpstreamResponse bool
+}
+
+// EvaluateHTTPHeaders runs the full request-headers pipeline for a standalone HTTP adapter.
+// Callers must pass lowercase header keys (use NormalizeHTTPHeaders).
+func (r *Router) EvaluateHTTPHeaders(
+	host string,
+	method string,
+	rawPath string,
+	headers map[string]string,
+	endOfStream bool,
+) (*Server, *RequestContext, HTTPDecision) {
+	return r.EvaluateHTTPHeadersWithOptions(host, method, rawPath, headers, endOfStream, HTTPRequestOptions{})
+}
+
+// EvaluateHTTPHeadersWithOptions runs the request-headers pipeline with explicit adapter metadata.
+func (r *Router) EvaluateHTTPHeadersWithOptions(
+	host string,
+	method string,
+	rawPath string,
+	headers map[string]string,
+	endOfStream bool,
+	opts HTTPRequestOptions,
+) (*Server, *RequestContext, HTTPDecision) {
+	if len(r.servers) == 1 && r.defaultSrv.pol.DecoyVHost.Enabled && len(r.byHost) > 0 {
+		norm := normalizeHost(host)
+		if _, ok := r.byHost[norm]; !ok {
+			return r.defaultSrv, &RequestContext{
+				Mode:   r.defaultSrv.mode,
+				Method: strings.ToUpper(cmp.Or(method, http.MethodGet)),
+				Path:   rawPath,
+			}, HTTPDecision{
+				Action: HTTPActionImmediate,
+				Immediate: &HTTPImmediate{
+					StatusCode: http.StatusMisdirectedRequest,
+					Headers:    map[string]string{"content-type": "text/plain; charset=utf-8", "cache-control": "no-store"},
+					Body:       []byte("misdirected request: host not configured for decoy vhost\n"),
+				},
+			}
+		}
+	}
+	srv := r.SelectServer(host)
+	rc, dec := srv.EvaluateHTTPHeadersWithOptions(method, rawPath, headers, endOfStream, opts)
+	return srv, rc, dec
+}
+
+// EvaluateHTTPHeaders runs the request-headers pipeline directly on a single policy Server.
+func (s *Server) EvaluateHTTPHeaders(
+	method string,
+	rawPath string,
+	headers map[string]string,
+	endOfStream bool,
+) (*RequestContext, HTTPDecision) {
+	return s.EvaluateHTTPHeadersWithOptions(method, rawPath, headers, endOfStream, HTTPRequestOptions{})
+}
+
+// EvaluateHTTPHeadersWithOptions runs the request-headers pipeline directly on a single policy Server
+// using explicit adapter-resolved metadata when supplied.
+func (s *Server) EvaluateHTTPHeadersWithOptions(
+	method string,
+	rawPath string,
+	headers map[string]string,
+	endOfStream bool,
+	opts HTTPRequestOptions,
+) (*RequestContext, HTTPDecision) {
+	start := time.Now()
+	defer func() {
+		s.metrics.durHeaders.Observe(time.Since(start).Seconds())
+	}()
+
+	s.stats.StreamsProcessed.Add(1)
+	s.metrics.requestsTotal.Inc()
+
+	if headers == nil {
+		headers = map[string]string{}
+	}
+	rc := &RequestContext{
+		Ctx:                         opts.Context,
+		Mode:                        s.mode,
+		Headers:                     headers,
+		SyntheticAuthHeaderValues:   opts.SyntheticAuthHeaderValues,
+		SyntheticAuthHeaderOverflow: opts.SyntheticAuthHeaderOverflow,
+		DuplicateUserAgent:          opts.DuplicateUserAgent,
+		DuplicateOriginVerify:       opts.DuplicateOriginVerify,
+		DuplicateHeaders:            opts.DuplicateHeaders,
+		ConnectionHeaders:           opts.ConnectionHeaders,
+		CloudFrontJA4:               opts.CloudFrontJA4,
+		ClientIP:                    opts.ClientIP,
+		ClientIPResolved:            opts.ClientIPResolved,
+		EndOfStream:                 endOfStream,
+		RawMethod:                   cmp.Or(method, http.MethodGet),
+		Method:                      strings.ToUpper(cmp.Or(method, http.MethodGet)),
+		RawPath:                     cmp.Or(rawPath, "/"),
+	}
+	s.consumeOriginVerifyHeader(rc)
+	rc.Path, rc.SuspiciousPath = normalizePath(rc.RawPath)
+	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
+	rc.DeferStaticCredit = opts.ExpectUpstreamResponse && rc.IsStatic &&
+		(strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
+	rc.SessionHash, rc.SessionCookieBound = s.sessionHashForContext(rc)
+	rc.IsFormRoute = rc.Method == http.MethodGet && s.isFormRenderPath(rc.Path)
+	s.classifyRoute(rc)
+
+	s.updateSessionTelemetry(rc)
+
+	if rc.IsStatic && !rc.IsProtected && rc.EntityRoute == nil && !s.pol.DecoyVHost.Enabled {
+		if len(s.syntheticAuthTraps) > 0 && s.syntheticAuthStage != nil && hasSyntheticAuthCandidate(rc) {
+			if rc.Headers["x-kya-signature"] != "" && s.kyaStage != nil {
+				_ = s.kyaStage.OnRequestHeaders(rc)
+			}
+			if !rc.KYAVerified {
+				if dec := s.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind == DecisionImmediate {
+					return rc, HTTPDecision{
+						Action:    HTTPActionImmediate,
+						Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
+					}
+				}
+			}
+		}
+		rc.StaticFastPath = true
+		if rc.DeferStaticCredit {
+			s.evaluateStaticMapIngressBypass(rc)
+		}
+		s.recordActorClass(rc.Actor.Class)
+		return rc, HTTPDecision{Action: HTTPActionContinue, RemoveHeaders: s.baseRemoveHeaders(true)}
+	}
+	if s.originVerifyHeader != "" && !rc.OriginVerified {
+		s.recordOriginVerifyFailure()
+	}
+
+	var reqHeaderMut map[string]string
+	reqRemoveHdrs := s.baseRemoveHeaders(false)
+	for _, stage := range s.headerStages {
+		dec := stage.OnRequestHeaders(rc)
+		if len(dec.RemoveHeaders) > 0 {
+			reqRemoveHdrs = append(reqRemoveHdrs, dec.RemoveHeaders...)
+		}
+		switch dec.Kind {
+		case DecisionImmediate:
+			return rc, HTTPDecision{
+				Action:    HTTPActionImmediate,
+				Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
+			}
+		case DecisionBypass:
+			if s.pol.DecoyVHost.Enabled {
+				return rc, HTTPDecision{
+					Action: HTTPActionImmediate,
+					Immediate: &HTTPImmediate{
+						StatusCode: http.StatusNoContent,
+						Headers:    map[string]string{"cache-control": "no-store"},
+					},
+				}
+			}
+			return rc, HTTPDecision{
+				Action:         HTTPActionBypass,
+				HeaderMutation: mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation),
+				RemoveHeaders:  reqRemoveHdrs,
+			}
+		default:
+			if len(dec.HeaderMutation) > 0 {
+				reqHeaderMut = mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
+			}
+		}
+	}
+
+	s.recordActorClass(rc.Actor.Class)
+	s.logElevatedActor(rc)
+
+	if rc.IsProtected && rc.EndOfStream {
+		rc.RawBody = nil
+		rc.BodyMap = nil
+		rc.BodyFormat = BodyFormatNone
+		rc.BodyParsed = false
+		for _, stage := range s.bodyStages {
+			dec := stage.OnRequestBody(rc)
+			switch dec.Kind {
+			case DecisionImmediate:
+				return rc, HTTPDecision{
+					Action:    HTTPActionImmediate,
+					Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
+				}
+			case DecisionBypass:
+				return rc, HTTPDecision{
+					Action:         HTTPActionBypass,
+					HeaderMutation: mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation),
+					RemoveHeaders:  reqRemoveHdrs,
+				}
+			default:
+				if len(dec.HeaderMutation) > 0 {
+					reqHeaderMut = mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
+				}
+			}
+		}
+	} else if !rc.IsProtected && rc.EntityRoute != nil && rc.EndOfStream && s.entityGraphStage != nil {
+		_ = s.entityGraphStage.OnRequestBody(rc)
+	}
+
+	return rc, HTTPDecision{
+		Action:         HTTPActionContinue,
+		HeaderMutation: reqHeaderMut,
+		RemoveHeaders:  reqRemoveHdrs,
+		BufferBody:     (rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.EndOfStream,
+	}
+}
+
+// EvaluateHTTPBody runs the request-body pipeline for a standalone HTTP adapter on buffered protected writes
+// and tracked actions requiring JSON entity extraction.
+func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized bool) HTTPDecision {
+	start := time.Now()
+	defer func() {
+		s.metrics.durBody.Observe(time.Since(start).Seconds())
+	}()
+
+	if rc == nil || rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
+		return HTTPDecision{Action: HTTPActionContinue}
+	}
+	rc.BodyOversized = oversized
+	if oversized {
+		rc.RawBody = nil
+	} else {
+		rc.RawBody = body
+	}
+
+	dec := s.evaluateBufferedBody(rc, true, true)
+	switch dec.Kind {
+	case DecisionImmediate:
+		return HTTPDecision{
+			Action:    HTTPActionImmediate,
+			Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
+		}
+	case DecisionBypass:
+		return HTTPDecision{Action: HTTPActionBypass}
+	case DecisionMutateBody:
+		return HTTPDecision{
+			Action:         HTTPActionMutateBody,
+			HeaderMutation: dec.HeaderMutation,
+			MutatedBody:    dec.MutatedBody,
+		}
+	default:
+		return HTTPDecision{
+			Action:         HTTPActionContinue,
+			HeaderMutation: dec.HeaderMutation,
+		}
+	}
+}
+
+// EvaluateHTTPResponseHeaders records 2xx GET form-render proofs, commits 2xx-confirmed entity-graph
+// mutations, records 404 attack-wave probes, emits passive entity audit telemetry, and computes
+// response header mutations for HTTP adapters.
+func (s *Server) EvaluateHTTPResponseHeaders(rc *RequestContext, statusCode int) map[string]string {
+	start := time.Now()
+	defer func() {
+		s.metrics.durResponse.Observe(time.Since(start).Seconds())
+	}()
+	if rc == nil {
+		return nil
+	}
+	return s.evaluateResponseHeadersCore(rc, statusCode)
+}
+
+// EvaluateHTTPResponse runs full response-phase evaluation and optionally returns a synthetic
+// labyrinth decoy replacement when an already recon-flagged session hits an upstream 404 lure path.
+func (s *Server) EvaluateHTTPResponse(rc *RequestContext, statusCode int) (map[string]string, *HTTPImmediate) {
+	if rc == nil {
+		return nil, nil
+	}
+	return s.EvaluateHTTPResponseContext(rc.Ctx, rc, statusCode)
+}
+
+func (s *Server) EvaluateHTTPResponseContext(ctx context.Context, rc *RequestContext, statusCode int) (map[string]string, *HTTPImmediate) {
+	start := time.Now()
+	defer func() {
+		s.metrics.durResponse.Observe(time.Since(start).Seconds())
+	}()
+	if rc == nil {
+		return nil, nil
+	}
+	if ctx != nil {
+		rc.Ctx = ctx
+	}
+	muts, imm := s.evaluateResponseCore(rc, statusCode, true)
+	if imm != nil {
+		return nil, s.httpImmediateForContext(rc, imm)
+	}
+	return muts, nil
+}
+
+func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.ProcessingResponse) *HTTPImmediate {
+	s.applyDeceptionHeaders(rc, resp)
+	out := httpImmediateFromEnvoyForContext(rc, resp)
+	if out != nil && rc != nil {
+		out.DeceptionDelay = s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
+	}
+	return out
+}
+
+func httpImmediateFromEnvoyForContext(rc *RequestContext, resp *extprocv3.ProcessingResponse) *HTTPImmediate {
+	out := httpImmediateFromEnvoy(resp)
+	if rc != nil && cmp.Or(rc.RawMethod, rc.Method) == http.MethodHead && len(out.Body) > 0 {
+		hasCL := false
+		hasCT := false
+		for k := range out.Headers {
+			if strings.EqualFold(k, "content-length") {
+				hasCL = true
+			} else if strings.EqualFold(k, "content-type") {
+				hasCT = true
+			}
+		}
+		if !hasCL {
+			out.Headers["content-length"] = strconv.Itoa(len(out.Body))
+		}
+		if !hasCT {
+			out.Headers["content-type"] = http.DetectContentType(out.Body)
+		}
+		out.Body = nil
+	}
+	return out
+}
+
+func httpImmediateFromEnvoy(resp *extprocv3.ProcessingResponse) *HTTPImmediate {
+	if resp == nil {
+		return &HTTPImmediate{StatusCode: http.StatusOK}
+	}
+	imm := resp.GetImmediateResponse()
+	if imm == nil {
+		return &HTTPImmediate{StatusCode: http.StatusOK}
+	}
+	code := int(imm.GetStatus().GetCode())
+	if code == 0 {
+		code = http.StatusOK
+	}
+	hdrs := make(map[string]string)
+	if hm := imm.GetHeaders(); hm != nil {
+		for _, opt := range hm.GetSetHeaders() {
+			h := opt.GetHeader()
+			if h == nil {
+				continue
+			}
+			val := h.GetValue()
+			if val == "" && len(h.GetRawValue()) > 0 {
+				val = string(h.GetRawValue())
+			}
+			hdrs[h.GetKey()] = val
+		}
+	}
+	return &HTTPImmediate{
+		StatusCode: code,
+		Headers:    hdrs,
+		Body:       imm.GetBody(),
+	}
+}

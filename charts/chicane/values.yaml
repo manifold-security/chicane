@@ -1,0 +1,229 @@
+# Runtime deployment mode:
+#   extproc      -> Envoy / Envoy Gateway / Istio gRPC ext_proc server (`chicane serve`)
+#   proxy        -> Standalone HTTP reverse proxy in front of an upstream Service (`chicane proxy`)
+#   forward-auth -> HTTP subrequest server for NGINX auth_request, Traefik, Caddy, or HAProxy (`chicane forward-auth`)
+deploymentMode: extproc
+
+replicaCount: 2
+
+image:
+  repository: ghcr.io/manifold-security/chicane
+  pullPolicy: IfNotPresent
+  tag: ""
+
+imagePullSecrets: []
+nameOverride: ""
+fullnameOverride: ""
+
+serviceAccount:
+  create: true
+  automountServiceAccountToken: false
+  annotations: {}
+  name: ""
+
+podAnnotations: {}
+podLabels: {}
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  fsGroup: 65532
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  capabilities:
+    drop:
+      - ALL
+  privileged: false
+  runAsNonRoot: true
+  runAsUser: 65532
+  runAsGroup: 65532
+  readOnlyRootFilesystem: true
+
+service:
+  type: ClusterIP
+  grpcPort: 50051
+  proxyPort: 8080
+  forwardAuthPort: 8082
+  adminPort: 9090
+  # Pod-only probe port serving only /healthz and /readyz (not exposed on ClusterIP Service).
+  healthPort: 8081
+
+# Standalone HTTP reverse proxy settings (used when deploymentMode: proxy).
+proxy:
+  # Required when deploymentMode=proxy, e.g. "http://my-app.default.svc.cluster.local:3000"
+  upstreamUrl: ""
+  preserveHost: false
+  trustedProxy: false
+
+# HTTP ForwardAuth settings (used when deploymentMode: forward-auth).
+forwardAuth:
+  blockStatus: 403
+  trustedXffHops: 0
+  # Set true when an in-cluster ingress controller (ingress-nginx, Traefik) calls the Pod IP over
+  # ClusterIP; keep networkPolicy.enabled=true so only ingress namespaces can reach :8082.
+  allowNonLoopback: true
+  # Headers-only policy path used when deploymentMode=forward-auth unless customPolicyYaml
+  # or an explicit non-default extproc.policyPath is configured.
+  policyPath: /etc/chicane/policies/forward_auth_example.yaml
+
+# Defense runtime settings (defaults to safe observe-only mode).
+extproc:
+  # observe | challenge | shadow
+  mode: observe
+  # Optional cluster-level override for entity_graph.hold_action across loaded policies
+  # ("" preserves each policy YAML's configured hold_action; accepts observe | header | shadow | block).
+  entityHoldAction: ""
+  # Optional cluster-level override forcing require_form_render: true across all protected_writes.
+  requireFormRender: false
+  # Explicit non-production opt-out allowing /_chicane/proof minting when session.cloudfront_origin_verify_header
+  # is configured without an active EXTPROC_ORIGIN_VERIFY_SECRET.
+  allowUnverifiedOriginProof: false
+  # Set true only after every failOpen: true HTTPRoute strips x-chicane-monitor-token via RequestHeaderModifier.remove.
+  monitorGatewayStrip: false
+  # Built-in primary policy path inside the container image. Leave empty ("") to select the
+  # mode-appropriate default (/etc/chicane/policies/saas_scanner_site.yaml for extproc/proxy,
+  # or forwardAuth.policyPath for forward-auth). Other built-in options:
+  #   /etc/chicane/policies/marketing_site.yaml
+  #   /etc/chicane/policies/civicpay_portal.yaml
+  #   /etc/chicane/policies/package_registry.yaml
+  #   /etc/chicane/policies/local_demo.yaml (requires EXTPROC_CDN_ATTESTATION_SECRET)
+  policyPath: ""
+  extraPolicyPaths: []
+  # Optional inline YAML string mounted via ConfigMap at /etc/chicane/custom/policy.yaml.
+  # Overrides policyPath and extraPolicyPaths (inline policies cannot use relative `imports:`).
+  customPolicyYaml: ""
+
+# Optional Valkey / Redis L2 shared state (leave addr empty for zero-dependency in-memory mode).
+valkey:
+  addr: ""
+  tlsPqOnly: false
+
+logging:
+  level: ""
+  format: ""
+
+# Optional async scoring webhook (or custom evaluator); supply credentials via secret or externalSecret.
+evaluator:
+  # none | webhook
+  provider: none
+  # enforce | observe
+  mode: ""
+  failOpen: false
+  model: ""
+  fallbackModels: ""
+  baseUrl: ""
+  reasoningEffort: ""
+  maxRetries: ""
+  timeout: ""
+  rps: ""
+  burst: ""
+  maxPerHour: ""
+
+# Optional async HMAC-signed attacker-intel webhook.
+intelWebhook:
+  url: ""
+  secretRef:
+    name: ""
+    key: EXTPROC_INTEL_WEBHOOK_SECRET
+
+# Standard Kubernetes Secret support (no CRD required).
+# Either reference an existing Secret (`existingSecret: chicane-secrets`) containing keys such as
+# EXTPROC_HASH_SALT, EXTPROC_ADMIN_TOKEN, EXTPROC_KYA_KEYS, REDIS_ADDR, or set `create: true` with `data`.
+secret:
+  create: false
+  existingSecret: ""
+  data: {}
+
+envs: []
+
+# Optional External Secrets Operator integration (requires external-secrets.io/v1 CRDs when enabled).
+externalSecret:
+  enabled: false
+  refreshInterval: 5m
+  secretStoreRef:
+    name: cluster-secrets
+    kind: ClusterSecretStore
+  secretKey: chicane/envs
+
+valkeySecret:
+  enabled: false
+  refreshInterval: 5m
+  secretStoreRef:
+    name: cluster-secrets
+    kind: ClusterSecretStore
+  secretKey: chicane/valkey
+
+originVerifySecret:
+  enabled: false
+  refreshInterval: 5m
+  secretStoreRef:
+    name: cluster-secrets
+    kind: ClusterSecretStore
+  secretKey: chicane/cloudfront-origin-verify
+
+intelWebhookSecret:
+  enabled: false
+  refreshInterval: 5m
+  secretStoreRef:
+    name: cluster-secrets
+    kind: ClusterSecretStore
+  secretKey: chicane/intel-webhook
+
+pdb:
+  enabled: true
+  minAvailable: 1
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: 500m
+    memory: 512Mi
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 8
+  targetCPUUtilizationPercentage: 65
+
+monitoring:
+  podMonitor:
+    enabled: false
+    interval: 30s
+    scrapeTimeout: 10s
+
+networkPolicy:
+  enabled: true
+  # Namespaces allowed to connect to the active traffic port (:50051 gRPC, :8080 HTTP proxy, or :8082 ForwardAuth).
+  grpcAllowedNamespaces:
+    - envoy-gateway-system
+    - gateway
+    - istio-system
+    - ingress-nginx
+    - traefik
+  adminAllowedNamespaces:
+    - monitoring
+  # Extra namespaces allowed for pod egress (defaults to istio-system for Ambient ztunnel return path;
+  # append your upstream app namespace in proxy mode, e.g. ["istio-system", "default"]).
+  egressAllowedNamespaces:
+    - istio-system
+  # Optional extra TCP ports allowed for pod egress in proxy mode (e.g. [80, 3000, 8080]).
+  egressExtraPorts: []
+
+referenceGrant:
+  enabled: false
+  fromNamespaces: []
+
+extensionPolicies: []
+  # - name: app-chicane
+  #   enabled: false
+  #   namespace: default
+  #   targetRouteName: app-public-route
+  #   failOpen: true
+  #   messageTimeout: 50ms
+  #   allowModeOverride: true
