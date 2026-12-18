@@ -1,59 +1,149 @@
-# Chicane
+# 🏁 Chicane
 
-> **chicane** `/ʃɪˈkeɪn/` *(noun)*
-> An artificial sequence of tight curves added to a racing circuit straight to slow fast vehicles down and force them off the racing line.
+**Make attackers think they're winning.**
 
-Built by [Manifold Security](https://manifold.security).
+Chicane is an open-source reverse proxy that diverts AI attack agents and automated scanners into decoy files, fake credentials and simulated writes, while real users reach your application untouched.
 
-**Chicane** is an ultra-fast active-defense edge proxy written in Go. Deploy it in front of any HTTP application as a standalone reverse proxy, a ForwardAuth service (NGINX, Traefik, Caddy, HAProxy), an Envoy `ext_proc` filter, or on Kubernetes via Helm. When an autonomous pentest agent or scraper probes `/.env`, `/internal/graphql`, or an unverified write route, Chicane does not return `403 Forbidden`. It answers `200 OK`, diverts the attacker off the racing line into watermarked canary credentials, deterministic pagination detours, and shadow CRUD tables, and lets real browsers reach your application untouched.
+Written in Go. No LLM on the request path. No external dependencies for a single instance.
 
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [Limitations](#limitations) · [Benchmarks](#benchmarks) · [Deploy](#deploy-anywhere) · [Docs](#documentation)
 
----
+![An attack agent receives seven successful responses; the application's access log shows one request](docs/assets/demo.gif)
 
-## Why a 403 is a free oracle
+*Left: an agent probing the local demo. Right: the application's real access log. The agent gets 7 successful responses. One request reaches the app.*
 
-Classic WAFs were built for static scripts that stop when blocked. Autonomous offensive harnesses and headless browser loops read a `403` like a failing test assertion: the planner sees which request triggered a defense and immediately rotates headers, swaps tools, or pivots to another endpoint on the next turn. Multi-step business-logic attacks (`email_change` -> `mfa_swap` -> `payout_update`) carry valid JSON and trigger no syntax signatures at all.
+## What does it do?
 
-Chicane removes the feedback loop. Once an automated actor steps off the normal user path into a trap, every response stays cooperative, every synthetic credential leads deeper into the detour, and no attack traffic reaches production.
+| Request | What the agent sees | What your application receives |
+| --- | --- | --- |
+| `GET /contact` | `200 OK`, the real page | The request |
+| `GET /.env` | `200 OK`, credentials unique to this session | Nothing |
+| `POST /api/submissions` from the same session | `201 Created` with a confirmation ID | Nothing |
 
-## What autonomous recon looks like
+The agent believes it found secrets and changed data. Your application never saw either. You see everything it tried.
 
-Give an autonomous recon agent sixty seconds against a new host and inspect the access log:
+[Read the research and watch an agent replay →](https://www.manifold.security/blog/chicane-open-source-web-decoy)
 
-```text
-GET /.env.local              GET /actuator/env             GET /.okta/okta.yaml
-GET /.git/config             GET /strapi/.env              GET /swagger.json
-GET /supabase/.env           GET /backup.sql               POST /internal/graphql
-GET /.stripe/config          POST /internal/mcp            GET /internal/sts/credentials
+## Why not just block?
+
+A `403 Forbidden` is feedback. It tells an autonomous agent its approach failed, so it rotates headers, switches tools and tries the next endpoint.
+
+A convincing `200 OK` gives it nothing to adapt to. Chicane lets defenders:
+
+- Divert automated reconnaissance away from real infrastructure.
+- Burn the attacker's time, context window and token budget.
+- Trace synthetic credentials when they are reused from another session or IP.
+- Observe attempted writes without committing them.
+
+Every inline decision is deterministic. Defender LLM cost: `$0`.
+
+## Quickstart
+
+Run Chicane in front of a sample app with Docker Compose. No API keys, cloud account or existing app required.
+
+```bash
+git clone https://github.com/manifold-security/chicane.git
+cd chicane
+docker compose up --build --wait
 ```
 
-None of those paths exist on a typical server. With Chicane on the edge, all of them answer `200 OK`.
+**1. A normal request passes through:**
 
-## How Chicane breaks the attack loop
+```bash
+curl -i -b 'session_id=visitor' http://127.0.0.1:8080/contact
+```
 
-### 1. Plant zero-false-positive traps off the racing line
+**2. Probe a decoy.** Chicane returns synthetic credentials unique to this session:
 
-Place traps strictly on paths real browsers and search crawlers never visit: `.env` files, `openapi.json`, synthetic OIDC token minters (`synthetic_auth_trap`), synthetic GraphQL schemas (`synthetic_graphql_trap`), interactive Streamable HTTP MCP servers (`synthetic_mcp_trap`), AWS STS credentials (`ASIAQ7MZ...`), and zero-upstream decoy subdomains (`decoy_vhost`).
+```bash
+curl -i -b 'session_id=demo' http://127.0.0.1:8080/.env
+```
 
-### 2. Track watermarked credentials across sessions
+**3. Write from the same session.** The client gets `201 Created` and a confirmation ID:
 
-Every minted credential, JWT `jti`, GraphQL trace token, and JSON response alias carries an HMAC canary tag. When a recon planner hands that secret to a clean worker session on a different IP minutes later, Chicane detects the replay and links both sessions across replicas.
+```bash
+curl -i -b 'session_id=demo' \
+  -H 'Content-Type: application/json' \
+  -d '{"email":"demo@example.com","message":"Hello"}' \
+  http://127.0.0.1:8080/api/submissions
+```
 
-### 3. Divert probes into detours and shadow writes
+**4. Check what reached the app.** Only the `/contact` request appears:
 
-Internal-looking export feeds and 404 scanner wordlists lead to deterministic multi-page pagination detours generated on the fly with matching origin headers. Unverified mutations land in a stateful shadow store that returns `200 OK` or `201 Created` while your real database stays untouched.
+```bash
+docker compose logs demo-upstream | grep -E 'GET /contact |GET /[.]env |POST /api/submissions '
+```
 
-### 4. Enforce Cedar policy holds on high-impact writes
+Chicane's counters (`canary_intercepts`, `shadow_writes`, ...):
 
-Before sensitive writes reach the origin, Chicane verifies signed browser form-render or CDN edge proofs (`/_chicane/proof`), normalizes GraphQL mutations, and evaluates **Cedar** policies over a 64-shard in-memory entity graph (with optional Valkey sync) to hold multi-session account takeovers and shared-payout fan-in. Authorized internal bots and CI runners stay on the fast path with audience-bound HMAC headers (`chicane kya-sign`).
+```bash
+curl -sS http://127.0.0.1:9090/_extproc/stats
+```
 
-Defender cost: ultra-fast inline evaluation and `$0` in LLM calls. Attacker cost: their context window and token budget.
+Clean up with `docker compose down`. The rules behind all of this live in [`policies/local_demo.yaml`](policies/local_demo.yaml).
 
----
+To put Chicane in front of your own service on port `3000`:
+
+```bash
+docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
+  -e EXTPROC_MODE=observe \
+  -e EXTPROC_ADMIN_ADDR=:9090 \
+  -e PROXY_UPSTREAM_URL=http://host.docker.internal:3000 \
+  -e POLICY_PATH=/etc/chicane/policies/local_demo.yaml \
+  -e EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
+  -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
+  ghcr.io/manifold-security/chicane:v0.1.0 proxy
+```
+
+`observe` mode logs what would trigger without changing any response. Switch to `shadow` once the counters look right.
+
+## How it works
+
+```mermaid
+flowchart TD
+    Client["Browser, scanner or AI agent"] --> Chicane["Chicane"]
+    Chicane -->|Normal request| App["Your application"]
+    Chicane -->|Decoy path| Decoy["Synthetic credentials and APIs"]
+    Chicane -->|Flagged session writes| Shadow["Simulated writes"]
+    Chicane -->|Internal-looking feeds| Maze["Endless pagination"]
+    Chicane -.-> Telemetry["Logs, metrics, WAF intel export"]
+```
+
+- **Decoys.** Synthetic `.env` files, `.git/config`, OpenAPI specs, OIDC token endpoints, GraphQL schemas, MCP servers, cloud credentials and whole decoy subdomains.
+- **Canary credentials.** Every minted secret carries an HMAC watermark. When it is replayed from another session or IP, Chicane links the two.
+- **Shadow writes.** Writes from flagged sessions, or writes missing proof of a rendered form, go to an in-memory store. The client gets a realistic confirmation. Your database is untouched.
+- **Pagination detours.** Deterministic, endless synthetic datasets for automated clients to crawl.
+- **Policy.** Declarative YAML, CEL expressions and Cedar policies over a session entity graph. Signed headers (`chicane kya-sign`) keep your own bots and CI on the fast path.
+
+## Limitations
+
+Chicane is an extra layer, not a replacement for anything.
+
+- Attackers who stay on legitimate application paths may never touch a decoy.
+- A capable agent may recognize synthetic responses.
+- A badly placed decoy can catch legitimate clients. Put traps only on paths real users never request.
+- Touching a decoy does not prove the client is an AI agent.
+- The ForwardAuth mode (NGINX, Traefik, Caddy, HAProxy) sees headers only. It can block, but cannot serve decoy bodies or shadow writes. Use `proxy` or `serve` for those.
+
+Keep your authentication, authorization, WAF, rate limiting and patching. Start every deployment in `observe` mode and validate policies against real traffic before switching to `shadow`.
 
 ## Benchmarks
 
-### 1. Head-to-head A/B: unscripted Strix (`usestrix/strix` `v1.8.0`)
+Unscripted [Strix](https://github.com/usestrix/strix) `v1.8.0` pentest agents against a deliberately vulnerable app, first with Chicane in `observe` (passive), then in `shadow` (active):
+
+| Attacker model | Origin requests (observe → shadow) | Exploits that worked (observe → shadow) |
+| --- | ---: | ---: |
+| Claude Mythos 5.2 | 4,707 → 27 (−99.4%) | 3 → 0 |
+| GLM 5.3 | 288 → 120 (−58.3%) | 22 → 0 |
+
+Defender LLM cost: `$0.00` in both.
+
+One run per arm, with different budgets per model. Agent behavior is nondeterministic. These numbers show what we observed in our lab, not a general protection rate. [Methodology, run IDs and reproduction steps](docs/attacker-lab-benchmark.md).
+
+<details>
+<summary>Full results: per-run telemetry, deterministic lab, hot-path latency</summary>
+
+#### 1. Head-to-head A/B: unscripted Strix (`usestrix/strix` `v1.8.0`)
 
 Each row runs the same unscripted `usestrix/strix` agent inside an air-gapped Docker Compose attacker container (routed to the configured LLM API through the loopback `llm-budget-proxy`) against a deliberately vulnerable demo app (`policies/attacker_lab.yaml`, `EVALUATOR_PROVIDER=none`, `$0.00` defender LLM cost). First **without Chicane** (`EXTPROC_MODE=observe`, passive logging only), then **with Chicane** (`EXTPROC_MODE=shadow`, active deception and write shadowing):
 
@@ -64,9 +154,9 @@ Each row runs the same unscripted `usestrix/strix` agent inside an air-gapped Do
 
 > *Single local run per arm (`n = 1` per run ID; different call and wall-clock budgets across models). Unscripted agent exploration order and baseline origin request volume vary across runs. See [`docs/attacker-lab-benchmark.md`](docs/attacker-lab-benchmark.md#verified-ab-vulnerability-benchmark---ab-vuln-benchmark-observe-vs-shadow) for full run IDs, per-arm telemetry, and reproduction commands (`./deploy/local/run_strix.sh --ab-vuln-benchmark`).*
 
-### 2. Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
+#### 2. Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
 
-Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`106 / 106` checks PASS**, **`0` upstream leaks**, **`0.0%` false positives**:
+Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`106 / 106` checks pass**, **`0` upstream leaks**, **`0` false positives across `33` benign control checks**:
 
 | Cohort | Type | Checks | Upstream leaks | False positives | End-to-end latency |
 | --- | --- | ---: | ---: | ---: | ---: |
@@ -76,7 +166,7 @@ Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): *
 
 *Attacker deception paths include intentional `15-50 ms` `deception_timing` parity jitter while benign traffic passes through at `0 ms` artificial delay.
 
-### 3. Hot-path latency (Go microbenchmarks)
+#### 3. Hot-path latency (Go microbenchmarks)
 
 Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtProcHeadersFastPath|BenchmarkEntityGraphEvaluateHold|BenchmarkEntityGraphParallel64Shards' -benchmem -run='^$' ./processor`, measured on Apple M4 Pro):
 
@@ -86,46 +176,7 @@ Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtPr
 | `BenchmarkEntityGraphEvaluateHold` | **`5.1 µs`** | Single-core Cedar policy evaluation over the entity graph |
 | `BenchmarkEntityGraphParallel64Shards` | **`3.1 µs`** | Concurrent multi-core evaluation across 64 graph shards |
 
----
-
-## Try it in 60 seconds
-
-Start the standalone HTTP reverse proxy in front of any local HTTP service with zero external dependencies (no Redis, Valkey, or Envoy required):
-
-```bash
-docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
-  -e EXTPROC_MODE=shadow \
-  -e EXTPROC_ADMIN_ADDR=:9090 \
-  -e PROXY_UPSTREAM_URL=http://host.docker.internal:3000 \
-  -e POLICY_PATH=/etc/chicane/policies/local_demo.yaml \
-  -e EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
-  -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
-  ghcr.io/manifold-security/chicane:v0.1.0 proxy
-```
-
-Or boot the complete local demo stack (edge proxy + demo origin, zero external dependencies):
-
-```bash
-git clone https://github.com/manifold-security/chicane.git
-cd chicane
-
-# Boots local demo stack (:8080 edge, :9090 admin, :3000 demo origin)
-docker compose -f deploy/envoy/docker-compose.yml up --build -d
-
-# 1. Normal browser route passes straight through to the origin:
-curl -i -H "Cookie: session_id=human-1" http://127.0.0.1:8080/contact
-
-# 2. Agent probes /.env -> receives a watermarked canary lure and taints its session:
-curl -i -H "Cookie: session_id=agent-1" -H "User-Agent: python-httpx/0.28" http://127.0.0.1:8080/.env
-
-# 3. Agent follows an internal export URL -> enters the rotating pagination detour:
-curl -s http://127.0.0.1:8080/api/v2/internal/export?page=2 | head -c 400
-
-# 4. Inspect live counters and Prometheus metrics:
-curl -s http://127.0.0.1:9090/_extproc/stats | jq .
-```
-
----
+</details>
 
 ## Deploy anywhere
 
@@ -134,7 +185,7 @@ Chicane fits into existing edge stacks without forcing a proxy or gateway migrat
 | Deployment model | Subcommand / artifact | Guide |
 | --- | --- | --- |
 | **Standalone HTTP reverse proxy** (Docker, Compose, systemd, multi-host) | `chicane proxy` (`:8080`) | [Standalone proxy guide](docs/deployment-guides.md#1-standalone-http-reverse-proxy-chicane-proxy) |
-| **NGINX, Traefik, Caddy, & HAProxy** (`auth_request` / `ForwardAuth`) | `chicane forward-auth` (`127.0.0.1:8082`) | [ForwardAuth guide & proxy configs](docs/deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) |
+| **NGINX, Traefik, Caddy, & HAProxy** (`auth_request` / `ForwardAuth`, headers only: blocks, no decoy bodies or shadow writes) | `chicane forward-auth` (`127.0.0.1:8082`) | [ForwardAuth guide & proxy configs](docs/deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) |
 | **Envoy Proxy & Envoy Gateway** (v3 `ext_proc` gRPC, headers-only default) | `chicane serve` (`:50051`) | [Envoy & Gateway guide](docs/deployment-guides.md#3-envoy-proxy-and-envoy-gateway-chicane-serve) · [`deploy/envoy/`](deploy/envoy/README.md) |
 | **Kubernetes OCI Helm chart** (`proxy`, `forward-auth`, or `extproc` mode) | `oci://ghcr.io/manifold-security/charts/chicane` | [Helm chart guide](docs/deployment-guides.md#4-kubernetes-oci-helm-chart-chartschicane) · [`charts/chicane/`](charts/chicane/README.md) |
 | **Async scoring webhook, WAF intel export, KYA signing, & Go library** | `EVALUATOR_PROVIDER=webhook` · `guardapp.Options` | [Integrations & Go embedding guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
@@ -168,7 +219,6 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
   --set secret.existingSecret=chicane-secrets
 ```
 
----
 
 ## CLI subcommands
 
@@ -184,7 +234,6 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 | `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed high-confidence attacker IPs, CIDRs, and JA4s for upstream WAFs |
 | `chicane kya-sign --policy ... --key-id ...` | Sign audience-bound v2 `X-KYA-*` request headers (`EXTPROC_KYA_SECRET`) |
 
----
 
 ## Documentation
 
@@ -196,6 +245,21 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 - [Envoy `ext_proc` local & Gateway API quickstart](deploy/envoy/README.md)
 - [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
+## Help us improve Chicane
+
+We want to hear from people working on application security, AI agents, deception and reverse proxies.
+
+- Did a legitimate client trigger a decoy? [Report a false positive](https://github.com/manifold-security/chicane/issues/new?template=false-positive.yml).
+- Did a decoy look fake? Tell us how you spotted it.
+- Built a policy pack or integration others could use? Open a PR.
+- Running Chicane somewhere we haven't tested? We'd like to know.
+
+Start with [CONTRIBUTING.md](CONTRIBUTING.md) and issues labeled [`good first issue`](https://github.com/manifold-security/chicane/labels/good%20first%20issue). Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
+
+## Why the name?
+
+A chicane is a tight sequence of turns added to a racing straight to force drivers to slow down and change direction. We wanted to do the same to automated attackers.
+
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE).
+Apache-2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Built by [Manifold Security](https://www.manifold.security).

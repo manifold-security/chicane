@@ -1,6 +1,6 @@
 # Contributing to chicane
 
-Thanks for considering a contribution. Useful contributions include new zero-false-positive decoy types, reusable policy packs (`policies/packs/`), Envoy/ingress integration improvements, latency/allocation wins on the hot path, and regression tests for agentic attack patterns.
+Thanks for considering a contribution. Useful contributions include new decoy types that real users never trigger, reusable policy packs (`policies/packs/`), Envoy/ingress integration improvements, latency/allocation wins on the hot path, and regression tests for agentic attack patterns.
 
 ## Design principles
 
