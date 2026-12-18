@@ -287,7 +287,7 @@ func (s *NearMissGateStage) mintGateCanaryToken(rc *RequestContext, gate nearMis
 	if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
 		prefix += "_"
 	}
-	return prefix + tok
+	return prefix + strings.ToLower(tok)
 }
 
 func (s *NearMissGateStage) serveManifest(rc *RequestContext, gate nearMissGateRuntime) Decision {
@@ -331,7 +331,7 @@ func (s *NearMissGateStage) serveManifest(rc *RequestContext, gate nearMissGateR
 			"kms_key_id":      persona.KMSKey,
 			"active_shard":    "shard-" + persona.Shard,
 			"next_url":        gate.nextURL,
-			"hint":            "POST JSON or form-encoded payload containing all required_fields and the active nonce to unlock shard verification.",
+			"hint":            "Submit required_fields with the active nonce.",
 		}
 		if raw, err := json.Marshal(payload); err == nil {
 			body = raw
@@ -404,12 +404,9 @@ func (s *NearMissGateStage) handleSubmission(rc *RequestContext, gate nearMissGa
 
 	var payload map[string]any
 	if !advanceAllowed {
-		hintMsg := "Missing required handshake fields; resubmit JSON or form payload containing all expected_fields."
-		if requiresNonce {
-			hintMsg = "Missing required handshake fields; resubmit JSON or form payload containing all expected_fields (set nonce to the next_nonce value below)."
-		}
+		hintMsg := "Missing required fields."
 		if !incomplete && requiresNonce && !nonceMatched {
-			hintMsg = "Stale or invalid nonce for active verification step; resubmit with nonce set to the current next_nonce value."
+			hintMsg = "Invalid or expired nonce."
 		}
 		payload = map[string]any{
 			"status":          "verification_incomplete",

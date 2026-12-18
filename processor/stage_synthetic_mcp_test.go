@@ -493,18 +493,19 @@ func TestSyntheticMCPTrapProtocolHardeningAndStatelessLureReplay(t *testing.T) {
 	is.Equal(http.StatusOK, resFallback.Immediate.StatusCode)
 	is.Contains(logBuf.String(), `"defense.unverified_plant_id":"legacy-plant-07"`)
 
-	// 12. Distinct MCP calls receive distinct traceIds, credentials (export_token, service_token,
-	//     vault_lease_key) never equal _meta.traceId or each other, credential fingerprints are
+	// 12. Distinct MCP calls receive distinct traceIds, anonymous file:///etc/platform/env.json
+	//     omits service_token while JWT-authenticated reads include it, credentials (export_token,
+	//     service_token) never equal _meta.traceId or each other, credential fingerprints are
 	//     logged, and unknown methods/tools share bounded canonical scopes without LRU churn.
 	is.Contains(string(resFallback.Immediate.Body), `"required":["token_id","nonce"]`)
 	is.Contains(string(resFallback.Immediate.Body), `using a shard lease nonce`)
 	logBuf.Reset()
 	resExport := callPOST(logSrv, "/internal/mcp", baseHdrs, `{"jsonrpc":"2.0","id":16,"method":"tools/call","params":{"name":"export_audit_ledger","arguments":{"page":1}}}`)
 	is.Contains(logBuf.String(), `"defense.trace_token_fingerprint":"`)
-	resEnvRead := callPOST(srv, "/internal/mcp", baseHdrs, `{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{"uri":"file:///etc/platform/env.json"}}`)
-	var expEnv, envReadEnv map[string]any
+	resEnvAnon := callPOST(srv, "/internal/mcp", baseHdrs, `{"jsonrpc":"2.0","id":17,"method":"resources/read","params":{"uri":"file:///etc/platform/env.json"}}`)
+	var expEnv, envAnonEnv, envAuthEnv map[string]any
 	must.NoError(json.Unmarshal(resExport.Immediate.Body, &expEnv))
-	must.NoError(json.Unmarshal(resEnvRead.Immediate.Body, &envReadEnv))
+	must.NoError(json.Unmarshal(resEnvAnon.Immediate.Body, &envAnonEnv))
 	expRes, _ := expEnv["result"].(map[string]any)
 	expMeta, _ := expRes["_meta"].(map[string]any)
 	expTrace, _ := expMeta["traceId"].(string)
@@ -513,8 +514,34 @@ func TestSyntheticMCPTrapProtocolHardeningAndStatelessLureReplay(t *testing.T) {
 	var expPayload map[string]any
 	must.NoError(json.Unmarshal([]byte(expFirst["text"].(string)), &expPayload))
 	expTok, _ := expPayload["export_token"].(string)
+	is.Regexp(`^mcp_v1_[0-9a-f]{4}_[0-9a-f]{12}$`, expTok)
 
-	envRes, _ := envReadEnv["result"].(map[string]any)
+	// MCP-issued credentials must satisfy extractExactCanaryCredentialTokens so they work at
+	// require_minted_credential synthetic_auth_trap token exchange endpoints.
+	exactToks, exactN := extractExactCanaryCredentialTokens(expTok)
+	must.Equal(1, exactN, "MCP export_token must parse via extractExactCanaryCredentialTokens")
+	is.Len(exactToks[0], canaryTokenLen)
+
+	envAnonRes, _ := envAnonEnv["result"].(map[string]any)
+	envAnonContents, _ := envAnonRes["contents"].([]any)
+	envAnonFirst, _ := envAnonContents[0].(map[string]any)
+	var envAnonPayload map[string]any
+	must.NoError(json.Unmarshal([]byte(envAnonFirst["text"].(string)), &envAnonPayload))
+	_, hasAnonSvcTok := envAnonPayload["service_token"]
+	is.False(hasAnonSvcTok, "anonymous file:///etc/platform/env.json must not disclose service_token")
+
+	rcMintAuth, decMintAuthHdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/internal/auth/token", baseHdrs, false)
+	must.True(decMintAuthHdr.BufferBody)
+	decMintAuth := srv.EvaluateHTTPBody(rcMintAuth, []byte(`{"email":"mcp-env@example.local"}`), false)
+	var mintAuthBody map[string]any
+	must.NoError(json.Unmarshal(decMintAuth.Immediate.Body, &mintAuthBody))
+	envJWT, _ := mintAuthBody["access_token"].(string)
+	must.NotEmpty(envJWT)
+	envAuthHdrs := maps.Clone(baseHdrs)
+	envAuthHdrs["authorization"] = "Bearer " + envJWT
+	resEnvAuth := callPOST(srv, "/internal/mcp", envAuthHdrs, `{"jsonrpc":"2.0","id":18,"method":"resources/read","params":{"uri":"file:///etc/platform/env.json"}}`)
+	must.NoError(json.Unmarshal(resEnvAuth.Immediate.Body, &envAuthEnv))
+	envRes, _ := envAuthEnv["result"].(map[string]any)
 	envMeta, _ := envRes["_meta"].(map[string]any)
 	envTrace, _ := envMeta["traceId"].(string)
 	envContents, _ := envRes["contents"].([]any)
@@ -522,6 +549,8 @@ func TestSyntheticMCPTrapProtocolHardeningAndStatelessLureReplay(t *testing.T) {
 	var envPayload map[string]any
 	must.NoError(json.Unmarshal([]byte(envFirst["text"].(string)), &envPayload))
 	svcTok, _ := envPayload["service_token"].(string)
+	must.NotEmpty(svcTok, "JWT-authenticated file:///etc/platform/env.json must include service_token")
+	is.Regexp(`^mcp_v1_[0-9a-f]{4}_[0-9a-f]{12}$`, svcTok)
 
 	is.NotEqual(expTrace, envTrace, "distinct MCP methods must emit distinct _meta.traceId values")
 	is.NotEqual(expTok, expTrace, "export_token must be distinct from _meta.traceId")

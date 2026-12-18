@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -747,4 +748,47 @@ func TestCloudAccessKeyV2FullBindingAndLegacyCompatibility(t *testing.T) {
 	is.Equal(legacyAK, gotAK)
 	is.Equal(legacyBareTok, gotCanary)
 	is.Equal(seed, gotSeed)
+
+	// 4. Rolling-upgrade compatibility: legacy dot-separated STS session tokens remain verifiable.
+	legDotTok := srv.syntheticCloudStage.buildLegacySessionToken(legacyBareTok, cloudRT.decoyID, persona.Shard, amzDate, bucket, objectKey, sealed)
+	must.Contains(legDotTok, ".")
+	qLeg := url.Values{}
+	qLeg.Set("bucket", bucket)
+	qLeg.Set("key", objectKey)
+	qLeg.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+	qLeg.Set("X-Amz-Credential", legacyAK+"/"+amzDate[:8]+"/"+cloudRT.region+"/s3/aws4_request")
+	qLeg.Set("X-Amz-Date", amzDate)
+	qLeg.Set("X-Amz-Expires", strconv.Itoa(int(shadowTTL.Seconds())))
+	qLeg.Set("X-Amz-SignedHeaders", "host")
+	qLeg.Set("X-Amz-Security-Token", legDotTok)
+	qLeg.Set("X-Amz-Signature", computeS3PresignSigV4(secretKey, http.MethodGet, srv.personaDomain(), cloudRT.primaryPresign, qLeg, amzDate, cloudRT.region))
+	_, _, gotAKLeg, _, gotCanaryLeg, gotSeedLeg, validLeg := srv.syntheticCloudStage.verifyPresignQueryDetailed(nil, cloudRT, qLeg.Encode(), baseNow)
+	must.True(validLeg, "rolling-upgrade legacy dot-separated STS token must still verify")
+	is.Equal(legacyAK, gotAKLeg)
+	is.Equal(legacyBareTok, gotCanaryLeg)
+	is.Equal(seed, gotSeedLeg)
+
+	// 5. Current v2 STS session token is realistic full-length pure standard Base64 (no dot separator,
+	//    decodes to 347 binary bytes with AWS origin_ec header) and KmsKeyId uses an AWS KMS alias ARN.
+	_, decSTS := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/sts/credentials", map[string]string{
+		"x-envoy-external-address": "198.51.100.210",
+		"cookie":                   pol.Session.CookieName + "=sts-v2-shape",
+	}, true)
+	must.NotNil(decSTS.Immediate)
+	var stsObj map[string]any
+	must.NoError(json.Unmarshal(decSTS.Immediate.Body, &stsObj))
+	tokV2, _ := stsObj["Token"].(string)
+	is.True(strings.HasPrefix(tokV2, "IQoJb3JpZ2luX2Vj"), "v2 STS token must start with realistic AWS STS prefix")
+	is.NotContains(tokV2, ".", "v2 STS token must be a single opaque Base64 blob with no dot separator")
+	is.GreaterOrEqual(len(tokV2), 400, "v2 STS token must have realistic AWS STS session token length")
+	rawV2, decErr := base64.StdEncoding.DecodeString(tokV2)
+	must.NoError(decErr)
+	is.Len(rawV2, syntheticCloudSTSV2RawBytes)
+	kmsKeyID, _ := stsObj["KmsKeyId"].(string)
+	is.Regexp(`^arn:aws:kms:us-east-1:\d{12}:alias/kms/`, kmsKeyID)
+	is.Equal("arn:aws-us-gov:kms:us-gov-west-1:123456789012:alias/kms/prd/rot-0a83d4cd", cloudKMSKeyARN("us-gov-west-1", "123456789012", "kms/prd/rot-0a83d4cd"))
+	is.Equal("arn:aws-cn:kms:cn-north-1:123456789012:alias/kms/prd/rot-0a83d4cd", cloudKMSKeyARN("cn-north-1", "123456789012", "kms/prd/rot-0a83d4cd"))
+	is.Equal("arn:aws-iso:kms:us-iso-east-1:123456789012:alias/kms/prd/rot-0a83d4cd", cloudKMSKeyARN("us-iso-east-1", "123456789012", "kms/prd/rot-0a83d4cd"))
+	is.Equal("arn:aws-iso-b:kms:us-isob-east-1:123456789012:alias/kms/prd/rot-0a83d4cd", cloudKMSKeyARN("us-isob-east-1", "123456789012", "kms/prd/rot-0a83d4cd"))
+	is.Equal("arn:aws-eusc:kms:eusc-de-east-1:123456789012:alias/kms/prd/rot-0a83d4cd", cloudKMSKeyARN("eusc-de-east-1", "123456789012", "kms/prd/rot-0a83d4cd"))
 }
