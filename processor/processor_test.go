@@ -1295,7 +1295,9 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		must.NotNil(opts)
 		must.NotNil(opts.TLSConfig)
 		is.Equal(-1, opts.MaxRetries)
+		is.Equal(-1, opts.PipelinePoolSize)
 		is.Equal(redisMinIdleConns, opts.MinIdleConns)
+		is.True(opts.DisableIdentity)
 		is.Equal(time.Duration(-1), opts.ConnMaxIdleTime)
 		is.Equal(redisDialTimeout, opts.DialTimeout)
 		is.Equal(redisAsyncOpTimeout, opts.PoolTimeout)
@@ -1530,6 +1532,104 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		is.Contains(scrape, `extproc_redis_timeouts_total{operation="startup_ping"} 0`)
 		is.Contains(scrape, "extproc_redis_pool_timeouts_total 0")
 		is.NotContains(scrape, "slow")
+	})
+
+	t.Run("SetMaxUnix uses 10ms response budget, disables unwarmed pipeline pool, and skips CLIENT SETINFO", func(t *testing.T) {
+		is := assert.New(t)
+		must := require.New(t)
+
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		must.NoError(err)
+		t.Cleanup(func() { _ = ln.Close() })
+
+		var evalCount atomic.Int32
+		var clientCmdSeen atomic.Bool
+
+		go func() {
+			for {
+				conn, aerr := ln.Accept()
+				if aerr != nil {
+					return
+				}
+				go func(c net.Conn) {
+					defer func() { _ = c.Close() }()
+					r := bufio.NewReader(c)
+					for {
+						line, rerr := r.ReadString('\n')
+						if rerr != nil {
+							return
+						}
+						if !strings.HasPrefix(line, "*") {
+							continue
+						}
+						var n int
+						if _, perr := fmt.Sscanf(line, "*%d", &n); perr != nil || n <= 0 {
+							return
+						}
+						args := make([]string, 0, n)
+						for range n {
+							hdr, herr := r.ReadString('\n')
+							if herr != nil || !strings.HasPrefix(hdr, "$") {
+								return
+							}
+							var sz int
+							if _, serr := fmt.Sscanf(hdr, "$%d", &sz); serr != nil || sz < 0 {
+								return
+							}
+							buf := make([]byte, sz+2)
+							if _, berr := io.ReadFull(r, buf); berr != nil {
+								return
+							}
+							args = append(args, string(buf[:sz]))
+						}
+						switch strings.ToUpper(args[0]) {
+						case "HELLO":
+							time.Sleep(25 * time.Millisecond)
+							_, _ = io.WriteString(c, "-ERR unknown command 'HELLO'\r\n")
+						case "CLIENT":
+							clientCmdSeen.Store(true)
+							_, _ = io.WriteString(c, "+OK\r\n")
+						case "PING":
+							time.Sleep(25 * time.Millisecond)
+							_, _ = io.WriteString(c, "+PONG\r\n")
+						case "EVAL":
+							// Simulate 7ms multi-AZ Valkey Lua jitter (>5ms read budget, <10ms response-write budget).
+							time.Sleep(7 * time.Millisecond)
+							evalCount.Add(1)
+							_, _ = io.WriteString(c, ":1\r\n")
+						case "SISMEMBER":
+							_, _ = io.WriteString(c, ":0\r\n")
+						default:
+							_, _ = io.WriteString(c, "+OK\r\n")
+						}
+					}
+				}(conn)
+			}
+		}()
+
+		opts := parseRedisOptions("redis://"+ln.Addr().String(), nil, false)
+		must.NotNil(opts)
+		is.Equal(-1, opts.PipelinePoolSize, "dedicated unwarmed pipeline pool must be disabled")
+		is.True(opts.DisableIdentity, "CLIENT SETINFO round-trip should be disabled to cut cold init RTTs")
+		opts.MinIdleConns = 0
+		rm := newRedisMirrorFromOptions(opts, nil)
+		t.Cleanup(func() { _ = rm.Close() })
+
+		<-rm.warmDone
+		is.False(clientCmdSeen.Load(), "DisableIdentity must suppress CLIENT SETINFO during initConn")
+		is.Equal(int64(0), rm.ErrorCount())
+		missesAfterWarm := rm.client.PoolStats().Misses
+
+		// Response-phase SetMaxUnix must tolerate 7ms Lua jitter via single-RTT EVAL without timing out or evicting the warm socket.
+		is.True(rm.SetMaxUnix("form:sess1", 1700000000, 300))
+		is.Equal(int32(1), evalCount.Load())
+		is.Equal(int64(0), rm.ErrorCount())
+		is.Equal(uint32(0), rm.client.PoolStats().StaleConns)
+
+		// Pipeline() calls must reuse the pre-warmed main connPool (zero new cold-pool misses).
+		is.Empty(rm.SIsMemberBatch([]string{"canary_iss:test"}, "iss1"))
+		is.Equal(missesAfterWarm, rm.client.PoolStats().Misses, "PipelinePoolSize=-1 must reuse warmed main connPool")
+		is.Equal(int64(0), rm.ErrorCount())
 	})
 
 	t.Run("path normalization blocks traversal/slash bypasses and static fast-path abuse", func(t *testing.T) {

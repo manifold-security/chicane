@@ -16,12 +16,13 @@ import (
 )
 
 const (
-	redisPoolSize       = 16
-	redisMinIdleConns   = 4
-	redisDialTimeout    = 500 * time.Millisecond // allows TLS 1.3 ML-KEM handshake during startup/pool warm-up
-	redisOpTimeout      = 5 * time.Millisecond   // strict hot-path budget (Envoy timeout is 50ms)
-	redisAsyncOpTimeout = 100 * time.Millisecond // off-hot-path worker budget; covers multi-AZ jitter and TLS 1.3 ML-KEM redials (~50-96ms)
-	redisAsyncBuf       = 2048
+	redisPoolSize             = 16
+	redisMinIdleConns         = 4
+	redisDialTimeout          = 500 * time.Millisecond // allows TLS 1.3 ML-KEM handshake during startup/pool warm-up
+	redisOpTimeout            = 5 * time.Millisecond   // strict hot-path request budget (Envoy timeout is 50ms)
+	redisResponseWriteTimeout = 10 * time.Millisecond  // response-phase SetMaxUnix budget (at most 2 sync calls = <=20ms << 50ms Envoy timeout)
+	redisAsyncOpTimeout       = 100 * time.Millisecond // off-hot-path worker budget; covers multi-AZ jitter and TLS 1.3 ML-KEM redials (~50-96ms)
+	redisAsyncBuf             = 2048
 )
 
 type redisWriteOpKind uint8
@@ -168,6 +169,13 @@ func parseRedisOptions(addr string, logger *slog.Logger, pqOnly bool) *redis.Opt
 
 	opts.PoolSize = redisPoolSize
 	opts.MinIdleConns = redisMinIdleConns
+	// Disable go-redis v9.24+'s separate unwarmed pipeline pool so Pipeline/TxPipeline calls
+	// (SIsMemberBatch, entity_read, intel_read, async flushBatch) reuse the pre-warmed
+	// TLS 1.3 ML-KEM connPool and remain visible in PoolStats metrics.
+	opts.PipelinePoolSize = -1
+	// Skip the extra CLIENT SETINFO round-trip during initConn so replacement sockets finish
+	// initialization in a single HELLO round-trip after addIdleConn completes TLS dial.
+	opts.DisableIdentity = true
 	// Disable go-redis's 30m lazy idle eviction when unset (go-redis already enables 30s TCP
 	// keep-alive probes on its default dialer), while preserving any explicit conn_max_idle_time
 	// configured in REDIS_ADDR. Evicting warm TLS 1.3 ML-KEM sockets every 30m causes
@@ -296,6 +304,10 @@ func (r *RedisMirror) setOpTimeout(d time.Duration) {
 	if r != nil && d > 0 {
 		r.timeoutNs.Store(int64(d))
 	}
+}
+
+func (r *RedisMirror) responseWriteTimeout() time.Duration {
+	return max(r.opTimeout(), redisResponseWriteTimeout)
 }
 
 func (r *RedisMirror) asyncOpTimeout() time.Duration {
@@ -567,9 +579,13 @@ func (r *RedisMirror) SIsMemberBatch(keys []string, member string) map[string]bo
 	defer cancel()
 	start := time.Now()
 	pipe := r.client.Pipeline()
-	cmds := make([]*redis.BoolCmd, len(keys))
+	type keyedBoolCmd struct {
+		key string
+		cmd *redis.BoolCmd
+	}
+	cmds := make([]keyedBoolCmd, len(keys))
 	for i, k := range keys {
-		cmds[i] = pipe.SIsMember(ctx, k, member)
+		cmds[i] = keyedBoolCmd{key: k, cmd: pipe.SIsMember(ctx, k, member)}
 	}
 	_, err := pipe.Exec(ctx)
 	r.metrics.observe("sismember_batch", start, err)
@@ -579,9 +595,9 @@ func (r *RedisMirror) SIsMemberBatch(keys []string, member string) map[string]bo
 	// Inspect each command result independently so a per-key Redis error (e.g. WRONGTYPE)
 	// or partial pipeline transport error never discards confirmed memberships already decoded.
 	out := make(map[string]bool, len(keys))
-	for i, cmd := range cmds {
-		if v, cerr := cmd.Result(); cerr == nil && v {
-			out[keys[i]] = true
+	for _, item := range cmds {
+		if v, cerr := item.cmd.Result(); cerr == nil && v {
+			out[item.key] = true
 		}
 	}
 	if err != nil && len(out) == 0 {
@@ -646,16 +662,17 @@ func (r *RedisMirror) SetMaxUnixAsync(key string, unixVal int64, ttlSeconds int)
 }
 
 // SetMaxUnix atomically stores unixSec with ttlSeconds only if unixSec is strictly greater than
-// any existing numeric value at key (single <= 5ms Redis round-trip). Returns true whenever Redis
-// acknowledged the script (updated or already newer); returns false when disabled or on error.
+// any existing numeric value at key (single <= 10ms response-phase Redis round-trip). Uses Eval
+// directly to guarantee one round-trip even on a cold Valkey script cache. Returns true whenever
+// Redis acknowledged the script (updated or already newer); returns false when disabled or on error.
 func (r *RedisMirror) SetMaxUnix(key string, unixSec int64, ttlSeconds int) bool {
 	if !r.Enabled() {
 		return false
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), r.opTimeout())
+	ctx, cancel := context.WithTimeout(context.Background(), r.responseWriteTimeout())
 	defer cancel()
 	start := time.Now()
-	err := setMaxUnixScript.Run(ctx, r.client, []string{key}, unixSec, ttlSeconds).Err()
+	err := setMaxUnixScript.Eval(ctx, r.client, []string{key}, unixSec, ttlSeconds).Err()
 	r.metrics.observe("set_max_unix", start, err)
 	if err != nil {
 		r.recordErr("set_max_unix", err)
