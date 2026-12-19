@@ -56,6 +56,9 @@ func runServe(cfg *config.Config, logger *slog.Logger, opts Options) error {
 	if err = router.ValidateExtProcServeCompatibility(cfg.MonitorGatewayStrip); err != nil {
 		return err
 	}
+	if err = router.ValidateScannerServeCompatibility(cfg.ScannerGatewayStrip); err != nil {
+		return err
+	}
 
 	grpcServer := grpc.NewServer(
 		grpc.MaxRecvMsgSize(grpcMaxRecvMsgSize),

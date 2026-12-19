@@ -60,6 +60,8 @@ type RequestContext struct {
 	CloudFrontJA4               string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
 	ClientIP                    string              // canonical client IP when resolved at the adapter boundary
 	ClientIPResolved            bool                // true when ClientIP was authoritatively resolved by the adapter
+	VerifiedClientIP            string              // verified client IP eligible for CIDR authorization (excludes front-proxy socket fallback and unverified 0-hop XFF)
+	VerifiedClientIPSet         bool                // true when the adapter explicitly evaluated VerifiedClientIP
 	EndOfStream                 bool
 	SessionHash                 string
 	SessionCookieBound          bool // true when SessionHash came from the configured session cookie (not IP+UA fallback)
@@ -102,6 +104,9 @@ type RequestContext struct {
 	KYAVerified                 bool
 	MonitorVerified             bool
 	MonitorBypassed             bool
+	ScannerTokenVerified        bool
+	ScannerAllowlisted          bool
+	TarpitDelay                 time.Duration
 	Shard                       *sessionShard
 	Telemetry                   *SessionTelemetry
 	samplePathSnap              [maxSessionSamplePaths]string
@@ -210,6 +215,17 @@ func (rc *RequestContext) HasPendingBodyTrap() bool {
 		rc.SyntheticCloudPending ||
 		rc.ShadowBodyPending ||
 		rc.KYABodySHA256 != ""
+}
+
+// HasEnforcingActiveDecision reports whether rc matched a non-observe DecisionBus verdict in ModeShadow.
+func (rc *RequestContext) HasEnforcingActiveDecision() bool {
+	return rc != nil && rc.Mode == ModeShadow && rc.ActiveDecision != nil && rc.ActiveDecision.Action != ActionObserve
+}
+
+// IsScannerDeceptionExempt reports whether rc matched scanner_allowlist without an enforcing
+// DecisionBus verdict or observed/enforced canary replay.
+func (rc *RequestContext) IsScannerDeceptionExempt() bool {
+	return rc != nil && rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
 }
 
 // DecisionRequiresShadow reports whether the current request matched a non-expired shadow/labyrinth

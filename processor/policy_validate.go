@@ -69,7 +69,7 @@ func (p *PolicySubset) Validate() error {
 			"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-method",
 			"x-forwarded-port", "x-forwarded-uri",
 			"x-original-host", "x-original-method", "x-original-uri", "x-original-url", "x-real-ip",
-			"x-ja4", "x-tls-ja4", MonitorTokenHeader:
+			"x-ja4", "x-tls-ja4", MonitorTokenHeader, ScannerTokenHeader:
 			return fmt.Errorf("session.cloudfront_origin_verify_header %q must not reuse a CloudFront-restricted, standard, telemetry, or JA4 header", p.Session.CloudFrontOriginVerifyHeader.Value)
 		}
 		if conflict := policyHeaderConflict(p, lowerHdr); conflict != "" {
@@ -101,14 +101,14 @@ func (p *PolicySubset) Validate() error {
 		if fp.HeaderName != "" && !isSafeToken(fp.HeaderName) {
 			return fmt.Errorf("session.cdn_form_proof.header_name %q contains invalid characters", fp.HeaderName)
 		}
-		if strings.EqualFold(strings.TrimSpace(fp.HeaderName), MonitorTokenHeader) {
-			return fmt.Errorf("session.cdn_form_proof.header_name %q conflicts with reserved monitor header", fp.HeaderName)
+		if strings.EqualFold(strings.TrimSpace(fp.HeaderName), MonitorTokenHeader) || strings.EqualFold(strings.TrimSpace(fp.HeaderName), ScannerTokenHeader) {
+			return fmt.Errorf("session.cdn_form_proof.header_name %q conflicts with reserved header", fp.HeaderName)
 		}
 		if fp.AttestationHeader != "" && !isSafeToken(fp.AttestationHeader) {
 			return fmt.Errorf("session.cdn_form_proof.attestation_header %q contains invalid characters", fp.AttestationHeader)
 		}
-		if strings.EqualFold(strings.TrimSpace(fp.AttestationHeader), MonitorTokenHeader) {
-			return fmt.Errorf("session.cdn_form_proof.attestation_header %q conflicts with reserved monitor header", fp.AttestationHeader)
+		if strings.EqualFold(strings.TrimSpace(fp.AttestationHeader), MonitorTokenHeader) || strings.EqualFold(strings.TrimSpace(fp.AttestationHeader), ScannerTokenHeader) {
+			return fmt.Errorf("session.cdn_form_proof.attestation_header %q conflicts with reserved header", fp.AttestationHeader)
 		}
 		if fp.ViewerScheme != "" && fp.ViewerScheme != "http" && fp.ViewerScheme != "https" {
 			return fmt.Errorf("session.cdn_form_proof.viewer_scheme %q must be 'http' or 'https'", fp.ViewerScheme)
@@ -261,6 +261,9 @@ func (p *PolicySubset) Validate() error {
 		return fmt.Errorf("deception_timing min_ms (%d) must not exceed max_ms (%d)", p.DeceptionTiming.MinMs, p.DeceptionTiming.MaxMs)
 	}
 	if err := validateDeceptionHeadersConfig(p.DeceptionHeaders); err != nil {
+		return err
+	}
+	if err := validateScannerAllowlistConfig(p.ScannerAllowlist); err != nil {
 		return err
 	}
 	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" {
@@ -579,6 +582,39 @@ func (p *PolicySubset) Validate() error {
 			if d.Labyrinth.RotateEvery < 0 || d.Labyrinth.RotateEvery > maxLabyrinthRotateEvery {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.rotate_every %d must be between 1 and %d", i, d.ID, d.Labyrinth.RotateEvery, maxLabyrinthRotateEvery)
 			}
+			if d.Labyrinth.TarpitBaseMs < 0 || d.Labyrinth.TarpitBaseMs > maxLabyrinthTarpitBaseMs {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_base_ms %d must be between 0 and %d", i, d.ID, d.Labyrinth.TarpitBaseMs, maxLabyrinthTarpitBaseMs)
+			}
+			if d.Labyrinth.TarpitMaxMs < 0 || d.Labyrinth.TarpitMaxMs > maxLabyrinthTarpitMs {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_max_ms %d must be between 0 and %d", i, d.ID, d.Labyrinth.TarpitMaxMs, maxLabyrinthTarpitMs)
+			}
+			if (d.Labyrinth.TarpitBaseMs > 0) != (d.Labyrinth.TarpitMaxMs > 0) {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_base_ms and labyrinth.tarpit_max_ms must both be positive when tarpit pacing is enabled", i, d.ID)
+			}
+			if d.Labyrinth.TarpitBaseMs > d.Labyrinth.TarpitMaxMs {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_base_ms (%d) must not exceed labyrinth.tarpit_max_ms (%d)", i, d.ID, d.Labyrinth.TarpitBaseMs, d.Labyrinth.TarpitMaxMs)
+			}
+			if d.Labyrinth.DeadEndPage < 0 || d.Labyrinth.DeadEndPage > maxLabyrinthPage {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_page %d must be between 0 and %d", i, d.ID, d.Labyrinth.DeadEndPage, maxLabyrinthPage)
+			}
+			if d.Labyrinth.DeadEndStatus != 0 {
+				if d.Labyrinth.DeadEndPage == 0 {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status requires labyrinth.dead_end_page > 0", i, d.ID)
+				}
+				switch d.Labyrinth.DeadEndStatus {
+				case http.StatusOK, http.StatusGone, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				default:
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status %d must be one of 200, 410, 503, 504", i, d.ID, d.Labyrinth.DeadEndStatus)
+				}
+			}
+			if strings.TrimSpace(d.Labyrinth.DeadEndMessage) != "" {
+				if d.Labyrinth.DeadEndPage == 0 {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_message requires labyrinth.dead_end_page > 0", i, d.ID)
+				}
+				if utf8.RuneCountInString(d.Labyrinth.DeadEndMessage) > maxLabyrinthDeadEndMsgLen {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_message length %d exceeds maximum of %d characters", i, d.ID, utf8.RuneCountInString(d.Labyrinth.DeadEndMessage), maxLabyrinthDeadEndMsgLen)
+				}
+			}
 			for j, hp := range d.Labyrinth.HopPaths {
 				if !strings.HasPrefix(hp, "/") || strings.ContainsAny(hp, "? \t\r\n") {
 					return fmt.Errorf("decoys[%d] (%q) labyrinth.hop_paths[%d] %q must start with '/' and omit query strings/whitespace", i, d.ID, j, hp)
@@ -683,7 +719,7 @@ func (p *PolicySubset) Validate() error {
 				switch h {
 				case "x-forwarded-proto", "x-envoy-external-address", "x-request-id", "x-forwarded-for",
 					"x-forwarded-host", "x-forwarded-method", "x-forwarded-uri", "forwarded",
-					"x-ja4", "x-tls-ja4", "cloudfront-viewer-ja4-fingerprint", MonitorTokenHeader:
+					"x-ja4", "x-tls-ja4", "cloudfront-viewer-ja4-fingerprint", MonitorTokenHeader, ScannerTokenHeader:
 					return fmt.Errorf("decoys[%d] (%q) required_headers[%d] %q is populated or stripped by the proxy adapter and cannot be used to validate client header presence", i, d.ID, j, rawHdr)
 				case "connection", "keep-alive", "proxy-authenticate", "proxy-authorization",
 					"proxy-connection", "te", "trailer", "transfer-encoding", "upgrade":
@@ -1112,6 +1148,9 @@ func (p *PolicySubset) Validate() error {
 	}
 	if conflict := policyHeaderConflict(p, MonitorTokenHeader); conflict != "" {
 		return fmt.Errorf("reserved monitor header %q conflicts with %s", MonitorTokenHeader, conflict)
+	}
+	if conflict := policyHeaderConflict(p, ScannerTokenHeader); conflict != "" {
+		return fmt.Errorf("reserved scanner allowlist header %q conflicts with %s", ScannerTokenHeader, conflict)
 	}
 	if len(p.Session.MonitorPaths) > 32 {
 		return errors.New("session.monitor_paths must contain at most 32 paths")

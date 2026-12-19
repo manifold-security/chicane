@@ -30,6 +30,7 @@ var (
 		"structured_rubrics": {},
 		"thresholds":         {},
 		"kya_keys":           {},
+		"scanner_allowlist":  {},
 		"rules":              {},
 		"decoys":             {},
 		"entity_graph":       {},
@@ -85,6 +86,16 @@ var (
 		"meta_note_template": {},
 		"omit_cursor_header": {},
 		"auth_aware":         {},
+		"tarpit_base_ms":     {},
+		"tarpit_max_ms":      {},
+		"dead_end_page":      {},
+		"dead_end_status":    {},
+		"dead_end_message":   {},
+	}
+	allowedScannerAllowlistKeys = map[string]struct{}{
+		"cidrs":              {},
+		"allow_token_header": {},
+		"require_both":       {},
 	}
 	allowedSyntheticAuthKeys = map[string]struct{}{
 		"issuer":                    {},
@@ -646,6 +657,31 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				return err
 			}
 		}
+		if rawSA, ok := top["scanner_allowlist"]; ok {
+			if string(bytes.TrimSpace(rawSA)) == "null" {
+				return errors.New("site policy scanner_allowlist must be an object, not null")
+			}
+			saFields, err := validateExactKeys(rawSA, allowedScannerAllowlistKeys, "site policy scanner_allowlist")
+			if err != nil {
+				return err
+			}
+			for k, v := range saFields {
+				if string(bytes.TrimSpace(v)) == "null" {
+					return fmt.Errorf("site policy scanner_allowlist.%s must not be null", k)
+				}
+				if k == "cidrs" {
+					var cidrElems []json.RawMessage
+					if decErr := json.Unmarshal(v, &cidrElems); decErr != nil {
+						return fmt.Errorf("decode site policy scanner_allowlist.cidrs: %w", decErr)
+					}
+					for i, el := range cidrElems {
+						if string(bytes.TrimSpace(el)) == "null" {
+							return fmt.Errorf("site policy scanner_allowlist.cidrs[%d] must be a string, not null", i)
+						}
+					}
+				}
+			}
+		}
 		if rawVH, ok := top["decoy_vhost"]; ok {
 			if string(bytes.TrimSpace(rawVH)) == "null" {
 				return errors.New("site policy decoy_vhost must be an object, not null")
@@ -952,8 +988,19 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					return err
 				}
 				for lk, rawLabVal := range labFields {
-					if (lk == "omit_cursor_header" || lk == "auth_aware") && string(bytes.TrimSpace(rawLabVal)) == "null" {
-						return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
+					trimmedLabVal := string(bytes.TrimSpace(rawLabVal))
+					switch lk {
+					case "omit_cursor_header", "auth_aware":
+						if trimmedLabVal == "null" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
+						}
+					case "tarpit_base_ms", "tarpit_max_ms", "dead_end_page", "dead_end_status", "dead_end_message":
+						if trimmedLabVal == "null" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
+						}
+						if lk == "dead_end_status" && trimmedLabVal == "0" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.dead_end_status must be one of 200, 410, 503, 504 (omit to default to 200)", scope, i)
+						}
 					}
 				}
 				continue

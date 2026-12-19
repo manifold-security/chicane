@@ -2,11 +2,11 @@
 
 **Make attackers think they're winning.**
 
-Chicane is an open-source reverse proxy that diverts AI attack agents and automated scanners into decoy files, fake credentials and simulated writes, while real users reach your application untouched.
+Chicane is an open-source reverse proxy that sits in front of your web app and diverts AI attack agents and automated scanners into decoy files, fake credentials and simulated writes, while real users reach your application untouched.
 
-Written in Go. No LLM on the request path. No external dependencies for a single instance.
+Written in Go. Rule-based, with no LLM on the request path. No external dependencies for a single instance.
 
-[Quickstart](#quickstart) · [How it works](#how-it-works) · [Limitations](#limitations) · [Benchmarks](#benchmarks) · [Deploy](#deploy-anywhere) · [Docs](#documentation)
+[Quickstart](#quickstart) · [How it works](#how-it-works) · [FAQ](#faq) · [Limitations](#limitations) · [Benchmarks](#benchmarks) · [Deploy](#deploy-anywhere) · [Docs](#documentation)
 
 ![An attack agent receives seven successful responses; the application's access log shows one request](docs/assets/demo.gif)
 
@@ -109,11 +109,43 @@ flowchart TD
     Chicane -.-> Telemetry["Logs, metrics, WAF intel export"]
 ```
 
-- **Decoys.** Synthetic `.env` files, `.git/config`, OpenAPI specs, OIDC token endpoints, GraphQL schemas, MCP servers, cloud credentials and whole decoy subdomains.
+- **Decoys.** Synthetic `.env` files, `.git/config`, OpenAPI specs, OIDC token endpoints, GraphQL schemas, MCP servers, cloud credentials and whole decoy subdomains, plus drop-in packs for frameworks your app doesn't run.
 - **Canary credentials.** Every minted secret carries an HMAC watermark. When it is replayed from another session or IP, Chicane links the two.
 - **Shadow writes.** Writes from flagged sessions, or writes missing proof of a rendered form, go to an in-memory store. The client gets a realistic confirmation. Your database is untouched.
-- **Pagination detours.** Deterministic, endless synthetic datasets for automated clients to crawl.
-- **Policy.** Declarative YAML, CEL expressions and Cedar policies over a session entity graph. Signed headers (`chicane kya-sign`) keep your own bots and CI on the fast path.
+- **Pagination detours.** Deterministic, endless synthetic datasets for automated clients to crawl, with optional per-page slowdown and dead ends.
+- **Policy and integrations.** Declarative YAML, CEL expressions and Cedar policies over a session entity graph. Allowlists let customer scanners and your own CI pass through, and decoy hits stream to SIEMs and WAFs via webhooks or `chicane export-intel`.
+
+## FAQ
+
+**Will real users ever see decoys or get 403s?**
+No. Normal pages and API routes go straight to your application. Decoys only sit on paths real visitors never request, such as `/.env`, `/.git/config` or admin routes for frameworks you don't run. Roll out in `observe` mode first so Chicane logs what would match without changing any response.
+
+**Why not just return 404, drop the connection or send a TCP reset?**
+Dropping or returning `404` works once you already know a request is bad, and it tells you nothing about what the client wanted. Often you don't know a client is an agent until it touches a decoy. A `404` lets the agent cross that path off and move on, and per-IP blocks fail when traffic rotates through residential proxies. Returning `200 OK` with a session-unique credential shows what it came for, burns its turns and links follow-up requests if that credential shows up from another IP.
+
+**How does this compare to Cloudflare AI Labyrinth, Tracebit or Zscaler?**
+
+| Tool | Where it runs | What it targets | License |
+| --- | --- | --- | --- |
+| Chicane | Reverse proxy or Envoy `ext_proc` in front of any app | App-layer attacks: secrets, logins and writes | Apache-2.0 |
+| Cloudflare AI Labyrinth | Cloudflare CDN | Content scrapers following hidden links | Proprietary (Cloudflare) |
+| Tracebit ("Agents Play Games") | Cloud / research | Distracting agents with games alongside cloud canaries | Proprietary / research |
+| Zscaler Deception | Network, endpoint and identity platform | Enterprise network deception | Proprietary |
+
+**What about customer security scans or pentests?**
+Add their IP ranges or a shared `X-Chicane-Scanner-Token` header under `scanner_allowlist` in your policy. Allowlisted scanners skip decoys and tainting, see your origin's real `404`s and log `authorized_scanner_bypass`. For your own bots and CI jobs, sign requests with `chicane kya-sign`.
+
+**Does Chicane call an LLM on incoming requests?**
+No. Inline routing and decoy responses are rule-based.
+
+**Can attackers spot decoys by response timing?**
+`deception_timing` adds configurable latency jitter (up to `250 ms`) to decoy responses in proxy mode. Normal traffic gets no artificial delay. Paginated labyrinths also support per-page slowdown (`tarpit_base_ms`) and a configurable dead end (`dead_end_page`).
+
+**Isn't deception old, or security through obscurity?**
+Deception is decades old, going back to Fred Cohen's early honeypot work long before AI. What changed is the client: agents read every response body and adjust on the fly. Decoys don't depend on keeping Chicane secret, because an attacker still can't tell which paths on a given site are fake, and every minted token is unique to the session that took it. As `Limitations` notes below, this buys time and signal; it doesn't replace patching.
+
+**Does Chicane hack back or point attackers elsewhere?**
+No. Decoys never serve active client-side payloads and never include real third-party domains or credentials.
 
 ## Limitations
 
@@ -188,7 +220,7 @@ Chicane fits into existing edge stacks without forcing a proxy or gateway migrat
 | **NGINX, Traefik, Caddy, & HAProxy** (`auth_request` / `ForwardAuth`, headers only: blocks, no decoy bodies or shadow writes) | `chicane forward-auth` (`127.0.0.1:8082`) | [ForwardAuth guide & proxy configs](docs/deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) |
 | **Envoy Proxy & Envoy Gateway** (v3 `ext_proc` gRPC, headers-only default) | `chicane serve` (`:50051`) | [Envoy & Gateway guide](docs/deployment-guides.md#3-envoy-proxy-and-envoy-gateway-chicane-serve) · [`deploy/envoy/`](deploy/envoy/README.md) |
 | **Kubernetes OCI Helm chart** (`proxy`, `forward-auth`, or `extproc` mode) | `oci://ghcr.io/manifold-security/charts/chicane` | [Helm chart guide](docs/deployment-guides.md#4-kubernetes-oci-helm-chart-chartschicane) · [`charts/chicane/`](charts/chicane/README.md) |
-| **Async scoring webhook, WAF intel export, KYA signing, & Go library** | `EVALUATOR_PROVIDER=webhook` · `guardapp.Options` | [Integrations & Go embedding guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
+| **Webhooks, SIEM/WAF intel export, KYA signing & Go library** | `EXTPROC_INTEL_WEBHOOK_URL` · `chicane export-intel` · `EVALUATOR_PROVIDER=webhook` · `guardapp.Options` | [Integrations & Go embedding guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
 
 ```mermaid
 flowchart LR
@@ -230,7 +262,7 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | Offline YAML 1.2, JSON Schema, import DAG, CEL, and Cedar compiler check |
 | `chicane audit-coverage --min-percent 100 <policy.yaml>` | Audit 7-phase kill-chain canary coverage and suggest collision-free decoy paths |
 | `chicane scaffold-decoy --from-url https://...` | Generate a brand-matched, zero-upstream `decoy_vhost` honeypot policy |
-| `chicane gen-lures --policy ... --base-url ... --plant-id ...` | Mint `.mcp.json` and `.env.canary` developer-repo lures wired back to your proxy |
+| `chicane gen-lures` | Mint repo-safe `.env.local` / `.mcp.json` lures from a policy, or standalone `.env.decoy` lures with `--standalone` |
 | `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed high-confidence attacker IPs, CIDRs, and JA4s for upstream WAFs |
 | `chicane kya-sign --policy ... --key-id ...` | Sign audience-bound v2 `X-KYA-*` request headers (`EXTPROC_KYA_SECRET`) |
 

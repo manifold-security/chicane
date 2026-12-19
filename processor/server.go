@@ -248,6 +248,63 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 		maps.Copy(p.monitorTokens, globalMonitors)
 		maps.Copy(p.monitorTokens, scopedMonitors)
 	}
+	globalScanners := map[string]string{}
+	if rawScan := strings.TrimSpace(os.Getenv("EXTPROC_SCANNER_TOKENS")); rawScan != "" {
+		var toks map[string]string
+		if err := json.Unmarshal([]byte(rawScan), &toks); err != nil {
+			return fmt.Errorf("parse EXTPROC_SCANNER_TOKENS: %w", err)
+		}
+		for k, v := range toks {
+			if strings.TrimSpace(k) == "" {
+				return errors.New("EXTPROC_SCANNER_TOKENS contains empty token ID")
+			}
+			if strings.TrimSpace(v) != v {
+				return fmt.Errorf("EXTPROC_SCANNER_TOKENS secret for %q must not have leading or trailing whitespace", k)
+			}
+			if len(v) < minActiveSaltLen {
+				return fmt.Errorf("EXTPROC_SCANNER_TOKENS secret for %q must be at least %d characters", k, minActiveSaltLen)
+			}
+			globalScanners[k] = v
+		}
+	}
+	scopedScanners := map[string]string{}
+	if rawPolicyScan := strings.TrimSpace(os.Getenv("EXTPROC_SCANNER_POLICY_TOKENS")); rawPolicyScan != "" {
+		var byPolicy map[string]map[string]string
+		if err := json.Unmarshal([]byte(rawPolicyScan), &byPolicy); err != nil {
+			return fmt.Errorf("parse EXTPROC_SCANNER_POLICY_TOKENS: %w", err)
+		}
+		p.scannerPolicyScopes = make([]string, 0, len(byPolicy))
+		for polName, toks := range byPolicy {
+			if strings.TrimSpace(polName) == "" {
+				return errors.New("EXTPROC_SCANNER_POLICY_TOKENS contains empty policy name")
+			}
+			p.scannerPolicyScopes = append(p.scannerPolicyScopes, polName)
+			for k, v := range toks {
+				if strings.TrimSpace(k) == "" {
+					return fmt.Errorf("EXTPROC_SCANNER_POLICY_TOKENS[%q] contains empty token ID", polName)
+				}
+				if strings.TrimSpace(v) != v {
+					return fmt.Errorf("EXTPROC_SCANNER_POLICY_TOKENS[%q] secret for %q must not have leading or trailing whitespace", polName, k)
+				}
+				if len(v) < minActiveSaltLen {
+					return fmt.Errorf("EXTPROC_SCANNER_POLICY_TOKENS[%q] secret for %q must be at least %d characters", polName, k, minActiveSaltLen)
+				}
+				if polName == p.Name {
+					scopedScanners[k] = v
+				}
+			}
+		}
+	}
+	for scopedID := range scopedScanners {
+		if _, conflict := globalScanners[scopedID]; conflict {
+			return fmt.Errorf("EXTPROC_SCANNER_POLICY_TOKENS[%q] token %q conflicts with EXTPROC_SCANNER_TOKENS token %q", p.Name, scopedID, scopedID)
+		}
+	}
+	if len(globalScanners) > 0 || len(scopedScanners) > 0 {
+		p.scannerTokens = make(map[string]string, len(globalScanners)+len(scopedScanners))
+		maps.Copy(p.scannerTokens, globalScanners)
+		maps.Copy(p.scannerTokens, scopedScanners)
+	}
 	if fp := p.Session.CDNFormProof; fp.Enabled && strings.TrimSpace(fp.AttestationHeader) != "" {
 		secret := strings.TrimSpace(os.Getenv("EXTPROC_CDN_ATTESTATION_SECRET"))
 		if secret == "" {
@@ -327,6 +384,7 @@ type Options struct {
 	PolicyNamespace             bool                 // namespaces HMAC & Redis state by policy name (used for secondary policies)
 	ReservedOriginVerifyHeaders []string             // router-wide origin-verify headers stripped even on fallback policies that don't own them
 	StripMonitorHeader          bool                 // strips x-chicane-monitor-token across all policies when any sibling policy configures monitor tokens
+	StripScannerHeader          bool                 // strips x-chicane-scanner-token across all policies when any sibling policy configures scanner allowlist tokens
 	IntelWebhookURL             string               // optional HTTPS (or loopback HTTP) webhook receiving confirmed high-confidence attacker intel records
 	IntelWebhookSecret          string               // HMAC-SHA256 secret signing X-Chicane-Signature on intel webhook deliveries (required when IntelWebhookURL is set)
 	sharedIntelWebhook          *intelWebhookPusher  // internal router-shared webhook pusher
@@ -337,6 +395,7 @@ type Stats struct {
 	StreamsProcessed           atomic.Int64
 	KYAVerified                atomic.Int64
 	MonitorVerified            atomic.Int64
+	ScannerAllowlistBypasses   atomic.Int64
 	CanaryIntercepts           atomic.Int64
 	CanaryTokenReplays         atomic.Int64
 	SwarmBreadthAlerts         atomic.Int64
@@ -419,15 +478,16 @@ type Server struct {
 	stats           Stats
 	metrics         *promMetrics
 
-	headerStages      []HeaderStage
-	bodyStages        []BodyStage
-	responseStages    []ResponseHeaderStage
-	kyaStage          *KYAStage
-	canaryReplayStage *CanaryReplayStage
-	shadowStage       *ShadowRouterStage
-	wasterStage       *TokenWasterStage
-	asyncStage        *AsyncDecisionStage
-	decisions         *DecisionStore
+	headerStages          []HeaderStage
+	bodyStages            []BodyStage
+	responseStages        []ResponseHeaderStage
+	kyaStage              *KYAStage
+	scannerAllowlistStage *ScannerAllowlistStage
+	canaryReplayStage     *CanaryReplayStage
+	shadowStage           *ShadowRouterStage
+	wasterStage           *TokenWasterStage
+	asyncStage            *AsyncDecisionStage
+	decisions             *DecisionStore
 
 	// O(1) bounded LRU+TTL state tables backed by hashicorp/golang-lru/v2/simplelru (zero background goroutines).
 	shards                   *[numSessionShards]sessionShard
@@ -507,6 +567,9 @@ type Server struct {
 	monitorTokenSecrets         [][]byte
 	monitorAllowPaths           map[string]struct{}
 	stripMonitorHeader          bool
+	scannerAllowlistCIDRs       []netip.Prefix
+	scannerTokenSecrets         [][]byte
+	stripScannerHeader          bool
 	celStage                    *CELRuleStage
 	deceptionHeaders            []deceptionHeaderKV
 	deceptionRequestIDHeader    string
@@ -588,6 +651,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		policyNamespace:             cfg.PolicyNamespace,
 		debugHeaders:                cfg.DebugHeaders,
 		stripMonitorHeader:          cfg.StripMonitorHeader,
+		stripScannerHeader:          cfg.StripScannerHeader,
 		deceptionHeaders:            deceptionHdrs,
 		deceptionRequestIDHeader:    deceptionReqIDHdr,
 		cachedPersonaDomain:         personaDom,
@@ -770,8 +834,10 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	_ = s.canaryInventorySnapshot(context.Background(), true)
 
 	kyaStage := &KYAStage{srv: s}
+	scannerAllowlistStage := &ScannerAllowlistStage{srv: s}
 	canaryReplayStage := &CanaryReplayStage{srv: s}
 	s.kyaStage = kyaStage
+	s.scannerAllowlistStage = scannerAllowlistStage
 	s.canaryReplayStage = canaryReplayStage
 	wmStage := &WatermarkStage{srv: s}
 	shadowStage := &ShadowRouterStage{srv: s}
@@ -798,6 +864,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		canaryReplayStage,
 		&DecisionBusStage{srv: s, waster: wasterStage},
 		&MonitorBypassStage{srv: s},
+		scannerAllowlistStage,
 	)
 	if len(pol.Rules) > 0 {
 		compiledRules, err := compileCELRules(pol.Rules)
@@ -1321,6 +1388,24 @@ func (s *Server) indexPolicy() {
 			}
 		}
 	}
+	if len(s.pol.ScannerAllowlist.CIDRs) > 0 {
+		if cidrs, err := parseScannerAllowlistCIDRs(s.pol.ScannerAllowlist.CIDRs); err == nil {
+			s.scannerAllowlistCIDRs = cidrs
+		}
+	}
+	if len(s.pol.scannerTokens) > 0 {
+		ids := make([]string, 0, len(s.pol.scannerTokens))
+		for id := range s.pol.scannerTokens {
+			ids = append(ids, id)
+		}
+		slices.Sort(ids)
+		s.scannerTokenSecrets = make([][]byte, 0, len(ids))
+		for _, id := range ids {
+			if sec := s.pol.scannerTokens[id]; sec != "" {
+				s.scannerTokenSecrets = append(s.scannerTokenSecrets, []byte(sec))
+			}
+		}
+	}
 	if s.pol.Session.CloudFrontOriginVerifyHeader.Set {
 		if hdr := strings.ToLower(strings.TrimSpace(s.pol.Session.CloudFrontOriginVerifyHeader.Value)); hdr != "" {
 			s.originVerifyHeader = hdr
@@ -1339,6 +1424,14 @@ func (s *Server) OriginVerifyHeader() string {
 	return s.originVerifyHeader
 }
 
+// TrustedXFFHops returns the configured session.trusted_xff_hops count for HTTP adapters.
+func (s *Server) TrustedXFFHops() int {
+	if s == nil || s.pol == nil {
+		return 0
+	}
+	return s.pol.Session.TrustedXFFHops
+}
+
 // baseRemoveHeaders returns request headers that must always be stripped before forwarding upstream
 // (e.g. distribution-scoped CloudFront origin-verify secrets across all policies in a router)
 // even on static fast-paths, host fallbacks, or bypasses.
@@ -1349,6 +1442,9 @@ func (s *Server) baseRemoveHeaders(includeEntityHold bool) []string {
 	}
 	if len(s.monitorTokenSecrets) > 0 || s.stripMonitorHeader {
 		removeHdrs = append(removeHdrs, MonitorTokenHeader)
+	}
+	if len(s.scannerTokenSecrets) > 0 || s.stripScannerHeader || s.pol.ScannerAllowlist.AllowTokenHeader {
+		removeHdrs = append(removeHdrs, ScannerTokenHeader)
 	}
 	if len(s.reservedStripHeaders) > 0 {
 		removeHdrs = append(removeHdrs, s.reservedStripHeaders...)
@@ -1378,6 +1474,18 @@ func (s *Server) consumeOriginVerifyHeader(rc *RequestContext) {
 				matched = hmac.Equal(gotBytes, sec) || matched
 			}
 			rc.MonitorVerified = matched
+		}
+	}
+	if gotScanner, present := rc.Headers[ScannerTokenHeader]; present {
+		delete(rc.Headers, ScannerTokenHeader)
+		trimmedScanner := strings.TrimSpace(gotScanner)
+		if len(s.scannerTokenSecrets) > 0 && trimmedScanner != "" {
+			gotBytes := []byte(trimmedScanner)
+			matched := false
+			for _, sec := range s.scannerTokenSecrets {
+				matched = hmac.Equal(gotBytes, sec) || matched
+			}
+			rc.ScannerTokenVerified = matched
 		}
 	}
 	for _, h := range s.reservedStripHeaders {
@@ -1498,6 +1606,7 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"streams_processed":            s.stats.StreamsProcessed.Load(),
 		"kya_verified":                 s.stats.KYAVerified.Load(),
 		"monitor_verified":             s.stats.MonitorVerified.Load(),
+		"scanner_allowlist_bypasses":   s.stats.ScannerAllowlistBypasses.Load(),
 		"canary_intercepts":            s.stats.CanaryIntercepts.Load(),
 		"canary_token_replays":         s.stats.CanaryTokenReplays.Load(),
 		"swarm_breadth_alerts":         s.stats.SwarmBreadthAlerts.Load(),

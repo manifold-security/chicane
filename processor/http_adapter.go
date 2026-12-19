@@ -93,6 +93,8 @@ type HTTPRequestOptions struct {
 	Context                     context.Context
 	ClientIP                    string
 	ClientIPResolved            bool
+	VerifiedClientIP            string
+	VerifiedClientIPSet         bool
 	DuplicateUserAgent          bool
 	DuplicateOriginVerify       bool
 	DuplicateHeaders            map[string]struct{}
@@ -192,6 +194,8 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		CloudFrontJA4:               opts.CloudFrontJA4,
 		ClientIP:                    opts.ClientIP,
 		ClientIPResolved:            opts.ClientIPResolved,
+		VerifiedClientIP:            opts.VerifiedClientIP,
+		VerifiedClientIPSet:         opts.VerifiedClientIPSet,
 		EndOfStream:                 endOfStream,
 		RawMethod:                   cmp.Or(method, http.MethodGet),
 		Method:                      strings.ToUpper(cmp.Or(method, http.MethodGet)),
@@ -227,7 +231,15 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 			s.evaluateStaticMapIngressBypass(rc)
 		}
 		s.recordActorClass(rc.Actor.Class)
-		return rc, HTTPDecision{Action: HTTPActionContinue, RemoveHeaders: s.baseRemoveHeaders(true)}
+		var staticHdrMut map[string]string
+		if rc.ScannerAllowlisted && s.debugHeaders {
+			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
+		}
+		return rc, HTTPDecision{
+			Action:         HTTPActionContinue,
+			HeaderMutation: staticHdrMut,
+			RemoveHeaders:  s.baseRemoveHeaders(true),
+		}
 	}
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
 		s.recordOriginVerifyFailure()
@@ -394,7 +406,11 @@ func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.Pro
 	s.applyDeceptionHeaders(rc, resp)
 	out := httpImmediateFromEnvoyForContext(rc, resp)
 	if out != nil && rc != nil {
-		out.DeceptionDelay = s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
+		delay := s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
+		if rc.DeceptionResponse && !rc.KYAVerified && !rc.IsScannerDeceptionExempt() && cmp.Or(rc.RawMethod, rc.Method) != http.MethodOptions && rc.TarpitDelay > delay {
+			delay = min(rc.TarpitDelay, time.Duration(maxLabyrinthTarpitMs)*time.Millisecond)
+		}
+		out.DeceptionDelay = delay
 	}
 	return out
 }

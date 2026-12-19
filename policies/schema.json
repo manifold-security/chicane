@@ -378,6 +378,34 @@
       "description": "Optional KYA key-ID -> secret map (prefer EXTPROC_KYA_KEYS or EXTPROC_KYA_POLICY_KEYS env vars in production).",
       "additionalProperties": { "type": "string" }
     },
+    "scanner_allowlist": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Optional allowlist for authorized customer vulnerability scanners, pentest vendors, and trusted partner CIDRs that cleanly bypass decoys, canary tainting, shadow writes, and attacker intel.",
+      "properties": {
+        "cidrs": {
+          "type": "array",
+          "maxItems": 128,
+          "uniqueItems": true,
+          "description": "IPv4/IPv6 addresses or CIDR blocks (non-/0) allowed to bypass deception stages.",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 64
+          }
+        },
+        "allow_token_header": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, requests presenting a valid X-Chicane-Scanner-Token (matched in constant time against EXTPROC_SCANNER_TOKENS / EXTPROC_SCANNER_POLICY_TOKENS and stripped before forwarding upstream) bypass deception stages."
+        },
+        "require_both": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, requires both a matching CIDR in cidrs AND a valid X-Chicane-Scanner-Token header."
+        }
+      }
+    },
     "rules": {
       "type": "array",
       "maxItems": 128,
@@ -599,6 +627,38 @@
                 "type": "boolean",
                 "default": false,
                 "description": "When true, differentiates anonymous preview responses, 401 invalid_token rejections on bogus Bearer tokens, and full unmasked lease records when presenting a minted decoy credential."
+              },
+              "tarpit_base_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 2000,
+                "default": 0,
+                "description": "Optional progressive slowdown base delay (ms) per labyrinth page hop in standalone HTTP proxy mode (delay = min(tarpit_base_ms * page, tarpit_max_ms); bounded by concurrency semaphore; 0ms in Envoy gRPC ext_proc mode)."
+              },
+              "tarpit_max_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000,
+                "default": 0,
+                "description": "Optional cap (ms) on progressive labyrinth tarpit delay per hop in standalone HTTP proxy mode."
+              },
+              "dead_end_page": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000,
+                "default": 0,
+                "description": "Optional page number where the paginated labyrinth terminates with a dead-end response (no next_url/next_cursor)."
+              },
+              "dead_end_status": {
+                "type": "integer",
+                "enum": [200, 410, 503, 504],
+                "description": "Optional HTTP status returned at dead_end_page (defaults to 200 with has_more: false and empty items)."
+              },
+              "dead_end_message": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 512,
+                "description": "Optional custom message returned at dead_end_page."
               }
             }
           },

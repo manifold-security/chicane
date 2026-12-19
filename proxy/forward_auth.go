@@ -314,9 +314,11 @@ func (h *ForwardAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	synthJWTCands, synthJWTOverflow := processor.ExtractSyntheticAuthHeaderCandidatesFromHTTP(r.Header)
 	dupShadowHdrs, connShadowHdrs := peekSrv.ExtractShadowHeaderParityFromHTTP(r.Header)
 	_, _, dec := h.router.EvaluateHTTPHeadersWithOptions(host, method, rawURI, hdrs, true, processor.HTTPRequestOptions{
-		Context:          r.Context(),
-		ClientIP:         clientIP,
-		ClientIPResolved: true,
+		Context:             r.Context(),
+		ClientIP:            clientIP,
+		ClientIPResolved:    true,
+		VerifiedClientIP:    clientIP,
+		VerifiedClientIPSet: true,
 		// ForwardAuth subrequests from HTTP/1 fronting proxies (e.g. Traefik) can collapse
 		// duplicate client User-Agent headers down to one value, so never suppress elevated logs here.
 		DuplicateUserAgent:          true,

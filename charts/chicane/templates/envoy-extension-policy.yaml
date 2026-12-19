@@ -12,6 +12,9 @@
 {{- if and $.Values.extproc.monitorGatewayStrip $effFailOpen (not .gatewayStripsMonitorHeader) }}
 {{- fail (printf "extensionPolicies[%s]: monitorGatewayStrip requires either failOpen: false or gatewayStripsMonitorHeader: true (confirming HTTPRoute RequestHeaderModifier.remove: [x-chicane-monitor-token])" .name) }}
 {{- end }}
+{{- if and $.Values.extproc.scannerGatewayStrip $effFailOpen (not .gatewayStripsScannerHeader) }}
+{{- fail (printf "extensionPolicies[%s]: scannerGatewayStrip requires either failOpen: false or gatewayStripsScannerHeader: true (confirming HTTPRoute RequestHeaderModifier.remove: [x-chicane-scanner-token])" .name) }}
+{{- end }}
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: EnvoyExtensionPolicy

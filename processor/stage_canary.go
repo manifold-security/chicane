@@ -163,13 +163,16 @@ func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, 
 	// Planted .mcp.json lures intentionally present their Bearer token to the configured MCP trap
 	// endpoint; let SyntheticMCPTrapStage attribute the plant and apply its own mode/origin policy
 	// rather than treating intended MCP traffic as an off-endpoint replay.
-	if _, isMCP := s.syntheticMCPByPath[rc.Path]; isMCP {
-		return canaryTokenOwner{}, canarySourceNone, false
+	scannerBypassingTrap := s.isAuthorizedScanner(rc)
+	if !scannerBypassingTrap {
+		if _, isMCP := s.syntheticMCPByPath[rc.Path]; isMCP {
+			return canaryTokenOwner{}, canarySourceNone, false
+		}
 	}
 	// Planted .env.local lures point INTERNAL_STS_CREDENTIALS_URL at synthetic_cloud_trap paths
 	// and SyntheticCloudTrapStage verifies lure headers on trap-handled methods; skip header
 	// scanning only on those method-eligible requests while scanning query/body and other methods.
-	skipCloudHeaders := s.syntheticCloudChecksLureHeaders(rc)
+	skipCloudHeaders := !scannerBypassingTrap && s.syntheticCloudChecksLureHeaders(rc)
 	salt := s.hashSaltStr
 	var seen map[string]struct{}
 	ensureSeen := func() map[string]struct{} {
@@ -312,7 +315,7 @@ func (s *CanaryReplayStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.evaluateReplay(rc, true, false)
-	if s.srv.syntheticAuthStage != nil && !s.srv.isSyntheticAuthPath(rc.Path) {
+	if s.srv.syntheticAuthStage != nil && (!s.srv.isSyntheticAuthPath(rc.Path) || s.srv.isAuthorizedScanner(rc)) {
 		if dec := s.srv.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind != DecisionContinue {
 			return dec
 		}
@@ -327,7 +330,7 @@ func (s *CanaryReplayStage) OnRequestBody(rc *RequestContext) Decision {
 		// newly published IP taint is visible), then resolve swarm breadth, passive IP taint, and
 		// deferred async admission.
 		s.evaluateReplay(rc, true, true)
-		if s.srv.syntheticAuthStage != nil && !s.srv.isSyntheticAuthPath(rc.Path) {
+		if s.srv.syntheticAuthStage != nil && (!s.srv.isSyntheticAuthPath(rc.Path) || s.srv.isAuthorizedScanner(rc)) {
 			if dec := s.srv.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind != DecisionContinue {
 				return dec
 			}
@@ -466,6 +469,9 @@ type CanaryShibbolethStage struct{ srv *Server }
 func (s *CanaryShibbolethStage) Name() string { return "canary_shibboleth" }
 
 func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
+	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
+		return Decision{Kind: DecisionContinue}
+	}
 	idx, hit := s.srv.canaryByPath[rc.Path]
 	if !hit {
 		return Decision{Kind: DecisionContinue}

@@ -91,6 +91,9 @@ spec:
           {{- if hasKey $customEnvNames "EXTPROC_MONITOR_GATEWAY_STRIP" }}
           {{- fail "Set extproc.monitorGatewayStrip in Helm values instead of overriding EXTPROC_MONITOR_GATEWAY_STRIP in envs" }}
           {{- end }}
+          {{- if hasKey $customEnvNames "EXTPROC_SCANNER_GATEWAY_STRIP" }}
+          {{- fail "Set extproc.scannerGatewayStrip in Helm values instead of overriding EXTPROC_SCANNER_GATEWAY_STRIP in envs" }}
+          {{- end }}
           {{- $hasK8sSecret := or (and .Values.secret .Values.secret.create) (and .Values.secret .Values.secret.existingSecret) -}}
           {{- $hasIntelSecretRef := and .Values.intelWebhook .Values.intelWebhook.secretRef .Values.intelWebhook.secretRef.name -}}
           {{- $hasIntelExtSecret := and .Values.intelWebhookSecret .Values.intelWebhookSecret.enabled -}}
@@ -167,6 +170,8 @@ spec:
             {{- end }}
             - name: EXTPROC_MONITOR_GATEWAY_STRIP
               value: {{ if .Values.extproc.monitorGatewayStrip }}"true"{{ else }}"false"{{ end }}
+            - name: EXTPROC_SCANNER_GATEWAY_STRIP
+              value: {{ if .Values.extproc.scannerGatewayStrip }}"true"{{ else }}"false"{{ end }}
             {{- if .Values.extproc.customPolicyYaml }}
             {{- if not (hasKey $customEnvNames "POLICY_PATH") }}
             - name: POLICY_PATH

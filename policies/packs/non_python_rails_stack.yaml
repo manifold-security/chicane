@@ -1,0 +1,79 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Stack-mismatch decoy pack for applications not running Django, Celery, or Ruby on Rails.
+# Import when your app runs another stack (e.g. Go, Node.js, Java, Rust) so every hit is a
+# zero-false-positive recon signal that cannot be mistaken for a real application leak.
+description: Stack-mismatch Django, Celery/Flower, and Ruby on Rails decoy traps for non-Python/non-Rails applications.
+
+decoys:
+  - id: non-py-django-settings
+    type: text_template
+    read_only: true
+    paths:
+      - /settings.py
+      - /config/settings.py
+    content_type: text/plain; charset=utf-8
+    body: |
+      import os
+
+      DEBUG = False
+      ALLOWED_HOSTS = ["{{persona_domain}}"]
+      SECRET_KEY = "django-insecure-{{canary_token}}"
+
+      DATABASES = {
+          "default": {
+              "ENGINE": "django.db.backends.postgresql",
+              "NAME": "platform_prod",
+              "USER": "django_ro",
+              "PASSWORD": "dj_pg_{{canary_token}}",
+              "HOST": "{{persona_db_host}}",
+              "PORT": "5432",
+          }
+      }
+
+      CELERY_BROKER_URL = "rediss://default:dj_rd_{{canary_token_lower}}@cache.{{persona_domain}}:6379/1"
+
+  - id: non-py-flower-workers
+    type: json_template
+    read_only: true
+    paths:
+      - /flower/api/workers
+      - /__debug__/
+    content_type: application/json; charset=utf-8
+    json:
+      celery@worker-01.internal:
+        status: true
+        broker:
+          hostname: "cache.{{persona_domain}}"
+          port: 6379
+          password: "flw_{{canary_token}}"
+        active_queues:
+          - name: "billing-settlements"
+          - name: "audit-exports"
+
+  - id: non-rails-database-yml
+    type: text_template
+    read_only: true
+    paths:
+      - /config/database.yml
+      - /config/secrets.yml
+    content_type: text/plain; charset=utf-8
+    body: |
+      production:
+        adapter: postgresql
+        encoding: unicode
+        database: app_production
+        host: {{persona_db_host}}
+        port: 5432
+        username: rails_service
+        password: rb_db_{{canary_token}}
+        secret_key_base: rb_skb_{{canary_token_lower}}
+
+  - id: non-rails-master-key
+    type: text_template
+    read_only: true
+    paths:
+      - /config/master.key
+      - /rails/info/properties
+    content_type: text/plain; charset=utf-8
+    body: |
+      rb_mk_{{canary_token}}

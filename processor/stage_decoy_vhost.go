@@ -76,7 +76,7 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if rc.HasPendingBodyTrap() {
 		return Decision{Kind: DecisionContinue}
 	}
-	if rc.KYAVerified || rc.MonitorBypassed {
+	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
@@ -273,7 +273,7 @@ func (s *DecoyVHostStage) OnRequestBody(rc *RequestContext) Decision {
 	if s.srv == nil || rc == nil || !s.srv.pol.DecoyVHost.Enabled {
 		return Decision{Kind: DecisionContinue}
 	}
-	if rc.KYAVerified || rc.MonitorBypassed {
+	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(

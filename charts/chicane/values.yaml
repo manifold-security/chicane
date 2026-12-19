@@ -84,6 +84,8 @@ extproc:
   allowUnverifiedOriginProof: false
   # Set true only after every failOpen: true HTTPRoute strips x-chicane-monitor-token via RequestHeaderModifier.remove.
   monitorGatewayStrip: false
+  # Set true only after every failOpen: true HTTPRoute strips x-chicane-scanner-token via RequestHeaderModifier.remove.
+  scannerGatewayStrip: false
   # Built-in primary policy path inside the container image. Leave empty ("") to select the
   # mode-appropriate default (/etc/chicane/policies/saas_scanner_site.yaml for extproc/proxy,
   # or forwardAuth.policyPath for forward-auth). Other built-in options:

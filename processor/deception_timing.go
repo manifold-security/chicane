@@ -32,7 +32,7 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 	if s == nil || s.pol == nil || rc == nil {
 		return 0
 	}
-	if !rc.DeceptionResponse || rc.KYAVerified || cmp.Or(rc.RawMethod, rc.Method) == http.MethodOptions {
+	if !rc.DeceptionResponse || rc.KYAVerified || rc.IsScannerDeceptionExempt() || cmp.Or(rc.RawMethod, rc.Method) == http.MethodOptions {
 		return 0
 	}
 	cfg := s.pol.DeceptionTiming

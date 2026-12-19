@@ -266,7 +266,7 @@ func (s *AsyncDecisionStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// breadth and canary taint. Non-KYA requests enqueue in headers (preserving headers-only
 	// observe-mode Envoy listeners where no body callback runs), and CanaryReplayStage.OnRequestBody
 	// triggers enqueueIfEligible if a body-only replay newly taints a previously exempt session.
-	if rc.KYABodySHA256 != "" {
+	if rc.KYABodySHA256 != "" || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.enqueueIfEligible(rc)

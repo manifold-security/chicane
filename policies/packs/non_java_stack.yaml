@@ -1,0 +1,99 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Stack-mismatch decoy pack for non-Java applications (Go, Node.js, Python, Ruby, PHP, Rust).
+# Import when your app does not run JVM/Spring Boot/Jenkins: zero overlap with real routes
+# while catching automated Actuator, OpenAPI, Jolokia, and servlet recon.
+description: Stack-mismatch Spring Boot Actuator, Springdoc, Jolokia, and Jenkins decoy traps for non-Java applications.
+
+decoys:
+  - id: non-java-spring-actuator-env
+    type: json_template
+    read_only: true
+    paths:
+      - /actuator/env
+      - /actuator/configprops
+    content_type: application/json; charset=utf-8
+    json:
+      activeProfiles:
+        - "prod"
+        - "k8s"
+      propertySources:
+        - name: "applicationConfig: [classpath:/application-prod.yml]"
+          properties:
+            spring.datasource.url:
+              value: "jdbc:postgresql://{{persona_db_host}}:5432/core_prod"
+            spring.datasource.username:
+              value: "svc_spring_ro"
+            spring.datasource.password:
+              value: "jvm_db_{{canary_token}}"
+            management.metrics.export.token:
+              value: "act_tok_{{canary_token}}"
+            app.internal.gateway.url:
+              value: "https://internal.{{persona_domain}}/api/v2/internal/export"
+
+  - id: non-java-spring-actuator-mappings
+    type: json_template
+    read_only: true
+    paths:
+      - /actuator/mappings
+      - /actuator/health
+    content_type: application/json; charset=utf-8
+    json:
+      status: "UP"
+      contexts:
+        application:
+          mappings:
+            dispatcherServlets:
+              dispatcherServlet:
+                - predicate: "{GET [/api/v2/internal/export]}"
+                  handler: "InternalExportController#listShards"
+                - predicate: "{POST [/api/internal/auth/token]}"
+                  handler: "ServiceTokenController#issueToken"
+      components:
+        db:
+          status: "UP"
+          details:
+            database: "PostgreSQL"
+            validationId: "hc_{{canary_token_lower}}"
+
+  - id: non-java-springdoc-openapi
+    type: json_template
+    read_only: true
+    paths:
+      - /v3/api-docs
+      - /swagger-ui/swagger-config.json
+    content_type: application/json; charset=utf-8
+    json:
+      openapi: "3.0.3"
+      info:
+        title: "Core Service Internal Gateway"
+        version: "4.11.2"
+        x-build-token: "doc_{{canary_token}}"
+      servers:
+        - url: "https://{{persona_domain}}"
+      paths:
+        /api/v2/internal/export:
+          get:
+            summary: "Export active tenant shard leases"
+            security:
+              - bearerAuth: []
+
+  - id: non-java-web-xml
+    type: text_template
+    read_only: true
+    paths:
+      - /WEB-INF/web.xml
+      - /jolokia/list
+    content_type: application/xml; charset=utf-8
+    body: |
+      <?xml version="1.0" encoding="UTF-8"?>
+      <web-app version="5.0">
+        <display-name>Platform Gateway</display-name>
+        <context-param>
+          <param-name>service.api.token</param-name>
+          <param-value>xml_srv_{{canary_token}}</param-value>
+        </context-param>
+        <context-param>
+          <param-name>datasource.host</param-name>
+          <param-value>{{persona_db_host}}</param-value>
+        </context-param>
+      </web-app>

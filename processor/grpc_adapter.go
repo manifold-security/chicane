@@ -138,6 +138,12 @@ func (s *Server) handleRequestHeaders(
 	// Refuse static fast-path when raw path contains traversal/dot-segment/double-slash anomalies.
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.DeferStaticCredit = rc.IsStatic && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
+	rc.VerifiedClientIPSet = true
+	if s.pol.Session.TrustedXFFHops > 0 {
+		rc.VerifiedClientIP = extractStrictScannerXFF(rc.Headers["x-forwarded-for"], s.pol.Session.TrustedXFFHops)
+	} else {
+		rc.VerifiedClientIP = strings.TrimSpace(rc.Headers["x-envoy-external-address"])
+	}
 	rc.SessionHash, rc.SessionCookieBound = s.sessionHashFromCookieOrIP(rc.Headers, "", false)
 	// Only GET requests are eligible for form-render proof, and the proof itself is recorded in
 	// handleResponseHeaders only after upstream returns a 2xx response (preventing HEAD/404 bypasses).
@@ -164,7 +170,11 @@ func (s *Server) handleRequestHeaders(
 			s.evaluateStaticMapIngressBypass(rc)
 		}
 		s.recordActorClass(rc.Actor.Class)
-		return false, stream.Send(continueHeadersMutation(nil, s.baseRemoveHeaders(true)))
+		var staticHdrMut map[string]string
+		if rc.ScannerAllowlisted && s.debugHeaders {
+			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
+		}
+		return false, stream.Send(continueHeadersMutation(staticHdrMut, s.baseRemoveHeaders(true)))
 	}
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
 		s.recordOriginVerifyFailure()
@@ -816,7 +826,7 @@ func headerMapWithShadowMeta(hm *corev3.HeaderMap, originVerifyHeader string, sh
 				out[k] = existing + "; " + val
 			case k == "x-forwarded-for", k == "accept":
 				out[k] = existing + ", " + val
-			case strings.HasPrefix(k, "x-kya-"), k == MonitorTokenHeader:
+			case strings.HasPrefix(k, "x-kya-"), k == MonitorTokenHeader, k == ScannerTokenHeader:
 				// Reject duplicate KYA / monitor auth headers so smuggling two values never picks an ambiguous one.
 				if dupKYA == nil {
 					dupKYA = map[string]struct{}{}

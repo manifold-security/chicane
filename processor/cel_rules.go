@@ -431,6 +431,9 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 
 	rc.MatchedCELRuleID = r.spec.ID
 	rc.MatchedCELAction = r.spec.Action
+	if rc.ScannerAllowlisted && (r.spec.Action == CELActionShadow || r.spec.Action == CELActionLabyrinth || r.spec.Action == CELActionDecoy) {
+		rc.MatchedCELAction = ""
+	}
 	if r.spec.ActorType != "" && rc.Actor.Class != ActorAIAgent {
 		if rc.Actor.AdvisoryOnly {
 			rc.Actor = ActorVerdict{
@@ -464,7 +467,7 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	case CELActionObserve:
 		return Decision{Kind: DecisionContinue}
 	case CELActionLabyrinth:
-		if rc.Mode != ModeShadow {
+		if rc.Mode != ModeShadow || rc.ScannerAllowlisted {
 			return Decision{Kind: DecisionContinue}
 		}
 		if !rc.IsProtected && s.waster != nil {
@@ -488,7 +491,7 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 		return Decision{Kind: DecisionContinue}
 	case CELActionDecoy:
-		if rc.Mode != ModeShadow || !s.decoyEligible(rc) {
+		if rc.Mode != ModeShadow || rc.ScannerAllowlisted || !s.decoyEligible(rc) {
 			return Decision{Kind: DecisionContinue}
 		}
 		decoyIdx, ok := s.srv.decoyIndexByID[r.spec.DecoyID]
@@ -498,6 +501,12 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 		rc.DeceptionResponse = true
 		s.srv.recordActorClass(rc.Actor.Class)
 		s.srv.incShadowResponse()
+		s.srv.logTelemetry(
+			rc,
+			"cel_decoy_served",
+			slog.String("defense.decoy_id", r.spec.DecoyID),
+			slog.String("cel.rule_id", r.spec.ID),
+		)
 		return Decision{
 			Kind:              DecisionImmediate,
 			ImmediateResponse: s.canary.buildCanaryResponse(decoyIdx, rc),

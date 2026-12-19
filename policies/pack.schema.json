@@ -253,7 +253,12 @@
               },
               "meta_note_template": { "type": "string" },
               "omit_cursor_header": { "type": "boolean", "default": false },
-              "auth_aware": { "type": "boolean", "default": false }
+              "auth_aware": { "type": "boolean", "default": false },
+              "tarpit_base_ms": { "type": "integer", "minimum": 0, "maximum": 2000, "default": 0 },
+              "tarpit_max_ms": { "type": "integer", "minimum": 0, "maximum": 10000, "default": 0 },
+              "dead_end_page": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 },
+              "dead_end_status": { "type": "integer", "enum": [200, 410, 503, 504] },
+              "dead_end_message": { "type": "string", "minLength": 1, "maxLength": 512 }
             }
           },
           "near_miss_gate": {

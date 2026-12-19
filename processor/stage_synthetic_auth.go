@@ -102,7 +102,7 @@ func (s *Server) isSyntheticAuthPath(p string) bool {
 }
 
 func (s *SyntheticAuthTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.KYAVerified || len(s.srv.syntheticAuthByPath) == 0 {
+	if rc == nil || rc.KYAVerified || rc.ScannerAllowlisted || len(s.srv.syntheticAuthByPath) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
 	if auth, isTokenPath := s.srv.syntheticAuthByPath[rc.Path]; isTokenPath {

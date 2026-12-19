@@ -33,6 +33,11 @@ type LabyrinthConfig struct {
 	MetaNoteTemplate string   `json:"meta_note_template"`
 	OmitCursorHeader bool     `json:"omit_cursor_header"`
 	AuthAware        bool     `json:"auth_aware,omitempty"`
+	TarpitBaseMs     int      `json:"tarpit_base_ms,omitempty"`
+	TarpitMaxMs      int      `json:"tarpit_max_ms,omitempty"`
+	DeadEndPage      int      `json:"dead_end_page,omitempty"`
+	DeadEndStatus    int      `json:"dead_end_status,omitempty"`
+	DeadEndMessage   string   `json:"dead_end_message,omitempty"`
 }
 
 // NearMissGateConfig configures an interactive multi-step near_miss_gate trap decoy that
@@ -254,8 +259,11 @@ type PolicySubset struct {
 	StructuredRubrics       map[string]StructuredRubricSpec `json:"structured_rubrics,omitempty"`
 	Thresholds              PolicyThresholds                `json:"thresholds"`
 	KYAKeys                 map[string]string               `json:"kya_keys"`
+	ScannerAllowlist        ScannerAllowlistConfig          `json:"scanner_allowlist,omitzero"`
 	monitorTokens           map[string]string
 	monitorPolicyScopes     []string
+	scannerTokens           map[string]string
+	scannerPolicyScopes     []string
 	requireFormRenderForced bool
 	Rules                   []CELRuleSpec          `json:"rules"`
 	Decoys                  []DecoySpec            `json:"decoys"`

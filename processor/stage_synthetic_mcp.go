@@ -59,7 +59,7 @@ func (s *SyntheticMCPTrapStage) now() time.Time {
 }
 
 func (s *SyntheticMCPTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.KYAVerified || !s.srv.handlesSyntheticMCP(rc) {
+	if rc == nil || rc.KYAVerified || rc.ScannerAllowlisted || !s.srv.handlesSyntheticMCP(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	mcp := s.srv.syntheticMCPByPath[rc.Path]

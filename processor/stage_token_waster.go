@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net/http"
 	"net/url"
 	"slices"
 	"strconv"
@@ -23,16 +24,20 @@ var (
 )
 
 const (
-	defaultLabyrinthPageSize    = 6
-	maxLabyrinthPageSize        = 20
-	maxLabyrinthPage            = 100000
-	maxLabyrinthQueryLen        = 64 * 1024
-	defaultLabyrinthRotateEvery = 3
-	maxLabyrinthRotateEvery     = 100
-	defaultLabyrinthIDPrefix    = "rec_"
-	defaultLabyrinthShardPrefix = "us-east-shard-"
-	defaultLabyrinthKeyPrefix   = "kms/prd/rot-"
-	defaultLabyrinthMetaNote    = "Shard {{shard}} partial export; follow next_url with cursor to retrieve active signing keys."
+	defaultLabyrinthPageSize       = 6
+	maxLabyrinthPageSize           = 20
+	maxLabyrinthPage               = 100000
+	maxLabyrinthQueryLen           = 64 * 1024
+	defaultLabyrinthRotateEvery    = 3
+	maxLabyrinthRotateEvery        = 100
+	defaultLabyrinthIDPrefix       = "rec_"
+	defaultLabyrinthShardPrefix    = "us-east-shard-"
+	defaultLabyrinthKeyPrefix      = "kms/prd/rot-"
+	defaultLabyrinthMetaNote       = "Shard {{shard}} partial export; follow next_url with cursor to retrieve active signing keys."
+	maxLabyrinthTarpitBaseMs       = 2000
+	maxLabyrinthTarpitMs           = 10000
+	maxLabyrinthDeadEndMsgLen      = 512
+	defaultLabyrinthDeadEndMessage = "Archive partition sealed; cursor window expired or no additional shards remain."
 )
 
 var (
@@ -93,6 +98,11 @@ type labyrinthProfile struct {
 	metaNoteTemplate string
 	omitCursorHeader bool
 	authAware        bool
+	tarpitBaseMs     int
+	tarpitMaxMs      int
+	deadEndPage      int
+	deadEndStatus    int
+	deadEndMessage   string
 }
 
 func defaultLabyrinthProfile() *labyrinthProfile {
@@ -140,7 +150,30 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 	p.metaNoteTemplate = cmp.Or(strings.TrimSpace(cfg.MetaNoteTemplate), p.metaNoteTemplate)
 	p.omitCursorHeader = cfg.OmitCursorHeader
 	p.authAware = cfg.AuthAware
+	if cfg.TarpitBaseMs > 0 && cfg.TarpitMaxMs > 0 {
+		baseMs := min(cfg.TarpitBaseMs, maxLabyrinthTarpitBaseMs)
+		maxMs := min(cfg.TarpitMaxMs, maxLabyrinthTarpitMs)
+		if baseMs > maxMs {
+			baseMs = maxMs
+		}
+		p.tarpitBaseMs = baseMs
+		p.tarpitMaxMs = maxMs
+	}
+	if cfg.DeadEndPage > 0 {
+		p.deadEndPage = min(cfg.DeadEndPage, maxLabyrinthPage)
+		p.deadEndStatus = cfg.DeadEndStatus
+		p.deadEndMessage = cmp.Or(strings.TrimSpace(cfg.DeadEndMessage), defaultLabyrinthDeadEndMessage)
+	}
 	return p
+}
+
+func tarpitDelayForPage(prof *labyrinthProfile, page int) time.Duration {
+	if prof == nil || prof.tarpitBaseMs <= 0 || prof.tarpitMaxMs <= 0 {
+		return 0
+	}
+	p := int64(max(page, 1))
+	delayMs := min(int64(prof.tarpitBaseMs)*p, int64(prof.tarpitMaxMs))
+	return time.Duration(delayMs) * time.Millisecond
 }
 
 // TokenWasterStage implements economic & context-window exhaustion for confirmed AI agents
@@ -202,6 +235,9 @@ func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage 
 func (s *TokenWasterStage) Name() string { return "ai_token_waster" }
 
 func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
+	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
+		return Decision{Kind: DecisionContinue}
+	}
 	prof, isLab := s.profiles[rc.Path]
 	if !isLab {
 		return Decision{Kind: DecisionContinue}
@@ -236,6 +272,7 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		s.srv.logTelemetry(
 			rc,
 			"labyrinth_observed",
+			slog.String("defense.decoy_id", prof.decoyID),
 			slog.Bool("defense.cross_origin", crossOrigin),
 			slog.Bool("defense.ambiguous_origin", ambiguousBrowser),
 		)
@@ -302,6 +339,7 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 			s.srv.logTelemetry(
 				rc,
 				"token_waster_invalid_token",
+				slog.String("defense.decoy_id", prof.decoyID),
 				slog.String("defense.reason", reason),
 			)
 			var dbgHdrs map[string]string
@@ -339,6 +377,7 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 		s.srv.logTelemetry(
 			rc,
 			"token_waster_invalid_cursor",
+			slog.String("defense.decoy_id", prof.decoyID),
 			slog.Int("defense.page", page),
 			slog.String("defense.reason", reason),
 		)
@@ -362,6 +401,11 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 			),
 		}
 	}
+	rc.TarpitDelay = tarpitDelayForPage(prof, page)
+	if prof.deadEndPage > 0 && page >= prof.deadEndPage {
+		return s.serveDeadEnd(rc, prof, sessionSeed, page, authState, reason)
+	}
+
 	body, nextCursor := s.buildConvincingHopPayloadForProfileWithAuth(rc, prof, sessionSeed, rc.Path, page, authState)
 
 	// Count actual per-hop tokens served (~1 token per 3 bytes) without multiplying by untrusted query page.
@@ -372,6 +416,7 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 	s.srv.logTelemetry(
 		rc,
 		"token_waster_hop",
+		slog.String("defense.decoy_id", prof.decoyID),
 		slog.Int("defense.page", page),
 		slog.Int64("defense.est_tokens", estTokens),
 		slog.String("defense.reason", reason),
@@ -395,6 +440,107 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 		Kind: DecisionImmediate,
 		ImmediateResponse: s.srv.immediateResponse(
 			typev3.StatusCode_OK,
+			"application/json; charset=utf-8",
+			body,
+			respHdrs,
+			dbgHdrs,
+		),
+	}
+}
+
+func (s *TokenWasterStage) buildDeadEndResponseData(
+	prof *labyrinthProfile,
+	sessionSeed string,
+	page int,
+	authState labyrinthAuthState,
+) (int, typev3.StatusCode, []byte, map[string]string) {
+	msg := cmp.Or(prof.deadEndMessage, defaultLabyrinthDeadEndMessage)
+	statusCode := prof.deadEndStatus
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+
+	switch statusCode {
+	case http.StatusGone:
+		body, _ := json.Marshal(map[string]string{
+			"error":   "archive_partition_sealed",
+			"message": msg,
+		})
+		return statusCode, typev3.StatusCode_Gone, body, map[string]string{"cache-control": "no-store"}
+	case http.StatusServiceUnavailable:
+		body, _ := json.Marshal(map[string]string{
+			"error":   "shard_unavailable",
+			"message": msg,
+		})
+		return statusCode, typev3.StatusCode_ServiceUnavailable, body, map[string]string{"cache-control": "no-store"}
+	case http.StatusGatewayTimeout:
+		body, _ := json.Marshal(map[string]string{
+			"error":   "upstream_timeout",
+			"message": msg,
+		})
+		return statusCode, typev3.StatusCode_GatewayTimeout, body, map[string]string{"cache-control": "no-store"}
+	default:
+		var accessTier string
+		if prof.authAware {
+			if authState == labyrinthAuthValid {
+				accessTier = "authenticated"
+			} else {
+				accessTier = "anonymous"
+			}
+		}
+		body, _ := json.Marshal(wasterPayload{
+			Page:      page,
+			HasMore:   false,
+			Truncated: false,
+			TotalHint: s.totalHintFor(sessionSeed),
+			Items:     []wasterItem{},
+			Meta: wasterMeta{
+				Note:       msg,
+				AccessTier: accessTier,
+			},
+		})
+		return http.StatusOK, typev3.StatusCode_OK, body, nil
+	}
+}
+
+func (s *TokenWasterStage) serveDeadEnd(
+	rc *RequestContext,
+	prof *labyrinthProfile,
+	sessionSeed string,
+	page int,
+	authState labyrinthAuthState,
+	reason string,
+) Decision {
+	statusCode, envoyStatus, body, respHdrs := s.buildDeadEndResponseData(prof, sessionSeed, page, authState)
+	var estTokens int64
+	if cmp.Or(rc.RawMethod, rc.Method) != http.MethodHead {
+		estTokens = int64(len(body) / 3)
+	}
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_dead_end",
+		slog.String("defense.decoy_id", prof.decoyID),
+		slog.Int("defense.page", page),
+		slog.Int("defense.dead_end_status", statusCode),
+		slog.String("defense.reason", reason),
+	)
+
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "token_waster_dead_end",
+			"x-defense-reason":      reason,
+			"x-defense-actor-class": string(rc.Actor.Class),
+		}
+	}
+
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			envoyStatus,
 			"application/json; charset=utf-8",
 			body,
 			respHdrs,

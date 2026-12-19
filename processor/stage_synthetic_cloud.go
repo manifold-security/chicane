@@ -336,7 +336,7 @@ func (s *Server) isSyntheticCloudPath(p string) bool {
 }
 
 func (s *Server) handlesSyntheticCloud(rc *RequestContext) bool {
-	return s != nil && rc != nil && !rc.KYAVerified && !rc.IsProtected && s.isSyntheticCloudPath(rc.Path)
+	return s != nil && rc != nil && !rc.KYAVerified && !rc.ScannerAllowlisted && !rc.IsProtected && s.isSyntheticCloudPath(rc.Path)
 }
 
 func (s *Server) syntheticCloudChecksLureHeaders(rc *RequestContext) bool {

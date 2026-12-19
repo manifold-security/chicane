@@ -15,6 +15,7 @@ type promMetrics struct {
 	actorClassTotal           *prometheus.CounterVec
 	kyaVerifiedTotal          prometheus.Counter
 	monitorVerifiedTotal      prometheus.Counter
+	scannerAllowlistBypasses  prometheus.Counter
 	canaryIntercepts          prometheus.Counter
 	canaryTokenReplays        prometheus.Counter
 	swarmBreadthAlerts        prometheus.Counter
@@ -153,6 +154,11 @@ func newPromMetrics(
 		monitorVerifiedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "extproc_monitor_verified_total",
 			Help:        "Total read-only non-decoy requests verified via stripped synthetic monitor tokens.",
+			ConstLabels: perPolicyLabels,
+		}),
+		scannerAllowlistBypasses: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_scanner_allowlist_bypasses_total",
+			Help:        "Total requests bypassing decoys and tainting via operator-configured scanner_allowlist CIDRs or tokens.",
 			ConstLabels: perPolicyLabels,
 		}),
 		canaryIntercepts: prometheus.NewCounter(prometheus.CounterOpts{
@@ -496,6 +502,7 @@ func newPromMetrics(
 		m.actorClassTotal,
 		m.kyaVerifiedTotal,
 		m.monitorVerifiedTotal,
+		m.scannerAllowlistBypasses,
 		m.canaryIntercepts,
 		m.canaryTokenReplays,
 		m.swarmBreadthAlerts,
