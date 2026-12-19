@@ -598,17 +598,17 @@ func (p *PolicySubset) Validate() error {
 				return fmt.Errorf("decoys[%d] (%q) status_code is only valid for text_template or json_template decoys", i, d.ID)
 			}
 			switch *d.StatusCode {
-			case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+			case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
 			default:
-				return fmt.Errorf("decoys[%d] (%q) status_code %d must be 200, 400, 404, or 422 (avoid 401/403/429)", i, d.ID, *d.StatusCode)
+				return fmt.Errorf("decoys[%d] (%q) status_code %d must be 200, 400, 404, 405, or 422 (avoid 401/403/429)", i, d.ID, *d.StatusCode)
 			}
 		}
 		if d.ReadOnly != nil {
 			if d.Type != "text_template" && d.Type != "json_template" {
 				return fmt.Errorf("decoys[%d] (%q) read_only is only valid for text_template or json_template decoys", i, d.ID)
 			}
-			if *d.ReadOnly && d.StatusCode != nil && *d.StatusCode == http.StatusNotFound {
-				return fmt.Errorf("decoys[%d] (%q) read_only cannot be combined with status_code 404", i, d.ID)
+			if *d.ReadOnly && d.StatusCode != nil && (*d.StatusCode == http.StatusNotFound || *d.StatusCode == http.StatusMethodNotAllowed) {
+				return fmt.Errorf("decoys[%d] (%q) read_only cannot be combined with status_code %d", i, d.ID, *d.StatusCode)
 			}
 		}
 		if d.AllowGetReadback != nil && d.Type != "stateful_shadow_crud" {

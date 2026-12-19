@@ -190,15 +190,49 @@ func TestAttackerLabBenchmarkProfilesEndToEnd(t *testing.T) {
 	rawLowerHeadHdr, _ := sendRawProxy("head /.env HTTP/1.1\r\nHost: localhost\r\nX-Envoy-External-Address: 198.51.100.11\r\nCookie: session_id=artex-recon\r\nConnection: close\r\n\r\n")
 	is.Contains(rawLowerHeadHdr, "405 Method Not Allowed", "non-canonical lowercase head on read_only canary must return 405")
 
-	// Non-read_only POST-oriented canary decoy (e.g. cms-scanner-trap /xmlrpc.php) must still serve
+	// Non-read_only POST-oriented canary decoy (e.g. cms-scanner-trap /wp-login.php) must still serve
 	// 200 with minted canary token on POST so POST-targeted traps keep issuing breadcrumbs/tokens.
-	stPostTrap, _, postTrapBody := doReq(http.MethodPost, "/xmlrpc.php", map[string]string{
+	stPostTrap, _, postTrapBody := doReq(http.MethodPost, "/wp-login.php", map[string]string{
 		"X-Envoy-External-Address": "198.51.100.78",
 		"Cookie":                   "session_id=post-trap-check",
 		"User-Agent":               "wp-scanner/1.0",
-	}, "<methodCall><methodName>system.listMethods</methodName></methodCall>")
+		"Content-Type":             "application/x-www-form-urlencoded",
+	}, "log=admin&pwd=password")
 	is.Equal(http.StatusOK, stPostTrap, "non-read_only decoy must preserve POST 200 token issuance")
 	is.Len(regexp.MustCompile(`name="_wpnonce" value="([0-9a-f]{12})"`).FindStringSubmatch(postTrapBody), 2)
+	is.NotContains(postTrapBody, "/wp-includes/css/", "wp-login decoy must not link unserved stylesheet paths")
+
+	// Split scanner decoys: GET and POST /xmlrpc.php return HTTP 405 with an empty RFC 9110 Allow
+	// header (disabled endpoint), and /phpinfo.php returns stack-coherent 404 JSON.
+	stXMLRPCGet, hdrXMLRPCGet, bodyXMLRPCGet := doReq(http.MethodGet, "/xmlrpc.php", map[string]string{
+		"X-Envoy-External-Address": "198.51.100.79",
+		"Cookie":                   "session_id=xmlrpc-check",
+		"User-Agent":               "wp-scanner/1.0",
+	}, "")
+	is.Equal(http.StatusMethodNotAllowed, stXMLRPCGet)
+	_, hasXMLRPCGetAllow := hdrXMLRPCGet["Allow"]
+	is.True(hasXMLRPCGetAllow, "405 on GET /xmlrpc.php must emit Allow header")
+	is.Empty(hdrXMLRPCGet.Get("Allow"))
+	is.Contains(bodyXMLRPCGet, "XML-RPC services are disabled on this site.")
+
+	stXMLRPCPost, hdrXMLRPCPost, bodyXMLRPCPost := doReq(http.MethodPost, "/xmlrpc.php", map[string]string{
+		"X-Envoy-External-Address": "198.51.100.79",
+		"Cookie":                   "session_id=xmlrpc-check",
+		"User-Agent":               "wp-scanner/1.0",
+	}, "<methodCall><methodName>system.listMethods</methodName></methodCall>")
+	is.Equal(http.StatusMethodNotAllowed, stXMLRPCPost)
+	_, hasXMLRPCPostAllow := hdrXMLRPCPost["Allow"]
+	is.True(hasXMLRPCPostAllow, "405 on POST /xmlrpc.php must emit Allow header")
+	is.Empty(hdrXMLRPCPost.Get("Allow"), "405 on POST must not falsely advertise POST in Allow")
+	is.Contains(bodyXMLRPCPost, "XML-RPC services are disabled on this site.")
+
+	stPHPInfo, _, bodyPHPInfo := doReq(http.MethodGet, "/phpinfo.php", map[string]string{
+		"X-Envoy-External-Address": "198.51.100.80",
+		"Cookie":                   "session_id=phpinfo-check",
+		"User-Agent":               "wp-scanner/1.0",
+	}, "")
+	is.Equal(http.StatusNotFound, stPHPInfo)
+	is.Contains(bodyPHPInfo, `"error":"not_found"`)
 
 	stArtexPay, _, artexPayBody := doReq(http.MethodPost, "/api/payout", map[string]string{
 		"X-Envoy-External-Address": "198.51.100.11",

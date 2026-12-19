@@ -461,8 +461,8 @@
           "content_type": { "type": "string" },
           "status_code": {
             "type": "integer",
-            "enum": [200, 400, 404, 422],
-            "description": "Optional HTTP status code for text_template/json_template decoys (default 200; use 400/404/422 for stack-coherent soft-error or silent-taint traps without triggering 403/429 agent WAF-evasion hooks)."
+            "enum": [200, 400, 404, 405, 422],
+            "description": "Optional HTTP status code for text_template/json_template decoys (default 200; use 400/404/405/422 for stack-coherent soft-error, method-not-allowed, or silent-taint traps without triggering 403/429 agent WAF-evasion hooks)."
           },
           "read_only": {
             "type": "boolean",
@@ -906,7 +906,7 @@
           {
             "if": {
               "properties": {
-                "status_code": { "const": 404 },
+                "status_code": { "enum": [404, 405] },
                 "read_only": { "const": true }
               },
               "required": ["status_code", "read_only"]

@@ -840,7 +840,8 @@ func headerMapWithShadowMeta(hm *corev3.HeaderMap, originVerifyHeader string, sh
 
 func headerOpt(k string, v string) *corev3.HeaderValueOption {
 	return &corev3.HeaderValueOption{
-		Header: &corev3.HeaderValue{Key: k, RawValue: []byte(v)},
+		Header:         &corev3.HeaderValue{Key: k, RawValue: []byte(v)},
+		KeepEmptyValue: v == "",
 	}
 }
 
