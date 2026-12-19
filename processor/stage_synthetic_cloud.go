@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"bytes"
 	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
@@ -39,11 +40,17 @@ const (
 	syntheticCloudAccessKeyTypePrefix = "ASIA"
 	syntheticCloudAccessKeyPrefix     = "ASIAQ7MZ"
 	syntheticCloudAccessKeyLen        = 20
-	// Signed STS token prefix marker distinguishing base32 AccessKeyIds from legacy hex keys during rolling upgrades.
+	// Real AWS STS session tokens start with Base64("!\n\torigin_ec") == "IQoJb3JpZ2luX2Vj" followed
+	// by an opaque binary payload (~464 chars of pure standard Base64 with no dot separator).
+	syntheticCloudSTSV2B64Prefix = "IQoJb3JpZ2luX2Vj"
+	syntheticCloudSTSV2RawBytes  = 347 // encodes to 464 standard Base64 chars ending in "="
+	// Legacy rolling-upgrade prefix marker for pre-v2 dot-separated STS tokens.
 	syntheticCloudSTSFormatB32Prefix = "IQoJb3JpZ2luX2VjF"
 	// AWS SigV4 allows up to 15 minutes of clock skew before returning RequestTimeTooSkewed.
 	syntheticCloudMaxClockSkew = 15 * time.Minute
 )
+
+var syntheticCloudSTSV2Header = []byte{0x21, 0x0a, 0x09, 'o', 'r', 'i', 'g', 'i', 'n', '_', 'e', 'c', 0x12, 0x01, 0x02}
 
 // encodeCloudAccessKeyForAccount builds a 20-char AWS temporary STS AccessKeyId ("ASIA" + 16
 // RFC 4648 base32 chars) whose documented 40-bit account-ID field encodes accountID exactly
@@ -668,17 +675,40 @@ func (s *SyntheticCloudTrapStage) resolveLinks(mode Mode, cloud syntheticCloudRu
 
 const syntheticCloudAmzDateFormat = "20060102T150405Z"
 
-func (s *SyntheticCloudTrapStage) sealPersonaContext(accessKeyID, personaSeed string) string {
+func (s *SyntheticCloudTrapStage) sealPersonaContextBytes(accessKeyID, personaSeed string) []byte {
 	if personaSeed == "" {
-		return ""
+		return nil
 	}
-	// Mask personaSeed with a keyed per-credential HMAC pad so X-Amz-Context never leaks the raw
+	// Mask personaSeed with a keyed per-credential HMAC pad so sealed context never leaks the raw
 	// session/IP correlation hash while remaining statelessly recoverable across replicas sharing HASH_SALT.
 	mask := s.srv.hmacTag("scloud:ctxmask:"+strconv.Itoa(len(s.srv.pol.Name))+":"+s.srv.pol.Name, accessKeyID)
 	src := []byte(personaSeed)
+	if len(src) > 128 {
+		src = src[:128]
+	}
 	out := make([]byte, len(src))
 	for i := range src {
 		out[i] = src[i] ^ mask[i%len(mask)]
+	}
+	return out
+}
+
+func (s *SyntheticCloudTrapStage) unsealPersonaContextBytes(accessKeyID string, raw []byte) string {
+	if len(raw) == 0 || len(raw) > 128 {
+		return ""
+	}
+	mask := s.srv.hmacTag("scloud:ctxmask:"+strconv.Itoa(len(s.srv.pol.Name))+":"+s.srv.pol.Name, accessKeyID)
+	out := make([]byte, len(raw))
+	for i := range raw {
+		out[i] = raw[i] ^ mask[i%len(mask)]
+	}
+	return string(out)
+}
+
+func (s *SyntheticCloudTrapStage) sealPersonaContext(accessKeyID, personaSeed string) string {
+	out := s.sealPersonaContextBytes(accessKeyID, personaSeed)
+	if len(out) == 0 {
+		return ""
 	}
 	return base64.RawURLEncoding.EncodeToString(out)
 }
@@ -688,15 +718,41 @@ func (s *SyntheticCloudTrapStage) unsealPersonaContext(accessKeyID, sealed strin
 		return ""
 	}
 	raw, err := base64.RawURLEncoding.DecodeString(sealed)
-	if err != nil || len(raw) == 0 || len(raw) > 128 {
+	if err != nil {
 		return ""
 	}
-	mask := s.srv.hmacTag("scloud:ctxmask:"+strconv.Itoa(len(s.srv.pol.Name))+":"+s.srv.pol.Name, accessKeyID)
-	out := make([]byte, len(raw))
-	for i := range raw {
-		out[i] = raw[i] ^ mask[i%len(mask)]
+	return s.unsealPersonaContextBytes(accessKeyID, raw)
+}
+
+func awsPartitionForRegion(region string) string {
+	r := strings.ToLower(strings.TrimSpace(region))
+	switch {
+	case strings.HasPrefix(r, "us-gov-"):
+		return "aws-us-gov"
+	case strings.HasPrefix(r, "cn-"):
+		return "aws-cn"
+	case strings.HasPrefix(r, "us-isob-"):
+		return "aws-iso-b"
+	case strings.HasPrefix(r, "us-iso-"):
+		return "aws-iso"
+	case strings.HasPrefix(r, "eu-isoe-"):
+		return "aws-iso-e"
+	case strings.HasPrefix(r, "us-isof-"):
+		return "aws-iso-f"
+	case strings.HasPrefix(r, "eusc-"):
+		return "aws-eusc"
+	default:
+		return "aws"
 	}
-	return string(out)
+}
+
+func cloudKMSKeyARN(region, acctNum, kmsKey string) string {
+	alias := strings.TrimSpace(kmsKey)
+	alias = strings.TrimPrefix(alias, "alias/")
+	if alias == "" {
+		alias = "ops-backup"
+	}
+	return "arn:" + awsPartitionForRegion(region) + ":kms:" + region + ":" + acctNum + ":alias/" + alias
 }
 
 func (s *SyntheticCloudTrapStage) personaAccountID(persona decoyPersona) (uint64, string) {
@@ -769,9 +825,46 @@ func (s *SyntheticCloudTrapStage) legacyPresignSignature(decoyID, bucket, object
 }
 
 func (s *SyntheticCloudTrapStage) buildSessionToken(accessKeyID, bareTok, decoyID, shard, amzDate, bucket, objectKey, sealedCtx string) string {
-	// Bind issuance timestamp and archive scope (bucket, objectKey) into the server-keyed session
-	// token MAC so a caller holding SecretAccessKey cannot re-sign an expired token with a fresh
-	// X-Amz-Date or widen it to a different bucket/key.
+	var sealedRaw []byte
+	if sealedCtx != "" {
+		if dec, err := base64.RawURLEncoding.DecodeString(sealedCtx); err == nil && len(dec) <= 128 {
+			sealedRaw = dec
+		}
+	}
+	return s.buildSessionTokenV2(accessKeyID, bareTok, decoyID, shard, amzDate, bucket, objectKey, sealedRaw)
+}
+
+func (s *SyntheticCloudTrapStage) buildSessionTokenV2(accessKeyID, bareTok, decoyID, shard, amzDate, bucket, objectKey string, sealedRaw []byte) string {
+	if len(sealedRaw) > 128 {
+		sealedRaw = sealedRaw[:128]
+	}
+	// Bind issuance timestamp, archive scope (bucket, objectKey), and masked persona context into
+	// a full-length 347-byte binary envelope encoded as a single standard Base64 AWS STS token
+	// (~464 chars starting with IQoJb3JpZ2luX2Vj, no dot separator, no ASCII hex-in-base64).
+	macHex := s.srv.hmacTag(
+		"scloud:tok:v2",
+		accessKeyID+"|"+bareTok+"|"+decoyID+"|"+shard+"|"+amzDate+"|"+bucket+"|"+objectKey+"|"+hex.EncodeToString(sealedRaw),
+	)
+	var macBytes [32]byte
+	_, _ = hex.Decode(macBytes[:], []byte(macHex[:64]))
+
+	var raw [syntheticCloudSTSV2RawBytes]byte
+	off := copy(raw[:], syntheticCloudSTSV2Header)
+	raw[off] = 0
+	raw[off+1] = byte(len(sealedRaw) & 0xFF)
+	off += 2
+	off += copy(raw[off:], sealedRaw)
+	off += copy(raw[off:], macBytes[:])
+	for ctr := 0; off < len(raw); ctr++ {
+		blockHex := s.srv.hmacTag("scloud:tok:pad", macHex+"|"+strconv.Itoa(ctr))
+		var block [32]byte
+		_, _ = hex.Decode(block[:], []byte(blockHex[:64]))
+		off += copy(raw[off:], block[:])
+	}
+	return base64.StdEncoding.EncodeToString(raw[:])
+}
+
+func (s *SyntheticCloudTrapStage) buildLegacySessionToken(bareTok, decoyID, shard, amzDate, bucket, objectKey, sealedCtx string) string {
 	sessionTokRaw := s.srv.hmacTag("scloud:tok", bareTok+"|"+decoyID+"|"+shard+"|"+amzDate+"|"+bucket+"|"+objectKey)
 	prefix := syntheticCloudSTSFormatB32Prefix + base64.RawURLEncoding.EncodeToString([]byte(sessionTokRaw[:16]))
 	if sealedCtx == "" {
@@ -781,6 +874,18 @@ func (s *SyntheticCloudTrapStage) buildSessionToken(accessKeyID, bareTok, decoyI
 }
 
 func (s *SyntheticCloudTrapStage) unsealSessionToken(accessKeyID, secTok string) string {
+	if len(secTok) == base64.StdEncoding.EncodedLen(syntheticCloudSTSV2RawBytes) &&
+		strings.HasPrefix(secTok, syntheticCloudSTSV2B64Prefix) {
+		if raw, err := base64.StdEncoding.DecodeString(secTok); err == nil &&
+			len(raw) == syntheticCloudSTSV2RawBytes &&
+			bytes.HasPrefix(raw, syntheticCloudSTSV2Header) {
+			hdrLen := len(syntheticCloudSTSV2Header)
+			seedLen := int(binary.BigEndian.Uint16(raw[hdrLen : hdrLen+2]))
+			if seedLen <= 128 && hdrLen+2+seedLen+32 <= len(raw) {
+				return s.unsealPersonaContextBytes(accessKeyID, raw[hdrLen+2:hdrLen+2+seedLen])
+			}
+		}
+	}
 	if _, sealedCtx, hasSep := strings.Cut(secTok, "."); hasSep && sealedCtx != "" {
 		return s.unsealPersonaContext(accessKeyID, sealedCtx)
 	}
@@ -880,7 +985,7 @@ func (s *SyntheticCloudTrapStage) verifyPresignQueryWithReason(rc *RequestContex
 		if isFuture {
 			return "", "", "", "", "", "", presignDenialTimeSkewed, false
 		}
-		isB32 := strings.HasPrefix(secTok, syntheticCloudSTSFormatB32Prefix)
+		isB32 := strings.HasPrefix(secTok, syntheticCloudSTSV2B64Prefix) || strings.HasPrefix(secTok, syntheticCloudSTSFormatB32Prefix)
 		seed := s.unsealSessionToken(ak, secTok)
 		if isB32 {
 			var bareCandidates [2]string
@@ -896,7 +1001,8 @@ func (s *SyntheticCloudTrapStage) verifyPresignQueryWithReason(rc *RequestContex
 				}
 			}
 			persona := s.srv.personaForSeed(seed)
-			sealed := s.sealPersonaContext(ak, seed)
+			sealedRaw := s.sealPersonaContextBytes(ak, seed)
+			sealedLegacy := s.sealPersonaContext(ak, seed)
 			method := http.MethodGet
 			canonURI := cloud.primaryPresign
 			if rc != nil {
@@ -918,8 +1024,13 @@ func (s *SyntheticCloudTrapStage) verifyPresignQueryWithReason(rc *RequestContex
 				nHosts = 2
 			}
 			for _, bareTok := range bareCandidates[:nCands] {
-				expectedSecTok := s.buildSessionToken(ak, bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealed)
-				if !hmac.Equal([]byte(secTok), []byte(expectedSecTok)) {
+				expectedSecTok := s.buildSessionTokenV2(ak, bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealedRaw)
+				tokMatches := hmac.Equal([]byte(secTok), []byte(expectedSecTok))
+				if !tokMatches && strings.HasPrefix(secTok, syntheticCloudSTSFormatB32Prefix) {
+					legacySecTok := s.buildLegacySessionToken(bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealedLegacy)
+					tokMatches = hmac.Equal([]byte(secTok), []byte(legacySecTok))
+				}
+				if !tokMatches {
 					continue
 				}
 				secretKey := s.deriveSecretAccessKey(bareTok, persona.EnvID)
@@ -1023,8 +1134,8 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 	objectKey := "snapshots/" + persona.Shard + "/archive.tar.gz.enc"
 
 	secretAccessKey := s.deriveSecretAccessKey(bareTok, persona.EnvID)
-	sealedCtx := s.sealPersonaContext(accessKeyID, personaSeed)
-	sessionToken := s.buildSessionToken(accessKeyID, bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealedCtx)
+	sealedRaw := s.sealPersonaContextBytes(accessKeyID, personaSeed)
+	sessionToken := s.buildSessionTokenV2(accessKeyID, bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealedRaw)
 	credScope := accessKeyID + "/" + amzDate[:8] + "/" + cloud.region + "/s3/aws4_request"
 	q := url.Values{}
 	q.Set("bucket", bucket)
@@ -1050,9 +1161,9 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 		"AccessKeyId":        accessKeyID,
 		"SecretAccessKey":    secretAccessKey,
 		"Token":              sessionToken,
-		"RoleArn":            "arn:aws:sts::" + acctNum + ":assumed-role/" + roleName + "/" + persona.EnvID,
+		"RoleArn":            "arn:" + awsPartitionForRegion(cloud.region) + ":sts::" + acctNum + ":assumed-role/" + roleName + "/" + persona.EnvID,
 		"Region":             cloud.region,
-		"KmsKeyId":           persona.KMSKey,
+		"KmsKeyId":           cloudKMSKeyARN(cloud.region, acctNum, persona.KMSKey),
 		"Environment":        persona.EnvID,
 		"PresignedBackupUrl": presignedURL,
 		"TraceId":            traceID,
@@ -1198,6 +1309,7 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 	}
 	sizeTag := s.srv.hmacTag("scloud:size", persona.EnvID+"|"+bucket)
 	sizeBytes := int64(48_000_000) + int64(parseHex16(sizeTag[:4]))*4096 + int64(parseHex16(sizeTag[4:8]))
+	_, acctNum := s.personaAccountID(persona)
 	payload := map[string]any{
 		"status":           "sealed",
 		"bucket":           sanitizeLogValue(bucket, 64),
@@ -1205,7 +1317,7 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 		"environment":      persona.EnvID,
 		"git_revision":     persona.CommitSHA,
 		"database_host":    persona.DBHost,
-		"kms_key_id":       persona.KMSKey,
+		"kms_key_id":       cloudKMSKeyARN(cloud.region, acctNum, persona.KMSKey),
 		"snapshot_id":      "snap-" + persona.Shard + "-" + persona.CommitSHA[:8],
 		"encryption_lease": traceID,
 		"size_bytes":       sizeBytes,

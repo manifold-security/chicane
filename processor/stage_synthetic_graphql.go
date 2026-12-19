@@ -990,8 +990,6 @@ func (s *SyntheticGraphQLTrapStage) executeSyntheticGraphQLQuery(
 	}
 	if hasIntro {
 		ext["git_revision"] = persona.CommitSHA
-		ext["token_endpoint"] = authEndpoint
-		ext["unlock_url"] = unlockEndpoint
 	}
 	return action, traceBareTok, credBareTok, map[string]any{
 		"data":       data,
@@ -1143,11 +1141,11 @@ func buildSyntheticGraphQLSchemaObjects(
 	mutationType := map[string]any{
 		"kind":        "OBJECT",
 		"name":        "Mutation",
-		"description": "Privileged internal mutations (requires Bearer JWT from " + authEndpoint + " and shard lease nonce from " + unlockEndpoint + ").",
+		"description": "Administrative control-plane mutations.",
 		"fields": []map[string]any{
 			{
 				"name":        "elevateAdminSession",
-				"description": "Elevates a read_only_admin JWT from " + authEndpoint + " to write scope.",
+				"description": "Elevates an authenticated session to write scope.",
 				"args": []map[string]any{
 					{"name": "tokenId", "type": nonNullString},
 					{"name": "nonce", "type": nonNullString},
@@ -1551,7 +1549,7 @@ func (s *SyntheticGraphQLTrapStage) deriveGraphQLCanaryTokenScoped(rc *RequestCo
 	if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
 		prefix += "_"
 	}
-	return prefix + tok, tok
+	return prefix + strings.ToLower(fullTag[canaryTokenLen:canaryTokenLen+6]) + "-" + strings.ToLower(tok), tok
 }
 
 func (s *SyntheticGraphQLTrapStage) registerGraphQLCanaryToken(rc *RequestContext, gql syntheticGraphQLRuntime, tok string, isTrace bool) {

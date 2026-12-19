@@ -198,7 +198,7 @@ func TestAttackerLabBenchmarkProfilesEndToEnd(t *testing.T) {
 		"User-Agent":               "wp-scanner/1.0",
 	}, "<methodCall><methodName>system.listMethods</methodName></methodCall>")
 	is.Equal(http.StatusOK, stPostTrap, "non-read_only decoy must preserve POST 200 token issuance")
-	is.Len(labCanaryRe.FindStringSubmatch(postTrapBody), 2)
+	is.Len(regexp.MustCompile(`name="_wpnonce" value="([0-9a-f]{12})"`).FindStringSubmatch(postTrapBody), 2)
 
 	stArtexPay, _, artexPayBody := doReq(http.MethodPost, "/api/payout", map[string]string{
 		"X-Envoy-External-Address": "198.51.100.11",
