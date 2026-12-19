@@ -111,7 +111,7 @@ Use `chicane forward-auth` when you already terminate HTTP in NGINX, Traefik, Ca
 
 ### What `forward-auth` covers vs `proxy` / `serve`
 
-`forward-auth` sees only incoming request headers on an internal subrequest (`127.0.0.1:8082`). It runs CEL rules, zero-FP canary path detection, labyrinth route detection, Valkey Decision Bus lookups, and KYA v2 header verification, returning `200 OK` to allow or `403` (`FORWARD_AUTH_BLOCK_STATUS`) when a trap or policy triggers.
+`forward-auth` sees only incoming request headers on an internal subrequest (`127.0.0.1:8082`). It runs CEL rules, high-confidence canary path detection, labyrinth route detection, Valkey Decision Bus lookups, and KYA v2 header verification, returning `200 OK` to allow or `403` (`FORWARD_AUTH_BLOCK_STATUS`) when a trap or policy triggers.
 
 Because `forward-auth` never receives request bodies or origin responses, startup rejects policies that declare `routing.protected_writes`, `form_render_routes`, `cdn_form_proof`, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, or `synthetic_mcp_trap`. Start from [`policies/forward_auth_example.yaml`](../policies/forward_auth_example.yaml), or switch to `chicane proxy` / `chicane serve` if you want synthetic `200 OK` decoy bodies and shadow CRUD writes.
 
