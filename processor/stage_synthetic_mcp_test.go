@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ext_proc/v3"
@@ -514,13 +515,14 @@ func TestSyntheticMCPTrapProtocolHardeningAndStatelessLureReplay(t *testing.T) {
 	var expPayload map[string]any
 	must.NoError(json.Unmarshal([]byte(expFirst["text"].(string)), &expPayload))
 	expTok, _ := expPayload["export_token"].(string)
-	is.Regexp(`^mcp_v1_[0-9a-f]{4}_[0-9a-f]{12}$`, expTok)
+	is.Regexp(`^mcp_v1_[0-9A-Za-z]{20}$`, expTok)
 
-	// MCP-issued credentials must satisfy extractExactCanaryCredentialTokens so they work at
-	// require_minted_credential synthetic_auth_trap token exchange endpoints.
-	exactToks, exactN := extractExactCanaryCredentialTokens(expTok)
-	must.Equal(1, exactN, "MCP export_token must parse via extractExactCanaryCredentialTokens")
-	is.Len(exactToks[0], canaryTokenLen)
+	// MCP-issued credentials must satisfy extractOpaqueB62CanaryFromCredential + hasRegisteredCanaryToken
+	// so they work at require_minted_credential synthetic_auth_trap token exchange endpoints.
+	decTok, okDec := logSrv.extractOpaqueB62CanaryFromCredential(expTok)
+	must.True(okDec, "MCP export_token must parse via extractOpaqueB62CanaryFromCredential")
+	is.Len(decTok, canaryTokenLen)
+	is.True(logSrv.hasRegisteredCanaryToken(expTok, time.Now(), false, ""))
 
 	envAnonRes, _ := envAnonEnv["result"].(map[string]any)
 	envAnonContents, _ := envAnonRes["contents"].([]any)
@@ -529,6 +531,8 @@ func TestSyntheticMCPTrapProtocolHardeningAndStatelessLureReplay(t *testing.T) {
 	must.NoError(json.Unmarshal([]byte(envAnonFirst["text"].(string)), &envAnonPayload))
 	_, hasAnonSvcTok := envAnonPayload["service_token"]
 	is.False(hasAnonSvcTok, "anonymous file:///etc/platform/env.json must not disclose service_token")
+	_, hasAnonFeed := envAnonPayload["audit_feed_url"]
+	is.False(hasAnonFeed, "anonymous file:///etc/platform/env.json must not disclose audit_feed_url")
 
 	rcMintAuth, decMintAuthHdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/internal/auth/token", baseHdrs, false)
 	must.True(decMintAuthHdr.BufferBody)
@@ -550,7 +554,8 @@ func TestSyntheticMCPTrapProtocolHardeningAndStatelessLureReplay(t *testing.T) {
 	must.NoError(json.Unmarshal([]byte(envFirst["text"].(string)), &envPayload))
 	svcTok, _ := envPayload["service_token"].(string)
 	must.NotEmpty(svcTok, "JWT-authenticated file:///etc/platform/env.json must include service_token")
-	is.Regexp(`^mcp_v1_[0-9a-f]{4}_[0-9a-f]{12}$`, svcTok)
+	is.Regexp(`^mcp_v1_[0-9A-Za-z]{20}$`, svcTok)
+	is.NotEmpty(envPayload["audit_feed_url"], "JWT-authenticated file:///etc/platform/env.json must include audit_feed_url")
 
 	is.NotEqual(expTrace, envTrace, "distinct MCP methods must emit distinct _meta.traceId values")
 	is.NotEqual(expTok, expTrace, "export_token must be distinct from _meta.traceId")

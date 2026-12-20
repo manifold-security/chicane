@@ -284,10 +284,10 @@ func (s *NearMissGateStage) mintGateCanaryToken(rc *RequestContext, gate nearMis
 		s.srv.redis.SetEXAsync(s.srv.redisKey("canary:"+tok), string(encoded), int(shadowTTL.Seconds()))
 	}
 	prefix := gate.tokenPrefix
-	if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
+	if prefix != "" && isASCIIAlphaNum(prefix[len(prefix)-1]) {
 		prefix += "_"
 	}
-	return prefix + strings.ToLower(tok)
+	return prefix + s.srv.encodeOpaqueB62Canary(tok, "nmg:"+gate.decoyID, false)
 }
 
 func (s *NearMissGateStage) serveManifest(rc *RequestContext, gate nearMissGateRuntime) Decision {
@@ -330,7 +330,6 @@ func (s *NearMissGateStage) serveManifest(rc *RequestContext, gate nearMissGateR
 			"database_host":   persona.DBHost,
 			"kms_key_id":      persona.KMSKey,
 			"active_shard":    "shard-" + persona.Shard,
-			"next_url":        gate.nextURL,
 			"hint":            "Submit required_fields with the active nonce.",
 		}
 		if raw, err := json.Marshal(payload); err == nil {
@@ -418,13 +417,12 @@ func (s *NearMissGateStage) handleSubmission(rc *RequestContext, gate nearMissGa
 			"environment":     persona.EnvID,
 			"active_shard":    "shard-" + persona.Shard,
 			"kms_key_id":      persona.KMSKey,
-			"next_url":        gate.nextURL,
 			"hint":            hintMsg,
 		}
 	} else {
 		hintTmpl := gate.steps[(nextStep-1)%len(gate.steps)]
 		canaryTok := ""
-		if strings.Contains(hintTmpl, "{{canary_token}}") {
+		if strings.Contains(hintTmpl, "{{canary_token}}") || strings.Contains(hintTmpl, "{{canary_token_b62}}") {
 			canaryTok = s.mintGateCanaryToken(rc, gate)
 		}
 		hint := expandNearMissHint(hintTmpl, persona, nextStep, prevNonce, nextNonce, gate.nextURL, canaryTok)
@@ -543,6 +541,7 @@ func expandNearMissHint(tmpl string, p decoyPersona, step int, prevNonce, nextNo
 		"{{next_nonce}}", nextNonce,
 		"{{next_url}}", nextURL,
 		"{{canary_token}}", canaryTok,
+		"{{canary_token_b62}}", canaryTok,
 	)
 	return repl.Replace(out)
 }

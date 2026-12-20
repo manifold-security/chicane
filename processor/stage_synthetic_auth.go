@@ -684,10 +684,17 @@ func (s *SyntheticAuthTrapStage) checkSyntheticJWTReplay(rc *RequestContext) Dec
 			s.srv.publishCanaryIPTaint(rc, "canary_jwt_replay_observed:"+matchedAuth.decoyID)
 		}
 		originPath := ""
-		if len(matchedClaims.JTI) >= canaryTokenLen && s.srv.canaryTokens != nil {
-			suffix := strings.ToUpper(matchedClaims.JTI[len(matchedClaims.JTI)-canaryTokenLen:])
-			if owner, ok := s.srv.canaryTokens.Get(suffix); ok && owner.OriginPath != "" {
-				originPath = owner.OriginPath
+		if s.srv.canaryTokens != nil {
+			lookupKey := ""
+			if decTok, ok := s.srv.extractOpaqueB62CanaryFromCredential(matchedClaims.JTI); ok {
+				lookupKey = decTok
+			} else if len(matchedClaims.JTI) >= canaryTokenLen {
+				lookupKey = strings.ToUpper(matchedClaims.JTI[len(matchedClaims.JTI)-canaryTokenLen:])
+			}
+			if lookupKey != "" {
+				if owner, ok := s.srv.canaryTokens.Get(lookupKey); ok && owner.OriginPath != "" {
+					originPath = owner.OriginPath
+				}
 			}
 		}
 		if originPath == "" && len(matchedAuth.tokenPaths) == 1 {
@@ -766,10 +773,10 @@ func (s *SyntheticAuthTrapStage) mintAuthCanaryJTI(rc *RequestContext, auth synt
 		s.srv.redis.SetEXAsync(s.srv.redisKey("canary:"+tok), string(encoded), int(jtiTTL.Seconds()))
 	}
 	prefix := auth.tokenPrefix
-	if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
+	if prefix != "" && isASCIIAlphaNum(prefix[len(prefix)-1]) {
 		prefix += "_"
 	}
-	return prefix + tok, tok
+	return prefix + s.srv.encodeOpaqueB62Canary(tok, "sauth:"+auth.decoyID, false), tok
 }
 
 func (s *SyntheticAuthTrapStage) signSyntheticJWT(decoyID, signingInput string) (string, error) {

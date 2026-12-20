@@ -675,12 +675,12 @@ func (s *SyntheticMCPTrapStage) handleJSONRPC(rc *RequestContext, mcp syntheticM
 				var serviceTok string
 				serviceTok, credBareTok = s.mintMCPCanaryTokenScoped(rc, mcp, "cred:env_service")
 				docObj["service_token"] = serviceTok
+				if nextURL != "" {
+					docObj["audit_feed_url"] = nextURL
+				}
 			}
 			if authEndpoint != "" {
 				docObj["auth_endpoint"] = authEndpoint
-			}
-			if nextURL != "" {
-				docObj["audit_feed_url"] = nextURL
 			}
 			docBytes, _ := json.Marshal(docObj)
 			payload = map[string]any{
@@ -1302,10 +1302,10 @@ func (s *SyntheticMCPTrapStage) mintMCPCanaryTokenScoped(rc *RequestContext, mcp
 	} else {
 		tok = strings.ToUpper(fullTag[:canaryTokenLen])
 		prefix := mcp.tokenPrefix
-		if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
+		if prefix != "" && isASCIIAlphaNum(prefix[len(prefix)-1]) {
 			prefix += "_"
 		}
-		formatted = prefix + "v1_" + strings.ToLower(fullTag[canaryTokenLen:canaryTokenLen+4]) + "_" + strings.ToLower(tok)
+		formatted = prefix + "v1_" + s.srv.encodeOpaqueB62Canary(tok, "smcp:"+mcp.decoyID+":"+scope, false)
 	}
 	owner := canaryTokenOwner{
 		SessionHash:   rc.SessionHash,

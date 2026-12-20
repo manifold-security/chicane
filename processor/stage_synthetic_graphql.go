@@ -1546,10 +1546,10 @@ func (s *SyntheticGraphQLTrapStage) deriveGraphQLCanaryTokenScoped(rc *RequestCo
 	}
 	tok := strings.ToUpper(fullTag[:canaryTokenLen])
 	prefix := gql.tokenPrefix
-	if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
+	if prefix != "" && isASCIIAlphaNum(prefix[len(prefix)-1]) {
 		prefix += "_"
 	}
-	return prefix + strings.ToLower(fullTag[canaryTokenLen:canaryTokenLen+6]) + "-" + strings.ToLower(tok), tok
+	return prefix + s.srv.encodeOpaqueB62Canary(tok, "sgql:"+gql.decoyID+":"+scope, true), tok
 }
 
 func (s *SyntheticGraphQLTrapStage) registerGraphQLCanaryToken(rc *RequestContext, gql syntheticGraphQLRuntime, tok string, isTrace bool) {
