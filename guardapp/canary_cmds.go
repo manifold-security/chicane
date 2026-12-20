@@ -83,11 +83,14 @@ func (c *auditCoverageCmd) Run(opts *Options) error {
 }
 
 type genLuresCmd struct {
-	Policy  string `required:"" help:"Path to YAML policy file defining synthetic_mcp_trap/synthetic_auth_trap/synthetic_graphql_trap decoys."`
-	BaseURL string `name:"base-url" required:"" help:"External guard-proxy base URL (https://... or loopback http://127.0.0.1:8080)."`
-	PlantID string `name:"plant-id" required:"" help:"Unique identifier for the laptop or repository where these canary lures will be planted."`
-	Salt    string `help:"Optional >=16-char salt override (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
-	OutDir  string `name:"out-dir" help:"Directory to write .mcp.json, .env.local, and workspace-manifest.json (recommended; prints full JSON including canary token to stdout if omitted)."`
+	Policy     string `help:"Path to YAML policy file defining synthetic_mcp_trap/synthetic_auth_trap/synthetic_graphql_trap/synthetic_cloud_trap decoys (required unless --standalone is set)."`
+	Standalone bool   `help:"Generate an offline standalone .env.decoy lure pack (outside repo .env.local auto-load paths) without requiring a YAML policy file."`
+	BaseURL    string `name:"base-url" help:"External guard-proxy base URL (https://... or loopback http://127.0.0.1:8080; required when --policy is used, optional with --standalone)."`
+	PlantID    string `name:"plant-id" help:"Unique identifier for the host, laptop, or repository where these canary lures will be planted (defaults to web-01 with --standalone)."`
+	Domain     string `help:"Optional internal persona domain suffix for --standalone mode (defaults to internal.example)."`
+	Salt       string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
+	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json or env (prints only the dotenv lure contents)."`
+	OutDir     string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
 
 func (c *genLuresCmd) Run(opts *Options) error {
@@ -96,32 +99,79 @@ func (c *genLuresCmd) Run(opts *Options) error {
 		eff = *opts
 	}
 	eff = eff.withDefaults()
-	pol, err := processor.LoadPolicy(c.Policy)
-	if err != nil {
-		return fmt.Errorf("load policy %q: %w", c.Policy, err)
+	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
+	if format != "json" && format != "env" {
+		return fmt.Errorf("--format %q must be json or env", c.Format)
 	}
-	salt := c.Salt
-	if salt == "" {
-		salt = os.Getenv("EXTPROC_HASH_SALT")
+	outDir := strings.TrimSpace(c.OutDir)
+	if outDir != "" && format == "env" {
+		return errors.New("--format env cannot be combined with --out-dir (omit --out-dir to print dotenv lure to stdout)")
 	}
-	pack, err := processor.GenerateLurePack(pol, processor.LurePackOptions{
-		BaseURL: c.BaseURL,
-		PlantID: c.PlantID,
-		Salt:    salt,
-	})
-	if err != nil {
-		return err
-	}
-	if c.OutDir != "" {
-		written, err := processor.WriteLurePack(pack, c.OutDir)
+
+	var (
+		pack *processor.LurePack
+		err  error
+	)
+	if c.Standalone {
+		if strings.TrimSpace(c.Policy) != "" {
+			return errors.New("--standalone and --policy are mutually exclusive")
+		}
+		if strings.TrimSpace(c.Salt) != "" {
+			return errors.New("--salt is only valid with --policy (--standalone generates an offline unmonitored .env.decoy)")
+		}
+		pack, err = processor.GenerateStandaloneLurePack(processor.StandaloneLureOptions{
+			BaseURL: c.BaseURL,
+			PlantID: c.PlantID,
+			Domain:  c.Domain,
+		})
 		if err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(eff.Stdout, "Wrote %d canary lure files for plant %q (policy=%q) to %s:\n", len(written), pack.PlantID, pack.Policy, c.OutDir)
+	} else {
+		if strings.TrimSpace(c.Domain) != "" {
+			return errors.New("--domain is only valid with --standalone")
+		}
+		if strings.TrimSpace(c.Policy) == "" {
+			return errors.New("--policy is required (or pass --standalone to generate an offline .env.decoy lure)")
+		}
+		if strings.TrimSpace(c.BaseURL) == "" {
+			return errors.New("--base-url is required when --policy is set")
+		}
+		if strings.TrimSpace(c.PlantID) == "" {
+			return errors.New("--plant-id is required when --policy is set")
+		}
+		pol, loadErr := processor.LoadPolicy(c.Policy)
+		if loadErr != nil {
+			return fmt.Errorf("load policy %q: %w", c.Policy, loadErr)
+		}
+		salt := c.Salt
+		if salt == "" {
+			salt = os.Getenv("EXTPROC_HASH_SALT")
+		}
+		pack, err = processor.GenerateLurePack(pol, processor.LurePackOptions{
+			BaseURL: c.BaseURL,
+			PlantID: c.PlantID,
+			Salt:    salt,
+		})
+		if err != nil {
+			return err
+		}
+	}
+	if outDir != "" {
+		written, writeErr := processor.WriteLurePack(pack, outDir)
+		if writeErr != nil {
+			return writeErr
+		}
+		_, _ = fmt.Fprintf(eff.Stdout, "Wrote %d canary lure files for plant %q (policy=%q) to %s:\n", len(written), pack.PlantID, pack.Policy, outDir)
 		for _, p := range written {
 			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", p)
 		}
 		return nil
+	}
+	if format == "env" {
+		envContent := cmp.Or(pack.Files[".env.decoy"], pack.Files[".env.local"])
+		_, err = io.WriteString(eff.Stdout, envContent)
+		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)
 	enc.SetIndent("", "  ")

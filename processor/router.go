@@ -146,6 +146,7 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 	}
 	var reservedOV []string
 	anyMonitorTokens := false
+	anyScannerTokens := false
 	for _, pol := range policies {
 		if pol.Session.CloudFrontOriginVerifyHeader.Set {
 			if h := strings.ToLower(strings.TrimSpace(pol.Session.CloudFrontOriginVerifyHeader.Value)); h != "" {
@@ -159,6 +160,14 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		}
 		if len(pol.monitorTokens) > 0 {
 			anyMonitorTokens = true
+		}
+		for _, scopedName := range pol.scannerPolicyScopes {
+			if _, exists := loadedPolicySet[scopedName]; !exists {
+				return nil, fmt.Errorf("EXTPROC_SCANNER_POLICY_TOKENS references unknown policy %q (loaded policies: %v)", scopedName, loadedNames)
+			}
+		}
+		if len(pol.scannerTokens) > 0 || pol.ScannerAllowlist.AllowTokenHeader {
+			anyScannerTokens = true
 		}
 	}
 
@@ -177,6 +186,7 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		srvOpts.SharedHourlyBudget = sharedBudget
 		srvOpts.ReservedOriginVerifyHeaders = reservedOV
 		srvOpts.StripMonitorHeader = opts.StripMonitorHeader || anyMonitorTokens
+		srvOpts.StripScannerHeader = opts.StripScannerHeader || anyScannerTokens
 		srvOpts.sharedIntelWebhook = sharedIntelHook
 		if opts.EvaluatorForPolicy != nil {
 			srvOpts.Evaluator = opts.EvaluatorForPolicy(pol)
@@ -435,6 +445,12 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 		if len(srv.monitorTokenSecrets) > 0 || srv.stripMonitorHeader {
 			return fmt.Errorf("policy %q configures EXTPROC_MONITOR_TOKENS / EXTPROC_MONITOR_POLICY_TOKENS (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use extproc serve or extproc proxy)", srv.pol.Name, MonitorTokenHeader)
 		}
+		if len(srv.scannerTokenSecrets) > 0 || srv.stripScannerHeader || srv.pol.ScannerAllowlist.AllowTokenHeader {
+			return fmt.Errorf("policy %q configures scanner_allowlist token authentication (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use CIDR-only scanner_allowlist or extproc serve / extproc proxy)", srv.pol.Name, ScannerTokenHeader)
+		}
+		if len(srv.breadcrumbs) > 0 {
+			return fmt.Errorf("policy %q configures response_breadcrumbs, which require upstream response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+		}
 	}
 	return nil
 }
@@ -450,6 +466,30 @@ func (r *Router) ValidateExtProcServeCompatibility(monitorGatewayStrip bool) err
 		}
 	}
 	return nil
+}
+
+// ValidateScannerServeCompatibility ensures static scanner allowlist tokens cannot be enabled on
+// Envoy ext_proc routes unless the operator separately confirms gateway-level removal of
+// x-chicane-scanner-token (EXTPROC_SCANNER_GATEWAY_STRIP=true).
+func (r *Router) ValidateScannerServeCompatibility(scannerGatewayStrip bool) error {
+	for _, srv := range r.servers {
+		if (len(srv.scannerTokenSecrets) > 0 || srv.stripScannerHeader || srv.pol.ScannerAllowlist.AllowTokenHeader) && !scannerGatewayStrip {
+			return fmt.Errorf("policy %q configures scanner allowlist header %q in extproc serve mode without EXTPROC_SCANNER_GATEWAY_STRIP=true: configure HTTPRoute RequestHeaderModifier.remove: [%q] (or EnvoyExtensionPolicy failOpen: false) so fail-open timeouts never leak the token upstream", srv.pol.Name, ScannerTokenHeader, ScannerTokenHeader)
+		}
+	}
+	return nil
+}
+
+// HTMLBreadcrumbPolicies returns the names of loaded policies that configure HTML body breadcrumbs
+// (html_head_link or html_comment), allowing Envoy ext_proc serve mode to log a startup notice.
+func (r *Router) HTMLBreadcrumbPolicies() []string {
+	var out []string
+	for _, srv := range r.servers {
+		if srv.hasHTMLBreadcrumbs {
+			out = append(out, srv.pol.Name)
+		}
+	}
+	return out
 }
 
 // HostRoutes returns a copy of normalized hostname -> policy name mappings.

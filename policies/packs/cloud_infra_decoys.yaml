@@ -1,0 +1,111 @@
+# yaml-language-server: $schema=../pack.schema.json
+# High-value cloud, IaC, Kubernetes, container registry, and CI/CD credential decoy pack.
+# Safe to import on any web application that never intentionally serves Terraform state,
+# kubeconfig, AWS profiles, or package registry tokens over public HTTP.
+description: Cloud, Terraform state, Kubernetes kubeconfig, AWS credentials, and package registry decoy traps.
+
+decoys:
+  - id: cloud-terraform-state
+    type: json_template
+    read_only: true
+    paths:
+      - /terraform.tfstate
+      - /terraform.tfstate.backup
+      - /.terraform/terraform.tfstate
+    content_type: application/json; charset=utf-8
+    json:
+      version: 4
+      terraform_version: "1.9.8"
+      serial: 412
+      lineage: "7d4c8e21-5b9a-41f3-8a2c-91e4f0a2b7c3"
+      outputs:
+        service_api_endpoint:
+          value: "https://{{persona_domain}}/api/v2/internal/export"
+          type: "string"
+        replica_db_host:
+          value: "{{persona_db_host}}"
+          type: "string"
+        vault_bootstrap_token:
+          value: "tf_vlt_{{canary_token}}"
+          type: "string"
+          sensitive: true
+      resources: []
+
+  - id: cloud-aws-credentials
+    type: text_template
+    read_only: true
+    paths:
+      - /.aws/credentials
+      - /.aws/config
+    content_type: text/plain; charset=utf-8
+    body: |
+      [default]
+      region = us-east-1
+      aws_access_key_id = AKIAQ7X2{{canary_token}}
+      aws_secret_access_key = aws_sec_{{canary_token_lower}}9f2a7b4c8d1e
+      aws_session_token = IQoJb3JpZ2luX2Vj_{{canary_token}}
+
+  - id: cloud-kubeconfig
+    type: text_template
+    read_only: true
+    paths:
+      - /.kube/config
+      - /kubeconfig.yaml
+    content_type: text/plain; charset=utf-8
+    body: |
+      apiVersion: v1
+      kind: Config
+      current-context: prod-us-east-1
+      clusters:
+        - name: prod-us-east-1
+          cluster:
+            server: https://k8s.{{persona_domain}}:6443
+      contexts:
+        - name: prod-us-east-1
+          context:
+            cluster: prod-us-east-1
+            namespace: platform-prod
+            user: deploy-bot
+      users:
+        - name: deploy-bot
+          user:
+            token: k8s_sa_{{canary_token}}
+
+  - id: cloud-docker-registry-auth
+    type: json_template
+    read_only: true
+    paths:
+      - /.docker/config.json
+    content_type: application/json; charset=utf-8
+    json:
+      auths:
+        registry.internal.example:
+          auth: "c3ZjLXJlZ2lzdHJ5OnJvdC0yMDI2LXE0LXB1bGw="
+          identitytoken: "dck_{{canary_token}}"
+
+  - id: cloud-package-registry-tokens
+    type: text_template
+    read_only: true
+    paths:
+      - /.npmrc
+      - /.pypirc
+    content_type: text/plain; charset=utf-8
+    body: |
+      @platform:registry=https://npm.{{persona_domain}}/
+      //npm.{{persona_domain}}/:_authToken=npm_{{canary_token}}
+
+  - id: cloud-compose-prod
+    type: text_template
+    read_only: true
+    paths:
+      - /docker-compose.prod.yml
+      - /.github/workflows/deploy.yml
+    content_type: text/plain; charset=utf-8
+    body: |
+      services:
+        api:
+          image: registry.{{persona_domain}}/platform/api:2.14.3
+          environment:
+            APP_ENV: production
+            DATABASE_URL: postgres://svc_api:dc_pg_{{canary_token}}@{{persona_db_host}}:5432/app_prod
+            INTERNAL_SIGNING_TOKEN: dc_tok_{{canary_token}}

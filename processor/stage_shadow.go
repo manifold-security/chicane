@@ -40,7 +40,8 @@ func isShadowWriteMethod(method string) bool {
 func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// Check local immutable route map BEFORE isShadowed() so ~95% of traffic avoids global cache locks
 	// and synchronous Redis GET round-trips. Also defer when KYA body verification is pending.
-	if rc.Mode != ModeShadow || rc.KYABodySHA256 != "" || !s.srv.isShadowableRoute(rc.Path, rc.IsProtected) || (!s.srv.isShadowed(rc.SessionHash) && !rc.DecisionRequiresShadow()) {
+	scannerExemptHdr := rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
+	if rc.Mode != ModeShadow || rc.KYABodySHA256 != "" || scannerExemptHdr || !s.srv.isShadowableRoute(rc.Path, rc.IsProtected) || (!s.srv.isShadowed(rc.SessionHash) && !rc.DecisionRequiresShadow()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.Method == http.MethodGet || rc.Method == http.MethodHead {
@@ -136,7 +137,8 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 }
 
 func (s *ShadowRouterStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc.Mode != ModeShadow || (!rc.IsProtected && !isShadowWriteMethod(rc.Method)) {
+	scannerExemptBody := rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
+	if rc.Mode != ModeShadow || scannerExemptBody || (!rc.IsProtected && !isShadowWriteMethod(rc.Method)) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && !s.srv.allowsShadowGetReadback(rc.Path) {

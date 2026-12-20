@@ -1,0 +1,98 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Stack-mismatch decoy pack for non-PHP applications (Go, Node.js, Python, Java, Rust).
+# Import when your app does not run PHP/WordPress/Laravel: zero chance of colliding with
+# real application routes or confusing internal teams while trapping CMS and framework recon.
+description: Stack-mismatch PHP, WordPress, phpMyAdmin, and Laravel/Symfony decoy traps for non-PHP applications.
+
+decoys:
+  - id: non-php-wp-config-backup
+    type: text_template
+    read_only: true
+    paths:
+      - /wp-config.php.bak
+      - /wp-config.php~
+      - /wp-config.php.old
+    content_type: text/plain; charset=utf-8
+    body: |
+      <?php
+      define( 'DB_NAME', 'wp_prod_content' );
+      define( 'DB_USER', 'wp_service' );
+      define( 'DB_PASSWORD', 'wp_db_{{canary_token}}' );
+      define( 'DB_HOST', '{{persona_db_host}}:3306' );
+      define( 'AUTH_KEY', 'wp_auth_{{canary_token}}' );
+      define( 'SECURE_AUTH_KEY', 'wp_sec_{{canary_token_lower}}' );
+      define( 'LOGGED_IN_KEY', 'wp_login_{{canary_token_lower}}' );
+      define( 'NONCE_KEY', 'wp_nonce_{{canary_token_lower}}' );
+      $table_prefix = 'wp_prd_';
+
+  - id: non-php-wp-users-api
+    type: text_template
+    read_only: true
+    paths:
+      - /wp-json/wp/v2/users
+    content_type: application/json; charset=utf-8
+    body: |
+      [
+        {
+          "id": 1,
+          "name": "Platform Ops",
+          "slug": "ops-admin",
+          "description": "Site administration account",
+          "link": "https://{{persona_domain}}/author/ops-admin/",
+          "meta": { "sync_token": "wp_sync_{{canary_token}}" }
+        },
+        {
+          "id": 2,
+          "name": "Release Automation",
+          "slug": "ci-publisher",
+          "description": "Automated deployment publisher",
+          "link": "https://{{persona_domain}}/author/ci-publisher/",
+          "meta": { "sync_token": "wp_pub_{{canary_token_lower}}" }
+        }
+      ]
+
+  - id: non-php-phpmyadmin-config
+    type: text_template
+    read_only: true
+    paths:
+      - /phpmyadmin/config.inc.php
+      - /pma/config.inc.php
+    content_type: text/plain; charset=utf-8
+    body: |
+      <?php
+      $cfg['blowfish_secret'] = 'pma_bf_{{canary_token}}';
+      $i = 1;
+      $cfg['Servers'][$i]['auth_type'] = 'config';
+      $cfg['Servers'][$i]['host'] = '{{persona_db_host}}';
+      $cfg['Servers'][$i]['user'] = 'pma_readonly';
+      $cfg['Servers'][$i]['password'] = 'pma_ro_{{canary_token}}';
+
+  - id: non-php-laravel-log
+    type: text_template
+    read_only: true
+    paths:
+      - /storage/logs/laravel.log
+      - /laravel.log
+    content_type: text/plain; charset=utf-8
+    body: |
+      [2026-11-14 04:12:09] production.WARNING: Queue retry exceeded on shard-02 {"connection":"redis","token":"lrv_q_{{canary_token}}","host":"cache.{{persona_domain}}"}
+      [2026-11-14 04:12:11] production.ERROR: SQLSTATE[08006] timeout connecting to {{persona_db_host}}:5432 {"dsn":"pgsql:host={{persona_db_host}};dbname=app_prod","app_key":"base64:{{canary_token}}"}
+
+  - id: non-php-composer-manifest
+    type: json_template
+    read_only: true
+    paths:
+      - /composer.json
+      - /_profiler/open
+    content_type: application/json; charset=utf-8
+    json:
+      name: "platform/web-portal"
+      type: "project"
+      require:
+        php: "^8.3"
+        laravel/framework: "^11.28"
+      repositories:
+        - type: "composer"
+          url: "https://packages.{{persona_domain}}/private"
+      extra:
+        deploy_token: "cmp_{{canary_token}}"

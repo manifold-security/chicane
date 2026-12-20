@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"path"
@@ -315,6 +316,10 @@ func (s *Server) evaluateStaticMapIngressBypass(rc *RequestContext) {
 			return
 		}
 	}
+	if s.scannerAllowlistStage != nil && s.scannerAllowlistStage.matchStaticIngress(rc) {
+		rc.BypassFurther = true
+		return
+	}
 	if s.celStage != nil && s.celStage.matchesAllow(rc) {
 		rc.BypassFurther = true
 	}
@@ -370,7 +375,7 @@ func rawQueryHasExploitProbe(rawPath string) (string, bool) {
 }
 
 func isAttackWaveCandidate(rc *RequestContext, statusCode int) (matchedQueryKW string, matched bool) {
-	if rc == nil || rc.KYAVerified || rc.BypassFurther || statusCode < 400 || statusCode >= 500 {
+	if rc == nil || rc.KYAVerified || rc.BypassFurther || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) || statusCode < 400 || statusCode >= 500 {
 		return "", false
 	}
 	// Cross-origin and metadata-ambiguous browser embeds stay strictly excluded so external pages
@@ -597,7 +602,7 @@ func (s *Server) lookupRemoteAttackWaveTaintIfEligible(rc *RequestContext, statu
 	if !allowLabyrinthReplace || rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound {
 		return false
 	}
-	if !rc.SessionCookieBound || rc.SessionHash == "" || rc.IsProtected || rc.BypassFurther || rc.KYAVerified {
+	if !rc.SessionCookieBound || rc.SessionHash == "" || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return false
 	}
 	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {
@@ -835,7 +840,7 @@ func (s *Server) isLabyrinth404TargetEligible(p string) bool {
 // GET/HEAD request, and the caller's session was ALREADY flagged before this response. Because
 // real non-404 routes and untainted visitors never match, genuine application traffic is untouched.
 func (s *Server) maybeBuild404LabyrinthResponse(rc *RequestContext, statusCode int, wasAlreadyFlagged bool) *extprocv3.ProcessingResponse {
-	if rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound || rc.IsProtected || rc.BypassFurther || rc.KYAVerified {
+	if rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || rc.ScannerAllowlisted {
 		return nil
 	}
 	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {
@@ -1058,10 +1063,41 @@ func (s *Server) maybeBuild404LabyrinthResponse(rc *RequestContext, statusCode i
 
 	case labyrinthTargetPaginated:
 		decoyID = "labyrinth-404-feed"
+		seed := s.callerPersonaSeed(rc)
+		page := parsePageQuery(rc.RawPath)
+		prof := s.wasterStage.fallback
+		rc.TarpitDelay = tarpitDelayForPage(prof, page)
+		if prof != nil && prof.deadEndPage > 0 && page >= prof.deadEndPage {
+			deStatus, envoyStatus, deBody, deHdrs := s.wasterStage.buildDeadEndResponseData(prof, seed, page, authState)
+			if rc.Method == http.MethodHead {
+				deBody = nil
+			} else {
+				s.addTokenWasterHop(int64(len(deBody) / 3))
+			}
+			rc.DeceptionResponse = true
+			s.incLabyrinth404Decoy()
+			s.incShadowResponse()
+			s.logTelemetry(
+				rc,
+				"token_waster_dead_end",
+				slog.String("defense.decoy_id", decoyID),
+				slog.Int("defense.page", page),
+				slog.Int("defense.dead_end_status", deStatus),
+				slog.Int("http.upstream_status", statusCode),
+			)
+			publicHdrs := map[string]string{"x-robots-tag": "noindex"}
+			maps.Copy(publicHdrs, deHdrs)
+			var dbgHdrs map[string]string
+			if s.debugHeaders {
+				dbgHdrs = map[string]string{
+					"x-defense-action":      "token_waster_dead_end",
+					"x-defense-actor-class": string(rc.Actor.Class),
+					"x-decoy-plugin":        decoyID,
+				}
+			}
+			return s.immediateResponse(envoyStatus, contentType, deBody, publicHdrs, dbgHdrs)
+		}
 		if rc.Method != http.MethodHead {
-			seed := s.callerPersonaSeed(rc)
-			page := parsePageQuery(rc.RawPath)
-			prof := s.wasterStage.fallback
 			raw, _ := s.wasterStage.buildConvincingHopPayloadForProfileWithAuth(rc, prof, seed, rc.Path, page, authState)
 			s.addTokenWasterHop(int64(len(raw) / 3))
 			bodyBytes = raw

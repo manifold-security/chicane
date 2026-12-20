@@ -82,7 +82,7 @@ func (s *NearMissGateStage) now() time.Time {
 func (s *NearMissGateStage) Name() string { return "near_miss_gate" }
 
 func (s *NearMissGateStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.IsProtected {
+	if rc == nil || rc.IsProtected || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	gate, hit := s.srv.nearMissGateByPath[rc.Path]

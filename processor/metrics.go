@@ -15,6 +15,10 @@ type promMetrics struct {
 	actorClassTotal           *prometheus.CounterVec
 	kyaVerifiedTotal          prometheus.Counter
 	monitorVerifiedTotal      prometheus.Counter
+	scannerAllowlistBypasses  prometheus.Counter
+	breadcrumbsInjected       *prometheus.CounterVec
+	breadcrumbsHeader         prometheus.Counter
+	breadcrumbsHTML           prometheus.Counter
 	canaryIntercepts          prometheus.Counter
 	canaryTokenReplays        prometheus.Counter
 	swarmBreadthAlerts        prometheus.Counter
@@ -155,6 +159,16 @@ func newPromMetrics(
 			Help:        "Total read-only non-decoy requests verified via stripped synthetic monitor tokens.",
 			ConstLabels: perPolicyLabels,
 		}),
+		scannerAllowlistBypasses: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_scanner_allowlist_bypasses_total",
+			Help:        "Total requests bypassing decoys and tainting via operator-configured scanner_allowlist CIDRs or tokens.",
+			ConstLabels: perPolicyLabels,
+		}),
+		breadcrumbsInjected: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "extproc_breadcrumbs_injected_total",
+			Help:        "Total upstream 200 OK GET responses decorated with passive decoy breadcrumbs, labeled by surface (header or html).",
+			ConstLabels: perPolicyLabels,
+		}, []string{"surface"}),
 		canaryIntercepts: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "extproc_canary_intercepts_total",
 			Help:        "Total deterministic decoy/canary route hits.",
@@ -490,12 +504,16 @@ func newPromMetrics(
 	m.intelWebhookDropped = m.intelWebhookDeliveries.WithLabelValues("dropped")
 	m.intelWebhookDeduped = m.intelWebhookDeliveries.WithLabelValues("deduped")
 	m.intelWebhookContended = m.intelWebhookDeliveries.WithLabelValues("contended")
+	m.breadcrumbsHeader = m.breadcrumbsInjected.WithLabelValues("header")
+	m.breadcrumbsHTML = m.breadcrumbsInjected.WithLabelValues("html")
 
 	reg.MustRegister(
 		m.requestsTotal,
 		m.actorClassTotal,
 		m.kyaVerifiedTotal,
 		m.monitorVerifiedTotal,
+		m.scannerAllowlistBypasses,
+		m.breadcrumbsInjected,
 		m.canaryIntercepts,
 		m.canaryTokenReplays,
 		m.swarmBreadthAlerts,

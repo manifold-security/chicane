@@ -117,7 +117,7 @@ func (s *SyntheticGraphQLTrapStage) now() time.Time {
 }
 
 func (s *SyntheticGraphQLTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.KYAVerified || !s.srv.handlesSyntheticGraphQL(rc) {
+	if rc == nil || rc.KYAVerified || rc.ScannerAllowlisted || !s.srv.handlesSyntheticGraphQL(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	gql, ok := s.srv.syntheticGraphQLByPath[rc.Path]

@@ -225,7 +225,7 @@ func (s *SettlementStage) OnRequestBody(rc *RequestContext) Decision {
 	if s.srv.entityGraph == nil {
 		s.srv.scoreWrite(rc)
 	}
-	if rc.Mode == ModeShadow {
+	if rc.Mode == ModeShadow && !rc.IsScannerDeceptionExempt() {
 		if !s.srv.stageWriteIfActive(rc.SessionHash, rc.Path) {
 			s.srv.incShadowResponse()
 			s.srv.logTelemetry(rc, "shadow_settlement_race_intercept")

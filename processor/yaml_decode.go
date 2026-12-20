@@ -18,33 +18,36 @@ const (
 
 var (
 	allowedSiteTopKeys = map[string]struct{}{
-		"$schema":            {},
-		"imports":            {},
-		"name":               {},
-		"description":        {},
-		"hosts":              {},
-		"session":            {},
-		"routing":            {},
-		"evaluator_model":    {},
-		"evaluator_rubrics":  {},
-		"structured_rubrics": {},
-		"thresholds":         {},
-		"kya_keys":           {},
-		"rules":              {},
-		"decoys":             {},
-		"entity_graph":       {},
-		"deception_timing":   {},
-		"deception_headers":  {},
-		"decoy_vhost":        {},
+		"$schema":              {},
+		"imports":              {},
+		"name":                 {},
+		"description":          {},
+		"hosts":                {},
+		"session":              {},
+		"routing":              {},
+		"evaluator_model":      {},
+		"evaluator_rubrics":    {},
+		"structured_rubrics":   {},
+		"thresholds":           {},
+		"kya_keys":             {},
+		"scanner_allowlist":    {},
+		"rules":                {},
+		"decoys":               {},
+		"response_breadcrumbs": {},
+		"entity_graph":         {},
+		"deception_timing":     {},
+		"deception_headers":    {},
+		"decoy_vhost":          {},
 	}
 	allowedPackTopKeys = map[string]struct{}{
-		"$schema":           {},
-		"description":       {},
-		"imports":           {},
-		"routing":           {},
-		"evaluator_rubrics": {},
-		"rules":             {},
-		"decoys":            {},
+		"$schema":              {},
+		"description":          {},
+		"imports":              {},
+		"routing":              {},
+		"evaluator_rubrics":    {},
+		"rules":                {},
+		"decoys":               {},
+		"response_breadcrumbs": {},
 	}
 	allowedPackRoutingKeys = map[string]struct{}{
 		"static_prefixes":      {},
@@ -85,6 +88,28 @@ var (
 		"meta_note_template": {},
 		"omit_cursor_header": {},
 		"auth_aware":         {},
+		"tarpit_base_ms":     {},
+		"tarpit_max_ms":      {},
+		"tarpit_start_page":  {},
+		"dead_end_page":      {},
+		"dead_end_status":    {},
+		"dead_end_message":   {},
+	}
+	allowedScannerAllowlistKeys = map[string]struct{}{
+		"cidrs":              {},
+		"allow_token_header": {},
+		"require_both":       {},
+	}
+	allowedResponseBreadcrumbKeys = map[string]struct{}{
+		"id":             {},
+		"paths":          {},
+		"path_prefixes":  {},
+		"target_path":    {},
+		"content_types":  {},
+		"link_rel":       {},
+		"headers":        {},
+		"html_head_link": {},
+		"html_comment":   {},
 	}
 	allowedSyntheticAuthKeys = map[string]struct{}{
 		"issuer":                    {},
@@ -323,6 +348,11 @@ func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
+		if rawRB, hasRB := m["response_breadcrumbs"]; hasRB {
+			if err := validateResponseBreadcrumbsYAMLValue(rawRB); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return json.Marshal(val)
 }
@@ -539,6 +569,9 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 		if err := validateDecoyStrictNulls(top, "policy pack"); err != nil {
 			return err
 		}
+		if err := validateResponseBreadcrumbsRawJSON(top, "policy pack"); err != nil {
+			return err
+		}
 	} else {
 		top, err := validateExactKeys(trimmed, allowedSiteTopKeys, "site policy")
 		if err != nil {
@@ -627,6 +660,9 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 		if err := validateDecoyStrictNulls(top, "site policy"); err != nil {
 			return err
 		}
+		if err := validateResponseBreadcrumbsRawJSON(top, "site policy"); err != nil {
+			return err
+		}
 		if rawDT, ok := top["deception_timing"]; ok {
 			if string(bytes.TrimSpace(rawDT)) == "null" {
 				return errors.New("site policy deception_timing must be an object, not null")
@@ -644,6 +680,31 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 		if rawDH, ok := top["deception_headers"]; ok {
 			if err := validateDeceptionHeadersRawJSON(rawDH); err != nil {
 				return err
+			}
+		}
+		if rawSA, ok := top["scanner_allowlist"]; ok {
+			if string(bytes.TrimSpace(rawSA)) == "null" {
+				return errors.New("site policy scanner_allowlist must be an object, not null")
+			}
+			saFields, err := validateExactKeys(rawSA, allowedScannerAllowlistKeys, "site policy scanner_allowlist")
+			if err != nil {
+				return err
+			}
+			for k, v := range saFields {
+				if string(bytes.TrimSpace(v)) == "null" {
+					return fmt.Errorf("site policy scanner_allowlist.%s must not be null", k)
+				}
+				if k == "cidrs" {
+					var cidrElems []json.RawMessage
+					if decErr := json.Unmarshal(v, &cidrElems); decErr != nil {
+						return fmt.Errorf("decode site policy scanner_allowlist.cidrs: %w", decErr)
+					}
+					for i, el := range cidrElems {
+						if string(bytes.TrimSpace(el)) == "null" {
+							return fmt.Errorf("site policy scanner_allowlist.cidrs[%d] must be a string, not null", i)
+						}
+					}
+				}
 			}
 		}
 		if rawVH, ok := top["decoy_vhost"]; ok {
@@ -952,8 +1013,19 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					return err
 				}
 				for lk, rawLabVal := range labFields {
-					if (lk == "omit_cursor_header" || lk == "auth_aware") && string(bytes.TrimSpace(rawLabVal)) == "null" {
-						return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
+					trimmedLabVal := string(bytes.TrimSpace(rawLabVal))
+					switch lk {
+					case "omit_cursor_header", "auth_aware":
+						if trimmedLabVal == "null" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
+						}
+					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "dead_end_page", "dead_end_status", "dead_end_message":
+						if trimmedLabVal == "null" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
+						}
+						if lk == "dead_end_status" && trimmedLabVal == "0" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.dead_end_status must be one of 200, 410, 503, 504 (omit to default to 200)", scope, i)
+						}
 					}
 				}
 				continue

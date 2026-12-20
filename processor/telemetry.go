@@ -20,6 +20,21 @@ func (s *Server) incMonitorVerified() {
 	s.metrics.monitorVerifiedTotal.Inc()
 }
 
+func (s *Server) incScannerAllowlistBypass() {
+	s.stats.ScannerAllowlistBypasses.Add(1)
+	s.metrics.scannerAllowlistBypasses.Inc()
+}
+
+func (s *Server) incBreadcrumbInjected(surface string) {
+	s.stats.BreadcrumbsInjected.Add(1)
+	switch surface {
+	case "html":
+		s.metrics.breadcrumbsHTML.Inc()
+	default:
+		s.metrics.breadcrumbsHeader.Inc()
+	}
+}
+
 func (s *Server) incCanaryIntercept() {
 	s.stats.CanaryIntercepts.Add(1)
 	s.metrics.canaryIntercepts.Inc()
@@ -332,6 +347,58 @@ func (s *Server) logTelemetry(rc *RequestContext, action string, extra ...slog.A
 	s.logTelemetryAtLevel(slog.LevelInfo, rc, action, extra...)
 }
 
+// isDecoyTelemetryEvent reports whether a structured defense log line represents a decoy,
+// canary, labyrinth, shadow, or decoy_vhost hit (including observe-mode decoy sightings)
+// so SIEM/SOAR pipelines can reliably distinguish planted traps from real application routes.
+func isDecoyTelemetryEvent(rc *RequestContext, action string, extra []slog.Attr) bool {
+	if rc != nil && (rc.DeceptionResponse || rc.ShadowRouted) {
+		return true
+	}
+	for _, a := range extra {
+		if (a.Key == "defense.decoy_id" || a.Key == "defense.canary_decoy") && a.Value.String() != "" {
+			return true
+		}
+	}
+	switch action {
+	case "canary_hit",
+		"canary_token_replay",
+		"cel_decoy_served",
+		"labyrinth_observed",
+		"labyrinth_404_decoy",
+		"labyrinth_404_invalid_token",
+		"labyrinth_404_invalid_cursor",
+		"token_waster_hop",
+		"token_waster_dead_end",
+		"token_waster_invalid_token",
+		"token_waster_invalid_cursor",
+		"shadow_head_readback",
+		"shadow_get_readback",
+		"shadow_method_not_allowed",
+		"shadow_header_write",
+		"shadow_post_write",
+		"shadow_settlement_race_intercept",
+		"oversized_shadow_body",
+		"near_miss_gate_step",
+		"synthetic_auth_trap_hit",
+		"synthetic_auth_token_minted",
+		"synthetic_auth_read_hit",
+		"synthetic_graphql_trap_hit",
+		"synthetic_mcp_trap_hit",
+		"synthetic_cloud_trap_hit",
+		"synthetic_cloud_presign_head",
+		"synthetic_cloud_presign_manifest",
+		"intent_probe_bait",
+		"intent_probe_disclosed",
+		"decoy_vhost_landing",
+		"decoy_vhost_auth_probe",
+		"decoy_vhost_not_found",
+		"decoy_vhost_write_trap":
+		return true
+	default:
+		return false
+	}
+}
+
 func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, action string, extra ...slog.Attr) {
 	if !s.logger.Enabled(context.Background(), level) {
 		return
@@ -342,15 +409,22 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	} else if rc.ProtectedRoute != "" {
 		logPath = rc.ProtectedRoute
 	}
+	host := normalizeHost(rc.Headers[":authority"])
+	if host == "" {
+		host = normalizeHost(rc.Headers["host"])
+	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 17+len(extra))
+	attrs := make([]slog.Attr, 0, 20+len(extra))
 	attrs = append(attrs,
+		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.host", sanitizeLogValue(host, 128)),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
 		slog.String("http.path", sanitizeLogValue(logPath, 128)),
 		slog.String("http.user_agent", sanitizeLogValue(rc.Headers["user-agent"], 128)),
 		slog.String("defense.action", action),
+		slog.Bool("defense.is_decoy", isDecoyTelemetryEvent(rc, action, extra)),
 		slog.String("defense.actor_class", string(rc.Actor.Class)),
 		slog.Float64("defense.actor_confidence", rc.Actor.Confidence),
 		slog.Any("defense.actor_evidence", rc.Actor.Evidence),

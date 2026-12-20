@@ -11,6 +11,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strconv"
@@ -255,7 +256,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 							resp.Header.Del(processor.MutationCommittedHeader)
 						}
 					}
-					muts, imm := st.srv.EvaluateHTTPResponseContext(resp.Request.Context(), st.rc, resp.StatusCode)
+					muts, imm := st.srv.EvaluateHTTPResponseWithHeadersContext(resp.Request.Context(), st.rc, resp.StatusCode, resp.Header)
 					if imm != nil {
 						if resp.Body != nil {
 							_ = resp.Body.Close()
@@ -313,7 +314,19 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 						if resp.Header == nil {
 							resp.Header = make(http.Header, len(muts)+1)
 						}
+						if strings.EqualFold(k, "link") {
+							resp.Header.Add("Link", v)
+							continue
+						}
+						for existingKey := range resp.Header {
+							if strings.EqualFold(existingKey, k) {
+								delete(resp.Header, existingKey)
+							}
+						}
 						resp.Header.Set(k, v)
+					}
+					if err := st.srv.MaybeInjectHTMLBreadcrumbs(st.rc, resp); err != nil {
+						return err
 					}
 					if serverHeader != "" {
 						if resp.Header == nil {
@@ -384,8 +397,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	synthJWTCands, synthJWTOverflow := processor.ExtractSyntheticAuthHeaderCandidatesFromHTTP(r.Header)
 	dupShadowHdrs, connShadowHdrs := peekSrv.ExtractShadowHeaderParityFromHTTP(r.Header)
+	verifiedClientIP := resolveVerifiedProxyClientIP(r, h.trustedProxy, peekSrv.TrustedXFFHops())
 	srv, rc, hdrDec := h.router.EvaluateHTTPHeadersWithOptions(r.Host, r.Method, rawPath, hdrs, endOfStream, processor.HTTPRequestOptions{
 		Context:                     r.Context(),
+		VerifiedClientIP:            verifiedClientIP,
+		VerifiedClientIPSet:         true,
 		DuplicateUserAgent:          hasDuplicateHeader(r.Header, "user-agent"),
 		DuplicateOriginVerify:       dupOriginVerify,
 		DuplicateHeaders:            dupShadowHdrs,
@@ -536,6 +552,48 @@ func hasDuplicateHeader(h http.Header, lowerKey string) bool {
 // normalizeRequestHeaders matches Envoy headerMap semantics in internal/processor/grpc_adapter.go:
 // joins Cookie with "; " and X-Forwarded-For with ", ", drops any duplicate x-kya-* header to
 // prevent smuggling differentials, and uses last-value-wins for all other headers.
+func resolveVerifiedProxyClientIP(r *http.Request, trustedProxy bool, trustedXFFHops int) string {
+	if r == nil {
+		return ""
+	}
+	if !trustedProxy {
+		if r.RemoteAddr == "" {
+			return ""
+		}
+		rawPeer := strings.TrimSpace(r.RemoteAddr)
+		if host, _, err := net.SplitHostPort(rawPeer); err == nil && host != "" {
+			rawPeer = host
+		}
+		if addr, err := netip.ParseAddr(rawPeer); err == nil {
+			return addr.WithZone("").Unmap().String()
+		}
+		return rawPeer
+	}
+	// In TrustedProxy mode, require an explicit validated client-address header from the trusted
+	// fronting proxy; never substitute r.RemoteAddr (the fronting proxy's own socket IP) or downgrade
+	// across headers when trusted_xff_hops > 0 fails strict chain validation.
+	if trustedXFFHops > 0 {
+		vals := r.Header.Values("X-Forwarded-For")
+		if len(vals) == 0 {
+			return ""
+		}
+		ip, err := extractStrictRightmostXFF(strings.Join(vals, ", "), trustedXFFHops)
+		if err != nil {
+			return ""
+		}
+		return ip
+	}
+	extAddr, err := singleMetadataHeader(r, "X-Envoy-External-Address")
+	if err != nil || extAddr == "" {
+		return ""
+	}
+	ip, err := parseStrictIP(extAddr)
+	if err != nil {
+		return ""
+	}
+	return ip
+}
+
 func normalizeRequestHeaders(r *http.Request, trustedProxy bool) map[string]string {
 	return normalizeRequestHeadersCore(r, trustedProxy, false)
 }
@@ -555,7 +613,7 @@ func normalizeRequestHeadersCore(r *http.Request, trustedProxy, forwardAuth bool
 			out[lk] = strings.Join(vals, "; ")
 		case lk == "x-forwarded-for", lk == "accept":
 			out[lk] = strings.Join(vals, ", ")
-		case strings.HasPrefix(lk, "x-kya-"), lk == processor.MonitorTokenHeader:
+		case strings.HasPrefix(lk, "x-kya-"), lk == processor.MonitorTokenHeader, lk == processor.ScannerTokenHeader:
 			if len(vals) > 1 {
 				// Reject duplicate KYA / monitor auth headers identically to Envoy ext_proc headerMap.
 				continue

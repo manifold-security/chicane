@@ -33,6 +33,12 @@ type LabyrinthConfig struct {
 	MetaNoteTemplate string   `json:"meta_note_template"`
 	OmitCursorHeader bool     `json:"omit_cursor_header"`
 	AuthAware        bool     `json:"auth_aware,omitempty"`
+	TarpitBaseMs     int      `json:"tarpit_base_ms,omitempty"`
+	TarpitMaxMs      int      `json:"tarpit_max_ms,omitempty"`
+	TarpitStartPage  int      `json:"tarpit_start_page,omitempty"`
+	DeadEndPage      int      `json:"dead_end_page,omitempty"`
+	DeadEndStatus    int      `json:"dead_end_status,omitempty"`
+	DeadEndMessage   string   `json:"dead_end_message,omitempty"`
 }
 
 // NearMissGateConfig configures an interactive multi-step near_miss_gate trap decoy that
@@ -254,15 +260,19 @@ type PolicySubset struct {
 	StructuredRubrics       map[string]StructuredRubricSpec `json:"structured_rubrics,omitempty"`
 	Thresholds              PolicyThresholds                `json:"thresholds"`
 	KYAKeys                 map[string]string               `json:"kya_keys"`
+	ScannerAllowlist        ScannerAllowlistConfig          `json:"scanner_allowlist,omitzero"`
 	monitorTokens           map[string]string
 	monitorPolicyScopes     []string
+	scannerTokens           map[string]string
+	scannerPolicyScopes     []string
 	requireFormRenderForced bool
-	Rules                   []CELRuleSpec          `json:"rules"`
-	Decoys                  []DecoySpec            `json:"decoys"`
-	EntityGraph             EntityGraphConfig      `json:"entity_graph"`
-	DeceptionTiming         DeceptionTimingConfig  `json:"deception_timing"`
-	DeceptionHeaders        DeceptionHeadersConfig `json:"deception_headers"`
-	DecoyVHost              DecoyVHostConfig       `json:"decoy_vhost"`
+	Rules                   []CELRuleSpec            `json:"rules"`
+	Decoys                  []DecoySpec              `json:"decoys"`
+	ResponseBreadcrumbs     []ResponseBreadcrumbSpec `json:"response_breadcrumbs,omitempty"`
+	EntityGraph             EntityGraphConfig        `json:"entity_graph"`
+	DeceptionTiming         DeceptionTimingConfig    `json:"deception_timing"`
+	DeceptionHeaders        DeceptionHeadersConfig   `json:"deception_headers"`
+	DecoyVHost              DecoyVHostConfig         `json:"decoy_vhost"`
 }
 
 // policyPackFile models a composable YAML pack referenced via `imports:`.
@@ -278,9 +288,10 @@ type policyPackFile struct {
 		FormRenderRoutes   []string `json:"form_render_routes"`
 		FormRenderPrefixes []string `json:"form_render_prefixes"`
 	} `json:"routing"`
-	EvaluatorRubrics []string      `json:"evaluator_rubrics"`
-	Rules            []CELRuleSpec `json:"rules"`
-	Decoys           []DecoySpec   `json:"decoys"`
+	EvaluatorRubrics    []string                 `json:"evaluator_rubrics"`
+	Rules               []CELRuleSpec            `json:"rules"`
+	Decoys              []DecoySpec              `json:"decoys"`
+	ResponseBreadcrumbs []ResponseBreadcrumbSpec `json:"response_breadcrumbs,omitempty"`
 }
 
 func hasYAMLExtension(filePath string) bool {
@@ -357,18 +368,19 @@ func appendUniqueStrings(groups ...[]string) []string {
 }
 
 type policyImportAccumulator struct {
-	staticPrefixes     []string
-	apiPrefixes        []string
-	formRenderRoutes   []string
-	formRenderPrefixes []string
-	evaluatorRubrics   []string
-	rules              []CELRuleSpec
-	decoys             []DecoySpec
-	visiting           map[string]bool
-	loaded             map[string]bool
-	maxDescDepth       map[string]int
-	totalImports       int
-	totalRefs          int
+	staticPrefixes      []string
+	apiPrefixes         []string
+	formRenderRoutes    []string
+	formRenderPrefixes  []string
+	evaluatorRubrics    []string
+	rules               []CELRuleSpec
+	decoys              []DecoySpec
+	responseBreadcrumbs []ResponseBreadcrumbSpec
+	visiting            map[string]bool
+	loaded              map[string]bool
+	maxDescDepth        map[string]int
+	totalImports        int
+	totalRefs           int
 }
 
 func (a *policyImportAccumulator) loadImports(root *os.Root, importerRel string, imports []string, depth int) (int, error) {
@@ -433,6 +445,7 @@ func (a *policyImportAccumulator) loadImports(root *os.Root, importerRel string,
 		a.evaluatorRubrics = append(a.evaluatorRubrics, pack.EvaluatorRubrics...)
 		a.rules = append(a.rules, pack.Rules...)
 		a.decoys = append(a.decoys, pack.Decoys...)
+		a.responseBreadcrumbs = append(a.responseBreadcrumbs, pack.ResponseBreadcrumbs...)
 	}
 	return maxChildHeight, nil
 }
@@ -531,6 +544,7 @@ func LoadPolicy(policyPath string, opts ...LoadOption) (*PolicySubset, error) {
 		p.EvaluatorRubrics = appendUniqueStrings(acc.evaluatorRubrics, p.EvaluatorRubrics)
 		p.Rules = append(acc.rules, p.Rules...)
 		p.Decoys = append(acc.decoys, p.Decoys...)
+		p.ResponseBreadcrumbs = append(acc.responseBreadcrumbs, p.ResponseBreadcrumbs...)
 	}
 
 	// Validate declared YAML entity_graph fields (including hold_action enum) BEFORE applying

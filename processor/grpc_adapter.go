@@ -135,9 +135,16 @@ func (s *Server) handleRequestHeaders(
 	rc.Method = strings.ToUpper(rc.RawMethod)
 	rc.RawPath = cmp.Or(rc.Headers[":path"], "/")
 	rc.Path, rc.SuspiciousPath = normalizePath(rc.RawPath)
+	rc.PathTrailingSlash = hasCleanTrailingSlash(rc.RawPath, rc.SuspiciousPath)
 	// Refuse static fast-path when raw path contains traversal/dot-segment/double-slash anomalies.
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.DeferStaticCredit = rc.IsStatic && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
+	rc.VerifiedClientIPSet = true
+	if s.pol.Session.TrustedXFFHops > 0 {
+		rc.VerifiedClientIP = extractStrictScannerXFF(rc.Headers["x-forwarded-for"], s.pol.Session.TrustedXFFHops)
+	} else {
+		rc.VerifiedClientIP = strings.TrimSpace(rc.Headers["x-envoy-external-address"])
+	}
 	rc.SessionHash, rc.SessionCookieBound = s.sessionHashFromCookieOrIP(rc.Headers, "", false)
 	// Only GET requests are eligible for form-render proof, and the proof itself is recorded in
 	// handleResponseHeaders only after upstream returns a 2xx response (preventing HEAD/404 bypasses).
@@ -164,7 +171,11 @@ func (s *Server) handleRequestHeaders(
 			s.evaluateStaticMapIngressBypass(rc)
 		}
 		s.recordActorClass(rc.Actor.Class)
-		return false, stream.Send(continueHeadersMutation(nil, s.baseRemoveHeaders(true)))
+		var staticHdrMut map[string]string
+		if rc.ScannerAllowlisted && s.debugHeaders {
+			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
+		}
+		return false, stream.Send(continueHeadersMutation(staticHdrMut, s.baseRemoveHeaders(true)))
 	}
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
 		s.recordOriginVerifyFailure()
@@ -455,6 +466,42 @@ func (s *Server) handleResponseHeaders(
 	staged, hasCommittedHdr := responseMutationStaged(respHdrs)
 	if rc != nil {
 		rc.UpstreamMutationStaged = staged
+		if len(s.breadcrumbs) > 0 && respHdrs != nil && respHdrs.GetHeaders() != nil {
+			rc.ResponseHeadersPresent = true
+			hdrs := respHdrs.GetHeaders().GetHeaders()
+			hdrSet := make(map[string]struct{}, len(hdrs))
+			for _, h := range hdrs {
+				low := strings.ToLower(h.GetKey())
+				if low == "" || low[0] == ':' {
+					continue
+				}
+				hdrSet[low] = struct{}{}
+				if low == "content-type" && rc.ResponseContentType == "" {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					rc.ResponseContentType = val
+				} else if low == "cache-control" {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					if val != "" {
+						rc.ResponseCacheControl = append(rc.ResponseCacheControl, val)
+					}
+				} else if low == "surrogate-control" {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					if val != "" {
+						rc.ResponseSurrogateControl = append(rc.ResponseSurrogateControl, val)
+					}
+				}
+			}
+			rc.UpstreamResponseHeaderSet = hdrSet
+		}
 	}
 	muts, immResp := s.evaluateResponseCore(rc, responseStatusCode(respHdrs), true)
 	if immResp != nil {
@@ -475,6 +522,10 @@ func (s *Server) handleResponseHeaders(
 	if len(muts) > 0 {
 		setHeaders = make([]*corev3.HeaderValueOption, 0, len(muts))
 		for k, v := range muts {
+			if isBreadcrumbCacheControlKey(k) {
+				setHeaders = append(setHeaders, headerOptOverwrite(k, v))
+				continue
+			}
 			setHeaders = append(setHeaders, headerOpt(k, v))
 		}
 	}
@@ -502,6 +553,9 @@ func (s *Server) evaluateResponseCore(
 	statusCode int,
 	allowLabyrinthReplace bool,
 ) (map[string]string, *extprocv3.ProcessingResponse) {
+	if rc != nil {
+		rc.ResponseStatusCode = statusCode
+	}
 	now := time.Now()
 	respOK := statusCode >= 200 && statusCode < 300
 	if s.entityGraphStage != nil {
@@ -816,7 +870,7 @@ func headerMapWithShadowMeta(hm *corev3.HeaderMap, originVerifyHeader string, sh
 				out[k] = existing + "; " + val
 			case k == "x-forwarded-for", k == "accept":
 				out[k] = existing + ", " + val
-			case strings.HasPrefix(k, "x-kya-"), k == MonitorTokenHeader:
+			case strings.HasPrefix(k, "x-kya-"), k == MonitorTokenHeader, k == ScannerTokenHeader:
 				// Reject duplicate KYA / monitor auth headers so smuggling two values never picks an ambiguous one.
 				if dupKYA == nil {
 					dupKYA = map[string]struct{}{}

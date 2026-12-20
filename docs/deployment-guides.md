@@ -377,6 +377,20 @@ EXTPROC_ADMIN_TOKEN="$ADMIN_TOKEN" \
 # (verify the X-Chicane-Signature-V2 HMAC header and deduplicate on X-Chicane-Delivery-ID).
 ```
 
+### Allowlisting customer security scanners & pentests (`scanner_allowlist`)
+
+Third-party vulnerability scanners (Qualys, Tenable, Burp, Nuclei) and authorized pentest firms cannot sign per-request `X-KYA-*` headers. Configure `scanner_allowlist` in your site policy so they receive real origin responses instead of tripping decoys:
+
+```yaml
+scanner_allowlist:
+  cidrs:
+    - "198.51.100.0/24"
+  allow_token_header: true   # optional: verify stripped X-Chicane-Scanner-Token via EXTPROC_SCANNER_TOKENS
+  require_both: false        # set true to require BOTH CIDR match and valid X-Chicane-Scanner-Token
+```
+
+CIDR-only allowlists work across `proxy`, `serve`, and `forward-auth`. When `allow_token_header: true` is enabled, provide `EXTPROC_SCANNER_TOKENS='{"qualys":"<>=32-char-secret>"}'` (or policy-scoped `EXTPROC_SCANNER_POLICY_TOKENS`); Chicane strips `X-Chicane-Scanner-Token` before forwarding upstream and logs `authorized_scanner_bypass` with `defense.is_decoy: false`.
+
 ### Know-Your-Agent (`KYA` v2) cryptographic bypass
 
 Let authorized internal bots, synthetic monitors, and partner CLIs sign requests so they never trip write gates or traps:

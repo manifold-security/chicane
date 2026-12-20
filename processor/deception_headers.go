@@ -206,7 +206,7 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 	if s == nil || rc == nil || resp == nil {
 		return
 	}
-	if !rc.DeceptionResponse || rc.KYAVerified || rc.MonitorBypassed {
+	if !rc.DeceptionResponse || rc.KYAVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() {
 		return
 	}
 	if cmp.Or(rc.RawMethod, rc.Method) == http.MethodOptions {

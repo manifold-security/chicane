@@ -93,6 +93,8 @@ type HTTPRequestOptions struct {
 	Context                     context.Context
 	ClientIP                    string
 	ClientIPResolved            bool
+	VerifiedClientIP            string
+	VerifiedClientIPSet         bool
 	DuplicateUserAgent          bool
 	DuplicateOriginVerify       bool
 	DuplicateHeaders            map[string]struct{}
@@ -192,6 +194,8 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		CloudFrontJA4:               opts.CloudFrontJA4,
 		ClientIP:                    opts.ClientIP,
 		ClientIPResolved:            opts.ClientIPResolved,
+		VerifiedClientIP:            opts.VerifiedClientIP,
+		VerifiedClientIPSet:         opts.VerifiedClientIPSet,
 		EndOfStream:                 endOfStream,
 		RawMethod:                   cmp.Or(method, http.MethodGet),
 		Method:                      strings.ToUpper(cmp.Or(method, http.MethodGet)),
@@ -199,6 +203,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 	}
 	s.consumeOriginVerifyHeader(rc)
 	rc.Path, rc.SuspiciousPath = normalizePath(rc.RawPath)
+	rc.PathTrailingSlash = hasCleanTrailingSlash(rc.RawPath, rc.SuspiciousPath)
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.DeferStaticCredit = opts.ExpectUpstreamResponse && rc.IsStatic &&
 		(strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
@@ -227,7 +232,15 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 			s.evaluateStaticMapIngressBypass(rc)
 		}
 		s.recordActorClass(rc.Actor.Class)
-		return rc, HTTPDecision{Action: HTTPActionContinue, RemoveHeaders: s.baseRemoveHeaders(true)}
+		var staticHdrMut map[string]string
+		if rc.ScannerAllowlisted && s.debugHeaders {
+			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
+		}
+		return rc, HTTPDecision{
+			Action:         HTTPActionContinue,
+			HeaderMutation: staticHdrMut,
+			RemoveHeaders:  s.baseRemoveHeaders(true),
+		}
 	}
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
 		s.recordOriginVerifyFailure()
@@ -299,6 +312,8 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 	} else if !rc.IsProtected && rc.EntityRoute != nil && rc.EndOfStream && s.entityGraphStage != nil {
 		_ = s.entityGraphStage.OnRequestBody(rc)
 	}
+
+	s.markHTMLBreadcrumbEligibility(rc)
 
 	return rc, HTTPDecision{
 		Action:         HTTPActionContinue,
@@ -372,6 +387,34 @@ func (s *Server) EvaluateHTTPResponse(rc *RequestContext, statusCode int) (map[s
 	return s.EvaluateHTTPResponseContext(rc.Ctx, rc, statusCode)
 }
 
+// EvaluateHTTPResponseWithHeadersContext runs full response-phase evaluation with upstream
+// response header metadata (Content-Type and existing header names) for breadcrumb gating.
+func (s *Server) EvaluateHTTPResponseWithHeadersContext(
+	ctx context.Context,
+	rc *RequestContext,
+	statusCode int,
+	respHeaders http.Header,
+) (map[string]string, *HTTPImmediate) {
+	if rc == nil {
+		return nil, nil
+	}
+	if respHeaders != nil && len(s.breadcrumbs) > 0 {
+		rc.HTMLBreadcrumbsSupported = true
+		rc.ResponseHeadersPresent = true
+		rc.ResponseContentType = firstHeaderValueFold(respHeaders, "Content-Type")
+		rc.ResponseCacheControl = allHeaderValuesFold(respHeaders, "Cache-Control")
+		rc.ResponseSurrogateControl = allHeaderValuesFold(respHeaders, "Surrogate-Control")
+		hdrSet := make(map[string]struct{}, len(respHeaders))
+		for k, vals := range respHeaders {
+			if len(vals) > 0 {
+				hdrSet[strings.ToLower(k)] = struct{}{}
+			}
+		}
+		rc.UpstreamResponseHeaderSet = hdrSet
+	}
+	return s.EvaluateHTTPResponseContext(ctx, rc, statusCode)
+}
+
 func (s *Server) EvaluateHTTPResponseContext(ctx context.Context, rc *RequestContext, statusCode int) (map[string]string, *HTTPImmediate) {
 	start := time.Now()
 	defer func() {
@@ -394,7 +437,11 @@ func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.Pro
 	s.applyDeceptionHeaders(rc, resp)
 	out := httpImmediateFromEnvoyForContext(rc, resp)
 	if out != nil && rc != nil {
-		out.DeceptionDelay = s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
+		delay := s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
+		if rc.DeceptionResponse && !rc.KYAVerified && !rc.IsScannerDeceptionExempt() && cmp.Or(rc.RawMethod, rc.Method) != http.MethodOptions && rc.TarpitDelay > delay {
+			delay = min(rc.TarpitDelay, time.Duration(maxLabyrinthTarpitMs)*time.Millisecond)
+		}
+		out.DeceptionDelay = delay
 	}
 	return out
 }

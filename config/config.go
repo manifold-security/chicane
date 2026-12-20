@@ -141,6 +141,7 @@ type Config struct {
 	EntityHoldAction        string
 	RequireFormRender       bool
 	MonitorGatewayStrip     bool
+	ScannerGatewayStrip     bool
 	DebugHeaders            bool
 	RedisAddr               string
 	RedisTLSPQOnly          bool
@@ -193,6 +194,7 @@ type rawRuntimeEnv struct {
 	EntityHoldAction        string            `envconfig:"EXTPROC_ENTITY_HOLD_ACTION"`
 	RequireFormRender       emptySafeBool     `envconfig:"EXTPROC_REQUIRE_FORM_RENDER"`
 	MonitorGatewayStrip     emptySafeBool     `envconfig:"EXTPROC_MONITOR_GATEWAY_STRIP"`
+	ScannerGatewayStrip     emptySafeBool     `envconfig:"EXTPROC_SCANNER_GATEWAY_STRIP"`
 	DebugHeaders            emptySafeBool     `envconfig:"EXTPROC_DEBUG_HEADERS"`
 	RedisAddr               string            `envconfig:"REDIS_ADDR"`
 	RedisTLSPQOnly          emptySafeBool     `envconfig:"REDIS_TLS_PQ_ONLY"`
@@ -289,6 +291,7 @@ func LoadWithOptions(opts LoadOptions) (Config, error) {
 		EntityHoldAction:        strings.TrimSpace(raw.EntityHoldAction),
 		RequireFormRender:       raw.RequireFormRender.val,
 		MonitorGatewayStrip:     raw.MonitorGatewayStrip.val,
+		ScannerGatewayStrip:     raw.ScannerGatewayStrip.val,
 		DebugHeaders:            raw.DebugHeaders.val,
 		RedisAddr:               strings.TrimSpace(raw.RedisAddr),
 		RedisTLSPQOnly:          raw.RedisTLSPQOnly.val,

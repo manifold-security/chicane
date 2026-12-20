@@ -209,7 +209,7 @@ func (s *Server) isIntentProbePath(p string) bool {
 }
 
 func (s *Server) handlesIntentProbe(rc *RequestContext) bool {
-	return s != nil && rc != nil && !rc.KYAVerified && !rc.MonitorBypassed && s.isIntentProbePath(rc.Path)
+	return s != nil && rc != nil && !rc.KYAVerified && !rc.MonitorBypassed && !rc.ScannerAllowlisted && s.isIntentProbePath(rc.Path)
 }
 
 // IntentProbeStage implements a strictly opt-in, two-stage active intent-disclosure and
@@ -237,7 +237,7 @@ func (s *IntentProbeStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	// Never trap or taint verified KYA agents or synthetic monitors on explicit bait or callback paths.
-	if rc.KYAVerified || rc.MonitorBypassed {
+	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
 		return Decision{Kind: DecisionContinue}
 	}
 	// Let OPTIONS preflights fall through to DecoyVHostStage (204 Allow) or origin.

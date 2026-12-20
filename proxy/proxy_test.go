@@ -2,6 +2,7 @@ package proxy
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"log/slog"
@@ -9,6 +10,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -882,4 +884,157 @@ func (r *eofTrailerReader) Read(p []byte) (int, error) {
 		return n, io.EOF
 	}
 	return n, nil
+}
+
+func TestProxyResponseBreadcrumbsGzipAndFollowUp(t *testing.T) {
+	t.Parallel()
+	must := require.New(t)
+	is := assert.New(t)
+
+	var upstreamHits atomic.Int64
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		upstreamHits.Add(1)
+		if r.URL.Path == "/notransform" {
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Header().Set("Cache-Control", "public, max-age=60, no-transform")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`<!doctype html><html><head><title>NoTransform</title></head><body></body></html>`))
+			return
+		}
+		w.Header().Add("Link", `<https://app.example.test/docs>; rel="canonical"`)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.Header().Set("ETag", `"docs-v1"`)
+		htmlBody := `<!doctype html><html><head><title>API Docs</title></head><body><h1>Docs</h1></body></html>`
+		if strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			var gzBuf bytes.Buffer
+			gz := gzip.NewWriter(&gzBuf)
+			_, _ = gz.Write([]byte(htmlBody))
+			_ = gz.Close()
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Header().Set("Content-Length", strconv.Itoa(gzBuf.Len()))
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(gzBuf.Bytes())
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(htmlBody))
+	}))
+	t.Cleanup(upstream.Close)
+
+	pol := testPolicy(t)
+	pol.Decoys = append(pol.Decoys, processor.DecoySpec{
+		ID:          "internal_build",
+		Type:        "json_template",
+		ReadOnly:    new(true),
+		Paths:       []string{"/internal/build"},
+		ContentType: "application/json; charset=utf-8",
+		JSON:        map[string]any{"channel": "internal", "debugApi": "/api/internal/catalog-dump"},
+	})
+	pol.ResponseBreadcrumbs = []processor.ResponseBreadcrumbSpec{
+		{
+			ID:           "docs_breadcrumb",
+			Paths:        []string{"/docs", "/notransform"},
+			TargetPath:   "/internal/build",
+			LinkRel:      "service-desc",
+			HTMLHeadLink: true,
+			HTMLComment:  "internal build manifest: {{target_path}}",
+		},
+	}
+	must.NoError(pol.Validate())
+
+	router, err := processor.NewRouter([]*processor.PolicySubset{pol}, slog.New(slog.DiscardHandler), processor.Options{
+		Mode: processor.ModeShadow,
+	})
+	must.NoError(err)
+	t.Cleanup(func() { _ = router.Close() })
+
+	// ForwardAuth rejects policies whose only incompatible feature is response_breadcrumbs.
+	var faPol processor.PolicySubset
+	faPol.Name = "fa-breadcrumb-check"
+	faPol.Session.CookieName = "sid"
+	faPol.Session.HashSalt = "test-salt-at-least-thirty-two-characters-long-1234"
+	faPol.Decoys = []processor.DecoySpec{{
+		ID:          "internal_build",
+		Type:        "json_template",
+		ReadOnly:    new(true),
+		Paths:       []string{"/internal/build"},
+		ContentType: "application/json; charset=utf-8",
+		JSON:        map[string]any{"channel": "internal"},
+	}}
+	faPol.ResponseBreadcrumbs = pol.ResponseBreadcrumbs
+	must.NoError(faPol.Validate())
+	faRouter, err := processor.NewRouter([]*processor.PolicySubset{&faPol}, slog.New(slog.DiscardHandler), processor.Options{Mode: processor.ModeShadow})
+	must.NoError(err)
+	t.Cleanup(func() { _ = faRouter.Close() })
+	_, faErr := NewForwardAuthHandler(faRouter, slog.New(slog.DiscardHandler))
+	must.ErrorContains(faErr, "response_breadcrumbs")
+
+	u, err := url.Parse(upstream.URL)
+	must.NoError(err)
+	h, err := NewHandler(router, u, slog.New(slog.DiscardHandler))
+	must.NoError(err)
+	proxySrv := httptest.NewServer(h)
+	t.Cleanup(proxySrv.Close)
+
+	// Send explicit Accept-Encoding: gzip, br (disabling client auto-gunzip) like httpx/requests/Playwright.
+	noAutoDecompressClient := &http.Client{
+		Transport: &http.Transport{DisableCompression: true},
+	}
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxySrv.URL+"/docs", nil)
+	must.NoError(err)
+	req.Host = "app.example.test"
+	req.Header.Set("User-Agent", "recon-agent/1.0")
+	req.Header.Set("Accept-Encoding", "gzip, br")
+
+	resp, err := noAutoDecompressClient.Do(req)
+	must.NoError(err)
+	rawWireBytes, err := io.ReadAll(resp.Body)
+	must.NoError(err)
+	_ = resp.Body.Close()
+
+	is.Equal(http.StatusOK, resp.StatusCode)
+	is.Equal(int64(1), upstreamHits.Load())
+	is.Equal("gzip", resp.Header.Get("Content-Encoding"), "client-negotiated gzip encoding must be preserved")
+	is.Empty(resp.Header.Get("ETag"), "origin ETag must be removed from rewritten HTML")
+	is.Equal("private, no-store", resp.Header.Get("Cache-Control"))
+	linkVals := resp.Header.Values("Link")
+	is.Contains(linkVals, `<https://app.example.test/docs>; rel="canonical"`, "upstream Link header must be preserved")
+	is.Contains(linkVals, `</internal/build>; rel="service-desc"; type="application/json"`)
+
+	gzR, err := gzip.NewReader(bytes.NewReader(rawWireBytes))
+	must.NoError(err)
+	plainBytes, err := io.ReadAll(gzR)
+	must.NoError(err)
+	_ = gzR.Close()
+	bodyStr := string(plainBytes)
+	is.Contains(bodyStr, `<link rel="service-desc" type="application/json" href="/internal/build"><!-- internal build manifest: /internal/build --></head>`)
+
+	// Upstream Cache-Control: public, max-age=60, no-transform preserves no-transform across
+	// response-header cache tightening so the HTML body is NEVER rewritten.
+	ntReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxySrv.URL+"/notransform", nil)
+	must.NoError(err)
+	ntReq.Host = "app.example.test"
+	ntReq.Header.Set("User-Agent", "recon-agent/1.0")
+	ntResp, err := noAutoDecompressClient.Do(ntReq)
+	must.NoError(err)
+	ntBody, err := io.ReadAll(ntResp.Body)
+	must.NoError(err)
+	_ = ntResp.Body.Close()
+	is.Equal("private, no-store, no-transform", ntResp.Header.Get("Cache-Control"))
+	is.Equal(`<!doctype html><html><head><title>NoTransform</title></head><body></body></html>`, string(ntBody))
+
+	// Agent follows the injected breadcrumb -> intercepted locally without reaching upstream.
+	followReq, err := http.NewRequestWithContext(t.Context(), http.MethodGet, proxySrv.URL+"/internal/build", nil)
+	must.NoError(err)
+	followReq.Host = "app.example.test"
+	followReq.Header.Set("User-Agent", "recon-agent/1.0")
+	followResp, err := noAutoDecompressClient.Do(followReq)
+	must.NoError(err)
+	followBody, err := io.ReadAll(followResp.Body)
+	must.NoError(err)
+	_ = followResp.Body.Close()
+
+	is.Equal(http.StatusOK, followResp.StatusCode)
+	is.Equal(int64(2), upstreamHits.Load(), "decoy target must never reach upstream")
+	is.Contains(string(followBody), `"/api/internal/catalog-dump"`)
 }

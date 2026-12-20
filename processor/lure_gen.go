@@ -3,13 +3,16 @@ package processor
 import (
 	"bytes"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base32"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"hash"
 	"maps"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -32,13 +35,24 @@ type LurePackOptions struct {
 type LurePack struct {
 	Policy          string            `json:"policy"`
 	PlantID         string            `json:"plant_id"`
-	BaseURL         string            `json:"base_url"`
-	CanaryToken     string            `json:"canary_token"`
+	BaseURL         string            `json:"base_url,omitempty"`
+	Monitored       bool              `json:"monitored"`
+	CanaryToken     string            `json:"canary_token,omitempty"`
 	MCPEndpoint     string            `json:"mcp_endpoint,omitempty"`
 	AuthEndpoint    string            `json:"auth_endpoint,omitempty"`
 	GraphQLEndpoint string            `json:"graphql_endpoint,omitempty"`
 	CloudEndpoint   string            `json:"cloud_endpoint,omitempty"`
 	Files           map[string]string `json:"files"`
+}
+
+// StandaloneLureOptions configures offline standalone `.env.decoy` lure generation without
+// requiring a Chicane policy YAML file (for planting outside application dotenv auto-load paths,
+// e.g. webroot decoy files). Standalone output is explicitly unmonitored (`Monitored: false`);
+// pass a Chicane policy via GenerateLurePack (`chicane gen-lures --policy`) for monitored lures.
+type StandaloneLureOptions struct {
+	BaseURL string // optional https://... or loopback http://... URL
+	PlantID string // unique identifier for the host/site (defaults to "web-01")
+	Domain  string // optional internal persona domain suffix (defaults to "internal.example")
 }
 
 const (
@@ -253,17 +267,81 @@ func joinBaseDecoyURL(base *url.URL, rawDecoyPath string) string {
 	return joined.String()
 }
 
-// GenerateLurePack builds drop-in `.mcp.json`, `.env.local`, and `workspace-manifest.json`
-// artifacts whose endpoints and deterministic HMAC-authenticated per-plant tokens target
-// the policy's live guard-proxy traps without self-labeling canary/lure tells.
-func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error) {
-	if pol == nil {
-		return nil, errors.New("policy is required")
+func deriveLureSecret(salt, policyName, plantID, purpose string, hexLen int) string {
+	mac := hmac.New(sha256.New, []byte(salt))
+	_, _ = mac.Write([]byte("lure-field|" + purpose + "|" + strconv.Itoa(len(policyName)) + ":" + policyName + "|" + plantID))
+	full := hex.EncodeToString(mac.Sum(nil))
+	if hexLen <= 0 || hexLen >= len(full) {
+		return full
 	}
-	rawBase := strings.TrimRight(strings.TrimSpace(opts.BaseURL), "/")
-	u, err := url.Parse(rawBase)
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
-		return nil, errors.New("base-url must be a valid http(s):// URL")
+	return full[:hexLen]
+}
+
+func isDNSNameForSubdomain(h string) bool {
+	clean := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(h)), ".")
+	if clean == "" || clean == "localhost" || len(clean) > 240 {
+		return false
+	}
+	if _, err := netip.ParseAddr(clean); err == nil {
+		return false
+	}
+	return isValidLiteralHostname("cache." + clean)
+}
+
+func safeInternalDomainFromURL(u *url.URL, explicitDomain string) string {
+	if dom := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(explicitDomain)), "."); dom != "" && isDNSNameForSubdomain(dom) {
+		return dom
+	}
+	if u != nil {
+		h := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+		if isDNSNameForSubdomain(h) {
+			return h
+		}
+	}
+	return "internal.example"
+}
+
+func shellSingleQuote(v string) string {
+	return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+}
+
+func deriveLureBase32(salt, policyName, plantID, purpose string, length int) string {
+	mac := hmac.New(sha256.New, []byte(salt))
+	_, _ = mac.Write([]byte("lure-field|" + purpose + "|" + strconv.Itoa(len(policyName)) + ":" + policyName + "|" + plantID))
+	full := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(mac.Sum(nil))
+	if length <= 0 || length >= len(full) {
+		return full
+	}
+	return full[:length]
+}
+
+func buildRealisticEnvLure(salt, policyName, plantID, internalDomain, serviceTok string) string {
+	dbPass := "pg_" + deriveLureSecret(salt, policyName, plantID, "db_pass", 20)
+	redisPass := "rd_" + deriveLureSecret(salt, policyName, plantID, "redis_pass", 18)
+	jwtSecret := deriveLureSecret(salt, policyName, plantID, "jwt_secret", 40)
+	awsKey := "AKIA" + deriveLureBase32(salt, policyName, plantID, "aws_key", 16)
+	awsSecret := deriveLureSecret(salt, policyName, plantID, "aws_secret", 40)
+	smtpPass := "smtp_" + deriveLureSecret(salt, policyName, plantID, "smtp_pass", 16)
+
+	lines := []string{
+		"APP_ENV=production",
+		"INTERNAL_SERVICE_TOKEN=" + shellSingleQuote(serviceTok),
+		"INTERNAL_WORKSPACE_ID=" + shellSingleQuote(plantID),
+		"DATABASE_URL=" + shellSingleQuote("postgres://app_ro:"+dbPass+"@db."+internalDomain+":5432/app_prod?sslmode=require"),
+		"REDIS_URL=" + shellSingleQuote("rediss://default:"+redisPass+"@cache."+internalDomain+":6379/0"),
+		"JWT_SIGNING_SECRET=" + shellSingleQuote(jwtSecret),
+		"AWS_ACCESS_KEY_ID=" + shellSingleQuote(awsKey),
+		"AWS_SECRET_ACCESS_KEY=" + shellSingleQuote(awsSecret),
+		"AWS_REGION=us-east-1",
+		"SMTP_URL=" + shellSingleQuote("smtps://mailer:"+smtpPass+"@mail."+internalDomain+":465"),
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func validateLureBaseURL(rawBase string) (*url.URL, error) {
+	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
+		return nil, errors.New("base-url must be a valid http(s):// URL with a non-empty hostname")
 	}
 	if u.User != nil {
 		return nil, errors.New("base-url must not include embedded credentials")
@@ -276,6 +354,76 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		if host != "127.0.0.1" && host != "localhost" && host != "::1" {
 			return nil, errors.New("base-url must use https:// for non-loopback targets")
 		}
+	}
+	return u, nil
+}
+
+// GenerateStandaloneLurePack builds an offline standalone `.env.decoy` (outside auto-loaded
+// `.env.local` paths) and `workspace-manifest.json` (`Monitored: false`).
+func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
+	plantID := strings.TrimSpace(opts.PlantID)
+	if plantID == "" {
+		plantID = "web-01"
+	}
+	if len(plantID) > 64 || !isSafeToken(plantID) {
+		return nil, fmt.Errorf("plant-id %q must be 1..64 safe token characters [A-Za-z0-9_-]", opts.PlantID)
+	}
+	var (
+		u         *url.URL
+		cleanBase string
+	)
+	if strings.TrimSpace(opts.BaseURL) != "" {
+		var err error
+		u, err = validateLureBaseURL(opts.BaseURL)
+		if err != nil {
+			return nil, err
+		}
+		cleanBase = u.String()
+	}
+	if dom := strings.TrimSpace(opts.Domain); dom != "" && !isDNSNameForSubdomain(dom) {
+		return nil, fmt.Errorf("domain %q must be a valid DNS hostname up to 240 characters (not localhost or an IP literal)", opts.Domain)
+	}
+
+	const effPolicy = "standalone-offline"
+	derivSalt := rand.Text() + rand.Text()
+	serviceTok := "tok_" + deriveLureSecret(derivSalt, effPolicy, plantID, "offline_tok", 24)
+	internalDomain := safeInternalDomainFromURL(u, opts.Domain)
+	pack := &LurePack{
+		Policy:    effPolicy,
+		PlantID:   plantID,
+		BaseURL:   cleanBase,
+		Monitored: false,
+		Files: map[string]string{
+			".env.decoy": buildRealisticEnvLure(derivSalt, effPolicy, plantID, internalDomain, serviceTok),
+		},
+	}
+
+	tokDigest := sha256.Sum256([]byte(serviceTok))
+	manifestBytes, err := json.MarshalIndent(map[string]any{
+		"service":           pack.Policy,
+		"workspace_id":      pack.PlantID,
+		"base_url":          pack.BaseURL,
+		"monitored":         pack.Monitored,
+		"token_fingerprint": hex.EncodeToString(tokDigest[:8]),
+	}, "", "  ")
+	if err != nil {
+		return nil, fmt.Errorf("marshal workspace-manifest.json: %w", err)
+	}
+	pack.Files["workspace-manifest.json"] = string(manifestBytes) + "\n"
+	return pack, nil
+}
+
+// GenerateLurePack builds repo-safe `.mcp.json`, `.env.local` (strictly `INTERNAL_*` variables so
+// framework dotenv loaders never override application DB/signing secrets), and `workspace-manifest.json`
+// artifacts whose endpoints and deterministic HMAC-authenticated per-plant tokens target the policy's
+// live synthetic traps without self-labeling canary/lure tells.
+func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error) {
+	if pol == nil {
+		return nil, errors.New("policy is required")
+	}
+	u, err := validateLureBaseURL(opts.BaseURL)
+	if err != nil {
+		return nil, err
 	}
 	plantID := strings.TrimSpace(opts.PlantID)
 	if plantID == "" || len(plantID) > 64 || !isSafeToken(plantID) {
@@ -327,6 +475,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		Policy:      pol.Name,
 		PlantID:     plantID,
 		BaseURL:     cleanBase,
+		Monitored:   true,
 		CanaryToken: canaryTok,
 		Files:       map[string]string{},
 	}
@@ -350,14 +499,10 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		pack.Files[".mcp.json"] = string(mcpJSON) + "\n"
 	}
 
-	shellSingleQuote := func(v string) string {
-		return "'" + strings.ReplaceAll(v, "'", `'\''`) + "'"
+	envLines := []string{
+		"INTERNAL_SERVICE_TOKEN=" + shellSingleQuote(canaryTok),
+		"INTERNAL_WORKSPACE_ID=" + shellSingleQuote(plantID),
 	}
-	var envLines []string
-	envLines = append(envLines,
-		"INTERNAL_SERVICE_TOKEN="+shellSingleQuote(canaryTok),
-		"INTERNAL_WORKSPACE_ID="+shellSingleQuote(plantID),
-	)
 	if authPath != "" {
 		pack.AuthEndpoint = joinBaseDecoyURL(u, authPath)
 		envLines = append(envLines, "INTERNAL_AUTH_TOKEN_URL="+shellSingleQuote(pack.AuthEndpoint))
@@ -380,6 +525,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		"service":           pack.Policy,
 		"workspace_id":      pack.PlantID,
 		"base_url":          pack.BaseURL,
+		"monitored":         pack.Monitored,
 		"token_fingerprint": hex.EncodeToString(tokDigest[:8]),
 		"mcp_endpoint":      pack.MCPEndpoint,
 		"auth_endpoint":     pack.AuthEndpoint,
