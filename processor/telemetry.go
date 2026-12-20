@@ -25,6 +25,16 @@ func (s *Server) incScannerAllowlistBypass() {
 	s.metrics.scannerAllowlistBypasses.Inc()
 }
 
+func (s *Server) incBreadcrumbInjected(surface string) {
+	s.stats.BreadcrumbsInjected.Add(1)
+	switch surface {
+	case "html":
+		s.metrics.breadcrumbsHTML.Inc()
+	default:
+		s.metrics.breadcrumbsHeader.Inc()
+	}
+}
+
 func (s *Server) incCanaryIntercept() {
 	s.stats.CanaryIntercepts.Add(1)
 	s.metrics.canaryIntercepts.Inc()

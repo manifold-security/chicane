@@ -398,6 +398,7 @@ type Stats struct {
 	ScannerAllowlistBypasses   atomic.Int64
 	CanaryIntercepts           atomic.Int64
 	CanaryTokenReplays         atomic.Int64
+	BreadcrumbsInjected        atomic.Int64
 	SwarmBreadthAlerts         atomic.Int64
 	AttackWaveAlerts           atomic.Int64
 	Labyrinth404Decoys         atomic.Int64
@@ -573,6 +574,8 @@ type Server struct {
 	celStage                    *CELRuleStage
 	deceptionHeaders            []deceptionHeaderKV
 	deceptionRequestIDHeader    string
+	breadcrumbs                 []compiledBreadcrumb
+	hasHTMLBreadcrumbs          bool
 	cachedPersonaDomain         string
 }
 
@@ -633,6 +636,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	}
 
 	deceptionHdrs, deceptionReqIDHdr := compileDeceptionHeaders(pol.DeceptionHeaders)
+	breadcrumbs, hasHTMLBreadcrumbs := compileResponseBreadcrumbs(pol)
 	personaDom, personaDomFallback := extractPersonaDomainDetailed(pol.Hosts)
 	if personaDomFallback && ((mode != ModeObserve && len(pol.Decoys) > 0) || pol.DecoyVHost.Enabled) {
 		logger.Warn(
@@ -654,6 +658,8 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		stripScannerHeader:          cfg.StripScannerHeader,
 		deceptionHeaders:            deceptionHdrs,
 		deceptionRequestIDHeader:    deceptionReqIDHdr,
+		breadcrumbs:                 breadcrumbs,
+		hasHTMLBreadcrumbs:          hasHTMLBreadcrumbs,
 		cachedPersonaDomain:         personaDom,
 		redis:                       NewRedisMirror(cfg.RedisAddr, logger, cfg.RedisTLSPQOnly),
 		logger:                      logger,
@@ -926,6 +932,9 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	}
 	s.bodyStages = append(s.bodyStages, &SettlementStage{srv: s})
 	s.responseStages = []ResponseHeaderStage{wmStage}
+	if len(s.breadcrumbs) > 0 {
+		s.responseStages = append(s.responseStages, &ResponseBreadcrumbStage{srv: s})
+	}
 	return s
 }
 
@@ -1607,6 +1616,7 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"kya_verified":                 s.stats.KYAVerified.Load(),
 		"monitor_verified":             s.stats.MonitorVerified.Load(),
 		"scanner_allowlist_bypasses":   s.stats.ScannerAllowlistBypasses.Load(),
+		"breadcrumbs_injected":         s.stats.BreadcrumbsInjected.Load(),
 		"canary_intercepts":            s.stats.CanaryIntercepts.Load(),
 		"canary_token_replays":         s.stats.CanaryTokenReplays.Load(),
 		"swarm_breadth_alerts":         s.stats.SwarmBreadthAlerts.Load(),

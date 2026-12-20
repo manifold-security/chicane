@@ -642,6 +642,13 @@
                 "default": 0,
                 "description": "Optional cap (ms) on progressive labyrinth tarpit delay per hop in standalone HTTP proxy mode."
               },
+              "tarpit_start_page": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 100000,
+                "default": 0,
+                "description": "Optional 1-indexed page number where progressive tarpit slowdown starts (pages below tarpit_start_page use normal origin-parity jitter so latency-aware agents commit the route before slowdown begins)."
+              },
               "dead_end_page": {
                 "type": "integer",
                 "minimum": 0,
@@ -1168,9 +1175,97 @@
           "description": "When false (default), Cedar evaluation errors or ambiguous/failed entity extractions fail closed on enforcing protected writes (block/shadow/header). Set true to allow protected writes through on evaluation errors while still recording extproc_entity_graph_eval_errors_total."
         }
       }
+    },
+    "response_breadcrumbs": {
+      "type": "array",
+      "maxItems": 64,
+      "description": "Optional passive decoy cues injected into genuine upstream 200 OK GET responses (HTTP Link/custom headers in Envoy ext_proc and proxy modes; browser-inert HTML <head> link and comment cues in proxy mode).",
+      "items": { "$ref": "#/$defs/responseBreadcrumb" }
     }
   },
   "$defs": {
+    "responseBreadcrumb": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "target_path"],
+      "anyOf": [
+        { "required": ["paths"], "properties": { "paths": { "minItems": 1 } } },
+        { "required": ["path_prefixes"], "properties": { "path_prefixes": { "minItems": 1 } } }
+      ],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$"
+        },
+        "paths": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^/[^?#\\\\\\s]*$" }
+        },
+        "path_prefixes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 32,
+          "uniqueItems": true,
+          "items": { "type": "string", "pattern": "^/[^?#\\\\\\s]*$" }
+        },
+        "target_path": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 256,
+          "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$",
+          "description": "Origin-relative path of an entry decoy configured in this policy."
+        },
+        "content_types": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 8,
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "minLength": 3,
+            "maxLength": 128,
+            "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$"
+          }
+        },
+        "link_rel": {
+          "type": "string",
+          "enum": ["alternate", "service-desc", "service-doc", "describedby"],
+          "description": "Browser-inert RFC 8288 Link relation type emitted in the HTTP Link response header (and HTML <link> tag when html_head_link is true)."
+        },
+        "headers": {
+          "type": "object",
+          "minProperties": 1,
+          "maxProperties": 8,
+          "propertyNames": {
+            "type": "string",
+            "pattern": "^[Xx]-[A-Za-z0-9-]{1,61}$"
+          },
+          "additionalProperties": {
+            "type": "string",
+            "minLength": 1,
+            "maxLength": 256,
+            "pattern": "^[!-~](?:[ -~]*[!-~])?$"
+          }
+        },
+        "html_head_link": {
+          "type": "boolean",
+          "default": false,
+          "description": "Inject a browser-inert <link rel=\"...\" type=\"application/json\" href=\"...\"> tag before </head> on uncompressed <=256 KiB 200 OK text/html responses in standalone proxy mode."
+        },
+        "html_comment": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^(?!.*--)[!-;=\\?-~](?:[ -;=\\?-~]*[!-;=\\?-~])?$",
+          "description": "Optional browser-inert HTML comment text (no '--', '<', or '>'; supports {{target_path}}) injected before </head> in standalone proxy mode."
+        }
+      }
+    },
     "entityExtractor": {
       "type": "object",
       "additionalProperties": false,

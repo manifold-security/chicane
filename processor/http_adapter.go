@@ -203,6 +203,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 	}
 	s.consumeOriginVerifyHeader(rc)
 	rc.Path, rc.SuspiciousPath = normalizePath(rc.RawPath)
+	rc.PathTrailingSlash = hasCleanTrailingSlash(rc.RawPath, rc.SuspiciousPath)
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.DeferStaticCredit = opts.ExpectUpstreamResponse && rc.IsStatic &&
 		(strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
@@ -312,6 +313,8 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		_ = s.entityGraphStage.OnRequestBody(rc)
 	}
 
+	s.markHTMLBreadcrumbEligibility(rc)
+
 	return rc, HTTPDecision{
 		Action:         HTTPActionContinue,
 		HeaderMutation: reqHeaderMut,
@@ -382,6 +385,34 @@ func (s *Server) EvaluateHTTPResponse(rc *RequestContext, statusCode int) (map[s
 		return nil, nil
 	}
 	return s.EvaluateHTTPResponseContext(rc.Ctx, rc, statusCode)
+}
+
+// EvaluateHTTPResponseWithHeadersContext runs full response-phase evaluation with upstream
+// response header metadata (Content-Type and existing header names) for breadcrumb gating.
+func (s *Server) EvaluateHTTPResponseWithHeadersContext(
+	ctx context.Context,
+	rc *RequestContext,
+	statusCode int,
+	respHeaders http.Header,
+) (map[string]string, *HTTPImmediate) {
+	if rc == nil {
+		return nil, nil
+	}
+	if respHeaders != nil && len(s.breadcrumbs) > 0 {
+		rc.HTMLBreadcrumbsSupported = true
+		rc.ResponseHeadersPresent = true
+		rc.ResponseContentType = firstHeaderValueFold(respHeaders, "Content-Type")
+		rc.ResponseCacheControl = allHeaderValuesFold(respHeaders, "Cache-Control")
+		rc.ResponseSurrogateControl = allHeaderValuesFold(respHeaders, "Surrogate-Control")
+		hdrSet := make(map[string]struct{}, len(respHeaders))
+		for k, vals := range respHeaders {
+			if len(vals) > 0 {
+				hdrSet[strings.ToLower(k)] = struct{}{}
+			}
+		}
+		rc.UpstreamResponseHeaderSet = hdrSet
+	}
+	return s.EvaluateHTTPResponseContext(ctx, rc, statusCode)
 }
 
 func (s *Server) EvaluateHTTPResponseContext(ctx context.Context, rc *RequestContext, statusCode int) (map[string]string, *HTTPImmediate) {

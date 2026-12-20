@@ -18,34 +18,36 @@ const (
 
 var (
 	allowedSiteTopKeys = map[string]struct{}{
-		"$schema":            {},
-		"imports":            {},
-		"name":               {},
-		"description":        {},
-		"hosts":              {},
-		"session":            {},
-		"routing":            {},
-		"evaluator_model":    {},
-		"evaluator_rubrics":  {},
-		"structured_rubrics": {},
-		"thresholds":         {},
-		"kya_keys":           {},
-		"scanner_allowlist":  {},
-		"rules":              {},
-		"decoys":             {},
-		"entity_graph":       {},
-		"deception_timing":   {},
-		"deception_headers":  {},
-		"decoy_vhost":        {},
+		"$schema":              {},
+		"imports":              {},
+		"name":                 {},
+		"description":          {},
+		"hosts":                {},
+		"session":              {},
+		"routing":              {},
+		"evaluator_model":      {},
+		"evaluator_rubrics":    {},
+		"structured_rubrics":   {},
+		"thresholds":           {},
+		"kya_keys":             {},
+		"scanner_allowlist":    {},
+		"rules":                {},
+		"decoys":               {},
+		"response_breadcrumbs": {},
+		"entity_graph":         {},
+		"deception_timing":     {},
+		"deception_headers":    {},
+		"decoy_vhost":          {},
 	}
 	allowedPackTopKeys = map[string]struct{}{
-		"$schema":           {},
-		"description":       {},
-		"imports":           {},
-		"routing":           {},
-		"evaluator_rubrics": {},
-		"rules":             {},
-		"decoys":            {},
+		"$schema":              {},
+		"description":          {},
+		"imports":              {},
+		"routing":              {},
+		"evaluator_rubrics":    {},
+		"rules":                {},
+		"decoys":               {},
+		"response_breadcrumbs": {},
 	}
 	allowedPackRoutingKeys = map[string]struct{}{
 		"static_prefixes":      {},
@@ -88,6 +90,7 @@ var (
 		"auth_aware":         {},
 		"tarpit_base_ms":     {},
 		"tarpit_max_ms":      {},
+		"tarpit_start_page":  {},
 		"dead_end_page":      {},
 		"dead_end_status":    {},
 		"dead_end_message":   {},
@@ -96,6 +99,17 @@ var (
 		"cidrs":              {},
 		"allow_token_header": {},
 		"require_both":       {},
+	}
+	allowedResponseBreadcrumbKeys = map[string]struct{}{
+		"id":             {},
+		"paths":          {},
+		"path_prefixes":  {},
+		"target_path":    {},
+		"content_types":  {},
+		"link_rel":       {},
+		"headers":        {},
+		"html_head_link": {},
+		"html_comment":   {},
 	}
 	allowedSyntheticAuthKeys = map[string]struct{}{
 		"issuer":                    {},
@@ -334,6 +348,11 @@ func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
+		if rawRB, hasRB := m["response_breadcrumbs"]; hasRB {
+			if err := validateResponseBreadcrumbsYAMLValue(rawRB); err != nil {
+				return nil, err
+			}
+		}
 	}
 	return json.Marshal(val)
 }
@@ -550,6 +569,9 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 		if err := validateDecoyStrictNulls(top, "policy pack"); err != nil {
 			return err
 		}
+		if err := validateResponseBreadcrumbsRawJSON(top, "policy pack"); err != nil {
+			return err
+		}
 	} else {
 		top, err := validateExactKeys(trimmed, allowedSiteTopKeys, "site policy")
 		if err != nil {
@@ -636,6 +658,9 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 			}
 		}
 		if err := validateDecoyStrictNulls(top, "site policy"); err != nil {
+			return err
+		}
+		if err := validateResponseBreadcrumbsRawJSON(top, "site policy"); err != nil {
 			return err
 		}
 		if rawDT, ok := top["deception_timing"]; ok {
@@ -994,7 +1019,7 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
 						}
-					case "tarpit_base_ms", "tarpit_max_ms", "dead_end_page", "dead_end_status", "dead_end_message":
+					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "dead_end_page", "dead_end_status", "dead_end_message":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
 						}

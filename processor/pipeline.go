@@ -48,6 +48,7 @@ type RequestContext struct {
 	Method                      string
 	Path                        string // normalized clean path (query stripped, dot-segments collapsed)
 	RawPath                     string // raw :path including query string (for KYA HMAC binding)
+	PathTrailingSlash           bool   // true when the clean non-root request path before '?' ended with '/'
 	SuspiciousPath              bool   // true if raw path contained traversal/dot-segment/double-slash anomalies
 	Headers                     map[string]string
 	SyntheticAuthHeaderValues   []string            // bounded unique compact JWT candidates across duplicate Authorization/X-Auth-Token/X-Admin-Token headers
@@ -106,6 +107,15 @@ type RequestContext struct {
 	MonitorBypassed             bool
 	ScannerTokenVerified        bool
 	ScannerAllowlisted          bool
+	HasHTMLBreadcrumbs          bool
+	HTMLBreadcrumbsSupported    bool
+	ResponseStatusCode          int
+	ResponseContentType         string
+	ResponseCacheControl        []string
+	ResponseSurrogateControl    []string
+	ResponseNoTransform         bool
+	ResponseHeadersPresent      bool
+	UpstreamResponseHeaderSet   map[string]struct{}
 	TarpitDelay                 time.Duration
 	Shard                       *sessionShard
 	Telemetry                   *SessionTelemetry
