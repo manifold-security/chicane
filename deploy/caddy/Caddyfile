@@ -1,0 +1,25 @@
+{
+	auto_https off
+}
+
+:8080 {
+	forward_auth chicane:8082 {
+		uri /
+		copy_headers X-Chicane-Decision
+		header_up X-Forwarded-Host {http.request.host}
+		header_up X-Forwarded-Method {http.request.method}
+		header_up X-Forwarded-Uri {http.request.uri}
+		header_up X-Forwarded-Proto {http.request.scheme}
+		header_up X-Forwarded-For {http.request.remote.host}
+		header_up -X-Original-Host
+		header_up -X-Original-Method
+		header_up -X-Original-URI
+		header_up -X-Original-Url
+		header_up -X-Real-IP
+		header_up -X-Envoy-External-Address
+		header_up -X-JA4
+		header_up -X-TLS-JA4
+		header_up -CloudFront-Viewer-JA4-Fingerprint
+	}
+	reverse_proxy demo-upstream:3000
+}

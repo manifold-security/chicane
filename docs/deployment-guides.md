@@ -172,6 +172,8 @@ server {
 
 ### Traefik (`ForwardAuth` middleware)
 
+See [`deploy/traefik/`](../deploy/traefik/) for a runnable Docker Compose example.
+
 ```yaml
 http:
   middlewares:
@@ -203,6 +205,8 @@ http:
 ```
 
 ### Caddy (`forward_auth`)
+
+See [`deploy/caddy/`](../deploy/caddy/) for a runnable Docker Compose example.
 
 ```caddyfile
 app.example.com {
