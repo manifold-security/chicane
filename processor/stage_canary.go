@@ -1311,11 +1311,11 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 			nRemote++
 			return
 		}
-		// Never drop a MAC-verified Base62 candidate behind unverified 12-hex runs from an earlier pass.
+		// Never drop a MAC-verified Base62 candidate behind unverified 12-hex runs of equal or lower source precedence.
 		if verified {
 			evictBound := min(nRemote, limit)
 			for i := evictBound - 1; i >= 0; i-- {
-				if !remoteMisses[i].verified {
+				if !remoteMisses[i].verified && remoteMisses[i].source <= source {
 					remoteMisses[i] = canaryCandidate{token: tok, source: source, verified: true}
 					remoteCapped = true
 					return
@@ -1332,6 +1332,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 	}
 
 	opaqueChecks := 0
+	var opaqueMemo map[string]string
 	scanRaw := func(raw string, src canarySource) {
 		// Reserve query verification slots across ALL non-query sources (headers, cookies, Basic Auth,
 		// and body) whenever query scanning is active so earlier noise can never starve query canaries.
@@ -1339,7 +1340,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 		if src != canarySourceQuery && includeHeadersQuery {
 			opaqueLimit -= reservedOpaqueQueryChecks
 		}
-		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, handleVerifiedCandidate)
+		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, &opaqueMemo, handleVerifiedCandidate)
 		extractCanaryHexRuns(raw, src, handleCandidate)
 	}
 
@@ -1704,9 +1705,10 @@ func (s *Server) decodeOpaqueB62Canary(seg string) (string, bool) {
 }
 
 // extractOpaqueB62Canaries scans raw for maximal contiguous [0-9A-Za-z] runs of length 20 or 32
-// and emits decoded 12-hex canary tokens that pass keyed MAC verification. Checks are capped by
-// limit (up to maxOpaqueCanaryChecks across the request) to prevent CPU DoS on large payloads.
-func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, checks *int, limit int, emit func(tok string, source canarySource, isUUID bool)) {
+// and emits decoded 12-hex canary tokens that pass keyed MAC verification. Distinct segments are
+// memoized across raw and unescaped passes so repeated candidates only spend budget once while
+// still re-emitting verified matches with the current source precedence.
+func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, checks *int, limit int, memo *map[string]string, emit func(tok string, source canarySource, isUUID bool)) {
 	if s == nil || len(raw) < canaryOpaqueB62Len {
 		return
 	}
@@ -1724,13 +1726,33 @@ func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, check
 		if n != canaryOpaqueB62Len && n != canaryOpaqueB62LongLen {
 			continue
 		}
+		seg := raw[start:i]
+		if memo != nil && *memo != nil {
+			if cachedTok, seen := (*memo)[seg]; seen {
+				if cachedTok != "" {
+					emit(cachedTok, source, false)
+				}
+				continue
+			}
+		}
 		if checks != nil {
 			if *checks >= limit {
 				return
 			}
 			*checks++
 		}
-		if tok, ok := s.decodeOpaqueB62Canary(raw[start:i]); ok {
+		tok, ok := s.decodeOpaqueB62Canary(seg)
+		if memo != nil {
+			if *memo == nil {
+				*memo = make(map[string]string, 8)
+			}
+			if ok {
+				(*memo)[seg] = tok
+			} else {
+				(*memo)[seg] = ""
+			}
+		}
+		if ok {
 			emit(tok, source, false)
 		}
 	}

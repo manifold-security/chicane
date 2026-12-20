@@ -2677,10 +2677,19 @@ decoys:
 	is.Greater(len(leadingSet), 45, "leading Base62 char must distribute broadly across [0-9A-Za-z] without '0' bias")
 	is.Greater(nonHexCount, 240, "Base62 tokens should overwhelmingly include non-hex characters [G-Zg-z]")
 
-	// 2. DoS check cap bounds HMAC evaluations on adversarial payloads.
-	spam := strings.Repeat("AbCdEfGhIjKlMnOpQrSt ", maxOpaqueCanaryChecks+50)
+	// 2. DoS check cap bounds HMAC evaluations on adversarial payloads (charging once per distinct candidate).
+	var spamBuilder strings.Builder
+	for i := range maxOpaqueCanaryChecks + 50 {
+		fmt.Fprintf(&spamBuilder, "Cand%016d ", i)
+	}
+	spam := spamBuilder.String()
 	checks := 0
-	srv.extractOpaqueB62Canaries(spam, canarySourceBody, &checks, maxOpaqueCanaryChecks, func(string, canarySource, bool) {})
+	var memo map[string]string
+	srv.extractOpaqueB62Canaries(spam, canarySourceBody, &checks, maxOpaqueCanaryChecks, &memo, func(string, canarySource, bool) {})
+	is.Equal(maxOpaqueCanaryChecks, checks)
+	// Revisiting already-memoized segments in a decoded pass must not spend extra verification budget.
+	firstBatch := strings.Fields(spam)[:32]
+	srv.extractOpaqueB62Canaries(strings.Join(firstBatch, " "), canarySourceBody, &checks, maxOpaqueCanaryChecks+10, &memo, func(string, canarySource, bool) {})
 	is.Equal(maxOpaqueCanaryChecks, checks)
 
 	// 3. Decoy mints distinct 20-char and 32-char tokens; both exchange at /api/ops/token and trigger cross-session replay.
