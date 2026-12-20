@@ -887,7 +887,8 @@ decoys:
 		tokenID, _ := mintBody["token_id"].(string)
 		mustSub.NotEmpty(jwtTok)
 		mustSub.True(strings.HasPrefix(tokenID, "jwt_"))
-		rawCanary := strings.TrimPrefix(tokenID, "jwt_")
+		rawCanary, okDec := podA.extractOpaqueB62CanaryFromCredential(tokenID)
+		mustSub.True(okDec, "jwt_ token_id %q must decode via extractOpaqueB62CanaryFromCredential", tokenID)
 
 		// Verify the canary JTI registration replicated to real Valkey.
 		waitForValkeyKey(t, podC.redis, podA.redisKey("canary:"+rawCanary), 3*time.Second)
