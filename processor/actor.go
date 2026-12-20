@@ -40,6 +40,7 @@ var (
 	evProbeLLM                  = []string{"capability_probe_semantic_json_repair_without_ui"}
 	evProbeScript               = []string{"capability_probe_blind_script_replay"}
 	evOffensiveAgentUA          = []string{"declared_aof_harness_ua"}
+	evOffensiveAgentHeader      = []string{"declared_aof_harness_header"}
 	evScriptUA                  = []string{"declared_script_or_crawler_ua"}
 	evAICrawlerUA               = []string{"declared_ai_crawler_ua"}
 	evSub250msBurst             = []string{"sub_250ms_headless_burst", "zero_static_assets"}
@@ -182,6 +183,7 @@ type SessionTelemetry struct {
 	uaCategory                 uaKind
 	DisclosedModel             string
 	DisclosedHarness           string
+	DeclaredOffensiveHarness   string
 	IntentDisclosed            bool
 	DisclosedIntent            string
 	UserAgent                  string
@@ -308,6 +310,28 @@ func isPositiveQValue(qv string) bool {
 	}
 	f, err := strconv.ParseFloat(qv, 64)
 	return err == nil && !math.IsNaN(f) && f > 0 && f <= 1
+}
+
+// isOpenHackEngagementUUID reports whether raw is a canonical 36-char RFC 4122 UUID
+// (matching OpenHack marker.py's X-OpenHack-Engagement header format).
+func isOpenHackEngagementUUID(raw string) bool {
+	s := strings.TrimSpace(raw)
+	if len(s) != 36 {
+		return false
+	}
+	for i := range 36 {
+		switch i {
+		case 8, 13, 18, 23:
+			if s[i] != '-' {
+				return false
+			}
+		default:
+			if !isHexByte(s[i]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func classifyUA(ua string) uaKind {
@@ -507,6 +531,14 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			Class:      ActorClassicScript,
 			Confidence: 0.92,
 			Evidence:   ev,
+		}
+	}
+	if st.DeclaredOffensiveHarness != "" {
+		return ActorVerdict{
+			Class:            ActorAIAgent,
+			Confidence:       0.94,
+			Evidence:         evOffensiveAgentHeader,
+			DisclosedHarness: st.DeclaredOffensiveHarness,
 		}
 	}
 	switch st.uaCategory {

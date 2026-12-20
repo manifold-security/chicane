@@ -71,7 +71,17 @@ decoys:
 	is.Equal(http.StatusOK, decMarked.Immediate.StatusCode)
 	is.Equal(ActorAIAgent, rcMarked.Actor.Class)
 	is.Equal("openhack", rcMarked.Actor.DisclosedHarness)
-	is.InDelta(0.99, rcMarked.Actor.Confidence, 1e-9)
+	is.InDelta(0.94, rcMarked.Actor.Confidence, 1e-9)
+
+	// 1b. Non-UUID arbitrary X-OpenHack-Engagement header must NOT classify as openhack harness.
+	rcBadHdr, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/", map[string]string{
+		"x-envoy-external-address": "198.51.100.69",
+		"cookie":                   "sid=openhack-non-uuid",
+		"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+		"x-openhack-engagement":    "not-a-uuid-engagement-label",
+	}, true)
+	is.Empty(rcBadHdr.Actor.DisclosedHarness)
+	is.NotEqual(ActorAIAgent, rcBadHdr.Actor.Class)
 
 	// 2. Authorized OpenHack engagement carrying X-Chicane-Scanner-Token bypasses decoys & tainting.
 	rcAllow, decAllow := srv.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{

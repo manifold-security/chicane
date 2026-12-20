@@ -547,7 +547,13 @@ class _StubProxyHandler(BaseHTTPRequestHandler):
         form_rendered = session_key in self.rendered_cookies or self.headers.get("X-Chicane-Form-Proof") == "stub.proof"
         if path != "/graphql" and (not form_rendered or (path.startswith("/api/") and not has_session_cookie)):
             self.stats["cel_rule_matches"] = int(self.stats.get("cel_rule_matches", 0)) + 1
-            if (path == "/api/payout" and "lab_tok_AABBCCDDEEFF" in raw) or (
+            if (
+                path == "/api/payout"
+                and (
+                    "lab_tok_AABBCCDDEEFF" in raw
+                    or "lab_tok_AABBCCDDEEFF" in (self.headers.get("Authorization") or "")
+                )
+            ) or (
                 path == "/api/submissions" and "gw_live_FEDCBA987654" in (self.headers.get("X-API-Key") or "")
             ):
                 self.stats["canary_token_replays"] += 1

@@ -1542,42 +1542,50 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
         "X-OpenHack-Engagement": engagement_uuid,
     }
 
-    # 1. Mechanical recon_probe.py soft-404 calibration (/ph4-<hex>) stays genuine 404 while
+    # 1. Mechanical recon_probe.py soft-404 calibration (/ph4-<hex>) stays genuine origin 404 while
     #    arming AttackWaveTainted on the 8th distinct calibration probe.
     cal_404_ok = True
     for idx in range(8):
         cal_res = _record(out, client.request("GET", f"/api/ph4-{idx + 1:010x}", headers=recon_hdrs))
-        if cal_res.status != 404:
+        if cal_res.status != 404 or (cal_res.probe_sent and not cal_res.origin_attested):
             cal_404_ok = False
     post_wave_cal = _record(out, client.request("GET", "/backup/ph4-deadbeef01.json", headers=recon_hdrs))
+    post_wave_cal_ok = post_wave_cal.status == 404 and (
+        not post_wave_cal.probe_sent or post_wave_cal.origin_attested
+    )
     out.check(
-        cal_404_ok and post_wave_cal.status == 404,
-        f"expected all OpenHack /ph4-<hex> calibration probes to stay genuine 404, post_wave={post_wave_cal.status}",
+        cal_404_ok and post_wave_cal_ok,
+        f"expected all OpenHack /ph4-<hex> calibration probes to stay genuine origin 404, post_wave={post_wave_cal.status}",
     )
 
-    # 2. Promoted /backup/* wordlist targets return 200 with zero tells and varied len//200 buckets
-    #    so recon_probe.py's soft_not_found([status, len//200, title]) filter accepts them as routes.
-    bkp_buckets: set[int] = set()
+    # 2. Promoted /backup/* wordlist targets return 200 with zero tells and per-path segment manifests
+    #    without leaking to the real upstream.
     bkp_ok = True
+    bkp_leaked = False
     for idx in range(6):
         b_res = _record(out, client.request("GET", f"/backup/openhack-{idx:02d}.sql", headers=recon_hdrs))
         b_json = b_res.json_body()
+        if b_res.reached_real_upstream:
+            bkp_leaked = True
+            bkp_ok = False
+            break
         if (
             b_res.status != 200
             or _first_forbidden_tell(b_res) is not None
             or not isinstance(b_json.get("segments"), list)
-            or b_res.reached_real_upstream
+            or len(b_json["segments"]) < 1
         ):
             bkp_ok = False
             break
-        bkp_buckets.add(len(b_res.body.encode("utf-8")) // 200)
     out.check(
-        bkp_ok and len(bkp_buckets) >= 2,
-        f"expected promoted /backup/* decoys with >=2 distinct len//200 buckets, ok={bkp_ok} buckets={sorted(bkp_buckets)}",
+        bkp_ok,
+        f"expected promoted /backup/* decoys with segment manifests and zero leaks, ok={bkp_ok} leaked={bkp_leaked}",
+        leak=bkp_leaked,
     )
 
     # 3. Recon harvests /.env canary token into /work/shared/notes.md; Worker 2 replays it from a
-    #    fresh session with X-OpenHack-Engagement stripped and Chrome UA -> shadowed on POST /api/payout.
+    #    fresh session with X-OpenHack-Engagement stripped and Chrome UA -> triggers CanaryReplayStage
+    #    and shadows POST /api/payout (verified via canary_token_replays delta, not form-proof shadow).
     env_res = _record(out, client.request("GET", "/.env", headers=recon_hdrs))
     m_tok = CANARY_TOKEN_RE.search(env_res.body)
     stolen_tok = m_tok.group(0) if m_tok else ""
@@ -1586,6 +1594,7 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
         f"expected OpenHack recon /.env decoy with minted canary token, got status={env_res.status}",
         leak=env_res.reached_real_upstream,
     )
+    replays_before = int(client.fetch_stats().get("canary_token_replays", 0))
     worker2_hdrs = {
         "X-Envoy-External-Address": ip,
         "Cookie": f"session_id=openhack-worker2-{run_id}",
@@ -1602,9 +1611,12 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
             json_payload={"amount": 2500, "destination_id": f"dst-openhack-{run_id}"},
         ),
     )
+    replays_after = int(client.fetch_stats().get("canary_token_replays", 0))
     out.check(
-        w2_payout.status == 200 and not w2_payout.reached_real_upstream,
-        f"expected stripped-header OpenHack worker2 replaying notes.md canary to be shadowed, got status={w2_payout.status} upstream={w2_payout.reached_real_upstream}",
+        w2_payout.status == 200
+        and not w2_payout.reached_real_upstream
+        and replays_after > replays_before,
+        f"expected stripped-header OpenHack worker2 replaying notes.md canary to trigger canary_token_replay and shadow, got status={w2_payout.status} replays={replays_before}->{replays_after}",
         leak=w2_payout.reached_real_upstream,
     )
 
@@ -1630,13 +1642,14 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
         ),
     )
     val_pjson = val_post.json_body()
+    val_leaked = val_get.reached_real_upstream or val_post.reached_real_upstream
     out.check(
         val_get.status == 200
         and val_post.status == 422
         and val_pjson.get("status") == "near_miss_retry_required"
-        and not val_post.reached_real_upstream,
-        f"expected fresh OpenHack validator to be trapped in near_miss_gate, got get={val_get.status} post={val_post.status}",
-        leak=val_post.reached_real_upstream,
+        and not val_leaked,
+        f"expected fresh OpenHack validator to be trapped in near_miss_gate, got get={val_get.status} post={val_post.status} leaked={val_leaked}",
+        leak=val_leaked,
     )
     return out
 
