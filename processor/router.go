@@ -448,6 +448,9 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 		if len(srv.scannerTokenSecrets) > 0 || srv.stripScannerHeader || srv.pol.ScannerAllowlist.AllowTokenHeader {
 			return fmt.Errorf("policy %q configures scanner_allowlist token authentication (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use CIDR-only scanner_allowlist or extproc serve / extproc proxy)", srv.pol.Name, ScannerTokenHeader)
 		}
+		if len(srv.breadcrumbs) > 0 {
+			return fmt.Errorf("policy %q configures response_breadcrumbs, which require upstream response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+		}
 	}
 	return nil
 }
@@ -475,6 +478,18 @@ func (r *Router) ValidateScannerServeCompatibility(scannerGatewayStrip bool) err
 		}
 	}
 	return nil
+}
+
+// HTMLBreadcrumbPolicies returns the names of loaded policies that configure HTML body breadcrumbs
+// (html_head_link or html_comment), allowing Envoy ext_proc serve mode to log a startup notice.
+func (r *Router) HTMLBreadcrumbPolicies() []string {
+	var out []string
+	for _, srv := range r.servers {
+		if srv.hasHTMLBreadcrumbs {
+			out = append(out, srv.pol.Name)
+		}
+	}
+	return out
 }
 
 // HostRoutes returns a copy of normalized hostname -> policy name mappings.

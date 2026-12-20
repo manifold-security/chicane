@@ -256,7 +256,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 							resp.Header.Del(processor.MutationCommittedHeader)
 						}
 					}
-					muts, imm := st.srv.EvaluateHTTPResponseContext(resp.Request.Context(), st.rc, resp.StatusCode)
+					muts, imm := st.srv.EvaluateHTTPResponseWithHeadersContext(resp.Request.Context(), st.rc, resp.StatusCode, resp.Header)
 					if imm != nil {
 						if resp.Body != nil {
 							_ = resp.Body.Close()
@@ -314,7 +314,19 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 						if resp.Header == nil {
 							resp.Header = make(http.Header, len(muts)+1)
 						}
+						if strings.EqualFold(k, "link") {
+							resp.Header.Add("Link", v)
+							continue
+						}
+						for existingKey := range resp.Header {
+							if strings.EqualFold(existingKey, k) {
+								delete(resp.Header, existingKey)
+							}
+						}
 						resp.Header.Set(k, v)
+					}
+					if err := st.srv.MaybeInjectHTMLBreadcrumbs(st.rc, resp); err != nil {
+						return err
 					}
 					if serverHeader != "" {
 						if resp.Header == nil {

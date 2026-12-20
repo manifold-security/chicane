@@ -332,6 +332,9 @@ func (p *PolicySubset) Validate() error {
 	seenDecoyIDs := make(map[string]struct{}, len(p.Decoys))
 	templateDecoyIDs := make(map[string]struct{}, len(p.Decoys))
 	decoyPathOwner := make(map[string]string)
+	entryDecoyTypeByPath := make(map[string]string)
+	secondaryDecoyPaths := make(map[string]string)
+	intentProbeCallbacks := make(map[string]string)
 	intentProbeCatchAllID := ""
 	for i, d := range p.Decoys {
 		if strings.TrimSpace(d.ID) == "" {
@@ -594,8 +597,17 @@ func (p *PolicySubset) Validate() error {
 			if d.Labyrinth.TarpitBaseMs > d.Labyrinth.TarpitMaxMs {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_base_ms (%d) must not exceed labyrinth.tarpit_max_ms (%d)", i, d.ID, d.Labyrinth.TarpitBaseMs, d.Labyrinth.TarpitMaxMs)
 			}
+			if d.Labyrinth.TarpitStartPage < 0 || d.Labyrinth.TarpitStartPage > maxLabyrinthPage {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_start_page %d must be between 0 and %d", i, d.ID, d.Labyrinth.TarpitStartPage, maxLabyrinthPage)
+			}
+			if d.Labyrinth.TarpitStartPage > 0 && d.Labyrinth.TarpitBaseMs == 0 {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_start_page requires labyrinth.tarpit_base_ms > 0 and labyrinth.tarpit_max_ms > 0", i, d.ID)
+			}
 			if d.Labyrinth.DeadEndPage < 0 || d.Labyrinth.DeadEndPage > maxLabyrinthPage {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_page %d must be between 0 and %d", i, d.ID, d.Labyrinth.DeadEndPage, maxLabyrinthPage)
+			}
+			if d.Labyrinth.DeadEndPage > 0 && d.Labyrinth.TarpitStartPage > d.Labyrinth.DeadEndPage {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_start_page (%d) must not exceed labyrinth.dead_end_page (%d)", i, d.ID, d.Labyrinth.TarpitStartPage, d.Labyrinth.DeadEndPage)
 			}
 			if d.Labyrinth.DeadEndStatus != 0 {
 				if d.Labyrinth.DeadEndPage == 0 {
@@ -910,6 +922,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths[%d] %q duplicates another path on the same decoy", i, d.ID, j, rpNorm)
 				}
 				claimPaths[rpNorm] = struct{}{}
+				secondaryDecoyPaths[rpNorm] = d.ID
 			}
 		}
 		if d.Type == "synthetic_cloud_trap" {
@@ -932,6 +945,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.presign_paths[%d] %q duplicates another path on the same decoy", i, d.ID, j, ppNorm)
 				}
 				claimPaths[ppNorm] = struct{}{}
+				secondaryDecoyPaths[ppNorm] = d.ID
 			}
 		}
 		if d.Type == "intent_probe" {
@@ -960,6 +974,7 @@ func (p *PolicySubset) Validate() error {
 				return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q duplicates a bait path on the same decoy", i, d.ID, cbNorm)
 			}
 			claimPaths[cbNorm] = struct{}{}
+			intentProbeCallbacks[cbNorm] = d.ID
 			if p.DecoyVHost.Enabled && p.DecoyVHost.robotsDisallowAll() {
 				if _, hasRobots := claimPaths["/robots.txt"]; hasRobots {
 					return fmt.Errorf("decoys[%d] (%q) intent_probe must not claim reserved /robots.txt when decoy_vhost.robots_disallow_all is enabled", i, d.ID)
@@ -971,6 +986,9 @@ func (p *PolicySubset) Validate() error {
 				return fmt.Errorf("decoys[%d] (%q) path %q collides with decoy %q", i, d.ID, norm, owner)
 			}
 			decoyPathOwner[norm] = d.ID
+			if d.Type != "stateful_shadow_crud" && intentProbeCallbacks[norm] == "" && secondaryDecoyPaths[norm] == "" {
+				entryDecoyTypeByPath[norm] = d.Type
+			}
 			for _, sp := range p.Routing.StaticPrefixes {
 				if strings.HasPrefix(norm, sp) {
 					return fmt.Errorf("decoys[%d] (%q) path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
@@ -1025,6 +1043,9 @@ func (p *PolicySubset) Validate() error {
 			hasLabyrinthDecoy = true
 			break
 		}
+	}
+	if err := validateResponseBreadcrumbs(p, decoyPathOwner, entryDecoyTypeByPath, secondaryDecoyPaths, intentProbeCallbacks, hasLabyrinthDecoy); err != nil {
+		return err
 	}
 	hasCELLabyrinth := false
 	for i, r := range p.Rules {

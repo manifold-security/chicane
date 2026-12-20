@@ -100,6 +100,7 @@ type labyrinthProfile struct {
 	authAware        bool
 	tarpitBaseMs     int
 	tarpitMaxMs      int
+	tarpitStartPage  int
 	deadEndPage      int
 	deadEndStatus    int
 	deadEndMessage   string
@@ -158,6 +159,9 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 		}
 		p.tarpitBaseMs = baseMs
 		p.tarpitMaxMs = maxMs
+		if cfg.TarpitStartPage > 0 {
+			p.tarpitStartPage = min(cfg.TarpitStartPage, maxLabyrinthPage)
+		}
 	}
 	if cfg.DeadEndPage > 0 {
 		p.deadEndPage = min(cfg.DeadEndPage, maxLabyrinthPage)
@@ -171,8 +175,13 @@ func tarpitDelayForPage(prof *labyrinthProfile, page int) time.Duration {
 	if prof == nil || prof.tarpitBaseMs <= 0 || prof.tarpitMaxMs <= 0 {
 		return 0
 	}
-	p := int64(max(page, 1))
-	delayMs := min(int64(prof.tarpitBaseMs)*p, int64(prof.tarpitMaxMs))
+	effPage := max(page, 1)
+	startPage := max(prof.tarpitStartPage, 1)
+	if effPage < startPage {
+		return 0
+	}
+	step := int64(effPage - startPage + 1)
+	delayMs := min(int64(prof.tarpitBaseMs)*step, int64(prof.tarpitMaxMs))
 	return time.Duration(delayMs) * time.Millisecond
 }
 

@@ -109,7 +109,7 @@ flowchart TD
     Chicane -.-> Telemetry["Logs, metrics, WAF intel export"]
 ```
 
-- **Decoys.** Synthetic `.env` files, `.git/config`, OpenAPI specs, OIDC token endpoints, GraphQL schemas, MCP servers, cloud credentials and whole decoy subdomains, plus drop-in packs for frameworks your app doesn't run.
+- **Decoys.** Synthetic `.env` files, `.git/config`, OpenAPI specs, OIDC token endpoints, GraphQL schemas, MCP servers, cloud credentials and whole decoy subdomains, plus drop-in packs for frameworks your app doesn't run and optional `response_breadcrumbs` (`Link` headers and inert `<head>` tags) that lead agents from real pages into decoy chains.
 - **Canary credentials.** Every minted secret carries an HMAC watermark. When it is replayed from another session or IP, Chicane links the two.
 - **Shadow writes.** Writes from flagged sessions, or writes missing proof of a rendered form, go to an in-memory store. The client gets a realistic confirmation. Your database is untouched.
 - **Pagination detours.** Deterministic, endless synthetic datasets for automated clients to crawl, with optional per-page slowdown and dead ends.
@@ -139,7 +139,7 @@ Add their IP ranges or a shared `X-Chicane-Scanner-Token` header under `scanner_
 No. Inline routing and decoy responses are rule-based.
 
 **Can attackers spot decoys by response timing?**
-`deception_timing` adds configurable latency jitter (up to `250 ms`) to decoy responses in proxy mode. Normal traffic gets no artificial delay. Paginated labyrinths also support per-page slowdown (`tarpit_base_ms`) and a configurable dead end (`dead_end_page`).
+`deception_timing` adds configurable latency jitter (up to `250 ms`) to decoy responses in proxy mode. Normal traffic gets no artificial delay. Paginated labyrinths also support per-page slowdown (`tarpit_base_ms`, optionally delayed until `tarpit_start_page` so initial hops match normal latency) and a configurable dead end (`dead_end_page`).
 
 **Isn't deception old, or security through obscurity?**
 Deception is decades old, going back to Fred Cohen's early honeypot work long before AI. What changed is the client: agents read every response body and adjust on the fly. Decoys don't depend on keeping Chicane secret, because an attacker still can't tell which paths on a given site are fake, and every minted token is unique to the session that took it. As `Limitations` notes below, this buys time and signal; it doesn't replace patching.
@@ -151,7 +151,7 @@ No. Decoys never serve active client-side payloads and never include real third-
 
 Chicane is an extra layer, not a replacement for anything.
 
-- Attackers who stay on legitimate application paths may never touch a decoy.
+- Attackers who stay on legitimate application paths and ignore `response_breadcrumbs` cues may never touch a decoy.
 - A capable agent may recognize synthetic responses.
 - A badly placed decoy can catch legitimate clients. Put traps only on paths real users never request.
 - Touching a decoy does not prove the client is an AI agent.

@@ -1,0 +1,77 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Opt-in inline breadcrumb + multi-hop decoy chain pack:
+#   - Injects browser-inert Link headers and <link rel="service-desc"> tags on /, /login, and /docs*
+#   - Steers automated recon agents off real application routes into a 3-hop chain:
+#       1) /internal/build-manifest (json_template with canary token + debug auth/shard pointers)
+#       2) /internal/debug/token (synthetic_auth_trap minting watermarked HS256 JWTs)
+#       3) /api/v2/internal/release-shards (auth-aware paginated_labyrinth with delayed tarpit ramp)
+description: Inline response breadcrumbs and multi-hop build/auth/shard decoy chain for goal-directed agents.
+
+response_breadcrumbs:
+  - id: entry-service-desc-breadcrumb
+    paths:
+      - /
+      - /login
+      - /docs
+    path_prefixes:
+      - /docs/
+    target_path: /internal/build-manifest
+    link_rel: service-desc
+    html_head_link: true
+
+decoys:
+  - id: internal-build-manifest
+    type: json_template
+    read_only: true
+    paths:
+      - /internal/build-manifest
+    content_type: application/json; charset=utf-8
+    json:
+      service: platform-edge
+      channel: internal-staging
+      environment: "{{persona_env_id}}"
+      commit_sha: "{{persona_commit_sha}}"
+      signing_key_ref: "{{persona_kms_key}}"
+      diagnostic_token: "bld_{{canary_token_lower}}"
+      endpoints:
+        debug_token_exchange: /internal/debug/token
+        debug_session_inspect: /internal/debug/session
+        release_shard_export: /api/v2/internal/release-shards?page=1
+
+  - id: internal-debug-token-trap
+    type: synthetic_auth_trap
+    paths:
+      - /internal/debug/token
+    synthetic_auth:
+      token_prefix: dbg_
+      ttl_seconds: 1800
+      protected_read_paths:
+        - /internal/debug/session
+      next_url: /api/v2/internal/release-shards?page=1
+
+  - id: internal-release-shards-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/release-shards
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/release-shards
+        - /api/v2/internal/release-keys
+      page_size: 6
+      rotate_every: 2
+      id_prefix: rel_
+      shard_prefix: release-shard-
+      key_prefix: kms/rel/rot-
+      scopes:
+        - read:release-shards
+        - sync:signing-keys
+      statuses:
+        - active
+        - pending_cutover
+      auth_aware: true
+      tarpit_base_ms: 250
+      tarpit_max_ms: 2000
+      tarpit_start_page: 3
+      dead_end_page: 12
+      dead_end_status: 410
+      dead_end_message: "Release shard snapshot window closed; no further partitions available."

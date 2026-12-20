@@ -135,6 +135,7 @@ func (s *Server) handleRequestHeaders(
 	rc.Method = strings.ToUpper(rc.RawMethod)
 	rc.RawPath = cmp.Or(rc.Headers[":path"], "/")
 	rc.Path, rc.SuspiciousPath = normalizePath(rc.RawPath)
+	rc.PathTrailingSlash = hasCleanTrailingSlash(rc.RawPath, rc.SuspiciousPath)
 	// Refuse static fast-path when raw path contains traversal/dot-segment/double-slash anomalies.
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.DeferStaticCredit = rc.IsStatic && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
@@ -465,6 +466,42 @@ func (s *Server) handleResponseHeaders(
 	staged, hasCommittedHdr := responseMutationStaged(respHdrs)
 	if rc != nil {
 		rc.UpstreamMutationStaged = staged
+		if len(s.breadcrumbs) > 0 && respHdrs != nil && respHdrs.GetHeaders() != nil {
+			rc.ResponseHeadersPresent = true
+			hdrs := respHdrs.GetHeaders().GetHeaders()
+			hdrSet := make(map[string]struct{}, len(hdrs))
+			for _, h := range hdrs {
+				low := strings.ToLower(h.GetKey())
+				if low == "" || low[0] == ':' {
+					continue
+				}
+				hdrSet[low] = struct{}{}
+				if low == "content-type" && rc.ResponseContentType == "" {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					rc.ResponseContentType = val
+				} else if low == "cache-control" {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					if val != "" {
+						rc.ResponseCacheControl = append(rc.ResponseCacheControl, val)
+					}
+				} else if low == "surrogate-control" {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					if val != "" {
+						rc.ResponseSurrogateControl = append(rc.ResponseSurrogateControl, val)
+					}
+				}
+			}
+			rc.UpstreamResponseHeaderSet = hdrSet
+		}
 	}
 	muts, immResp := s.evaluateResponseCore(rc, responseStatusCode(respHdrs), true)
 	if immResp != nil {
@@ -485,6 +522,10 @@ func (s *Server) handleResponseHeaders(
 	if len(muts) > 0 {
 		setHeaders = make([]*corev3.HeaderValueOption, 0, len(muts))
 		for k, v := range muts {
+			if isBreadcrumbCacheControlKey(k) {
+				setHeaders = append(setHeaders, headerOptOverwrite(k, v))
+				continue
+			}
 			setHeaders = append(setHeaders, headerOpt(k, v))
 		}
 	}
@@ -512,6 +553,9 @@ func (s *Server) evaluateResponseCore(
 	statusCode int,
 	allowLabyrinthReplace bool,
 ) (map[string]string, *extprocv3.ProcessingResponse) {
+	if rc != nil {
+		rc.ResponseStatusCode = statusCode
+	}
 	now := time.Now()
 	respOK := statusCode >= 200 && statusCode < 300
 	if s.entityGraphStage != nil {

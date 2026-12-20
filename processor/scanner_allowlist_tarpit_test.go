@@ -489,6 +489,72 @@ decoys:
 		Labyrinth: &LabyrinthConfig{TarpitBaseMs: 100},
 	}}
 	must.ErrorContains(halfTarpit.Validate(), "tarpit_max_ms")
+
+	// Validation rejects tarpit_start_page without tarpit_base_ms or exceeding dead_end_page.
+	orphanStart := *pol
+	orphanStart.Decoys = []DecoySpec{{
+		ID:        "orphan_start",
+		Type:      "paginated_labyrinth",
+		Paths:     []string{"/api/v2/internal/orphan"},
+		Labyrinth: &LabyrinthConfig{TarpitStartPage: 3},
+	}}
+	must.ErrorContains(orphanStart.Validate(), "tarpit_start_page")
+
+	pastDeadEnd := *pol
+	pastDeadEnd.Decoys = []DecoySpec{{
+		ID:    "past_dead",
+		Type:  "paginated_labyrinth",
+		Paths: []string{"/api/v2/internal/past"},
+		Labyrinth: &LabyrinthConfig{
+			TarpitBaseMs:    100,
+			TarpitMaxMs:     500,
+			TarpitStartPage: 6,
+			DeadEndPage:     4,
+		},
+	}}
+	must.ErrorContains(pastDeadEnd.Validate(), "must not exceed labyrinth.dead_end_page")
+
+	// Delayed tarpit ramp (tarpit_start_page: 3): pages 1-2 stay at origin-parity jitter (<= 30ms),
+	// while page 3 starts at 1*base (120ms) and page 4 ramps to 2*base (240ms).
+	rampPol := *pol
+	rampPol.DeceptionTiming = DeceptionTimingConfig{MinMs: 5, MaxMs: 25}
+	rampPol.Decoys = []DecoySpec{{
+		ID:    "ramp_lab",
+		Type:  "paginated_labyrinth",
+		Paths: []string{"/api/v2/internal/ramp-export"},
+		Labyrinth: &LabyrinthConfig{
+			HopPaths:        []string{"/api/v2/internal/ramp-export"},
+			PageSize:        2,
+			TarpitBaseMs:    120,
+			TarpitMaxMs:     400,
+			TarpitStartPage: 3,
+		},
+	}}
+	must.NoError(rampPol.Validate())
+	rampSrv := NewServer(&rampPol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = rampSrv.Close() })
+
+	_, rDec1 := rampSrv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/ramp-export?page=1", hdrs, true)
+	must.Equal(HTTPActionImmediate, rDec1.Action)
+	is.LessOrEqual(rDec1.Immediate.DeceptionDelay, 25*time.Millisecond)
+	var rp1 wasterPayload
+	must.NoError(json.Unmarshal(rDec1.Immediate.Body, &rp1))
+
+	_, rDec2 := rampSrv.EvaluateHTTPHeaders(http.MethodGet, rp1.NextURL, hdrs, true)
+	must.Equal(HTTPActionImmediate, rDec2.Action)
+	is.LessOrEqual(rDec2.Immediate.DeceptionDelay, 25*time.Millisecond)
+	var rp2 wasterPayload
+	must.NoError(json.Unmarshal(rDec2.Immediate.Body, &rp2))
+
+	_, rDec3 := rampSrv.EvaluateHTTPHeaders(http.MethodGet, rp2.NextURL, hdrs, true)
+	must.Equal(HTTPActionImmediate, rDec3.Action)
+	is.Equal(120*time.Millisecond, rDec3.Immediate.DeceptionDelay)
+	var rp3 wasterPayload
+	must.NoError(json.Unmarshal(rDec3.Immediate.Body, &rp3))
+
+	_, rDec4 := rampSrv.EvaluateHTTPHeaders(http.MethodGet, rp3.NextURL, hdrs, true)
+	must.Equal(HTTPActionImmediate, rDec4.Action)
+	is.Equal(240*time.Millisecond, rDec4.Immediate.DeceptionDelay)
 }
 
 func TestStandaloneAndRepoSafeLuresAndStackPacks(t *testing.T) {
@@ -552,6 +618,7 @@ func TestStandaloneAndRepoSafeLuresAndStackPacks(t *testing.T) {
 		"non_java_stack.yaml",
 		"non_python_rails_stack.yaml",
 		"cloud_infra_decoys.yaml",
+		"inline_breadcrumbs.yaml",
 	}
 	for _, pf := range packFiles {
 		raw, readErr := os.ReadFile(filepath.Join(policiesDir, "packs", pf))
@@ -570,6 +637,7 @@ imports:
   - packs/non_java_stack.yaml
   - packs/non_python_rails_stack.yaml
   - packs/cloud_infra_decoys.yaml
+  - packs/inline_breadcrumbs.yaml
 `
 	sitePath := filepath.Join(tmpDir, "site.yaml")
 	must.NoError(os.WriteFile(sitePath, []byte(siteYAML), 0o600))
@@ -577,5 +645,6 @@ imports:
 	combined, err := LoadPolicy(sitePath)
 	must.NoError(err)
 	must.NoError(combined.Validate())
-	is.GreaterOrEqual(len(combined.Decoys), 25)
+	is.GreaterOrEqual(len(combined.Decoys), 28)
+	is.Len(combined.ResponseBreadcrumbs, 1)
 }
