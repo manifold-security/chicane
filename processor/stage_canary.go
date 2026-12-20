@@ -617,17 +617,23 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	}
 
 	statusCode := typev3.StatusCode_OK
+	var publicHdrs map[string]string
 	if d.StatusCode != nil {
 		switch *d.StatusCode {
 		case http.StatusBadRequest:
 			statusCode = typev3.StatusCode_BadRequest
 		case http.StatusNotFound:
 			statusCode = typev3.StatusCode_NotFound
+		case http.StatusMethodNotAllowed:
+			statusCode = typev3.StatusCode_MethodNotAllowed
+			// RFC 9110 §15.5.6 & §10.2.1: 405 responses must carry an Allow header; an empty
+			// field value signals no methods are supported on this disabled decoy resource.
+			publicHdrs = map[string]string{"allow": ""}
 		case http.StatusUnprocessableEntity:
 			statusCode = typev3.StatusCode_UnprocessableEntity
 		}
 	}
-	return s.srv.immediateResponse(statusCode, ct, bodyBytes, nil, dbgHdrs)
+	return s.srv.immediateResponse(statusCode, ct, bodyBytes, publicHdrs, dbgHdrs)
 }
 
 const (

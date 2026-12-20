@@ -402,6 +402,49 @@ func TestStackCoherentDecoyStatusCodeStrictValidationAndOmitCursorHeader(t *test
 	}}
 	must.ErrorContains(badLabStatus.Validate(), "status_code")
 
+	// 3b. status_code 405 is accepted on text_template/json_template decoys (emitting RFC 9110 Allow
+	//     header without advertising the rejected method) and rejected when combined with read_only.
+	ok405Pol := *pol
+	ok405Pol.Decoys = []DecoySpec{{
+		ID:          "xmlrpc-405",
+		Type:        "text_template",
+		Paths:       []string{"/xmlrpc.php"},
+		StatusCode:  new(http.StatusMethodNotAllowed),
+		ContentType: "text/plain; charset=utf-8",
+		Body:        "XML-RPC services are disabled on this site.",
+	}}
+	must.NoError(ok405Pol.Validate())
+	srv405 := NewServer(&ok405Pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv405.Close() })
+	_, dec405Get := srv405.EvaluateHTTPHeaders(http.MethodGet, "/xmlrpc.php", map[string]string{
+		"x-envoy-external-address": "198.51.100.88",
+		"cookie":                   "sid=xmlrpc-405-test",
+	}, true)
+	must.NotNil(dec405Get.Immediate)
+	is.Equal(http.StatusMethodNotAllowed, dec405Get.Immediate.StatusCode)
+	allowGet, hasAllowGet := dec405Get.Immediate.Headers["allow"]
+	is.True(hasAllowGet, "405 GET must include RFC 9110 Allow header")
+	is.Empty(allowGet)
+	_, dec405Post := srv405.EvaluateHTTPHeaders(http.MethodPost, "/xmlrpc.php", map[string]string{
+		"x-envoy-external-address": "198.51.100.88",
+		"cookie":                   "sid=xmlrpc-405-test",
+	}, true)
+	must.NotNil(dec405Post.Immediate)
+	is.Equal(http.StatusMethodNotAllowed, dec405Post.Immediate.StatusCode)
+	allowPost, hasAllowPost := dec405Post.Immediate.Headers["allow"]
+	is.True(hasAllowPost, "405 POST must include RFC 9110 Allow header")
+	is.Empty(allowPost)
+
+	badReadOnly405 := *pol
+	badReadOnly405.Decoys = []DecoySpec{{
+		ID:         "bad-ro-405",
+		Type:       "text_template",
+		Paths:      []string{"/xmlrpc.php"},
+		StatusCode: new(http.StatusMethodNotAllowed),
+		ReadOnly:   new(true),
+	}}
+	must.ErrorContains(badReadOnly405.Validate(), "read_only cannot be combined with status_code 405")
+
 	// 4. YAML decoding rejects explicit null on status_code and labyrinth.omit_cursor_header.
 	tmpDir := t.TempDir()
 	nullStatusPath := filepath.Join(tmpDir, "null_status.yaml")
