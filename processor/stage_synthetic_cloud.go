@@ -1303,7 +1303,7 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 	} else {
 		persona = s.srv.personaForCaller(rc)
 	}
-	_, unlockEndpoint, _ := s.resolveLinks(rc.Mode, cloud)
+	_, unlockEndpoint, nextURL := s.resolveLinks(rc.Mode, cloud)
 	if bucket == "" {
 		bucket = cmp.Or(cloud.bucketName, "ops-archive-backups-"+persona.Shard)
 	}
@@ -1325,6 +1325,8 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 	}
 	if unlockEndpoint != "" {
 		payload["unlock_endpoint"] = unlockEndpoint
+	} else if nextURL != "" {
+		payload["audit_feed_url"] = nextURL
 	}
 	body, _ := json.Marshal(payload)
 

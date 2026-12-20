@@ -2680,7 +2680,7 @@ decoys:
 	// 2. DoS check cap bounds HMAC evaluations on adversarial payloads.
 	spam := strings.Repeat("AbCdEfGhIjKlMnOpQrSt ", maxOpaqueCanaryChecks+50)
 	checks := 0
-	srv.extractOpaqueB62Canaries(spam, canarySourceBody, &checks, func(string, canarySource, bool) {})
+	srv.extractOpaqueB62Canaries(spam, canarySourceBody, &checks, maxOpaqueCanaryChecks, func(string, canarySource, bool) {})
 	is.Equal(maxOpaqueCanaryChecks, checks)
 
 	// 3. Decoy mints distinct 20-char and 32-char tokens; both exchange at /api/ops/token and trigger cross-session replay.
@@ -2804,4 +2804,26 @@ decoys:
 	is.False(hasPresignFeed)
 	is.Equal("/api/ops/restore/verify", presignMan["unlock_endpoint"])
 	is.Regexp(`^stsr_[0-9A-Za-z]{20}$`, presignMan["encryption_lease"])
+
+	// 6. KYA-deferred body+query scan reserves Base62 verification slots for query parameters.
+	kyaRC := &RequestContext{
+		Method:      http.MethodPost,
+		Path:        "/api/leads",
+		RawPath:     "/api/leads?ref=" + barePatB62,
+		SessionHash: srv.sessionHashFromHeaders(reconHdrs),
+		RawBody:     []byte(spam),
+	}
+	_, matchedSrc, matchedOK := srv.detectCanaryTokenReplay(kyaRC, true, true)
+	must.True(matchedOK, "body Base62 noise must not starve reserved query Base62 verification slots")
+	is.Equal(canarySourceQuery, matchedSrc)
+
+	// 7. Rolling-upgrade reader-first compatibility mode (EXTPROC_LEGACY_HEX_CANARIES=true).
+	t.Setenv("EXTPROC_LEGACY_HEX_CANARIES", "true")
+	legPol := *pol
+	legSrv := NewServer(&legPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = legSrv.Close() })
+	is.Equal("abcdef012345", legSrv.encodeOpaqueB62Canary("ABCDEF012345", "canary", false))
+	decLeg20, okLeg20 := legSrv.decodeOpaqueB62Canary(srv.encodeOpaqueB62Canary("ABCDEF012345", "canary", false))
+	must.True(okLeg20)
+	is.Equal("ABCDEF012345", decLeg20)
 }

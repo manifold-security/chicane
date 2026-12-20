@@ -33,6 +33,7 @@ const (
 	canaryOpaqueB62MaxHi             = uint64(8891472)     // floor(62^20 / 2^96)
 	canaryOpaqueB62Pow6              = uint64(56800235584) // 62^6
 	maxOpaqueCanaryChecks            = 64
+	reservedOpaqueQueryChecks        = 16
 	maxCanaryRemoteLookups           = 64
 	reservedCanaryQueryRemoteLookups = 16
 	canaryIPTaintTTL                 = 10 * time.Minute
@@ -1313,7 +1314,13 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 	scanRaw := func(raw string, src canarySource) {
 		// Emit keyed opaque Base62 tokens first (55-bit MAC, zero false positives) so unrelated
 		// hex runs later in the payload cannot crowd them out of bounded remote Valkey batches.
-		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, handleCandidate)
+		// Reserve query capacity when scanning headers+body+query together (KYA-deferred path)
+		// so body alphanumeric noise cannot starve query Base62 verification.
+		opaqueLimit := maxOpaqueCanaryChecks
+		if src == canarySourceBody && includeHeadersQuery {
+			opaqueLimit -= reservedOpaqueQueryChecks
+		}
+		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, handleCandidate)
 		extractCanaryHexRuns(raw, src, handleCandidate)
 	}
 
@@ -1552,6 +1559,8 @@ func (s *Server) deriveOpaqueB62Ext(core20 []byte) [canaryOpaqueB62ExtLen]byte {
 // opaque Base62 token (20 chars when long==false, 32 chars when long==true) authenticated by
 // a 55-bit keyed HMAC tag (126-bit total MAC for long tokens). Every character position is
 // uniformly distributed across [0-9A-Za-z] with zero constant prefix or hex-length fingerprint.
+// During two-phase rolling upgrades from hex-only replicas, setting EXTPROC_LEGACY_HEX_CANARIES=true
+// keeps issuance in 12-hex compatibility mode while all replicas deploy the dual-format reader.
 func (s *Server) encodeOpaqueB62Canary(bareHex, domainTag string, long bool) string {
 	if s == nil || len(bareHex) != canaryTokenLen {
 		return ""
@@ -1559,6 +1568,9 @@ func (s *Server) encodeOpaqueB62Canary(bareHex, domainTag string, long bool) str
 	var canaryBytes [6]byte
 	if n, err := hex.Decode(canaryBytes[:], []byte(bareHex)); err != nil || n != len(canaryBytes) {
 		return ""
+	}
+	if s.legacyHexCanaries {
+		return strings.ToLower(bareHex)
 	}
 
 	var saltIn [6 + 32]byte
@@ -1674,8 +1686,8 @@ func (s *Server) decodeOpaqueB62Canary(seg string) (string, bool) {
 
 // extractOpaqueB62Canaries scans raw for maximal contiguous [0-9A-Za-z] runs of length 20 or 32
 // and emits decoded 12-hex canary tokens that pass keyed MAC verification. Checks are capped by
-// maxOpaqueCanaryChecks across the request to prevent CPU DoS on large payloads.
-func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, checks *int, emit func(tok string, source canarySource, isUUID bool)) {
+// limit (up to maxOpaqueCanaryChecks across the request) to prevent CPU DoS on large payloads.
+func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, checks *int, limit int, emit func(tok string, source canarySource, isUUID bool)) {
 	if s == nil || len(raw) < canaryOpaqueB62Len {
 		return
 	}
@@ -1694,7 +1706,7 @@ func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, check
 			continue
 		}
 		if checks != nil {
-			if *checks >= maxOpaqueCanaryChecks {
+			if *checks >= limit {
 				return
 			}
 			*checks++

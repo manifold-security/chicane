@@ -577,6 +577,7 @@ type Server struct {
 	breadcrumbs                 []compiledBreadcrumb
 	hasHTMLBreadcrumbs          bool
 	cachedPersonaDomain         string
+	legacyHexCanaries           bool
 }
 
 // NewServer constructs a policy-driven Envoy ext_proc gRPC server with composable default stages.
@@ -661,6 +662,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		breadcrumbs:                 breadcrumbs,
 		hasHTMLBreadcrumbs:          hasHTMLBreadcrumbs,
 		cachedPersonaDomain:         personaDom,
+		legacyHexCanaries:           isTruthyEnv(os.Getenv("EXTPROC_LEGACY_HEX_CANARIES")),
 		redis:                       NewRedisMirror(cfg.RedisAddr, logger, cfg.RedisTLSPQOnly),
 		logger:                      logger,
 		hashSaltBytes:               saltBytes,
@@ -941,6 +943,11 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 // RedisEnabled reports whether the optional Redis/Valkey mirror initialized successfully.
 func (s *Server) RedisEnabled() bool {
 	return s.redis.Enabled()
+}
+
+func isTruthyEnv(raw string) bool {
+	v := strings.ToLower(strings.TrimSpace(raw))
+	return v == "1" || v == "true" || v == "yes"
 }
 
 func (s *Server) tier2ConfirmThreshold() float64 {
