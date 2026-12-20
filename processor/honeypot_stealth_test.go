@@ -2566,7 +2566,7 @@ decoys:
     content_type: text/plain; charset=utf-8
     body: |
       GITLAB_PAT=glpat-{{canary_token_b62}}
-      SANITY_READ_TOKEN=skp-{{canary_token_b62_long}}-ro
+      SANITY_READ_TOKEN=skp-{{canary_token_b62_long}}
   - id: ops-token
     type: synthetic_auth_trap
     paths: ["/api/ops/token"]
@@ -2692,7 +2692,7 @@ decoys:
 	must.Equal(HTTPActionImmediate, decEnv.Action)
 	envBody := string(decEnv.Immediate.Body)
 	mPat := regexp.MustCompile(`GITLAB_PAT=(glpat-([0-9A-Za-z]{20}))`).FindStringSubmatch(envBody)
-	mSan := regexp.MustCompile(`SANITY_READ_TOKEN=(skp-([0-9A-Za-z]{32})-ro)`).FindStringSubmatch(envBody)
+	mSan := regexp.MustCompile(`SANITY_READ_TOKEN=(skp-([0-9A-Za-z]{32}))`).FindStringSubmatch(envBody)
 	must.Len(mPat, 3)
 	must.Len(mSan, 3)
 	fullPat, barePatB62 := mPat[1], mPat[2]
@@ -2714,13 +2714,15 @@ decoys:
 		jti, _ := tokResp["token_id"].(string)
 		is.Regexp(`^opk_[0-9A-Za-z]{20}$`, jti)
 	}
-	rcBadAuth, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/ops/token", map[string]string{
-		"x-envoy-external-address": "198.51.100.40",
-		"cookie":                   "sid=recon-sess",
-		"content-type":             "application/json",
-	}, false)
-	decBadAuth := srv.EvaluateHTTPBody(rcBadAuth, []byte(`{"client_secret":"glpat-0123456789ABCDEFGHIJ"}`), false)
-	is.Equal(http.StatusUnauthorized, decBadAuth.Immediate.StatusCode)
+	for _, badCred := range []string{"glpat-0123456789ABCDEFGHIJ", fullPat + "-trailing"} {
+		rcBadAuth, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/ops/token", map[string]string{
+			"x-envoy-external-address": "198.51.100.40",
+			"cookie":                   "sid=recon-sess",
+			"content-type":             "application/json",
+		}, false)
+		decBadAuth := srv.EvaluateHTTPBody(rcBadAuth, []byte(`{"client_secret":"`+badCred+`"}`), false)
+		is.Equal(http.StatusUnauthorized, decBadAuth.Immediate.StatusCode, "credential %q must be rejected", badCred)
+	}
 
 	// Cross-session replay via Authorization header, JSON body, and query parameter shadows new sessions.
 	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/real-route", map[string]string{
@@ -2805,16 +2807,17 @@ decoys:
 	is.Equal("/api/ops/restore/verify", presignMan["unlock_endpoint"])
 	is.Regexp(`^stsr_[0-9A-Za-z]{20}$`, presignMan["encryption_lease"])
 
-	// 6. KYA-deferred body+query scan reserves Base62 verification slots for query parameters.
+	// 6. Header AND body Base62 noise must not starve reserved query Base62 verification slots.
 	kyaRC := &RequestContext{
 		Method:      http.MethodPost,
 		Path:        "/api/leads",
 		RawPath:     "/api/leads?ref=" + barePatB62,
+		Headers:     map[string]string{"authorization": "Bearer " + spam, "cookie": spam},
 		SessionHash: srv.sessionHashFromHeaders(reconHdrs),
 		RawBody:     []byte(spam),
 	}
 	_, matchedSrc, matchedOK := srv.detectCanaryTokenReplay(kyaRC, true, true)
-	must.True(matchedOK, "body Base62 noise must not starve reserved query Base62 verification slots")
+	must.True(matchedOK, "header+body Base62 noise must not starve reserved query Base62 verification slots")
 	is.Equal(canarySourceQuery, matchedSrc)
 
 	// 7. Rolling-upgrade reader-first compatibility mode (EXTPROC_LEGACY_HEX_CANARIES=true).

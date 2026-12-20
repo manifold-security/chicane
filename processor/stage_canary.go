@@ -758,8 +758,9 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 }
 
 type canaryCandidate struct {
-	token  string
-	source canarySource
+	token    string
+	source   canarySource
+	verified bool
 }
 
 func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
@@ -1268,7 +1269,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 		pendingIssuers = append(pendingIssuers, pendingQueryIssuer{tok: tok, owner: owner})
 	}
 
-	handleCandidate := func(tok string, source canarySource, isUUID bool) {
+	handleCandidateVerified := func(tok string, source canarySource, isUUID, verified bool) {
 		if matched && matchedEnforceable && matchedSource >= topSource {
 			return
 		}
@@ -1293,6 +1294,9 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 				if source > remoteMisses[i].source {
 					remoteMisses[i].source = source
 				}
+				if verified {
+					remoteMisses[i].verified = true
+				}
 				return
 			}
 		}
@@ -1303,24 +1307,39 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 			limit -= reservedCanaryQueryRemoteLookups
 		}
 		if nRemote < limit {
-			remoteMisses[nRemote] = canaryCandidate{token: tok, source: source}
+			remoteMisses[nRemote] = canaryCandidate{token: tok, source: source, verified: verified}
 			nRemote++
 			return
 		}
+		// Never drop a MAC-verified Base62 candidate behind unverified 12-hex runs from an earlier pass.
+		if verified {
+			evictBound := min(nRemote, limit)
+			for i := evictBound - 1; i >= 0; i-- {
+				if !remoteMisses[i].verified {
+					remoteMisses[i] = canaryCandidate{token: tok, source: source, verified: true}
+					remoteCapped = true
+					return
+				}
+			}
+		}
 		remoteCapped = true
+	}
+	handleCandidate := func(tok string, source canarySource, isUUID bool) {
+		handleCandidateVerified(tok, source, isUUID, false)
+	}
+	handleVerifiedCandidate := func(tok string, source canarySource, isUUID bool) {
+		handleCandidateVerified(tok, source, isUUID, true)
 	}
 
 	opaqueChecks := 0
 	scanRaw := func(raw string, src canarySource) {
-		// Emit keyed opaque Base62 tokens first (55-bit MAC, zero false positives) so unrelated
-		// hex runs later in the payload cannot crowd them out of bounded remote Valkey batches.
-		// Reserve query capacity when scanning headers+body+query together (KYA-deferred path)
-		// so body alphanumeric noise cannot starve query Base62 verification.
+		// Reserve query verification slots across ALL non-query sources (headers, cookies, Basic Auth,
+		// and body) whenever query scanning is active so earlier noise can never starve query canaries.
 		opaqueLimit := maxOpaqueCanaryChecks
-		if src == canarySourceBody && includeHeadersQuery {
+		if src != canarySourceQuery && includeHeadersQuery {
 			opaqueLimit -= reservedOpaqueQueryChecks
 		}
-		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, handleCandidate)
+		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, handleVerifiedCandidate)
 		extractCanaryHexRuns(raw, src, handleCandidate)
 	}
 
@@ -1718,8 +1737,8 @@ func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, check
 }
 
 // extractOpaqueB62CanaryFromCredential checks that trimmed is a single structured credential
-// containing only safe token characters [0-9A-Za-z_.-] and decodes any embedded 20-char or
-// 32-char opaque Base62 canary segment.
+// consisting of an optional safe prefix ([0-9A-Za-z_.-]* ending in a non-alphanumeric separator)
+// followed at the exact end by a 20-char or 32-char opaque Base62 canary segment.
 func (s *Server) extractOpaqueB62CanaryFromCredential(trimmed string) (string, bool) {
 	if s == nil || len(trimmed) < canaryOpaqueB62Len || len(trimmed) > 96 {
 		return "", false
@@ -1730,24 +1749,17 @@ func (s *Server) extractOpaqueB62CanaryFromCredential(trimmed string) (string, b
 			return "", false
 		}
 	}
-	i := 0
-	for i < len(trimmed) {
-		if !isASCIIAlphaNum(trimmed[i]) {
-			i++
-			continue
-		}
-		start := i
-		for i < len(trimmed) && isASCIIAlphaNum(trimmed[i]) {
-			i++
-		}
-		n := i - start
-		if n == canaryOpaqueB62Len || n == canaryOpaqueB62LongLen {
-			if tok, ok := s.decodeOpaqueB62Canary(trimmed[start:i]); ok {
-				return tok, true
-			}
-		}
+	// Find the trailing contiguous alphanumeric run and require it to end at len(trimmed).
+	end := len(trimmed)
+	start := end
+	for start > 0 && isASCIIAlphaNum(trimmed[start-1]) {
+		start--
 	}
-	return "", false
+	segLen := end - start
+	if segLen != canaryOpaqueB62Len && segLen != canaryOpaqueB62LongLen {
+		return "", false
+	}
+	return s.decodeOpaqueB62Canary(trimmed[start:end])
 }
 
 // extractCanaryHexRuns scans the full value for contiguous 12-char hex runs, skipping longer hex

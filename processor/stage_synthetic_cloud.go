@@ -1168,11 +1168,13 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 		"PresignedBackupUrl": presignedURL,
 		"TraceId":            traceID,
 	}
-	if authEndpoint != "" {
-		payload["TokenExchangeEndpoint"] = authEndpoint
-	}
-	if unlockEndpoint != "" {
-		payload["KmsElevationEndpoint"] = unlockEndpoint
+	if s.hasVerifiedSyntheticJWT(rc) {
+		if authEndpoint != "" {
+			payload["TokenExchangeEndpoint"] = authEndpoint
+		}
+		if unlockEndpoint != "" {
+			payload["KmsElevationEndpoint"] = unlockEndpoint
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
