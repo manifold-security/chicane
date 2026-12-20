@@ -82,6 +82,7 @@ var (
 	// so package identifiers like Facebook Android's "FBPN/com.facebook.katana" never false-positive.
 	extraScannerProductTokens = [...]string{
 		"caido", "feroxbuster", "katana", "dalfox", "xsstrike", "commix", "metasploit", "wfuzz",
+		"security-assessment",
 	}
 
 	// Fallback monitor token pattern classified as classic_script (100% INFO) when a UA does not

@@ -98,6 +98,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	reqQuietLog := uaInfo.quietElevatedLog && uaUnmodified && !rc.DuplicateUserAgent
 	disclosedModel := sanitizeLogValue(cmp.Or(rc.Headers["x-agent-model"], rc.Headers["x-llm-model"]), maxHeaderValueLen)
 	disclosedHarness := sanitizeLogValue(cmp.Or(rc.Headers["x-agent-harness"], rc.Headers["x-client-harness"]), maxHeaderValueLen)
+	if disclosedHarness == "" && strings.TrimSpace(rc.Headers["x-openhack-engagement"]) != "" {
+		disclosedHarness = "openhack"
+	}
 	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
 	hasBrowserNav := !rc.IsStatic && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string
