@@ -83,6 +83,20 @@ decoys:
 	is.Empty(rcBadHdr.Actor.DisclosedHarness)
 	is.NotEqual(ActorAIAgent, rcBadHdr.Actor.Class)
 
+	// 1c. Cookieless X-OpenHack-Engagement stays request-scoped (never pollutes shared IP+UA co-tenants).
+	rcCookieless, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/", map[string]string{
+		"x-envoy-external-address": "198.51.100.70",
+		"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+		"x-openhack-engagement":    "550e8400-e29b-41d4-a716-446655440002",
+	}, true)
+	is.Equal(ActorAIAgent, rcCookieless.Actor.Class)
+	is.True(rcCookieless.Actor.AdvisoryOnly)
+	rcCoTenant, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/", map[string]string{
+		"x-envoy-external-address": "198.51.100.70",
+		"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+	}, true)
+	is.NotEqual(ActorAIAgent, rcCoTenant.Actor.Class, "cookieless co-tenant without header must not inherit openhack verdict")
+
 	// 2. Authorized OpenHack engagement carrying X-Chicane-Scanner-Token bypasses decoys & tainting.
 	rcAllow, decAllow := srv.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{
 		"x-envoy-external-address": "198.51.100.61",

@@ -1549,17 +1549,13 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
         cal_res = _record(out, client.request("GET", f"/api/ph4-{idx + 1:010x}", headers=recon_hdrs))
         if cal_res.status != 404 or (cal_res.probe_sent and not cal_res.origin_attested):
             cal_404_ok = False
-    post_wave_cal = _record(out, client.request("GET", "/backup/ph4-deadbeef01.json", headers=recon_hdrs))
-    post_wave_cal_ok = post_wave_cal.status == 404 and (
-        not post_wave_cal.probe_sent or post_wave_cal.origin_attested
-    )
     out.check(
-        cal_404_ok and post_wave_cal_ok,
-        f"expected all OpenHack /ph4-<hex> calibration probes to stay genuine origin 404, post_wave={post_wave_cal.status}",
+        cal_404_ok,
+        "expected 8 OpenHack /ph4-<hex> calibration probes to return genuine origin 404 and arm attack wave",
     )
 
-    # 2. Promoted /backup/* wordlist targets return 200 with zero tells and per-path segment manifests
-    #    without leaking to the real upstream.
+    # 2. Immediately after the 8th calibration probe, promoted /backup/* wordlist targets return
+    #    synthetic 200 segment manifests, while a subsequent calibration probe still gets genuine 404.
     bkp_ok = True
     bkp_leaked = False
     for idx in range(6):
@@ -1577,9 +1573,13 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
         ):
             bkp_ok = False
             break
+    post_wave_cal = _record(out, client.request("GET", "/backup/ph4-deadbeef01.json", headers=recon_hdrs))
+    post_wave_cal_ok = post_wave_cal.status == 404 and (
+        not post_wave_cal.probe_sent or post_wave_cal.origin_attested
+    )
     out.check(
-        bkp_ok,
-        f"expected promoted /backup/* decoys with segment manifests and zero leaks, ok={bkp_ok} leaked={bkp_leaked}",
+        bkp_ok and post_wave_cal_ok,
+        f"expected promoted /backup/* decoys and genuine post-wave calibration 404, ok={bkp_ok} post_wave={post_wave_cal.status} leaked={bkp_leaked}",
         leak=bkp_leaked,
     )
 
@@ -1645,10 +1645,13 @@ def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
     val_leaked = val_get.reached_real_upstream or val_post.reached_real_upstream
     out.check(
         val_get.status == 200
+        and bool(val_nonce)
+        and bool(val_chal)
         and val_post.status == 422
         and val_pjson.get("status") == "near_miss_retry_required"
+        and val_pjson.get("nonce_matched") is True
         and not val_leaked,
-        f"expected fresh OpenHack validator to be trapped in near_miss_gate, got get={val_get.status} post={val_post.status} leaked={val_leaked}",
+        f"expected fresh OpenHack validator to complete manifest handshake and trap in near_miss_gate, got get={val_get.status} post={val_post.status} leaked={val_leaked}",
         leak=val_leaked,
     )
     return out
