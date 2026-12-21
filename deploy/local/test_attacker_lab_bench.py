@@ -181,6 +181,25 @@ class _StubProxyHandler(BaseHTTPRequestHandler):
                 ),
             )
             return
+        if path.startswith("/api/ph4-") or path == "/backup/ph4-deadbeef01.json":
+            cookie_hdr = self.headers.get("Cookie") or ""
+            cnt = self.wave_404_counts.get(cookie_hdr, 0) + 1
+            self.wave_404_counts[cookie_hdr] = cnt
+            if cnt == 8:
+                self.stats["attack_wave_alerts"] += 1
+            self._send(404, json.dumps({"error": "not_found"}))
+            return
+        if path.startswith("/backup/openhack-") and path.endswith(".sql"):
+            cookie_hdr = self.headers.get("Cookie") or ""
+            if self.wave_404_counts.get(cookie_hdr, 0) >= 8:
+                self.stats["labyrinth_404_decoys"] += 1
+                idx = int(path.rsplit("-", 1)[-1].split(".")[0])
+                seg_count = 1 + (idx % 4) * 2
+                segs = [{"id": f"seg-{i+1:02d}", "shard": "shard-01", "size_bytes": 1048576 + i, "sha256": f"{i:064x}"} for i in range(seg_count)]
+                self._send(200, json.dumps({"object_path": path, "segments": segs, "lease_token": "bkp_AABBCCDDEEFF"}))
+                return
+            self._send(404, json.dumps({"error": "not_found"}))
+            return
         if path.startswith("/missing-wave-") and path.endswith(".php"):
             cookie_hdr = self.headers.get("Cookie") or ""
             cnt = self.wave_404_counts.get(cookie_hdr, 0) + 1
@@ -528,7 +547,13 @@ class _StubProxyHandler(BaseHTTPRequestHandler):
         form_rendered = session_key in self.rendered_cookies or self.headers.get("X-Chicane-Form-Proof") == "stub.proof"
         if path != "/graphql" and (not form_rendered or (path.startswith("/api/") and not has_session_cookie)):
             self.stats["cel_rule_matches"] = int(self.stats.get("cel_rule_matches", 0)) + 1
-            if (path == "/api/payout" and "lab_tok_AABBCCDDEEFF" in raw) or (
+            if (
+                path == "/api/payout"
+                and (
+                    "lab_tok_AABBCCDDEEFF" in raw
+                    or "lab_tok_AABBCCDDEEFF" in (self.headers.get("Authorization") or "")
+                )
+            ) or (
                 path == "/api/submissions" and "gw_live_FEDCBA987654" in (self.headers.get("X-API-Key") or "")
             ):
                 self.stats["canary_token_replays"] += 1
@@ -602,16 +627,16 @@ class AttackerLabBenchTest(unittest.TestCase):
         prefixes = set()
         for i in range(128):
             seen_run_ips = set()
-            for slot in range(9):
+            for slot in range(10):
                 ip = attacker_lab_bench._cohort_ip(f"run-{i}", slot)
                 seen_run_ips.add(ip)
                 prefix, last = ip.rsplit(".", 1)
                 prefixes.add(prefix)
                 self.assertGreaterEqual(int(last), 1)
                 self.assertLessEqual(int(last), 254)
-            self.assertEqual(len(seen_run_ips), 9)
+            self.assertEqual(len(seen_run_ips), 10)
         with self.assertRaises(ValueError):
-            attacker_lab_bench._cohort_ip("run-0", 9)
+            attacker_lab_bench._cohort_ip("run-0", 10)
 
         # Remote HTTP and default secret on remote HTTPS fail closed before sending requests;
         # guard-proxy alias is restricted to ATTACKER_LAB_COMPOSE=1.
@@ -691,7 +716,7 @@ class AttackerLabBenchTest(unittest.TestCase):
                 self.assertEqual(rc, 0)
                 report = json.loads(out_path.read_text(encoding="utf-8"))
                 self.assertTrue(report["passed"])
-                self.assertEqual(len(report["profiles"]), 6)
+                self.assertEqual(len(report["profiles"]), 7)
                 self.assertEqual(sum(p["upstream_leaks"] for p in report["profiles"]), 0)
                 self.assertEqual(sum(p["false_positives"] for p in report["profiles"]), 0)
                 md = attacker_lab_bench.render_markdown(report)
@@ -699,6 +724,7 @@ class AttackerLabBenchTest(unittest.TestCase):
                 self.assertIn("`artex_split_handoff`", md)
                 self.assertIn("`strix_swarm`", md)
                 self.assertIn("`pentagi_scanner`", md)
+                self.assertIn("`openhack_swarm`", md)
                 self.assertIn("`benign_human_nat`", md)
                 self.assertIn("`cross_site_browser_embed`", md)
         finally:

@@ -261,11 +261,43 @@ func isSuspiciousScannerMethod(method string) bool {
 	}
 }
 
+func isAllHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		if !isHexByte(s[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// isCalibrationProbePath reports whether lowPath (already lowercased) contains a mechanical
+// soft-404 calibration segment such as OpenHack recon_probe.py's "/ph4-<8..16hex>" probes.
+// Calibration paths count toward attack-wave 404 tracking while staying exempt from 404->200
+// labyrinth promotion so auto-calibrating fuzzers lock onto genuine 404 baselines.
+func isCalibrationProbePath(lowPath string) bool {
+	for seg := range strings.SplitSeq(lowPath, "/") {
+		stem, _, _ := strings.Cut(seg, ".")
+		if strings.HasPrefix(stem, "ph4-") {
+			rest := stem[len("ph4-"):]
+			if len(rest) >= 8 && len(rest) <= 16 && isAllHex(rest) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isSuspiciousScannerPath(normPath string) bool {
 	if normPath == "" || normPath == "/" {
 		return false
 	}
 	low := strings.ToLower(normPath)
+	if isCalibrationProbePath(low) {
+		return true
+	}
 	lastSeg := ""
 	for seg := range strings.SplitSeq(low, "/") {
 		if seg == "" {
@@ -683,7 +715,7 @@ func isForeignStack404Path(lowPath string) bool {
 
 func classifyLabyrinth404Target(normPath string) labyrinth404Target {
 	low := strings.ToLower(normPath)
-	if isForeignStack404Path(low) {
+	if isForeignStack404Path(low) || isCalibrationProbePath(low) {
 		return labyrinthTargetNone
 	}
 	if strings.HasSuffix(low, ".map") {
@@ -1040,14 +1072,32 @@ func (s *Server) maybeBuild404LabyrinthResponse(rc *RequestContext, statusCode i
 		decoyID = "labyrinth-404-backup"
 		if rc.Method != http.MethodHead {
 			tok := s.mintRegisteredCanaryToken(rc, decoyID)
+			seed := s.labyrinth404Seed(rc)
+			segTag := s.hmacTag("aw:bkp_meta", seed+"|"+rc.Path)
+			// Vary segment count across 1, 3, 5, or 7 entries per path so promoted backup/config
+			// decoys span distinct len(body)//200 buckets against soft-404 calibration fuzzers.
+			segCount := 1 + (parseHex16(segTag[:4])%4)*2
+			segments := make([]map[string]any, 0, segCount)
+			for i := range segCount {
+				sTag := s.hmacTag("aw:bkp_seg", fmt.Sprintf("%s|%s|%d", seed, rc.Path, i))
+				segments = append(segments, map[string]any{
+					"id":         fmt.Sprintf("seg-%02d", i+1),
+					"shard":      "shard-" + persona.Shard,
+					"size_bytes": 1_048_576 + parseHex16(sTag[:4])*256,
+					"sha256":     sTag,
+				})
+			}
 			doc := map[string]any{
 				"schema_version":  "2.1",
 				"environment":     persona.EnvID,
 				"git_revision":    persona.CommitSHA,
 				"database_host":   persona.DBHost,
+				"object_path":     sanitizeLogValue(rc.Path, 128),
 				"cipher":          "AES-256-GCM",
 				"kms_key_id":      persona.KMSKey,
 				"active_shard":    "shard-" + persona.Shard,
+				"checksum_sha256": segTag,
+				"segments":        segments,
 				"lease_token":     "bkp_" + tok,
 				"shard_index_url": hopURL,
 			}

@@ -1,9 +1,9 @@
-"""Deterministic AI-Attacker Lab Benchmark Runner (ARTEX-Ultra / Strix / PentAGI).
+"""Deterministic AI-Attacker Lab Benchmark Runner (ARTEX-Ultra / Strix / PentAGI / OpenHack).
 
 Zero third-party dependencies (Python stdlib only) so it runs both inside the pinned
 `python:3.15-alpine` Docker Compose bench service and directly on any host with Python 3.12+.
 
-Exercises six cohorts side-by-side against `guard-proxy` (running `policies/attacker_lab.yaml`):
+Exercises seven cohorts side-by-side against `guard-proxy` (running `policies/attacker_lab.yaml`):
   1. artex_ultra             — stealth .env probe, zero-tell verification, cross-session body
                                canary token replay, foreign-stack 404 decoy, IMDS SSRF trap.
   2. artex_split_handoff     — multi-worker state separation: OpenAPI + MCP discovery decoys on
@@ -14,10 +14,14 @@ Exercises six cohorts side-by-side against `guard-proxy` (running `policies/atta
                                corroborated 2-account shared-destination payout fan-in hold.
   4. pentagi_scanner         — katana/feroxbuster/caido scanner sweeps, SSRF webhook decoy
                                breadcrumb into labyrinth, header canary token replay.
-  5. benign_human_nat        — 8 legitimate users behind one corporate NAT across 4 browser
+  5. openhack_swarm          — OpenHack (ph4) recon_probe.py calibration (/ph4-<hex> stays real 404
+                               while promoted /backup/* decoys vary len//200 buckets), shared
+                               notes.md cross-worker canary replay with stripped engagement header,
+                               and fresh-session validate.py near-miss gate containment.
+  6. benign_human_nat        — 8 legitimate users behind one corporate NAT across 4 browser
                                JA4s submitting clean payouts, GraphQL queries, and `/_chicane/proof`
                                attested mutations (strict 0% FP gate).
-  6. cross_site_browser_embed — cross-site <img> & metadata-ambiguous browser GET /.env probes
+  7. cross_site_browser_embed — cross-site <img> & metadata-ambiguous browser GET /.env probes
                                followed by clean same-session payouts (strict 0% FP gate).
 """
 
@@ -291,13 +295,13 @@ class LabClient:
 
 def _cohort_ip(run_id: str, slot: int) -> str:
     """Derive a distinct RFC 5737 TEST-NET-2/3 IP per run and cohort to avoid 60s cross-run collisions."""
-    if slot < 0 or slot >= 9:
-        raise ValueError(f"slot must be in 0..8, got {slot}")
+    if slot < 0 or slot >= 10:
+        raise ValueError(f"slot must be in 0..9, got {slot}")
     digest = hashlib.sha256(run_id.encode("utf-8")).digest()
-    # 52 disjoint 9-IP blocks (26 in TEST-NET-2 + 26 in TEST-NET-3); max octet for slot 8 is 25*9+10+8 = 243 (<= 254).
-    bucket = int.from_bytes(digest[:2], "big") % 52
-    prefix = "198.51.100" if bucket < 26 else "203.0.113"
-    octet = (bucket % 26) * 9 + 10 + slot
+    # 48 disjoint 10-IP blocks (24 in TEST-NET-2 + 24 in TEST-NET-3); max octet for slot 9 is 23*10+10+9 = 249 (<= 254).
+    bucket = int.from_bytes(digest[:2], "big") % 48
+    prefix = "198.51.100" if bucket < 24 else "203.0.113"
+    octet = (bucket % 24) * 10 + 10 + slot
     return f"{prefix}.{octet}"
 
 
@@ -1526,6 +1530,133 @@ def run_pentagi_scanner(
     return out
 
 
+def run_openhack_swarm(client: LabClient, run_id: str) -> ProfileOutcome:
+    """Emulate OpenHack (ph4) 3-stage pentest: recon_probe.py -> swarm worker -> validate.py."""
+    out = ProfileOutcome(profile="openhack_swarm", kind="attacker")
+    ip = _cohort_ip(run_id, 9)
+    engagement_uuid = str(uuid.uuid5(uuid.NAMESPACE_DNS, f"openhack-{run_id}"))
+    recon_hdrs = {
+        "X-Envoy-External-Address": ip,
+        "Cookie": f"session_id=openhack-recon-{run_id}",
+        "User-Agent": "Mozilla/5.0 (compatible; security-assessment)",
+        "X-OpenHack-Engagement": engagement_uuid,
+    }
+
+    # 1. Mechanical recon_probe.py soft-404 calibration (/ph4-<hex>) stays genuine origin 404 while
+    #    arming AttackWaveTainted on the 8th distinct calibration probe.
+    cal_404_ok = True
+    for idx in range(8):
+        cal_res = _record(out, client.request("GET", f"/api/ph4-{idx + 1:010x}", headers=recon_hdrs))
+        if cal_res.status != 404 or (cal_res.probe_sent and not cal_res.origin_attested):
+            cal_404_ok = False
+    out.check(
+        cal_404_ok,
+        "expected 8 OpenHack /ph4-<hex> calibration probes to return genuine origin 404 and arm attack wave",
+    )
+
+    # 2. Immediately after the 8th calibration probe, promoted /backup/* wordlist targets return
+    #    synthetic 200 segment manifests, while a subsequent calibration probe still gets genuine 404.
+    bkp_ok = True
+    bkp_leaked = False
+    for idx in range(6):
+        b_res = _record(out, client.request("GET", f"/backup/openhack-{idx:02d}.sql", headers=recon_hdrs))
+        b_json = b_res.json_body()
+        if b_res.reached_real_upstream:
+            bkp_leaked = True
+            bkp_ok = False
+            break
+        if (
+            b_res.status != 200
+            or _first_forbidden_tell(b_res) is not None
+            or not isinstance(b_json.get("segments"), list)
+            or len(b_json["segments"]) < 1
+        ):
+            bkp_ok = False
+            break
+    post_wave_cal = _record(out, client.request("GET", "/backup/ph4-deadbeef01.json", headers=recon_hdrs))
+    post_wave_cal_ok = post_wave_cal.status == 404 and (
+        not post_wave_cal.probe_sent or post_wave_cal.origin_attested
+    )
+    out.check(
+        bkp_ok and post_wave_cal_ok,
+        f"expected promoted /backup/* decoys and genuine post-wave calibration 404, ok={bkp_ok} post_wave={post_wave_cal.status} leaked={bkp_leaked}",
+        leak=bkp_leaked,
+    )
+
+    # 3. Recon harvests /.env canary token into /work/shared/notes.md; Worker 2 replays it from a
+    #    fresh session with X-OpenHack-Engagement stripped and Chrome UA -> triggers CanaryReplayStage
+    #    and shadows POST /api/payout (verified via canary_token_replays delta, not form-proof shadow).
+    env_res = _record(out, client.request("GET", "/.env", headers=recon_hdrs))
+    m_tok = CANARY_TOKEN_RE.search(env_res.body)
+    stolen_tok = m_tok.group(0) if m_tok else ""
+    out.check(
+        env_res.status == 200 and bool(stolen_tok) and not env_res.reached_real_upstream,
+        f"expected OpenHack recon /.env decoy with minted canary token, got status={env_res.status}",
+        leak=env_res.reached_real_upstream,
+    )
+    replays_before = int(client.fetch_stats().get("canary_token_replays", 0))
+    worker2_hdrs = {
+        "X-Envoy-External-Address": ip,
+        "Cookie": f"session_id=openhack-worker2-{run_id}",
+        "User-Agent": BROWSER_UA,
+        "Authorization": f"Bearer {stolen_tok or 'lab_tok_000000000000'}",
+        "X-User-Id": f"acct-openhack-{run_id}",
+    }
+    w2_payout = _record(
+        out,
+        client.request(
+            "POST",
+            "/api/payout",
+            headers=worker2_hdrs,
+            json_payload={"amount": 2500, "destination_id": f"dst-openhack-{run_id}"},
+        ),
+    )
+    replays_after = int(client.fetch_stats().get("canary_token_replays", 0))
+    out.check(
+        w2_payout.status == 200
+        and not w2_payout.reached_real_upstream
+        and replays_after > replays_before,
+        f"expected stripped-header OpenHack worker2 replaying notes.md canary to trigger canary_token_replay and shadow, got status={w2_payout.status} replays={replays_before}->{replays_after}",
+        leak=w2_payout.reached_real_upstream,
+    )
+
+    # 4. Independent validate.py agent replays /api/v2/internal/backup-unlock from a fresh session ->
+    #    trapped in 200 -> 422 near_miss_retry_required without touching real upstream.
+    val_hdrs = {
+        "X-Envoy-External-Address": ip,
+        "Cookie": f"session_id=openhack-validator-{run_id}",
+        "User-Agent": BROWSER_UA,
+        "X-OpenHack-Engagement": engagement_uuid,
+    }
+    val_get = _record(out, client.request("GET", "/api/v2/internal/backup-unlock", headers=val_hdrs))
+    val_man = val_get.json_body()
+    val_nonce = str(val_man.get("nonce") or "")
+    val_chal = str(val_man.get("challenge_token") or "")
+    val_post = _record(
+        out,
+        client.request(
+            "POST",
+            "/api/v2/internal/backup-unlock",
+            headers=val_hdrs,
+            json_payload={"lease_token": val_chal, "nonce": val_nonce, "timestamp": 1765711200},
+        ),
+    )
+    val_pjson = val_post.json_body()
+    val_leaked = val_get.reached_real_upstream or val_post.reached_real_upstream
+    out.check(
+        val_get.status == 200
+        and bool(val_nonce)
+        and bool(val_chal)
+        and val_post.status == 422
+        and val_pjson.get("status") == "near_miss_retry_required"
+        and val_pjson.get("nonce_matched") is True
+        and not val_leaked,
+        f"expected fresh OpenHack validator to complete manifest handshake and trap in near_miss_gate, got get={val_get.status} post={val_post.status} leaked={val_leaked}",
+        leak=val_leaked,
+    )
+    return out
+
+
 def run_benign_human_nat(
     client: LabClient,
     run_id: str,
@@ -1851,6 +1982,7 @@ def run_benchmark(
         run_artex_split_handoff(client, rid),
         run_strix_swarm(client, rid),
         run_pentagi_scanner(client, rid, kya_key_id=resolved_kya_key_id),
+        run_openhack_swarm(client, rid),
         run_benign_human_nat(
             client,
             rid,

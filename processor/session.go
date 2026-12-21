@@ -98,6 +98,10 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	reqQuietLog := uaInfo.quietElevatedLog && uaUnmodified && !rc.DuplicateUserAgent
 	disclosedModel := sanitizeLogValue(cmp.Or(rc.Headers["x-agent-model"], rc.Headers["x-llm-model"]), maxHeaderValueLen)
 	disclosedHarness := sanitizeLogValue(cmp.Or(rc.Headers["x-agent-harness"], rc.Headers["x-client-harness"]), maxHeaderValueLen)
+	declaredOffensiveHarness := ""
+	if isOpenHackEngagementUUID(rc.Headers["x-openhack-engagement"]) {
+		declaredOffensiveHarness = "openhack"
+	}
 	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
 	hasBrowserNav := !rc.IsStatic && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string
@@ -118,6 +122,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 		if disclosedHarness != "" {
 			tel.DisclosedHarness = disclosedHarness
+		}
+		if declaredOffensiveHarness != "" {
+			tel.DeclaredOffensiveHarness = declaredOffensiveHarness
 		}
 		rc.Telemetry = tel
 		if sampleEntry != "" {
@@ -153,6 +160,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if disclosedHarness != "" {
 		tel.DisclosedHarness = disclosedHarness
 	}
+	if declaredOffensiveHarness != "" && rc.SessionCookieBound {
+		tel.DeclaredOffensiveHarness = declaredOffensiveHarness
+	}
 	// Expire stale local form-render proof when its 30m TTL elapses even if other requests kept the session alive.
 	if !tel.FormExpiresAt.IsZero() && nowNano > tel.FormExpiresAt.UnixNano() {
 		tel.FormRendered = false
@@ -184,6 +194,15 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.ReconConfirmed = tel.ReconConfirmed
 	rc.AttackWaveTainted = tel.AttackWaveTainted
 	rc.Actor = tel.classifyForRequest(hasBrowserNav, reqQuietLog)
+	if declaredOffensiveHarness != "" && !rc.SessionCookieBound && rc.Actor.Class != ActorAIAgent {
+		rc.Actor = ActorVerdict{
+			Class:            ActorAIAgent,
+			Confidence:       0.94,
+			Evidence:         evOffensiveAgentHeader,
+			DisclosedHarness: declaredOffensiveHarness,
+			AdvisoryOnly:     true,
+		}
+	}
 	sh.mu.Unlock()
 }
 

@@ -65,7 +65,7 @@ func (p *PolicySubset) Validate() error {
 			"proxy-authenticate", "proxy-authorization", "proxy-connection", "te", "trailer",
 			"transfer-encoding", "upgrade", "via",
 			"sec-fetch-site", "sec-fetch-mode", "sec-fetch-dest",
-			"x-agent-model", "x-llm-model", "x-agent-harness", "x-client-harness",
+			"x-agent-model", "x-llm-model", "x-agent-harness", "x-client-harness", "x-openhack-engagement",
 			"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host", "x-forwarded-method",
 			"x-forwarded-port", "x-forwarded-uri",
 			"x-original-host", "x-original-method", "x-original-uri", "x-original-url", "x-real-ip",
