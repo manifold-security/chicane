@@ -1,0 +1,36 @@
+http:
+  middlewares:
+    strip-chicane-aliases:
+      headers:
+        customRequestHeaders:
+          X-Original-Host: ""
+          X-Original-Method: ""
+          X-Original-URI: ""
+          X-Original-Url: ""
+          X-Real-IP: ""
+          X-Envoy-External-Address: ""
+          X-JA4: ""
+          X-TLS-JA4: ""
+          CloudFront-Viewer-JA4-Fingerprint: ""
+    chicane-forward-auth:
+      forwardAuth:
+        address: "http://chicane:8082/"
+        trustForwardHeader: false
+        authResponseHeaders:
+          - "X-Chicane-Decision"
+
+  routers:
+    app:
+      entryPoints:
+        - web
+      rule: "PathPrefix(`/`)"
+      middlewares:
+        - strip-chicane-aliases
+        - chicane-forward-auth
+      service: demo-upstream
+
+  services:
+    demo-upstream:
+      loadBalancer:
+        servers:
+          - url: "http://demo-upstream:3000"

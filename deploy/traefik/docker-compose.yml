@@ -1,0 +1,51 @@
+services:
+  demo-upstream:
+    image: python:3.15-alpine@sha256:8cec9d3b3500a37c019f8688183b2416eef3b243d5b2ca2c080a58db15762f20
+    command: ["python3", "/app/demo_upstream.py"]
+    environment:
+      PORT: "3000"
+      DEMO_PUBLIC_ORIGINS: "http://127.0.0.1:${TRAEFIK_PORT:-8080},http://localhost:${TRAEFIK_PORT:-8080}"
+    volumes:
+      - ../local/demo_upstream.py:/app/demo_upstream.py:ro
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:3000/healthz', timeout=2)"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  chicane:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    command: ["forward-auth"]
+    environment:
+      FORWARD_AUTH_LISTEN_ADDR: ":8082"
+      FORWARD_AUTH_ALLOW_NON_LOOPBACK: "true"
+      FORWARD_AUTH_BLOCK_STATUS: "403"
+      EXTPROC_ADMIN_ADDR: ":9090"
+      POLICY_PATH: "/etc/chicane/policies/forward_auth_example.yaml"
+      EXTPROC_MODE: ${EXTPROC_MODE:-shadow}
+      EXTPROC_HASH_SALT: ${EXTPROC_HASH_SALT:-local-dev-only-salt-replace-in-production-0123456789}
+    ports:
+      - "127.0.0.1:${ADMIN_PORT:-9090}:9090"
+    healthcheck:
+      test: ["CMD", "/usr/local/bin/chicane", "healthcheck"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  traefik:
+    image: traefik:v3.3@sha256:2cd5cc75530c8d07ae0587c743d23eb30cae2436d07017a5ff78498b1a43d09f
+    command:
+      - "--entrypoints.web.address=:8080"
+      - "--providers.file.filename=/etc/traefik/dynamic.yml"
+      - "--providers.file.watch=false"
+    volumes:
+      - ./dynamic.yml:/etc/traefik/dynamic.yml:ro
+    ports:
+      - "127.0.0.1:${TRAEFIK_PORT:-8080}:8080"
+    depends_on:
+      demo-upstream:
+        condition: service_healthy
+      chicane:
+        condition: service_healthy

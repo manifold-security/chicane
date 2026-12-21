@@ -11,6 +11,7 @@ import (
 	"github.com/manifold-security/chicane/processor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.yaml.in/yaml/v4"
 )
 
 func writeForwardAuthTestPolicy(t *testing.T) *processor.PolicySubset {
@@ -394,4 +395,52 @@ rules:
 		assert.Equal(t, http.StatusForbidden, recCanary.Code)
 		assert.Equal(t, "blocked", recCanary.Header().Get("X-Chicane-Decision"))
 	})
+}
+
+func TestForwardAuthDeployExamples(t *testing.T) {
+	t.Parallel()
+	aliases := []string{
+		"X-Original-Host", "X-Original-Method", "X-Original-URI", "X-Original-Url",
+		"X-Real-IP", "X-Envoy-External-Address", "X-JA4", "X-TLS-JA4", "CloudFront-Viewer-JA4-Fingerprint",
+	}
+	for _, tc := range []struct {
+		name, composePath, cfgPath, readmePath string
+		cfgIsYAML                              bool
+	}{
+		{"traefik", "../deploy/traefik/docker-compose.yml", "../deploy/traefik/dynamic.yml", "../deploy/traefik/README.md", true},
+		{"caddy", "../deploy/caddy/docker-compose.yml", "../deploy/caddy/Caddyfile", "../deploy/caddy/README.md", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rawCompose, err := os.ReadFile(tc.composePath)
+			require.NoError(t, err)
+			var parsed struct {
+				Services map[string]struct {
+					Image string `yaml:"image"`
+				} `yaml:"services"`
+			}
+			require.NoError(t, yaml.Unmarshal(rawCompose, &parsed))
+			for svc, def := range parsed.Services {
+				if def.Image != "" {
+					assert.Contains(t, def.Image, "@sha256:", "service %s image must be digest-pinned", svc)
+				}
+			}
+			for _, want := range []string{`command: ["forward-auth"]`, `FORWARD_AUTH_ALLOW_NON_LOOPBACK: "true"`, "forward_auth_example.yaml", "../local/demo_upstream.py:/app/demo_upstream.py:ro"} {
+				assert.Contains(t, string(rawCompose), want)
+			}
+			rawCfg, err := os.ReadFile(tc.cfgPath)
+			require.NoError(t, err)
+			if tc.cfgIsYAML {
+				var cfgParsed map[string]any
+				require.NoError(t, yaml.Unmarshal(rawCfg, &cfgParsed))
+			}
+			for _, hdr := range aliases {
+				assert.Contains(t, string(rawCfg), hdr)
+			}
+			rawReadme, err := os.ReadFile(tc.readmePath)
+			require.NoError(t, err)
+			for _, want := range []string{"/healthz", "/.env", "/about", "X-Original-URI", "X-Real-IP"} {
+				assert.Contains(t, string(rawReadme), want)
+			}
+		})
+	}
 }
