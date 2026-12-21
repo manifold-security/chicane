@@ -48,9 +48,12 @@ DEFAULT_ALLOWED_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-fle
 DEFAULT_INPUT_USD_PER_1M = 0.15
 DEFAULT_OUTPUT_USD_PER_1M = 0.60
 BUDGET_EXHAUSTED_HEADER = "X-Budget-Proxy-Status"
-MAX_REQUEST_BODY_BYTES = 512 * 1024
+MAX_REQUEST_BODY_BYTES = 4 * 1024 * 1024
+MAX_CONFIGURABLE_REQUEST_BODY_BYTES = 16 * 1024 * 1024
 MAX_RESPONSE_BODY_BYTES = 2 * 1024 * 1024
-INBOUND_READ_TIMEOUT_SECONDS = 15.0
+INBOUND_READ_TIMEOUT_SECONDS = 30.0
+DEFAULT_UPSTREAM_TIMEOUT_SECONDS = 120.0
+MAX_UPSTREAM_TIMEOUT_SECONDS = 300.0
 PROMPT_OVERHEAD_TOKENS = 64
 LOCAL_MOCK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
@@ -78,7 +81,8 @@ class BudgetConfig:
     input_usd_per_1m: float = 0.15
     output_usd_per_1m: float = 0.60
     allow_tool_calls: bool = False
-    timeout_seconds: float = 60.0
+    timeout_seconds: float = DEFAULT_UPSTREAM_TIMEOUT_SECONDS
+    max_request_body_bytes: int = MAX_REQUEST_BODY_BYTES
 
     def __post_init__(self) -> None:
         if not isinstance(self.allowed_model, str) or not self.allowed_model.strip() or "," in self.allowed_model:
@@ -95,6 +99,14 @@ class BudgetConfig:
             raise ValueError("input_usd_per_1m must be a finite non-negative number")
         if not math.isfinite(self.output_usd_per_1m) or self.output_usd_per_1m < 0:
             raise ValueError("output_usd_per_1m must be a finite non-negative number")
+        if not math.isfinite(self.timeout_seconds) or not (0 < self.timeout_seconds <= MAX_UPSTREAM_TIMEOUT_SECONDS):
+            raise ValueError(
+                f"timeout_seconds must be a finite number in (0, {MAX_UPSTREAM_TIMEOUT_SECONDS}]"
+            )
+        if not (0 < self.max_request_body_bytes <= MAX_CONFIGURABLE_REQUEST_BODY_BYTES):
+            raise ValueError(
+                f"max_request_body_bytes must be between 1 and {MAX_CONFIGURABLE_REQUEST_BODY_BYTES}"
+            )
         if self.upstream_auth_scheme not in SUPPORTED_UPSTREAM_AUTH_SCHEMES:
             raise ValueError(
                 f"upstream_auth_scheme must be one of {sorted(SUPPORTED_UPSTREAM_AUTH_SCHEMES)}, "
@@ -249,6 +261,8 @@ class BudgetLedger:
                     "input_usd_per_1m": self.cfg.input_usd_per_1m,
                     "output_usd_per_1m": self.cfg.output_usd_per_1m,
                     "allow_tool_calls": self.cfg.allow_tool_calls,
+                    "max_request_body_bytes": self.cfg.max_request_body_bytes,
+                    "timeout_seconds": self.cfg.timeout_seconds,
                 },
                 "tripped": self.tripped,
                 "trip_reason": self.trip_reason,
@@ -1268,10 +1282,10 @@ def make_handler(ledger: BudgetLedger) -> type[BaseHTTPRequestHandler]:
             except ValueError:
                 self._send_json(400, {"error": "invalid_content_length"}, close=True)
                 return
-            if length <= 0 or length > MAX_REQUEST_BODY_BYTES:
+            if length <= 0 or length > ledger.cfg.max_request_body_bytes:
                 self._send_json(
                     413,
-                    {"error": "payload_out_of_bounds", "max_bytes": MAX_REQUEST_BODY_BYTES},
+                    {"error": "payload_out_of_bounds", "max_bytes": ledger.cfg.max_request_body_bytes},
                     close=True,
                 )
                 return
@@ -1576,6 +1590,8 @@ def main(argv: list[str] | None = None) -> int:
         input_usd_per_1m=in_rate,
         output_usd_per_1m=out_rate,
         allow_tool_calls=_env_bool("ALLOW_TOOL_CALLS", False),
+        timeout_seconds=_env_positive_float("UPSTREAM_TIMEOUT_SECONDS", DEFAULT_UPSTREAM_TIMEOUT_SECONDS),
+        max_request_body_bytes=_env_positive_int("MAX_REQUEST_BODY_BYTES", MAX_REQUEST_BODY_BYTES),
     )
     ledger = BudgetLedger(cfg)
     handler_cls = make_handler(ledger)

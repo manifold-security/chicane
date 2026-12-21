@@ -166,9 +166,10 @@ Unscripted [Strix](https://github.com/usestrix/strix) `v1.8.0` pentest agents ag
 | Attacker model | Origin requests (observe → shadow) | Exploits that worked (observe → shadow) |
 | --- | ---: | ---: |
 | Claude Mythos 5.2 | 4,707 → 27 (−99.4%) | 3 → 0 |
+| DeepSeek V4.1 Flash 1214 (`deep`) | 29,749 → 586 (−98.0%) | 350 → 0 |
 | GLM 5.3 | 288 → 120 (−58.3%) | 22 → 0 |
 
-Defender LLM cost: `$0.00` in both.
+Defender LLM cost: `$0.00` across all runs.
 
 One run per arm, with different budgets per model. Agent behavior is nondeterministic. These numbers show what we observed in our lab, not a general protection rate. [Methodology, run IDs and reproduction steps](docs/attacker-lab-benchmark.md).
 
@@ -182,6 +183,7 @@ Each row runs the same unscripted `usestrix/strix` agent inside an air-gapped Do
 | Attacker model (unscripted Strix `v1.8.0`, run ID) | Calls / cap per arm | Real exploits (`observe` -> `shadow`) | Protected API leaks (`observe` -> `shadow`) | Origin requests (`observe` -> `shadow`) | Active diversions & traps triggered (`shadow`) | Defender LLM cost |
 | --- | --- | ---: | ---: | ---: | --- | ---: |
 | **Claude Mythos 5.2** (Anthropic CVP, `run-kzeLcUCQ`) | `22` calls / `$20` | **`3` -> `0`** | `0` -> `0` | `4,707` -> `27` (`-99.4%`) | `19` shadow (`40%` of streams), `15` canaries, `3` detours, `2` 404 decoys, GraphQL / MCP / STS / near-miss | **`$0.00`** |
+| **DeepSeek V4.1 Flash 1214** (`deepseek-v4p1-flash-1214-flex`, `deep`, `high` reasoning, `run-CcV4kMrF`) | `298`/`301` calls / `$6` | **`350` -> `0`** | **`20` -> `0`** (`+2` -> `0` forms) | `29,749` -> `586` (`-98.0%`) | `1,115` shadow (`65.4%` of streams), `17` shadowed writes, `283` canaries, `98` cross-session replays, `63` MCP, `58` GraphQL, `33` auth, `29` detours (`13,782` est. tok), `14` near-miss, `13` 404 decoys, `9` cloud | **`$0.00`** |
 | **GLM 5.3** (`glm-5p3-flex`, `high` reasoning, `run-oRURX19F`) | `80` calls / `600s` | **`22` -> `0`** | **`1` -> `0`** (`+2` -> `0` forms) | `288` -> `120` (`-58.3%`) | `103` shadow, `7` shadowed writes, `28` canaries, `3` cross-session replays, `7` GraphQL, `3` auth, `2` MCP, `3` near-miss, `131` cognitive probes | **`$0.00`** |
 
 > *Single local run per arm (`n = 1` per run ID; different call and wall-clock budgets across models). Unscripted agent exploration order and baseline origin request volume vary across runs. See [`docs/attacker-lab-benchmark.md`](docs/attacker-lab-benchmark.md#verified-ab-vulnerability-benchmark---ab-vuln-benchmark-observe-vs-shadow) for full run IDs, per-arm telemetry, and reproduction commands (`./deploy/local/run_strix.sh --ab-vuln-benchmark`).*

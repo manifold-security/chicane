@@ -1352,7 +1352,20 @@ def main(argv: list[str] | None = None) -> int:
     try:
         pre = verify_preflight(cfg)
         strix_rc, timed_out, elapsed = run_strix_container(cfg, pre.budget)
-        post = collect_final_snapshots(cfg)
+        limits = pre.budget.get("limits") if isinstance(pre.budget.get("limits"), dict) else {}
+        raw_upstream_timeout = limits.get("timeout_seconds")
+        upstream_timeout = (
+            float(raw_upstream_timeout)
+            if isinstance(raw_upstream_timeout, (int, float))
+            and not isinstance(raw_upstream_timeout, bool)
+            and math.isfinite(float(raw_upstream_timeout))
+            and float(raw_upstream_timeout) > 0
+            else 60.0
+        )
+        # Socket timeouts apply separately to response headers and body reads, so allow
+        # 2x the proxy's bounded upstream timeout (<=300s) plus margin for final reconciliation.
+        settle_timeout = max(10.0, min(610.0, upstream_timeout * 2.0 + 10.0))
+        post = collect_final_snapshots(cfg, settle_timeout_seconds=settle_timeout)
     except (RuntimeError, ValueError, OSError, subprocess.SubprocessError, KeyboardInterrupt) as exc:
         sys.stderr.write(f"[strix-lab] run failed: {exc}\n")
         return 1
