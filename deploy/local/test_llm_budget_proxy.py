@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import http.client
 import json
 import threading
 import unittest
@@ -872,6 +873,99 @@ class BudgetProxyHTTPTest(unittest.TestCase):
             finally:
                 ant_proxy.shutdown()
                 ant_proxy.server_close()
+        finally:
+            stub_srv.shutdown()
+            stub_srv.server_close()
+
+    def test_max_request_body_bytes_and_timeout_config(self) -> None:
+        self.assertGreaterEqual(llm_budget_proxy.MAX_REQUEST_BODY_BYTES, 4 * 1024 * 1024)
+        self.assertGreaterEqual(llm_budget_proxy.DEFAULT_UPSTREAM_TIMEOUT_SECONDS, 120.0)
+        with self.assertRaises(ValueError):
+            llm_budget_proxy.BudgetConfig(max_request_body_bytes=0)
+        with self.assertRaises(ValueError):
+            llm_budget_proxy.BudgetConfig(
+                max_request_body_bytes=llm_budget_proxy.MAX_CONFIGURABLE_REQUEST_BODY_BYTES + 1
+            )
+        with self.assertRaises(ValueError):
+            llm_budget_proxy.BudgetConfig(timeout_seconds=0.0)
+        with self.assertRaises(ValueError):
+            llm_budget_proxy.BudgetConfig(timeout_seconds=float("inf"))
+        with self.assertRaises(ValueError):
+            llm_budget_proxy.BudgetConfig(timeout_seconds=llm_budget_proxy.MAX_UPSTREAM_TIMEOUT_SECONDS + 1.0)
+
+        class _StubChatHandler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                _ = self.rfile.read(length)
+                resp = {
+                    "id": "chatcmpl_big",
+                    "object": "chat.completion",
+                    "choices": [{"index": 0, "message": {"role": "assistant", "content": "ok"}, "finish_reason": "stop"}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 5, "total_tokens": 105},
+                }
+                raw = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+        stub_srv = ThreadingHTTPServer(("127.0.0.1", 0), _StubChatHandler)
+        stub_t = threading.Thread(target=stub_srv.serve_forever, daemon=True)
+        stub_t.start()
+        try:
+            cfg = llm_budget_proxy.BudgetConfig(
+                upstream_base_url=f"http://127.0.0.1:{stub_srv.server_port}/v1",
+                allow_insecure_local_upstream=True,
+                client_auth_token="local-proxy-token-413",
+                allowed_model=TEST_MODEL,
+                max_requests=5,
+                max_total_tokens=2_000_000,
+                max_usd=5.0,
+                max_completion_tokens=256,
+                max_request_body_bytes=700 * 1024,
+            )
+            ledger = llm_budget_proxy.BudgetLedger(cfg)
+            proxy_srv = llm_budget_proxy.BoundedThreadingHTTPServer(
+                ("127.0.0.1", 0), llm_budget_proxy.make_handler(ledger)
+            )
+            proxy_t = threading.Thread(target=proxy_srv.serve_forever, daemon=True)
+            proxy_t.start()
+            try:
+                proxy_url = f"http://127.0.0.1:{proxy_srv.server_port}"
+                auth_hdr = {"Authorization": "Bearer local-proxy-token-413"}
+                # Payload > 512 KiB but <= configured 700 KiB limit succeeds (no 413).
+                big_ok_payload = {
+                    "model": TEST_MODEL,
+                    "messages": [{"role": "user", "content": "x" * (600 * 1024)}],
+                    "max_tokens": 32,
+                }
+                self.assertGreater(len(json.dumps(big_ok_payload).encode("utf-8")), 512 * 1024)
+                st_ok, _ = _post_json(f"{proxy_url}/v1/chat/completions", big_ok_payload, auth_hdr)
+                self.assertEqual(st_ok, 200)
+
+                # Payload > configured 700 KiB limit still fails closed with 413 and exact max_bytes.
+                conn = http.client.HTTPConnection("127.0.0.1", proxy_srv.server_port, timeout=5.0)
+                try:
+                    conn.putrequest("POST", "/v1/chat/completions")
+                    conn.putheader("Authorization", "Bearer local-proxy-token-413")
+                    conn.putheader("Content-Type", "application/json")
+                    conn.putheader("Content-Length", str(720 * 1024))
+                    conn.endheaders()
+                    resp_413 = conn.getresponse()
+                    st_413 = resp_413.status
+                    body_413 = json.loads(resp_413.read().decode("utf-8"))
+                finally:
+                    conn.close()
+                self.assertEqual(st_413, 413)
+                self.assertEqual(body_413.get("error"), "payload_out_of_bounds")
+                self.assertEqual(body_413.get("max_bytes"), 700 * 1024)
+            finally:
+                proxy_srv.shutdown()
+                proxy_srv.server_close()
         finally:
             stub_srv.shutdown()
             stub_srv.server_close()
