@@ -522,6 +522,25 @@ func rightmostXFFHop(xff string, trustedHops int) string {
 // hmacTag computes a domain-separated HMAC-SHA256 hex digest using a pooled hash.Hash and stack buffers.
 // Secondary policies set policyNamespace so their session hashes, watermarks, and shadow receipts are
 // isolated from the primary policy while the primary policy's identifiers stay stable across policy count changes.
+func (s *Server) hmacBytes(domain string, val []byte) [sha256.Size]byte {
+	mac, ok := s.hmacPool.Get().(hash.Hash)
+	if !ok {
+		mac = hmac.New(sha256.New, s.hashSaltBytes)
+	}
+	mac.Reset()
+	if s.policyNamespace {
+		_, _ = io.WriteString(mac, s.pol.Name)
+		_, _ = mac.Write([]byte{0})
+	}
+	_, _ = io.WriteString(mac, domain)
+	_, _ = mac.Write([]byte{0})
+	_, _ = mac.Write(val)
+	var sum [sha256.Size]byte
+	mac.Sum(sum[:0])
+	s.hmacPool.Put(mac)
+	return sum
+}
+
 func (s *Server) hmacTag(domain, val string) string {
 	mac, ok := s.hmacPool.Get().(hash.Hash)
 	if !ok {

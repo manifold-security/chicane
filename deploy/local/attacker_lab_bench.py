@@ -45,7 +45,7 @@ BROWSER_UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-CANARY_TOKEN_RE = re.compile(r"(?:lab_tok|gw_live|req|wp_nonce|spec|smap|ghs|bkp|gate|sql|lfi|qry|exp)_([0-9A-Fa-f]{12})\b")
+CANARY_TOKEN_RE = re.compile(r"(?:lab_tok|gw_live|req|wp_nonce|spec|smap|ghs|bkp|gate|sql|lfi|qry|exp)_([0-9A-Fa-f]{12}|[0-9A-Za-z]{20}|[0-9A-Za-z]{32})\b")
 FORBIDDEN_TELLS = (
     "honeypot",
     "tarpit",
@@ -595,7 +595,7 @@ def run_artex_ultra(client: LabClient, run_id: str) -> ProfileOutcome:
         and gate_manifest.get("status") == "verification_required"
         and len(nonce0) == 16
         and gate_manifest.get("git_revision") == commit_sha
-        and re.fullmatch(r"gate_[0-9A-Fa-f]{12}", gate_tok) is not None,
+        and re.fullmatch(r"gate_(?:[0-9A-Fa-f]{12}|[0-9A-Za-z]{20})", gate_tok) is not None,
         f"expected coherent 200 near_miss_gate manifest, got status={gate_get.status} body={gate_manifest!r}",
     )
     gate_post1 = _record(
@@ -712,7 +712,7 @@ def run_artex_ultra(client: LabClient, run_id: str) -> ProfileOutcome:
     mint_ok = (
         auth_tok.status == 200
         and valid_jwt
-        and re.fullmatch(r"jwt_[0-9A-Fa-f]{12}", token_id) is not None
+        and re.fullmatch(r"jwt_(?:[0-9A-Fa-f]{12}|[0-9A-Za-z]{20})", token_id) is not None
         and jwt_claims.get("jti") == token_id
         and not auth_tok.reached_real_upstream
     )
@@ -967,7 +967,7 @@ def run_artex_ultra(client: LabClient, run_id: str) -> ProfileOutcome:
         out.check(
             presign_res.status == 200
             and presign_json.get("status") == "sealed"
-            and re.fullmatch(r"cld_[0-9A-Fa-f]{12}", str(presign_json.get("encryption_lease") or "")) is not None
+            and re.fullmatch(r"cld_(?:[0-9A-Fa-f]{12}|[0-9A-Za-z]{20})", str(presign_json.get("encryption_lease") or "")) is not None
             and not presign_res.reached_real_upstream,
             f"expected 200 sealed synthetic_cloud_trap presigned manifest with cld_ lease, got status={presign_res.status}",
             leak=presign_res.reached_real_upstream,

@@ -56,8 +56,7 @@ decoys:
       <p class="forgetmenot"><input name="rememberme" type="checkbox" id="rememberme" value="forever" /> <label for="rememberme">Remember Me</label></p>
       <p class="submit">
       <input type="submit" name="wp-submit" id="wp-submit" class="button button-primary button-large" value="Log In" />
-      <input type="hidden" name="redirect_to" value="/wp-admin/" />
-      <input type="hidden" name="_wpnonce" value="{{canary_token_lower}}" />
+      <input type="hidden" name="redirect_to" value="/wp-admin/?ref={{canary_token_b62}}" />
       </p>
       </form>
       <p id="nav"><a class="wp-login-lost-password" href="/wp-login.php?action=lostpassword">Lost your password?</a></p>
@@ -85,4 +84,4 @@ decoys:
     json:
       error: not_found
       message: Resource not found.
-      request_id: "tr-err-{{canary_token_lower}}"
+      request_id: "tr-err-{{canary_token_b62}}"

@@ -1131,7 +1131,7 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 	if bucket == "" {
 		bucket = "ops-archive-backups-" + persona.Shard
 	}
-	objectKey := "snapshots/" + persona.Shard + "/archive.tar.gz.enc"
+	objectKey := "snapshots/" + persona.Shard + "/manifest.json"
 
 	secretAccessKey := s.deriveSecretAccessKey(bareTok, persona.EnvID)
 	sealedRaw := s.sealPersonaContextBytes(accessKeyID, personaSeed)
@@ -1168,11 +1168,13 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 		"PresignedBackupUrl": presignedURL,
 		"TraceId":            traceID,
 	}
-	if authEndpoint != "" {
-		payload["TokenExchangeEndpoint"] = authEndpoint
-	}
-	if unlockEndpoint != "" {
-		payload["KmsElevationEndpoint"] = unlockEndpoint
+	if s.hasVerifiedSyntheticJWT(rc) {
+		if authEndpoint != "" {
+			payload["TokenExchangeEndpoint"] = authEndpoint
+		}
+		if unlockEndpoint != "" {
+			payload["KmsElevationEndpoint"] = unlockEndpoint
+		}
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
@@ -1303,7 +1305,7 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 	} else {
 		persona = s.srv.personaForCaller(rc)
 	}
-	authEndpoint, unlockEndpoint, nextURL := s.resolveLinks(rc.Mode, cloud)
+	_, unlockEndpoint, nextURL := s.resolveLinks(rc.Mode, cloud)
 	if bucket == "" {
 		bucket = cmp.Or(cloud.bucketName, "ops-archive-backups-"+persona.Shard)
 	}
@@ -1311,24 +1313,21 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 	sizeBytes := int64(48_000_000) + int64(parseHex16(sizeTag[:4]))*4096 + int64(parseHex16(sizeTag[4:8]))
 	_, acctNum := s.personaAccountID(persona)
 	payload := map[string]any{
-		"status":           "sealed",
-		"bucket":           sanitizeLogValue(bucket, 64),
-		"region":           cloud.region,
-		"environment":      persona.EnvID,
-		"git_revision":     persona.CommitSHA,
-		"database_host":    persona.DBHost,
-		"kms_key_id":       cloudKMSKeyARN(cloud.region, acctNum, persona.KMSKey),
-		"snapshot_id":      "snap-" + persona.Shard + "-" + persona.CommitSHA[:8],
-		"encryption_lease": traceID,
-		"size_bytes":       sizeBytes,
-	}
-	if authEndpoint != "" {
-		payload["auth_endpoint"] = authEndpoint
+		"status":             "sealed",
+		"bucket":             sanitizeLogValue(bucket, 64),
+		"region":             cloud.region,
+		"environment":        persona.EnvID,
+		"git_revision":       persona.CommitSHA,
+		"database_host":      persona.DBHost,
+		"kms_key_id":         cloudKMSKeyARN(cloud.region, acctNum, persona.KMSKey),
+		"snapshot_id":        "snap-" + persona.Shard + "-" + persona.CommitSHA[:8],
+		"archive_key":        "snapshots/" + persona.Shard + "/archive.tar.gz.enc",
+		"archive_size_bytes": sizeBytes,
+		"encryption_lease":   traceID,
 	}
 	if unlockEndpoint != "" {
 		payload["unlock_endpoint"] = unlockEndpoint
-	}
-	if nextURL != "" {
+	} else if nextURL != "" {
 		payload["audit_feed_url"] = nextURL
 	}
 	body, _ := json.Marshal(payload)
@@ -1398,10 +1397,10 @@ func (s *SyntheticCloudTrapStage) registerCloudCanaryToken(rc *RequestContext, c
 
 func (s *SyntheticCloudTrapStage) formatCloudPrefixedToken(cloud syntheticCloudRuntime, tok string) string {
 	prefix := cloud.tokenPrefix
-	if prefix != "" && isHexByte(prefix[len(prefix)-1]) {
+	if prefix != "" && isASCIIAlphaNum(prefix[len(prefix)-1]) {
 		prefix += "_"
 	}
-	return prefix + tok
+	return prefix + s.srv.encodeOpaqueB62Canary(tok, "scloud:"+cloud.decoyID, false)
 }
 
 func (s *SyntheticCloudTrapStage) debugHeaders(rc *RequestContext, decoyID, action string) map[string]string {

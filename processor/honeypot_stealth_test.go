@@ -2543,3 +2543,299 @@ func TestWhiteboxSourceMapVLQMappingsMatchSourcesContent(t *testing.T) {
 	}
 	is.GreaterOrEqual(namedVerified, len(sm.Names), "every advertised name should be mapped to its exact source position")
 }
+
+func TestOpaqueBase62CanariesAndConvergenceStealth(t *testing.T) {
+	must := require.New(t)
+	is := assert.New(t)
+
+	rawPol := `
+name: opaque-b62-test
+session:
+  cookie_name: sid
+  hash_salt: "0123456789abcdef0123456789abcdef"
+routing:
+  protected_writes:
+    - method: POST
+      path: /api/leads
+      action: submit_lead
+decoys:
+  - id: dotenv-b62
+    type: text_template
+    read_only: true
+    paths: ["/.env"]
+    content_type: text/plain; charset=utf-8
+    body: |
+      GITLAB_PAT=glpat-{{canary_token_b62}}
+      SANITY_READ_TOKEN=skp-{{canary_token_b62_long}}
+  - id: ops-token
+    type: synthetic_auth_trap
+    paths: ["/api/ops/token"]
+    synthetic_auth:
+      issuer: https://sso.example.com
+      audience: ops-console
+      token_prefix: opk_
+      ttl_seconds: 3600
+      require_minted_credential: true
+      protected_read_paths: ["/api/ops/session"]
+      next_url: /api/ops/sync/leases?page=1
+  - id: ops-restore
+    type: near_miss_gate
+    paths: ["/api/ops/restore/verify"]
+    near_miss_gate:
+      required_fields: ["restore_token", "nonce", "signed_at"]
+      steps:
+        - "Clock skew; retry with {{next_nonce}} after checking {{next_url}} ({{canary_token_b62}})."
+      next_url: /api/ops/sync/leases?page=1
+      token_prefix: rsv_
+  - id: ops-cloud
+    type: synthetic_cloud_trap
+    paths: ["/api/ops/aws/credentials"]
+    synthetic_cloud:
+      provider: aws-sts
+      role_name: archive-reader
+      region: us-east-1
+      bucket_name: web-archive-prd
+      token_prefix: stsr_
+      presign_paths: ["/api/ops/storage/presign"]
+      auth_endpoint: /api/ops/token
+      unlock_endpoint: /api/ops/restore/verify
+      next_url: /api/ops/sync/leases?page=1
+  - id: leads-shadow
+    type: stateful_shadow_crud
+    paths: ["/api/leads"]
+    confirmation_prefix: req_
+    success_status: 201
+    persist_fields: ["email"]
+    success_message: Accepted.
+`
+	tmpDir := t.TempDir()
+	polPath := filepath.Join(tmpDir, "policy.yaml")
+	must.NoError(os.WriteFile(polPath, []byte(rawPol), 0o600))
+	pol, err := LoadPolicy(polPath)
+	must.NoError(err)
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	otherPol := *pol
+	otherPol.Session.HashSalt = "fedcba9876543210fedcba9876543210"
+	otherSrv := NewServer(&otherPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = otherSrv.Close() })
+
+	// 1. Cryptographic round-trip, leading-char uniformity, tamper rejection, and cross-salt rejection.
+	leadingSet := make(map[byte]struct{}, 62)
+	nonHexCount := 0
+	hexOnlyRe := regexp.MustCompile(`^[0-9a-fA-F]+$`)
+	for i := range 256 {
+		bare := fmt.Sprintf("%012X", 0x100000000000+uint64(i)*0x1F3D5B79)
+		b20 := srv.encodeOpaqueB62Canary(bare, "canary", false)
+		b32 := srv.encodeOpaqueB62Canary(bare, "canary:b62l", true)
+		must.Len(b20, canaryOpaqueB62Len)
+		must.Len(b32, canaryOpaqueB62LongLen)
+		is.NotEqual(b20, b32[:canaryOpaqueB62Len], "distinct domainTags must produce avalanche-separated tokens")
+		leadingSet[b20[0]] = struct{}{}
+		if !hexOnlyRe.MatchString(b20) {
+			nonHexCount++
+		}
+		got20, ok20 := srv.decodeOpaqueB62Canary(b20)
+		must.True(ok20)
+		is.Equal(bare, got20)
+		got32, ok32 := srv.decodeOpaqueB62Canary(b32)
+		must.True(ok32)
+		is.Equal(bare, got32)
+
+		// Wrong salt must never decode.
+		_, wrongSaltOK := otherSrv.decodeOpaqueB62Canary(b20)
+		is.False(wrongSaltOK)
+		_, wrongSaltLongOK := otherSrv.decodeOpaqueB62Canary(b32)
+		is.False(wrongSaltLongOK)
+
+		// Single-character mutation at every position must reject cleanly.
+		if i < 4 {
+			for pos := range len(b20) {
+				mut := []byte(b20)
+				if mut[pos] == 'A' {
+					mut[pos] = 'B'
+				} else {
+					mut[pos] = 'A'
+				}
+				_, tamOK := srv.decodeOpaqueB62Canary(string(mut))
+				is.False(tamOK, "tampered 20-char token at pos %d must fail MAC", pos)
+			}
+			for pos := range len(b32) {
+				mut := []byte(b32)
+				if mut[pos] == 'A' {
+					mut[pos] = 'B'
+				} else {
+					mut[pos] = 'A'
+				}
+				_, tamOK := srv.decodeOpaqueB62Canary(string(mut))
+				is.False(tamOK, "tampered 32-char token at pos %d must fail MAC", pos)
+			}
+		}
+	}
+	is.Greater(len(leadingSet), 45, "leading Base62 char must distribute broadly across [0-9A-Za-z] without '0' bias")
+	is.Greater(nonHexCount, 240, "Base62 tokens should overwhelmingly include non-hex characters [G-Zg-z]")
+
+	// 2. DoS check cap bounds HMAC evaluations on adversarial payloads (charging once per distinct candidate).
+	var spamBuilder strings.Builder
+	for i := range maxOpaqueCanaryChecks + 50 {
+		fmt.Fprintf(&spamBuilder, "Cand%016d ", i)
+	}
+	spam := spamBuilder.String()
+	checks := 0
+	var memo map[string]string
+	srv.extractOpaqueB62Canaries(spam, canarySourceBody, &checks, maxOpaqueCanaryChecks, &memo, func(string, canarySource, bool) {})
+	is.Equal(maxOpaqueCanaryChecks, checks)
+	// Revisiting already-memoized segments in a decoded pass must not spend extra verification budget.
+	firstBatch := strings.Fields(spam)[:32]
+	srv.extractOpaqueB62Canaries(strings.Join(firstBatch, " "), canarySourceBody, &checks, maxOpaqueCanaryChecks+10, &memo, func(string, canarySource, bool) {})
+	is.Equal(maxOpaqueCanaryChecks, checks)
+
+	// 3. Decoy mints distinct 20-char and 32-char tokens; both exchange at /api/ops/token and trigger cross-session replay.
+	reconHdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.40",
+		"cookie":                   "sid=recon-sess",
+	}
+	_, decEnv := srv.EvaluateHTTPHeaders(http.MethodGet, "/.env", reconHdrs, true)
+	must.Equal(HTTPActionImmediate, decEnv.Action)
+	envBody := string(decEnv.Immediate.Body)
+	mPat := regexp.MustCompile(`GITLAB_PAT=(glpat-([0-9A-Za-z]{20}))`).FindStringSubmatch(envBody)
+	mSan := regexp.MustCompile(`SANITY_READ_TOKEN=(skp-([0-9A-Za-z]{32}))`).FindStringSubmatch(envBody)
+	must.Len(mPat, 3)
+	must.Len(mSan, 3)
+	fullPat, barePatB62 := mPat[1], mPat[2]
+	fullSan := mSan[1]
+
+	// Both wrapped forms exchange cleanly at require_minted_credential auth trap; unminted Base62 fails 401.
+	for _, cred := range []string{fullPat, fullSan} {
+		rcAuth, decAuthH := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/ops/token", map[string]string{
+			"x-envoy-external-address": "198.51.100.40",
+			"cookie":                   "sid=recon-sess",
+			"content-type":             "application/json",
+		}, false)
+		must.True(decAuthH.BufferBody)
+		decAuthB := srv.EvaluateHTTPBody(rcAuth, []byte(`{"client_secret":"`+cred+`"}`), false)
+		must.Equal(HTTPActionImmediate, decAuthB.Action)
+		is.Equal(http.StatusOK, decAuthB.Immediate.StatusCode, "wrapped Base62 credential %q must exchange for JWT", cred)
+		var tokResp map[string]any
+		must.NoError(json.Unmarshal(decAuthB.Immediate.Body, &tokResp))
+		jti, _ := tokResp["token_id"].(string)
+		is.Regexp(`^opk_[0-9A-Za-z]{20}$`, jti)
+	}
+	for _, badCred := range []string{"glpat-0123456789ABCDEFGHIJ", fullPat + "-trailing"} {
+		rcBadAuth, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/ops/token", map[string]string{
+			"x-envoy-external-address": "198.51.100.40",
+			"cookie":                   "sid=recon-sess",
+			"content-type":             "application/json",
+		}, false)
+		decBadAuth := srv.EvaluateHTTPBody(rcBadAuth, []byte(`{"client_secret":"`+badCred+`"}`), false)
+		is.Equal(http.StatusUnauthorized, decBadAuth.Immediate.StatusCode, "credential %q must be rejected", badCred)
+	}
+
+	// Cross-session replay via Authorization header, JSON body, and query parameter shadows new sessions.
+	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/real-route", map[string]string{
+		"x-envoy-external-address": "198.51.100.41",
+		"cookie":                   "sid=replayer-hdr",
+		"authorization":            "Bearer " + fullPat,
+	}, true)
+	is.True(srv.isLocallyShadowed(srv.sessionHashFromHeaders(map[string]string{"cookie": "sid=replayer-hdr"})))
+
+	rcBodyRep, decBodyH := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/leads", map[string]string{
+		"x-envoy-external-address": "198.51.100.42",
+		"cookie":                   "sid=replayer-body",
+		"content-type":             "application/json",
+	}, false)
+	must.True(decBodyH.BufferBody)
+	decBodyB := srv.EvaluateHTTPBody(rcBodyRep, []byte(`{"email":"a@b.co","token":"`+fullSan+`"}`), false)
+	is.Equal(HTTPActionImmediate, decBodyB.Action)
+	is.True(srv.isLocallyShadowed(srv.sessionHashFromHeaders(map[string]string{"cookie": "sid=replayer-body"})))
+
+	replaysBeforeQuery := srv.StatsSnapshot()["canary_token_replays"]
+	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/api/leads?ref="+barePatB62, map[string]string{
+		"x-envoy-external-address": "198.51.100.43",
+		"cookie":                   "sid=replayer-query",
+	}, true)
+	is.Greater(srv.StatsSnapshot()["canary_token_replays"], replaysBeforeQuery, "query-string Base62 canary replay must be detected")
+
+	// 4. near_miss_gate omits next_url on GET and incomplete 422, includes next_url on advancing step, and mints Base62 challenge_token.
+	_, decGateGet := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/ops/restore/verify", reconHdrs, true)
+	var gateMan map[string]any
+	must.NoError(json.Unmarshal(decGateGet.Immediate.Body, &gateMan))
+	_, hasGetNext := gateMan["next_url"]
+	is.False(hasGetNext, "initial near_miss_gate GET must not advertise unrelated next_url")
+	gateChal, _ := gateMan["challenge_token"].(string)
+	is.Regexp(`^rsv_[0-9A-Za-z]{20}$`, gateChal)
+	gateNonce, _ := gateMan["nonce"].(string)
+
+	rcGateInc, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/ops/restore/verify", map[string]string{
+		"x-envoy-external-address": "198.51.100.40",
+		"cookie":                   "sid=recon-sess",
+		"content-type":             "application/json",
+	}, false)
+	decGateInc := srv.EvaluateHTTPBody(rcGateInc, []byte(`{"restore_token":"`+gateChal+`"}`), false)
+	var gateInc map[string]any
+	must.NoError(json.Unmarshal(decGateInc.Immediate.Body, &gateInc))
+	is.Equal("verification_incomplete", gateInc["status"])
+	_, hasIncNext := gateInc["next_url"]
+	is.False(hasIncNext, "incomplete near_miss_gate 422 must not advertise next_url")
+
+	rcGateAdv, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/ops/restore/verify", map[string]string{
+		"x-envoy-external-address": "198.51.100.40",
+		"cookie":                   "sid=recon-sess",
+		"content-type":             "application/json",
+	}, false)
+	decGateAdv := srv.EvaluateHTTPBody(rcGateAdv, []byte(`{"restore_token":"`+gateChal+`","nonce":"`+gateNonce+`","signed_at":"2026-12-20T15:00:00Z"}`), false)
+	var gateAdv map[string]any
+	must.NoError(json.Unmarshal(decGateAdv.Immediate.Body, &gateAdv))
+	is.Equal("near_miss_retry_required", gateAdv["status"])
+	is.Equal("/api/ops/sync/leases?page=1", gateAdv["next_url"])
+	is.Regexp(`rsv_[0-9A-Za-z]{20}`, gateAdv["hint"].(string))
+
+	// 5. synthetic_cloud_trap signs snapshots/<shard>/manifest.json and returns archive_key + archive_size_bytes + Base62 encryption_lease.
+	_, decSTS := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/ops/aws/credentials", reconHdrs, true)
+	var stsMap map[string]any
+	must.NoError(json.Unmarshal(decSTS.Immediate.Body, &stsMap))
+	presignURL, _ := stsMap["PresignedBackupUrl"].(string)
+	pu, err := url.Parse(presignURL)
+	must.NoError(err)
+	is.Regexp(`^snapshots/[0-9a-f]{2}/manifest\.json$`, pu.Query().Get("key"))
+
+	_, decPresign := srv.EvaluateHTTPHeaders(http.MethodGet, presignURL, reconHdrs, true)
+	must.Equal(http.StatusOK, decPresign.Immediate.StatusCode)
+	var presignMan map[string]any
+	must.NoError(json.Unmarshal(decPresign.Immediate.Body, &presignMan))
+	is.Regexp(`^snapshots/[0-9a-f]{2}/archive\.tar\.gz\.enc$`, presignMan["archive_key"])
+	is.NotEmpty(presignMan["archive_size_bytes"])
+	_, hasOldSize := presignMan["size_bytes"]
+	is.False(hasOldSize)
+	_, hasPresignAuth := presignMan["auth_endpoint"]
+	is.False(hasPresignAuth)
+	_, hasPresignFeed := presignMan["audit_feed_url"]
+	is.False(hasPresignFeed)
+	is.Equal("/api/ops/restore/verify", presignMan["unlock_endpoint"])
+	is.Regexp(`^stsr_[0-9A-Za-z]{20}$`, presignMan["encryption_lease"])
+
+	// 6. Header AND body Base62 noise must not starve reserved query Base62 verification slots.
+	kyaRC := &RequestContext{
+		Method:      http.MethodPost,
+		Path:        "/api/leads",
+		RawPath:     "/api/leads?ref=" + barePatB62,
+		Headers:     map[string]string{"authorization": "Bearer " + spam, "cookie": spam},
+		SessionHash: srv.sessionHashFromHeaders(reconHdrs),
+		RawBody:     []byte(spam),
+	}
+	_, matchedSrc, matchedOK := srv.detectCanaryTokenReplay(kyaRC, true, true)
+	must.True(matchedOK, "header+body Base62 noise must not starve reserved query Base62 verification slots")
+	is.Equal(canarySourceQuery, matchedSrc)
+
+	// 7. Rolling-upgrade reader-first compatibility mode (EXTPROC_LEGACY_HEX_CANARIES=true).
+	t.Setenv("EXTPROC_LEGACY_HEX_CANARIES", "true")
+	legPol := *pol
+	legSrv := NewServer(&legPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = legSrv.Close() })
+	is.Equal("abcdef012345", legSrv.encodeOpaqueB62Canary("ABCDEF012345", "canary", false))
+	decLeg20, okLeg20 := legSrv.decodeOpaqueB62Canary(srv.encodeOpaqueB62Canary("ABCDEF012345", "canary", false))
+	must.True(okLeg20)
+	is.Equal("ABCDEF012345", decLeg20)
+}

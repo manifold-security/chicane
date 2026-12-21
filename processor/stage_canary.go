@@ -3,10 +3,14 @@ package processor
 import (
 	"bytes"
 	"cmp"
+	"crypto/subtle"
 	"encoding/base64"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"log/slog"
 	"maps"
+	"math/bits"
 	"net/http"
 	"net/url"
 	"slices"
@@ -23,11 +27,20 @@ import (
 
 const (
 	canaryTokenLen                   = 12
+	canaryOpaqueB62Len               = 20
+	canaryOpaqueB62LongLen           = 32
+	canaryOpaqueB62ExtLen            = canaryOpaqueB62LongLen - canaryOpaqueB62Len
+	canaryOpaqueB62MaxHi             = uint64(8891472)     // floor(62^20 / 2^96)
+	canaryOpaqueB62Pow6              = uint64(56800235584) // 62^6
+	maxOpaqueCanaryChecks            = 64
+	reservedOpaqueQueryChecks        = 16
 	maxCanaryRemoteLookups           = 64
 	reservedCanaryQueryRemoteLookups = 16
 	canaryIPTaintTTL                 = 10 * time.Minute
 	canaryIPTaintNegTTL              = 5 * time.Second
 )
+
+const opaqueB62Alphabet = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
 
 type canaryIPTaintRecord struct {
 	Reason           string `json:"r"`
@@ -93,9 +106,11 @@ func (src canarySource) String() string {
 }
 
 var (
-	canaryTokenPlaceholder      = []byte("{{canary_token}}")
-	canaryTokenLowerPlaceholder = []byte("{{canary_token_lower}}")
-	canaryReplayHeaders         = [...]string{
+	canaryTokenPlaceholder        = []byte("{{canary_token}}")
+	canaryTokenLowerPlaceholder   = []byte("{{canary_token_lower}}")
+	canaryTokenB62Placeholder     = []byte("{{canary_token_b62}}")
+	canaryTokenB62LongPlaceholder = []byte("{{canary_token_b62_long}}")
+	canaryReplayHeaders           = [...]string{
 		"authorization",
 		"x-api-key",
 		"x-auth-token",
@@ -577,7 +592,9 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 		} else {
 			hasUpper := bytes.Contains(tmpl, canaryTokenPlaceholder)
 			hasLower := bytes.Contains(tmpl, canaryTokenLowerPlaceholder)
-			if hasUpper || hasLower {
+			hasB62 := bytes.Contains(tmpl, canaryTokenB62Placeholder)
+			hasB62Long := bytes.Contains(tmpl, canaryTokenB62LongPlaceholder)
+			if hasUpper || hasLower || hasB62 || hasB62Long {
 				registerCanary := func(domainTag string) string {
 					seed := s.srv.callerPersonaSeed(rc)
 					tokenKey := rc.Path
@@ -610,6 +627,24 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 					}
 					tokLower := strings.ToLower(registerCanary(domainTag))
 					bodyBytes = bytes.ReplaceAll(bodyBytes, canaryTokenLowerPlaceholder, []byte(tokLower))
+				}
+				if hasB62 {
+					domainTag := "canary"
+					if hasUpper || hasLower {
+						domainTag = "canary:b62"
+					}
+					tok := registerCanary(domainTag)
+					b62 := s.srv.encodeOpaqueB62Canary(tok, domainTag, false)
+					bodyBytes = bytes.ReplaceAll(bodyBytes, canaryTokenB62Placeholder, []byte(b62))
+				}
+				if hasB62Long {
+					domainTag := "canary:b62l"
+					if !hasUpper && !hasLower && !hasB62 {
+						domainTag = "canary"
+					}
+					tok := registerCanary(domainTag)
+					b62Long := s.srv.encodeOpaqueB62Canary(tok, domainTag, true)
+					bodyBytes = bytes.ReplaceAll(bodyBytes, canaryTokenB62LongPlaceholder, []byte(b62Long))
 				}
 			} else {
 				bodyBytes = tmpl
@@ -723,8 +758,9 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 }
 
 type canaryCandidate struct {
-	token  string
-	source canarySource
+	token    string
+	source   canarySource
+	verified bool
 }
 
 func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
@@ -1233,7 +1269,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 		pendingIssuers = append(pendingIssuers, pendingQueryIssuer{tok: tok, owner: owner})
 	}
 
-	handleCandidate := func(tok string, source canarySource, isUUID bool) {
+	handleCandidateVerified := func(tok string, source canarySource, isUUID, verified bool) {
 		if matched && matchedEnforceable && matchedSource >= topSource {
 			return
 		}
@@ -1258,6 +1294,9 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 				if source > remoteMisses[i].source {
 					remoteMisses[i].source = source
 				}
+				if verified {
+					remoteMisses[i].verified = true
+				}
 				return
 			}
 		}
@@ -1268,11 +1307,41 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 			limit -= reservedCanaryQueryRemoteLookups
 		}
 		if nRemote < limit {
-			remoteMisses[nRemote] = canaryCandidate{token: tok, source: source}
+			remoteMisses[nRemote] = canaryCandidate{token: tok, source: source, verified: verified}
 			nRemote++
 			return
 		}
+		// Never drop a MAC-verified Base62 candidate behind unverified 12-hex runs of equal or lower source precedence.
+		if verified {
+			evictBound := min(nRemote, limit)
+			for i := evictBound - 1; i >= 0; i-- {
+				if !remoteMisses[i].verified && remoteMisses[i].source <= source {
+					remoteMisses[i] = canaryCandidate{token: tok, source: source, verified: true}
+					remoteCapped = true
+					return
+				}
+			}
+		}
 		remoteCapped = true
+	}
+	handleCandidate := func(tok string, source canarySource, isUUID bool) {
+		handleCandidateVerified(tok, source, isUUID, false)
+	}
+	handleVerifiedCandidate := func(tok string, source canarySource, isUUID bool) {
+		handleCandidateVerified(tok, source, isUUID, true)
+	}
+
+	opaqueChecks := 0
+	var opaqueMemo map[string]string
+	scanRaw := func(raw string, src canarySource) {
+		// Reserve query verification slots across ALL non-query sources (headers, cookies, Basic Auth,
+		// and body) whenever query scanning is active so earlier noise can never starve query canaries.
+		opaqueLimit := maxOpaqueCanaryChecks
+		if src != canarySourceQuery && includeHeadersQuery {
+			opaqueLimit -= reservedOpaqueQueryChecks
+		}
+		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, &opaqueMemo, handleVerifiedCandidate)
+		extractCanaryHexRuns(raw, src, handleCandidate)
 	}
 
 	if includeHeadersQuery {
@@ -1285,13 +1354,13 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 			if hdrName == "cookie" {
 				hdrSource = canarySourceCookie
 			}
-			extractCanaryHexRuns(val, hdrSource, handleCandidate)
+			scanRaw(val, hdrSource)
 			if matched && matchedEnforceable && matchedSource == canarySourceHeader {
 				return matchedOwner, canarySourceHeader, true
 			}
 			if hdrName == "authorization" {
 				if decoded, ok := decodeBasicAuth(val); ok {
-					extractCanaryHexRuns(decoded, canarySourceHeader, handleCandidate)
+					scanRaw(decoded, canarySourceHeader)
 					if matched && matchedEnforceable && matchedSource == canarySourceHeader {
 						return matchedOwner, canarySourceHeader, true
 					}
@@ -1301,13 +1370,13 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 	}
 	if scanBody {
 		rawBody := string(rc.RawBody)
-		extractCanaryHexRuns(rawBody, canarySourceBody, handleCandidate)
+		scanRaw(rawBody, canarySourceBody)
 		if matched && matchedEnforceable && matchedSource >= topSource {
 			return matchedOwner, matchedSource, true
 		}
 		if rc.BodyParsed && rc.BodyFormat == BodyFormatJSON && len(rc.BodyMap) > 0 && bytes.IndexByte(rc.RawBody, '\\') >= 0 {
 			if scanCanaryJSONValue(rc.BodyMap, 0, func(decoded string) bool {
-				extractCanaryHexRuns(decoded, canarySourceBody, handleCandidate)
+				scanRaw(decoded, canarySourceBody)
 				return matched && matchedEnforceable && matchedSource >= topSource
 			}) {
 				return matchedOwner, matchedSource, true
@@ -1319,7 +1388,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 					continue
 				}
 				if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
-					extractCanaryHexRuns(decoded, canarySourceBody, handleCandidate)
+					scanRaw(decoded, canarySourceBody)
 					if matched && matchedEnforceable && matchedSource >= topSource {
 						return matchedOwner, matchedSource, true
 					}
@@ -1358,15 +1427,15 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 							}
 						}
 					}
-					extractCanaryHexRuns(seg, canarySourceQuery, handleCandidate)
+					scanRaw(seg, canarySourceQuery)
 					if strings.ContainsRune(seg, '%') {
 						if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
-							extractCanaryHexRuns(decoded, canarySourceQuery, handleCandidate)
+							scanRaw(decoded, canarySourceQuery)
 						}
 					}
 				}
 			} else {
-				extractCanaryHexRuns(query, canarySourceQuery, handleCandidate)
+				scanRaw(query, canarySourceQuery)
 				if strings.ContainsRune(query, '%') {
 					// Decode query segments independently so a malformed escape in one parameter never
 					// suppresses replay detection for another parameter.
@@ -1375,7 +1444,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 							continue
 						}
 						if decoded, err := url.QueryUnescape(seg); err == nil && decoded != seg {
-							extractCanaryHexRuns(decoded, canarySourceQuery, handleCandidate)
+							scanRaw(decoded, canarySourceQuery)
 						}
 					}
 				}
@@ -1476,6 +1545,243 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 		return matchedOwner, matchedSource, true
 	}
 	return canaryTokenOwner{}, canarySourceNone, false
+}
+
+func decodeB62Digit(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'A' && c <= 'Z':
+		return c - 'A' + 10, true
+	case c >= 'a' && c <= 'z':
+		return c - 'a' + 36, true
+	default:
+		return 0, false
+	}
+}
+
+func encodeB62Fixed6(v uint64, dst []byte) {
+	for i := 5; i >= 0; i-- {
+		dst[i] = opaqueB62Alphabet[v%62]
+		v /= 62
+	}
+}
+
+func (s *Server) deriveOpaqueB62Ext(core20 []byte) [canaryOpaqueB62ExtLen]byte {
+	extSum := s.hmacBytes("canary:b62:ext", core20)
+	var ext [canaryOpaqueB62ExtLen]byte
+	encodeB62Fixed6(binary.BigEndian.Uint64(extSum[0:8])%canaryOpaqueB62Pow6, ext[0:6])
+	encodeB62Fixed6(binary.BigEndian.Uint64(extSum[8:16])%canaryOpaqueB62Pow6, ext[6:12])
+	return ext
+}
+
+// encodeOpaqueB62Canary wraps a canonical 12-hex canary token in a prefix-free, non-hex
+// opaque Base62 token (20 chars when long==false, 32 chars when long==true) authenticated by
+// a 55-bit keyed HMAC tag (126-bit total MAC for long tokens). Every character position is
+// uniformly distributed across [0-9A-Za-z] with zero constant prefix or hex-length fingerprint.
+// During two-phase rolling upgrades from hex-only replicas, setting EXTPROC_LEGACY_HEX_CANARIES=true
+// keeps issuance in 12-hex compatibility mode while all replicas deploy the dual-format reader.
+func (s *Server) encodeOpaqueB62Canary(bareHex, domainTag string, long bool) string {
+	if s == nil || len(bareHex) != canaryTokenLen {
+		return ""
+	}
+	var canaryBytes [6]byte
+	if n, err := hex.Decode(canaryBytes[:], []byte(bareHex)); err != nil || n != len(canaryBytes) {
+		return ""
+	}
+	if s.legacyHexCanaries {
+		return strings.ToLower(bareHex)
+	}
+
+	var saltIn [6 + 32]byte
+	copy(saltIn[:6], canaryBytes[:])
+	tagLen := min(len(domainTag), 32)
+	copy(saltIn[6:], domainTag[:tagLen])
+	saltSum := s.hmacBytes("canary:b62:salt", saltIn[:6+tagLen])
+
+	var payload [12]byte
+	payload[0] = saltSum[0]
+	payload[1] = saltSum[1]
+
+	maskSum := s.hmacBytes("canary:b62:mask", payload[0:2])
+	for i := range 6 {
+		payload[2+i] = canaryBytes[i] ^ maskSum[i]
+	}
+
+	tagSum := s.hmacBytes("canary:b62:tag", payload[0:8])
+	copy(payload[8:12], tagSum[0:4])
+	hi := binary.BigEndian.Uint64(tagSum[4:12]) % canaryOpaqueB62MaxHi
+
+	mid32 := uint64(binary.BigEndian.Uint32(payload[0:4]))
+	hi64 := (hi << 32) | mid32
+	lo64 := binary.BigEndian.Uint64(payload[4:12])
+
+	var core20 [canaryOpaqueB62Len]byte
+	for i := canaryOpaqueB62Len - 1; i >= 0; i-- {
+		qHi := hi64 / 62
+		remHi := hi64 % 62
+		qLo, rem := bits.Div64(remHi, lo64, 62)
+		hi64, lo64 = qHi, qLo
+		core20[i] = opaqueB62Alphabet[rem]
+	}
+
+	if !long {
+		return string(core20[:])
+	}
+	ext := s.deriveOpaqueB62Ext(core20[:])
+	var full [canaryOpaqueB62LongLen]byte
+	copy(full[:canaryOpaqueB62Len], core20[:])
+	copy(full[canaryOpaqueB62Len:], ext[:])
+	return string(full[:])
+}
+
+// decodeOpaqueB62Canary verifies and decodes a 20-char or 32-char Base62 opaque canary segment
+// back to its canonical 12-char uppercase hex canary token.
+func (s *Server) decodeOpaqueB62Canary(seg string) (string, bool) {
+	if s == nil || (len(seg) != canaryOpaqueB62Len && len(seg) != canaryOpaqueB62LongLen) {
+		return "", false
+	}
+	core := seg[:canaryOpaqueB62Len]
+	if len(seg) == canaryOpaqueB62LongLen {
+		var coreBuf [canaryOpaqueB62Len]byte
+		copy(coreBuf[:], core)
+		expectedExt := s.deriveOpaqueB62Ext(coreBuf[:])
+		if subtle.ConstantTimeCompare([]byte(seg[canaryOpaqueB62Len:]), expectedExt[:]) != 1 {
+			return "", false
+		}
+	}
+
+	var hi64, lo64 uint64
+	for i := range canaryOpaqueB62Len {
+		d, ok := decodeB62Digit(core[i])
+		if !ok {
+			return "", false
+		}
+		c1, newLo := bits.Mul64(lo64, 62)
+		c2, newHi := bits.Mul64(hi64, 62)
+		if c2 != 0 {
+			return "", false
+		}
+		newLo, carryLo := bits.Add64(newLo, uint64(d), 0)
+		newHi, carryHi := bits.Add64(newHi, c1, carryLo)
+		if carryHi != 0 {
+			return "", false
+		}
+		hi64, lo64 = newHi, newLo
+	}
+
+	gotHi := hi64 >> 32
+	if gotHi >= canaryOpaqueB62MaxHi {
+		return "", false
+	}
+
+	var payload [12]byte
+	var hiBytes [8]byte
+	binary.BigEndian.PutUint64(hiBytes[:], hi64)
+	copy(payload[0:4], hiBytes[4:8])
+	binary.BigEndian.PutUint64(payload[4:12], lo64)
+
+	tagSum := s.hmacBytes("canary:b62:tag", payload[0:8])
+	expectedHi := binary.BigEndian.Uint64(tagSum[4:12]) % canaryOpaqueB62MaxHi
+	var gotHiBytes, expHiBytes [8]byte
+	binary.BigEndian.PutUint64(gotHiBytes[:], gotHi)
+	binary.BigEndian.PutUint64(expHiBytes[:], expectedHi)
+	if subtle.ConstantTimeCompare(payload[8:12], tagSum[0:4]) != 1 || subtle.ConstantTimeCompare(gotHiBytes[:], expHiBytes[:]) != 1 {
+		return "", false
+	}
+
+	maskSum := s.hmacBytes("canary:b62:mask", payload[0:2])
+	var canaryBytes [6]byte
+	for i := range 6 {
+		canaryBytes[i] = payload[2+i] ^ maskSum[i]
+	}
+	const upperHex = "0123456789ABCDEF"
+	var out [canaryTokenLen]byte
+	for i, b := range canaryBytes {
+		out[i*2] = upperHex[b>>4]
+		out[i*2+1] = upperHex[b&0x0F]
+	}
+	return string(out[:]), true
+}
+
+// extractOpaqueB62Canaries scans raw for maximal contiguous [0-9A-Za-z] runs of length 20 or 32
+// and emits decoded 12-hex canary tokens that pass keyed MAC verification. Distinct segments are
+// memoized across raw and unescaped passes so repeated candidates only spend budget once while
+// still re-emitting verified matches with the current source precedence.
+func (s *Server) extractOpaqueB62Canaries(raw string, source canarySource, checks *int, limit int, memo *map[string]string, emit func(tok string, source canarySource, isUUID bool)) {
+	if s == nil || len(raw) < canaryOpaqueB62Len {
+		return
+	}
+	i := 0
+	for i < len(raw) {
+		if !isASCIIAlphaNum(raw[i]) {
+			i++
+			continue
+		}
+		start := i
+		for i < len(raw) && isASCIIAlphaNum(raw[i]) {
+			i++
+		}
+		n := i - start
+		if n != canaryOpaqueB62Len && n != canaryOpaqueB62LongLen {
+			continue
+		}
+		seg := raw[start:i]
+		if memo != nil && *memo != nil {
+			if cachedTok, seen := (*memo)[seg]; seen {
+				if cachedTok != "" {
+					emit(cachedTok, source, false)
+				}
+				continue
+			}
+		}
+		if checks != nil {
+			if *checks >= limit {
+				return
+			}
+			*checks++
+		}
+		tok, ok := s.decodeOpaqueB62Canary(seg)
+		if memo != nil {
+			if *memo == nil {
+				*memo = make(map[string]string, 8)
+			}
+			if ok {
+				(*memo)[seg] = tok
+			} else {
+				(*memo)[seg] = ""
+			}
+		}
+		if ok {
+			emit(tok, source, false)
+		}
+	}
+}
+
+// extractOpaqueB62CanaryFromCredential checks that trimmed is a single structured credential
+// consisting of an optional safe prefix ([0-9A-Za-z_.-]* ending in a non-alphanumeric separator)
+// followed at the exact end by a 20-char or 32-char opaque Base62 canary segment.
+func (s *Server) extractOpaqueB62CanaryFromCredential(trimmed string) (string, bool) {
+	if s == nil || len(trimmed) < canaryOpaqueB62Len || len(trimmed) > 96 {
+		return "", false
+	}
+	for i := range len(trimmed) {
+		c := trimmed[i]
+		if !isASCIIAlphaNum(c) && c != '_' && c != '-' && c != '.' {
+			return "", false
+		}
+	}
+	// Find the trailing contiguous alphanumeric run and require it to end at len(trimmed).
+	end := len(trimmed)
+	start := end
+	for start > 0 && isASCIIAlphaNum(trimmed[start-1]) {
+		start--
+	}
+	segLen := end - start
+	if segLen != canaryOpaqueB62Len && segLen != canaryOpaqueB62LongLen {
+		return "", false
+	}
+	return s.decodeOpaqueB62Canary(trimmed[start:end])
 }
 
 // extractCanaryHexRuns scans the full value for contiguous 12-char hex runs, skipping longer hex
@@ -1735,10 +2041,22 @@ func (s *Server) hasAnyRegisteredCanaryToken(candidates []string, now time.Time,
 			}
 		}
 		candToks, nCand := extractExactCanaryCredentialTokens(trimmed)
-		if nCand == 0 {
-			continue
+		var allToks [4]string
+		nAll := 0
+		if b62Tok, ok := s.extractOpaqueB62CanaryFromCredential(trimmed); ok {
+			allToks[nAll] = b62Tok
+			nAll++
 		}
 		for _, tok := range candToks[:nCand] {
+			if nAll < len(allToks) && !slices.Contains(allToks[:nAll], tok) {
+				allToks[nAll] = tok
+				nAll++
+			}
+		}
+		if nAll == 0 {
+			continue
+		}
+		for _, tok := range allToks[:nAll] {
 			if hasLocal {
 				if owner, exists := s.canaryTokens.Get(tok); exists && (owner.ExpiresAtNano <= 0 || nowNano <= owner.ExpiresAtNano) {
 					if !owner.IsTrace && (excludeDecoyID == "" || owner.DecoyID != excludeDecoyID) {

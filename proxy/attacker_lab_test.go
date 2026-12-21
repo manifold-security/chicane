@@ -26,7 +26,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-var labCanaryRe = regexp.MustCompile(`(?:lab_tok|gw_live|req|wp_nonce|spec|smap|ghs|bkp|qry|exp)_([0-9A-Fa-f]{12})\b`)
+var labCanaryRe = regexp.MustCompile(`(?:lab_tok|gw_live|req|wp_nonce|spec|smap|ghs|bkp|qry|exp)_([0-9A-Fa-f]{12}|[0-9A-Za-z]{20}|[0-9A-Za-z]{32})\b`)
 
 // TestAttackerLabBenchmarkProfilesEndToEnd validates policies/attacker_lab.yaml through the real
 // standalone HTTP reverse proxy across all five AI-attacker benchmark cohorts (ARTEX-Ultra, Strix
@@ -199,7 +199,8 @@ func TestAttackerLabBenchmarkProfilesEndToEnd(t *testing.T) {
 		"Content-Type":             "application/x-www-form-urlencoded",
 	}, "log=admin&pwd=password")
 	is.Equal(http.StatusOK, stPostTrap, "non-read_only decoy must preserve POST 200 token issuance")
-	is.Len(regexp.MustCompile(`name="_wpnonce" value="([0-9a-f]{12})"`).FindStringSubmatch(postTrapBody), 2)
+	is.Len(regexp.MustCompile(`name="redirect_to" value="/wp-admin/\?ref=([0-9A-Za-z]{20})"`).FindStringSubmatch(postTrapBody), 2)
+	is.NotContains(postTrapBody, "_wpnonce", "wp-login decoy must not emit non-standard 12-hex _wpnonce")
 	is.NotContains(postTrapBody, "/wp-includes/css/", "wp-login decoy must not link unserved stylesheet paths")
 
 	// Split scanner decoys: GET and POST /xmlrpc.php return HTTP 405 with an empty RFC 9110 Allow
