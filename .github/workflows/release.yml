@@ -1,27 +1,26 @@
 name: Release
 
+# Publishing relies on two repository controls in addition to the in-workflow checks:
+#   1. The `protect-release-tags` ruleset restricts creation, update, and deletion of
+#      `refs/tags/v*` to the release team (so GITHUB_TOKEN cannot create release tags).
+#   2. The `release` GitHub Environment gates publishing credentials and approvals.
+# Maintainers cut releases by pushing a GitHub-verified signed annotated tag (`git tag -s`).
 on:
   push:
     tags: ["v*.*.*"]
   workflow_dispatch:
     inputs:
       version:
-        description: "Optional SemVer tag override (e.g. v0.3.0 or v0.3.0-rc.1). Leave blank to compute from Conventional Commits."
+        description: "Optional SemVer tag override for preview (e.g. v0.3.0). Manual dispatch is preview-only; push a signed v*.*.* tag to publish."
         required: false
         default: ""
         type: string
-      dry_run:
-        description: "Preview computed version, tests, and Conventional Commits notes without publishing."
-        required: false
-        default: false
-        type: boolean
 
 permissions: {}
 
 concurrency:
   group: >-
-    ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run && format('release-dry-run-{0}', github.run_id)
-    || github.event_name == 'workflow_dispatch' && 'release-dispatch'
+    ${{ github.event_name == 'workflow_dispatch' && format('release-preview-{0}', github.run_id)
     || format('release-{0}', github.ref_name) }}
   cancel-in-progress: false
 
@@ -34,12 +33,10 @@ jobs:
       contents: read
     outputs:
       tag: ${{ steps.stamp.outputs.tag }}
+      tag_sha: ${{ steps.stamp.outputs.tag_sha }}
       version: ${{ steps.stamp.outputs.version }}
       commit: ${{ steps.stamp.outputs.commit }}
       ldflags: ${{ steps.stamp.outputs.ldflags }}
-      dry_run: ${{ steps.stamp.outputs.dry_run }}
-      is_dispatch: ${{ steps.stamp.outputs.is_dispatch }}
-      changelog: ${{ steps.stamp.outputs.changelog }}
     steps:
       - name: Refuse manual dispatch from non-main branch or stale tip
         if: github.event_name == 'workflow_dispatch'
@@ -118,16 +115,15 @@ jobs:
           EVENT_NAME: ${{ github.event_name }}
           REF_NAME: ${{ github.ref_name }}
           INPUT_VERSION: ${{ inputs.version }}
-          INPUT_DRY_RUN: ${{ inputs.dry_run }}
           AUTO_TAG: ${{ steps.changelog.outputs.tag }}
           AUTO_SKIPPED: ${{ steps.changelog.outputs.skipped }}
           CHANGELOG_FILE: ${{ runner.temp }}/changelog.md
+          PREVIEW_NOTES_FILE: ${{ runner.temp }}/preview-notes.md
           RUN_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
           if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
             IS_DISPATCH="true"
-            DRY_RUN="${INPUT_DRY_RUN:-false}"
             if [ -n "$INPUT_VERSION" ]; then
               TAG="$INPUT_VERSION"
             else
@@ -139,7 +135,6 @@ jobs:
             fi
           else
             IS_DISPATCH="false"
-            DRY_RUN="false"
             TAG="$REF_NAME"
           fi
 
@@ -162,8 +157,9 @@ jobs:
             exit 1
           fi
 
-          # Enforce monotonic SemVer on manual dispatches so an override cannot roll
+          # Enforce monotonic SemVer on manual previews so an override cannot roll
           # :latest or the release timeline backwards below an existing v*.*.* tag.
+          TAG_SHA=""
           if [ "$IS_DISPATCH" = "true" ]; then
             python3 - "$TAG" <<'PYEOF'
           import re, subprocess, sys
@@ -211,14 +207,37 @@ jobs:
               echo "::error::cannot verify whether tag $TAG exists on GitHub: $status"
               exit 1
             fi
+          else
+            # Require a GitHub-verified signed annotated tag pointing directly at COMMIT
+            # and record its tag object SHA so release can detect any tag retargeting.
+            TAG_SHA="$(python3 - "$GITHUB_REPOSITORY" "$TAG" "$COMMIT" <<'PYEOF'
+          import json, subprocess, sys
+
+          repo, tag, want_commit = sys.argv[1], sys.argv[2], sys.argv[3]
+          ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True))
+          obj = ref.get("object") or {}
+          if obj.get("type") != "tag" or not obj.get("sha"):
+              sys.exit(f"::error::tag {tag} must be a signed annotated tag (got type={obj.get('type')!r})")
+          tag_sha = obj["sha"]
+          tag_obj = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{tag_sha}"], text=True))
+          if tag_obj.get("tag") != tag:
+              sys.exit(f"::error::tag object {tag_sha} declares tag={tag_obj.get('tag')!r}, want {tag!r}")
+          target = tag_obj.get("object") or {}
+          if target.get("type") != "commit" or target.get("sha") != want_commit:
+              sys.exit(f"::error::tag {tag} ({tag_sha}) points at {target.get('type')}:{target.get('sha')}, want commit:{want_commit}")
+          ver = tag_obj.get("verification") or {}
+          if ver.get("verified") is not True or ver.get("reason") != "valid":
+              sys.exit(f"::error::tag {tag} ({tag_sha}) signature is not verified by GitHub (verified={ver.get('verified')}, reason={ver.get('reason')!r})")
+          print(tag_sha)
+          PYEOF
+            )"
           fi
 
-          # Use Conventional Commits notes only when the tag matches the auto-computed bump;
-          # explicit version overrides fall back to GitHub's native --generate-notes so
-          # release notes never carry a mismatched version heading.
-          notes_body=""
+          # Save Conventional Commits notes for the preview summary when the tag matches
+          # the auto-computed bump; explicit version overrides omit mismatched auto notes.
+          rm -f "$PREVIEW_NOTES_FILE"
           if [ "$IS_DISPATCH" = "true" ] && [ -z "$INPUT_VERSION" ] && [ "$AUTO_TAG" = "$TAG" ] && [ -s "$CHANGELOG_FILE" ]; then
-            notes_body="$(python3 - "$CHANGELOG_FILE" <<'PYEOF'
+            python3 - "$CHANGELOG_FILE" "$PREVIEW_NOTES_FILE" <<'PYEOF'
           import pathlib, sys
           raw = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace").strip()
           if not raw:
@@ -227,25 +246,16 @@ jobs:
           encoded = raw.encode("utf-8")
           if len(encoded) > max_bytes:
               raw = encoded[:max_bytes].decode("utf-8", errors="ignore").rstrip() + "\n\n_(Changelog truncated to fit GitHub Release body limits.)_"
-          sys.stdout.write(raw)
+          pathlib.Path(sys.argv[2]).write_text(raw + "\n", encoding="utf-8")
           PYEOF
-            )"
           fi
 
           {
             echo "tag=${TAG}"
+            echo "tag_sha=${TAG_SHA}"
             echo "version=${VERSION}"
             echo "commit=${COMMIT}"
             echo "ldflags=-s -w -X main.version=${VERSION} -X main.commit=${COMMIT}"
-            echo "dry_run=${DRY_RUN}"
-            echo "is_dispatch=${IS_DISPATCH}"
-          } >> "$GITHUB_OUTPUT"
-
-          delim="CHANGELOG_$(openssl rand -hex 16)"
-          {
-            echo "changelog<<${delim}"
-            printf '%s\n' "$notes_body"
-            echo "${delim}"
           } >> "$GITHUB_OUTPUT"
 
       - name: Refuse a tag that already has a release
@@ -289,32 +299,44 @@ jobs:
             exit 1
           fi
 
-      - name: Write dry-run preview summary
-        if: steps.stamp.outputs.dry_run == 'true'
+      - name: Write release preview summary
+        if: github.event_name == 'workflow_dispatch'
         env:
           TAG: ${{ steps.stamp.outputs.tag }}
           VERSION: ${{ steps.stamp.outputs.version }}
           COMMIT: ${{ steps.stamp.outputs.commit }}
-          CHANGELOG: ${{ steps.stamp.outputs.changelog }}
+          PREVIEW_NOTES_FILE: ${{ runner.temp }}/preview-notes.md
         run: |
+          fence='```'
           {
-            echo "### Release Dry Run"
+            echo "### Release Preview (Dry Run)"
+            echo ""
+            echo "Publishing is triggered exclusively by pushing a GitHub-verified signed annotated SemVer tag (\`protect-release-tags\` prevents \`GITHUB_TOKEN\` from creating \`refs/tags/v*\`)."
             echo ""
             echo "- **Tag:** \`${TAG}\` (Helm chart version \`${VERSION}\`)"
             echo "- **Commit:** \`${COMMIT}\`"
             echo ""
-            if [ -n "$CHANGELOG" ]; then
-              echo "#### Generated Conventional Commits Notes"
+            echo "#### Publish Command"
+            echo ""
+            echo "_Ensure your local GPG/SSH signing key is uploaded and verified on GitHub so the tag signature passes verification._"
+            echo ""
+            echo "${fence}bash"
+            echo "git tag -s ${TAG} ${COMMIT} -m \"Release ${TAG}\" && \\"
+            echo "  git push origin refs/tags/${TAG}:refs/tags/${TAG}"
+            echo "${fence}"
+            echo ""
+            echo "_Publishing a tag always uses GitHub auto-generated PR release notes plus the container/Helm/SLSA verification footer._"
+            echo ""
+            if [ -s "$PREVIEW_NOTES_FILE" ]; then
+              echo "#### Generated Conventional Commits Preview"
               echo ""
-              printf '%s\n' "$CHANGELOG"
-            else
-              echo "_No Conventional Commits notes generated; publishing would use GitHub auto-generated PR notes plus the container/Helm/SLSA verification footer._"
+              cat "$PREVIEW_NOTES_FILE"
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 
   release:
     needs: check
-    if: needs.check.outputs.dry_run != 'true'
+    if: github.event_name == 'push'
     environment: release
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -326,21 +348,21 @@ jobs:
       packages: write
       id-token: write
       attestations: write
+      artifact-metadata: write
     env:
       TAG: ${{ needs.check.outputs.tag }}
+      TAG_SHA: ${{ needs.check.outputs.tag_sha }}
       VERSION: ${{ needs.check.outputs.version }}
       COMMIT: ${{ needs.check.outputs.commit }}
       LDFLAGS: ${{ needs.check.outputs.ldflags }}
-      IS_DISPATCH: ${{ needs.check.outputs.is_dispatch }}
-      CHANGELOG: ${{ needs.check.outputs.changelog }}
     steps:
       - name: Preflight verify release state under publishing lock
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          # Re-check release existence and live main tip under the per-tag publishing lock
-          # before building or pushing any container images or Helm charts.
+          # Re-check release existence and signed tag pinning under the per-tag publishing
+          # lock before building or pushing any container images or Helm charts.
           if out="$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" 2>&1)"; then
             echo "::error::release $TAG already exists"
             exit 1
@@ -349,22 +371,24 @@ jobs:
             echo "::error::cannot tell whether release $TAG exists: $out"
             exit 1
           fi
+          python3 - "$GITHUB_REPOSITORY" "$TAG" "$TAG_SHA" "$COMMIT" <<'PYEOF'
+          import json, subprocess, sys
 
-          if [ "$IS_DISPATCH" = "true" ]; then
-            live_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/heads/main" --jq '.sha')"
-            if [ "$COMMIT" != "$live_main" ]; then
-              echo "::error::Commit $COMMIT is no longer the live tip of main ($live_main); refusing stale release publish."
-              exit 1
-            fi
-            tag_status="$(gh api -i "repos/${GITHUB_REPOSITORY}/git/ref/tags/${TAG}" 2>&1 || true)"
-            if grep -qE '^HTTP/[0-9.]+ 200' <<<"$tag_status"; then
-              echo "::error::tag ${TAG} already exists on GitHub; refusing to overwrite."
-              exit 1
-            elif ! grep -qE '^HTTP/[0-9.]+ 404' <<<"$tag_status"; then
-              echo "::error::cannot verify whether tag ${TAG} exists: ${tag_status}"
-              exit 1
-            fi
-          fi
+          repo, tag, want_tag_sha, want_commit = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          if not want_tag_sha:
+              sys.exit("::error::check did not produce a verified tag_sha")
+          ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True))
+          obj = ref.get("object") or {}
+          if obj.get("type") != "tag" or obj.get("sha") != want_tag_sha:
+              sys.exit(f"::error::refs/tags/{tag} changed since check (got {obj.get('type')}:{obj.get('sha')}, want tag:{want_tag_sha})")
+          tag_obj = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{want_tag_sha}"], text=True))
+          target = tag_obj.get("object") or {}
+          ver = tag_obj.get("verification") or {}
+          if tag_obj.get("tag") != tag or target.get("type") != "commit" or target.get("sha") != want_commit:
+              sys.exit(f"::error::tag object {want_tag_sha} no longer matches {tag} -> commit:{want_commit}")
+          if ver.get("verified") is not True or ver.get("reason") != "valid":
+              sys.exit(f"::error::tag {tag} ({want_tag_sha}) signature is no longer verified by GitHub")
+          PYEOF
 
       - name: Checkout verified commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -394,12 +418,19 @@ jobs:
               sys.exit(0)
           cand = tuple(int(x) for x in m.groups())
           lines = subprocess.check_output(
-              ["gh", "api", "--paginate", f"repos/{repo}/git/matching-refs/tags/v", "--jq", ".[].ref"],
+              [
+                  "gh",
+                  "api",
+                  "--paginate",
+                  f"repos/{repo}/releases",
+                  "--jq",
+                  ".[] | select(.draft == false and .prerelease == false) | .tag_name",
+              ],
               text=True,
           ).splitlines()
           highest = None
           for line in lines:
-              name = line.strip().removeprefix("refs/tags/")
+              name = line.strip()
               rm = stable_re.match(name)
               if rm:
                   ver = tuple(int(x) for x in rm.groups())
@@ -517,7 +548,7 @@ jobs:
         with:
           subject-checksums: dist/SHA256SUMS
 
-      - name: Create tag and publish GitHub Release
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
           IMAGE: ${{ steps.meta.outputs.image }}
@@ -547,79 +578,34 @@ jobs:
           prerelease=()
           case "$TAG" in *-*) prerelease=(--prerelease) ;; esac
 
-          notes_args=()
-          if [ "$IS_DISPATCH" = "true" ] && [ -n "$CHANGELOG" ]; then
-            printf '%s\n\n%s\n' "$CHANGELOG" "$footer" > "$notes_file"
-            notes_args=(--notes-file "$notes_file")
-          else
-            printf '%s\n' "$footer" > "$notes_file"
-            notes_args=(--generate-notes --notes-file "$notes_file")
-          fi
+          printf '%s\n' "$footer" > "$notes_file"
 
-          # Create the tag only after all image, chart, archive, and attestation steps succeed
-          # so a mid-publish failure never strands an unreleased tag.
-          created_tag=false
-          if [ "$IS_DISPATCH" = "true" ]; then
-            live_main="$(gh api "repos/${GITHUB_REPOSITORY}/commits/heads/main" --jq '.sha')"
-            if [ "$COMMIT" != "$live_main" ]; then
-              echo "::error::Commit $COMMIT is no longer the live tip of main ($live_main); refusing to tag stale commit."
-              exit 1
-            fi
-            if create_err="$(gh api -X POST "repos/${GITHUB_REPOSITORY}/git/refs" \
-              -f "ref=refs/tags/${TAG}" \
-              -f "sha=${COMMIT}" 2>&1)"; then
-              created_tag=true
-            else
-              # Resolve strictly from refs/tags/${TAG} (peeling annotated tag objects) so a
-              # branch sharing the tag name can never satisfy this check.
-              existing_sha="$(python3 - "$GITHUB_REPOSITORY" "$TAG" <<'PYEOF'
+          # Re-verify refs/tags/${TAG} still resolves to the exact signed tag object
+          # validated in check immediately before creating the GitHub Release.
+          python3 - "$GITHUB_REPOSITORY" "$TAG" "$TAG_SHA" "$COMMIT" <<'PYEOF'
           import json, subprocess, sys
 
-          repo, tag = sys.argv[1], sys.argv[2]
-          try:
-              ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True))
-          except subprocess.CalledProcessError:
-              sys.exit(0)
+          repo, tag, want_tag_sha, want_commit = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]
+          ref = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/ref/tags/{tag}"], text=True))
           obj = ref.get("object") or {}
-          sha = obj.get("sha", "")
-          obj_type = obj.get("type", "")
-          for _ in range(4):
-              if obj_type != "tag" or not sha:
-                  break
-              try:
-                  tag_obj = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{sha}"], text=True))
-              except subprocess.CalledProcessError:
-                  sha = ""
-                  break
-              inner = tag_obj.get("object") or {}
-              sha = inner.get("sha", "")
-              obj_type = inner.get("type", "")
-          if obj_type == "commit" and sha:
-              print(sha)
+          if obj.get("type") != "tag" or obj.get("sha") != want_tag_sha:
+              sys.exit(f"::error::refs/tags/{tag} changed before release creation (got {obj.get('type')}:{obj.get('sha')}, want tag:{want_tag_sha})")
+          tag_obj = json.loads(subprocess.check_output(["gh", "api", f"repos/{repo}/git/tags/{want_tag_sha}"], text=True))
+          target = tag_obj.get("object") or {}
+          ver = tag_obj.get("verification") or {}
+          if tag_obj.get("tag") != tag or target.get("type") != "commit" or target.get("sha") != want_commit:
+              sys.exit(f"::error::tag object {want_tag_sha} no longer matches {tag} -> commit:{want_commit}")
+          if ver.get("verified") is not True or ver.get("reason") != "valid":
+              sys.exit(f"::error::tag {tag} ({want_tag_sha}) signature is no longer verified by GitHub")
           PYEOF
-              )"
-              if [ "$existing_sha" != "$COMMIT" ]; then
-                echo "::error::Failed to create tag ${TAG} at ${COMMIT}: ${create_err}"
-                exit 1
-              fi
-            fi
-          fi
 
-          if ! gh release create "$TAG" dist/* \
+          gh release create "$TAG" dist/* \
             --repo "$GITHUB_REPOSITORY" \
             --verify-tag \
             --title "$TAG" \
-            "${notes_args[@]}" \
-            "${prerelease[@]}"; then
-            if [ "$created_tag" = "true" ]; then
-              rel_check="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" 2>&1 || true)"
-              if grep -qE '"status"[[:space:]]*:[[:space:]]*"404"|HTTP 404' <<<"$rel_check"; then
-                echo "::warning::gh release create failed before publishing ${TAG}; rolling back newly created tag."
-                gh api -X DELETE "repos/${GITHUB_REPOSITORY}/git/refs/tags/${TAG}" || true
-              fi
-            fi
-            exit 1
-          fi
+            --generate-notes \
+            --notes-file "$notes_file" \
+            "${prerelease[@]}"
 
       - name: Promote GHCR :latest after tag and release succeed
         if: steps.meta.outputs.advance_latest == 'true'
