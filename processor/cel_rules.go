@@ -400,7 +400,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 			return false
 		}
 	}
-	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute && rc.Mode == ModeShadow && s.srv.isShadowed(rc.SessionHash) {
+	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute && (rc.Mode == ModeShadow || rc.Mode == ModeBlock) && s.srv.isShadowed(rc.SessionHash) {
 		return false
 	}
 	return true
@@ -467,18 +467,22 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	case CELActionObserve:
 		return Decision{Kind: DecisionContinue}
 	case CELActionLabyrinth:
-		if rc.Mode != ModeShadow || rc.ScannerAllowlisted {
+		if (!rc.Mode.LabyrinthsEnabled() && rc.Mode != ModeBlock) || rc.ScannerAllowlisted {
 			return Decision{Kind: DecisionContinue}
 		}
-		if !rc.IsProtected && s.waster != nil {
-			if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
-				return Decision{Kind: DecisionContinue}
-			}
-			if _, isCanary := s.srv.canaryByPath[rc.Path]; isCanary {
-				return Decision{Kind: DecisionContinue}
-			}
-			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
-				return Decision{Kind: DecisionContinue}
+		if !rc.IsProtected && (rc.Mode == ModeBlock || s.waster != nil) {
+			if rc.Mode != ModeBlock {
+				if s.waster != nil {
+					if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
+						return Decision{Kind: DecisionContinue}
+					}
+				}
+				if _, isCanary := s.srv.canaryByPath[rc.Path]; isCanary {
+					return Decision{Kind: DecisionContinue}
+				}
+				if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
+					return Decision{Kind: DecisionContinue}
+				}
 			}
 			if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {
 				return Decision{Kind: DecisionContinue}
@@ -486,13 +490,25 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			if s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath {
 				return Decision{Kind: DecisionContinue}
 			}
+			if rc.Mode == ModeBlock {
+				return Decision{
+					Kind:              DecisionImmediate,
+					ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", r.spec.ID, "cel_rule_labyrinth_blocked"),
+				}
+			}
 			s.srv.recordActorClass(rc.Actor.Class)
 			return s.waster.serveLabyrinth(rc, s.waster.fallback, "cel_rule:"+r.spec.ID)
 		}
 		return Decision{Kind: DecisionContinue}
 	case CELActionDecoy:
-		if rc.Mode != ModeShadow || rc.ScannerAllowlisted || !s.decoyEligible(rc) {
+		if (!rc.Mode.LabyrinthsEnabled() && rc.Mode != ModeBlock) || rc.ScannerAllowlisted || !s.decoyEligible(rc) {
 			return Decision{Kind: DecisionContinue}
+		}
+		if rc.Mode == ModeBlock {
+			return Decision{
+				Kind:              DecisionImmediate,
+				ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", r.spec.ID, "cel_rule_decoy_blocked"),
+			}
 		}
 		decoyIdx, ok := s.srv.decoyIndexByID[r.spec.DecoyID]
 		if !ok {

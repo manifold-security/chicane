@@ -27,7 +27,7 @@ Empty string values (`""`) are treated as unset and fall back to defaults (compa
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `EXTPROC_MODE` | `observe` | Enforcement mode: `observe`, `challenge`, or `shadow` |
+| `EXTPROC_MODE` | `observe` | Enforcement mode: `observe`, `challenge`, `decoy_alert`, `block`, or `shadow` |
 | `EXTPROC_ENTITY_HOLD_ACTION` | *(empty = policy YAML)* | Optional cluster override for `entity_graph.hold_action` across enabled policies (`observe`, `header`, `shadow`, or `block`; caps per-rule `@action(...)` annotations) |
 | `EXTPROC_REQUIRE_FORM_RENDER` | `false` | Optional cluster override (`true`) forcing `require_form_render: true` across all `routing.protected_writes` on loaded policies |
 | `POLICY_PATH` | `policies/local_demo.yaml` (required for `forward-auth`) | Primary YAML policy path |

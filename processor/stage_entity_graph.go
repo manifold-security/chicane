@@ -57,7 +57,7 @@ func (s *EntityGraphStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 
 	ceiling := s.srv.entityGraph.effectiveActionCeiling(ev)
-	enforcing := rc.Mode != ModeObserve && ceiling != EntityHoldObserve
+	enforcing := rc.Mode.RealRouteEnforcementEnabled() && ceiling != EntityHoldObserve
 
 	// Fail closed on ambiguous/malformed/unparseable entity extraction for enforcing protected writes
 	// so attackers cannot bypass Cedar holds via duplicate query/form keys or oversized/malformed bodies.
@@ -128,7 +128,7 @@ func (s *EntityGraphStage) applyHoldDecision(
 ) Decision {
 	ceiling := s.srv.entityGraph.effectiveActionCeiling(ev)
 	effectiveAction = capHoldAction(effectiveAction, ceiling)
-	if rc.Mode == ModeObserve || ceiling == EntityHoldObserve || effectiveAction == "" {
+	if !rc.Mode.RealRouteEnforcementEnabled() || ceiling == EntityHoldObserve || effectiveAction == "" {
 		effectiveAction = EntityHoldObserve
 	}
 	if effectiveAction == EntityHoldHeader && rc.DisallowBodyHeaderMutation {
@@ -187,6 +187,19 @@ func (s *EntityGraphStage) applyHoldDecision(
 	case EntityHoldBlock:
 		rc.EntityHoldBlocked = true
 		s.srv.entityGraph.ReleaseInflight(ev)
+		statusCode := s.srv.entityGraph.holdStatus
+		body := staticEntityHoldJSON
+		contentType := "application/json"
+		var extraHdrs map[string]string
+		if rc.Mode == ModeBlock {
+			statusCode = http.StatusForbidden
+			body = staticModeBlockJSON
+			contentType = "application/json; charset=utf-8"
+			extraHdrs = map[string]string{"cache-control": "no-store"}
+			s.srv.recordBlock403MetricsAndIntel(rc, "entity_graph_hold:"+reason, reason)
+		} else {
+			s.srv.incBlockedResponse(statusCode)
+		}
 		var dbgHdrs map[string]string
 		if s.srv.debugHeaders {
 			dims := s.srv.AssessDimensions(rc)
@@ -205,10 +218,10 @@ func (s *EntityGraphStage) applyHoldDecision(
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
-				envoyStatusCode(s.srv.entityGraph.holdStatus),
-				"application/json",
-				staticEntityHoldJSON,
-				nil,
+				envoyStatusCode(statusCode),
+				contentType,
+				body,
+				extraHdrs,
 				dbgHdrs,
 			),
 		}

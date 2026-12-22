@@ -41,12 +41,18 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// Check local immutable route map BEFORE isShadowed() so ~95% of traffic avoids global cache locks
 	// and synchronous Redis GET round-trips. Also defer when KYA body verification is pending.
 	scannerExemptHdr := rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
-	if rc.Mode != ModeShadow || rc.KYABodySHA256 != "" || scannerExemptHdr || !s.srv.isShadowableRoute(rc.Path, rc.IsProtected) || (!s.srv.isShadowed(rc.SessionHash) && !rc.DecisionRequiresShadow()) {
+	if (rc.Mode != ModeShadow && rc.Mode != ModeBlock) || rc.KYABodySHA256 != "" || scannerExemptHdr || !s.srv.isShadowableRoute(rc.Path, rc.IsProtected) || (!s.srv.isShadowed(rc.SessionHash) && !rc.DecisionRequiresShadow()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.Method == http.MethodGet || rc.Method == http.MethodHead {
 		if !s.srv.allowsShadowGetReadback(rc.Path) {
 			return Decision{Kind: DecisionContinue}
+		}
+		if rc.Mode == ModeBlock {
+			return Decision{
+				Kind:              DecisionImmediate,
+				ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", rc.MatchedCELRuleID, "shadow_readback_blocked"),
+			}
 		}
 		rc.ShadowRouted = true
 		rc.DeceptionResponse = true
@@ -73,6 +79,12 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// unsupported write verbs (PUT/PATCH/DELETE) fail-closed with 405 Method Not Allowed so
 	// shadowed sessions neither receive fake 200 receipts nor leak writes to the origin.
 	if allowHdr, rejected := s.srv.shadowWriteMethodRejected(rc.Path, rc.Method); rejected {
+		if rc.Mode == ModeBlock {
+			return Decision{
+				Kind:              DecisionImmediate,
+				ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", rc.MatchedCELRuleID, "shadow_method_blocked"),
+			}
+		}
 		rc.ShadowRouted = true
 		rc.DeceptionResponse = true
 		s.srv.incShadowResponse()
@@ -123,6 +135,12 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		rc.ShadowBodyPending = true
 		return Decision{Kind: DecisionContinue}
 	}
+	if rc.Mode == ModeBlock {
+		return Decision{
+			Kind:              DecisionImmediate,
+			ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", rc.MatchedCELRuleID, "shadow_header_write_blocked"),
+		}
+	}
 	rc.ShadowRouted = true
 	rc.DeceptionResponse = true
 	s.srv.incShadowResponse()
@@ -138,7 +156,7 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 
 func (s *ShadowRouterStage) OnRequestBody(rc *RequestContext) Decision {
 	scannerExemptBody := rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
-	if rc.Mode != ModeShadow || scannerExemptBody || (!rc.IsProtected && !isShadowWriteMethod(rc.Method)) {
+	if (rc.Mode != ModeShadow && rc.Mode != ModeBlock) || scannerExemptBody || (!rc.IsProtected && !isShadowWriteMethod(rc.Method)) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && !s.srv.allowsShadowGetReadback(rc.Path) {
@@ -220,6 +238,12 @@ func (s *ShadowRouterStage) OnRequestBody(rc *RequestContext) Decision {
 		return Decision{
 			Kind:              DecisionImmediate,
 			ImmediateResponse: resp,
+		}
+	}
+	if rc.Mode == ModeBlock {
+		return Decision{
+			Kind:              DecisionImmediate,
+			ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", rc.MatchedCELRuleID, "shadow_post_write_blocked"),
 		}
 	}
 	rc.ShadowRouted = true

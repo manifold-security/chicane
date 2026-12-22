@@ -70,7 +70,7 @@ type DecoyVHostStage struct {
 func (s *DecoyVHostStage) Name() string { return "decoy_vhost" }
 
 func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if s.srv == nil || rc == nil || !s.srv.pol.DecoyVHost.Enabled {
+	if s.srv == nil || rc == nil || rc.Mode == ModeBlock || !s.srv.pol.DecoyVHost.Enabled {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.HasPendingBodyTrap() {
@@ -140,7 +140,7 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 	s.srv.incShadowResponse()
 	rc.DeceptionResponse = true
 
-	if enforceRecon && rc.Mode == ModeShadow {
+	if enforceRecon && rc.Mode.LabyrinthsEnabled() {
 		if rc.Telemetry != nil {
 			sh := rc.Shard
 			if sh == nil {
@@ -158,7 +158,9 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 			}
 			sh.mu.Unlock()
 		}
-		s.srv.markShadowed(rc.SessionHash)
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
 	}
 
 	// Keep generic decoy_vhost landing/login/404 fallbacks observational for IP taint and WAF

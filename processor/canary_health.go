@@ -158,15 +158,25 @@ func decoySupportsPlantedLures(decoyType string) bool {
 
 func decoyInactiveReason(mode Mode, decoyType string, decoyVHostEnabled bool) string {
 	switch decoyType {
-	case "stateful_shadow_crud", "paginated_labyrinth":
-		if mode != ModeShadow {
+	case "stateful_shadow_crud":
+		if !mode.ShadowingEnabled() {
 			return "mode_requires_shadow_for_containment_decoy"
 		}
+	case "paginated_labyrinth":
+		if !mode.LabyrinthsEnabled() {
+			return "mode_requires_shadow_or_decoy_alert_for_labyrinth"
+		}
 	case "intent_probe":
+		if mode == ModeBlock {
+			return "mode_block_decoy_inactive"
+		}
 		if mode == ModeObserve && !decoyVHostEnabled {
 			return "mode_observe_decoy_inactive"
 		}
 	default:
+		if mode == ModeBlock {
+			return "mode_block_decoy_inactive"
+		}
 		if mode == ModeObserve {
 			return "mode_observe_decoy_inactive"
 		}

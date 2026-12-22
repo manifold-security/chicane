@@ -244,7 +244,7 @@ func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage 
 func (s *TokenWasterStage) Name() string { return "ai_token_waster" }
 
 func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
+	if rc == nil || rc.Mode == ModeBlock || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	prof, isLab := s.profiles[rc.Path]
@@ -277,7 +277,7 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		s.srv.recordActorClass(rc.Actor.Class)
 	}
 
-	if rc.Mode != ModeShadow {
+	if !rc.Mode.LabyrinthsEnabled() {
 		s.srv.logTelemetry(
 			rc,
 			"labyrinth_observed",
@@ -288,7 +288,11 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	if enforceRecon {
-		s.srv.markShadowed(rc.SessionHash)
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		} else if rc.Mode == ModeDecoyAlert {
+			s.srv.publishCanaryIPTaint(rc, "labyrinth_hit:"+prof.decoyID)
+		}
 	}
 	return s.serveLabyrinth(rc, prof, "token_waster_labyrinth")
 }

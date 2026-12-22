@@ -558,18 +558,25 @@ func (s *Server) logSwarmAlert(scope string, count int, meta swarmAlertMeta) {
 	if s.logger == nil {
 		return
 	}
+	safeRoute := sanitizeLogValue(meta.routeTemplate, 128)
 	attrs := []any{
+		slog.String("ts_utc", time.Now().UTC().Format(time.RFC3339Nano)),
 		slog.String("event", "swarm_breadth_elevated"),
+		slog.String("defense.action", "swarm_breadth_elevated"),
+		slog.Bool("defense.is_decoy", false),
+		slog.String("defense.rule_id", "swarm_breadth_elevated"),
 		slog.String("policy", s.pol.Name),
 		slog.String("defense.mode", string(meta.mode)),
 		slog.String("http.method", sanitizeLogValue(meta.method, 16)),
+		slog.String("route", safeRoute),
+		slog.Int("status", 0),
 		slog.String("session_hash", meta.sessionHash),
 		slog.String("actor.class", string(meta.actorClass)),
 		slog.Int("defense.swarm_sessions", count),
 		slog.String("defense.swarm_scope", scope),
 	}
-	if meta.routeTemplate != "" {
-		attrs = append(attrs, slog.String("http.route", sanitizeLogValue(meta.routeTemplate, 128)))
+	if safeRoute != "" {
+		attrs = append(attrs, slog.String("http.route", safeRoute))
 	}
 	s.logger.Info("defense telemetry", attrs...)
 }

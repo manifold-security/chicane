@@ -227,9 +227,9 @@ func (rc *RequestContext) HasPendingBodyTrap() bool {
 		rc.KYABodySHA256 != ""
 }
 
-// HasEnforcingActiveDecision reports whether rc matched a non-observe DecisionBus verdict in ModeShadow.
+// HasEnforcingActiveDecision reports whether rc matched a non-observe DecisionBus verdict in ModeShadow or ModeBlock.
 func (rc *RequestContext) HasEnforcingActiveDecision() bool {
-	return rc != nil && rc.Mode == ModeShadow && rc.ActiveDecision != nil && rc.ActiveDecision.Action != ActionObserve
+	return rc != nil && (rc.Mode == ModeShadow || rc.Mode == ModeBlock) && rc.ActiveDecision != nil && rc.ActiveDecision.Action != ActionObserve
 }
 
 // IsScannerDeceptionExempt reports whether rc matched scanner_allowlist without an enforcing

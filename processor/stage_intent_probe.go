@@ -233,7 +233,7 @@ type IntentProbeStage struct {
 func (s *IntentProbeStage) Name() string { return "intent_probe" }
 
 func (s *IntentProbeStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if s.srv == nil || rc == nil {
+	if s.srv == nil || rc == nil || rc.Mode == ModeBlock {
 		return Decision{Kind: DecisionContinue}
 	}
 	// Never trap or taint verified KYA agents or synthetic monitors on explicit bait or callback paths.
@@ -563,7 +563,7 @@ func (s *IntentProbeStage) mintCanaryToken(rc *RequestContext, rt *intentProbeRu
 		seed = rand.Text()
 	}
 	tok := strings.ToUpper(s.srv.hmacTag("canary", seed+"|"+rt.decoyID+"|intent_probe")[:canaryTokenLen])
-	if rc != nil && rc.Mode != ModeObserve {
+	if rc != nil && rc.Mode.DecoysEnabled() {
 		owner := canaryTokenOwner{
 			SessionHash:   rc.SessionHash,
 			DecoyID:       rt.decoyID,

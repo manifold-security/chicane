@@ -384,6 +384,9 @@ func (s *CanaryReplayStage) OnRequestBody(rc *RequestContext) Decision {
 }
 
 func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQuery, includeBody bool) {
+	if rc == nil || rc.Mode == ModeBlock {
+		return
+	}
 	var (
 		owner    canaryTokenOwner
 		source   canarySource
@@ -484,7 +487,7 @@ type CanaryShibbolethStage struct{ srv *Server }
 func (s *CanaryShibbolethStage) Name() string { return "canary_shibboleth" }
 
 func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
+	if rc == nil || rc.Mode == ModeBlock || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	idx, hit := s.srv.canaryByPath[rc.Path]

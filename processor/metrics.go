@@ -68,6 +68,8 @@ type promMetrics struct {
 	estimatedTokensBurn       prometheus.Counter
 	shadowResponses           prometheus.Counter
 	shadowWrites              prometheus.Counter
+	blockedResponses          prometheus.Counter
+	block403                  prometheus.Counter
 	cdnFormProofsMinted       prometheus.Counter
 	cdnFormProofsChecked      *prometheus.CounterVec
 	cdnFormProofsVerified     *prometheus.CounterVec
@@ -360,6 +362,16 @@ func newPromMetrics(
 			Help:        "Total protected or shadow-CRUD write requests intercepted with synthetic shadow responses (lead-loss guard).",
 			ConstLabels: perPolicyLabels,
 		}),
+		blockedResponses: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_blocked_responses_total",
+			Help:        "Total requests blocked by real-route enforcement rules or Cedar entity-graph holds.",
+			ConstLabels: perPolicyLabels,
+		}),
+		block403: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_block_403_total",
+			Help:        "Total HTTP 403 Forbidden responses emitted by real-route blocking rules or Cedar holds.",
+			ConstLabels: perPolicyLabels,
+		}),
 		cdnFormProofsMinted: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "extproc_cdn_form_proofs_minted_total",
 			Help:        "Total signed CDN form proofs minted via session.cdn_form_proof.mint_path.",
@@ -552,6 +564,8 @@ func newPromMetrics(
 		m.estimatedTokensBurn,
 		m.shadowResponses,
 		m.shadowWrites,
+		m.blockedResponses,
+		m.block403,
 		m.cdnFormProofsMinted,
 		m.cdnFormProofsChecked,
 		m.cdnFormProofsVerified,

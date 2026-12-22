@@ -409,7 +409,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			return dec
 		case DecisionMutateBody:
 			if !allowBodyMutation {
-				if rc.Mode != ModeObserve {
+				if rc.Mode.RealRouteEnforcementEnabled() {
 					return Decision{
 						Kind:              DecisionImmediate,
 						ImmediateResponse: s.immediateResponse(typev3.StatusCode_UnprocessableEntity, "application/json", staticInvalidSchemaJSON, nil, nil),

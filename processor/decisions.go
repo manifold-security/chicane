@@ -504,26 +504,40 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		slog.String("decision.reason", dec.Reason),
 	)
 
-	if rc.Mode != ModeShadow || dec.Action == ActionObserve {
+	if (rc.Mode != ModeShadow && rc.Mode != ModeBlock) || dec.Action == ActionObserve {
 		return Decision{Kind: DecisionContinue}
 	}
 
-	// Only count enforcement when active shadow/labyrinth handling actually engages.
-	if dec.Action == ActionLabyrinth && rc.Method == http.MethodGet && !rc.IsProtected && s.waster != nil {
-		// Let TokenWasterStage / NearMissGateStage handle their configured paths directly so
-		// handshake manifests and canary hit bookkeeping stay coherent.
-		if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
-			s.srv.incDecisionEnforced()
-			return Decision{Kind: DecisionContinue}
-		}
-		if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate {
-			s.srv.incDecisionEnforced()
-			return Decision{Kind: DecisionContinue}
-		}
-		if s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.handlesIntentProbe(rc) {
-			return Decision{Kind: DecisionContinue}
+	// Only count enforcement when active shadow/labyrinth/block handling actually engages.
+	if dec.Action == ActionLabyrinth && rc.Method == http.MethodGet && !rc.IsProtected && (rc.Mode == ModeBlock || s.waster != nil) {
+		if rc.Mode != ModeBlock {
+			// Let TokenWasterStage / NearMissGateStage handle their configured paths directly in
+			// ModeShadow so handshake manifests and canary hit bookkeeping stay coherent.
+			if s.waster != nil {
+				if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
+					if rc.Mode == ModeShadow {
+						s.srv.incDecisionEnforced()
+					}
+					return Decision{Kind: DecisionContinue}
+				}
+			}
+			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate {
+				if rc.Mode == ModeShadow {
+					s.srv.incDecisionEnforced()
+				}
+				return Decision{Kind: DecisionContinue}
+			}
+			if s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.handlesIntentProbe(rc) {
+				return Decision{Kind: DecisionContinue}
+			}
 		}
 		s.srv.incDecisionEnforced()
+		if rc.Mode == ModeBlock {
+			return Decision{
+				Kind:              DecisionImmediate,
+				ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", "decision_bus:"+dec.Source, cmp.Or(dec.Reason, "decision_bus_labyrinth_blocked")),
+			}
+		}
 		return s.waster.serveLabyrinth(rc, s.waster.fallback, "decision_bus:"+dec.Source)
 	}
 	if dec.Action == ActionShadow || dec.Action == ActionLabyrinth {

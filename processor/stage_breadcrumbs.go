@@ -900,7 +900,7 @@ func isolatedSurrogateControlValue(values []string) string {
 }
 
 func (s *Server) isBreadcrumbBaseRouteCandidate(rc *RequestContext) bool {
-	if s == nil || rc == nil || len(s.breadcrumbs) == 0 || rc.Mode == ModeObserve {
+	if s == nil || rc == nil || len(s.breadcrumbs) == 0 || !rc.Mode.DecoysEnabled() {
 		return false
 	}
 	if rc.SuspiciousPath || rc.StaticFastPath {
@@ -929,7 +929,7 @@ func (s *Server) markHTMLBreadcrumbEligibility(rc *RequestContext) {
 	}
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) {
+		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && !rc.Mode.LabyrinthsEnabled()) {
 			continue
 		}
 		if b.matchesPath(rc.Path, rc.PathTrailingSlash) {
@@ -969,7 +969,7 @@ func (s *ResponseBreadcrumbStage) OnResponseHeaders(rc *RequestContext) map[stri
 	)
 	for i := range s.srv.breadcrumbs {
 		b := &s.srv.breadcrumbs[i]
-		if b.labyrinthOnly && rc.Mode != ModeShadow {
+		if b.labyrinthOnly && !rc.Mode.LabyrinthsEnabled() {
 			continue
 		}
 		hasHeaderSurface := b.linkValue != "" || len(b.headers) > 0
@@ -1503,7 +1503,7 @@ func (s *Server) MaybeInjectHTMLBreadcrumbs(rc *RequestContext, resp *http.Respo
 	)
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) {
+		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && !rc.Mode.LabyrinthsEnabled()) {
 			continue
 		}
 		if !b.matchesPath(rc.Path, rc.PathTrailingSlash) || !b.matchesContentType("text/html") {

@@ -564,10 +564,16 @@ func (s *Server) handleAsyncAttackWavePromoted(sessionHash string, count int, cl
 		if s.logger != nil {
 			s.logger.Info(
 				"defense telemetry",
+				slog.String("ts_utc", now.UTC().Format(time.RFC3339Nano)),
 				slog.String("event", "attack_wave_detected"),
+				slog.String("defense.action", "attack_wave_detected"),
+				slog.Bool("defense.is_decoy", false),
+				slog.String("defense.rule_id", "attack_wave_detected"),
 				slog.String("policy", s.pol.Name),
 				slog.String("defense.mode", string(meta.mode)),
 				slog.String("http.method", sanitizeLogValue(meta.method, 16)),
+				slog.String("route", ""),
+				slog.Int("status", http.StatusNotFound),
 				slog.String("session_hash", sessionHash),
 				slog.String("actor.class", string(meta.actorClass)),
 				slog.Int("defense.attack_wave_samples", count),
@@ -586,10 +592,16 @@ func (s *Server) handleAsyncAttackWaveLocalFallback(sessionHash string, localCou
 		if s.logger != nil {
 			s.logger.Info(
 				"defense telemetry",
+				slog.String("ts_utc", time.Now().UTC().Format(time.RFC3339Nano)),
 				slog.String("event", "attack_wave_detected"),
+				slog.String("defense.action", "attack_wave_detected"),
+				slog.Bool("defense.is_decoy", false),
+				slog.String("defense.rule_id", "attack_wave_detected"),
 				slog.String("policy", s.pol.Name),
 				slog.String("defense.mode", string(meta.mode)),
 				slog.String("http.method", sanitizeLogValue(meta.method, 16)),
+				slog.String("route", ""),
+				slog.Int("status", http.StatusNotFound),
 				slog.String("session_hash", sessionHash),
 				slog.String("actor.class", string(meta.actorClass)),
 				slog.Int("defense.attack_wave_samples", localCount),
@@ -631,7 +643,7 @@ func (s *Server) applyAttackWaveTaintToSessionUntil(sessionHash string, now, exp
 // marker BEFORE recording the current response so the threshold-crossing 404 always stays real
 // while subsequent lure 404s on any sibling replica promote immediately.
 func (s *Server) lookupRemoteAttackWaveTaintIfEligible(rc *RequestContext, statusCode int, allowLabyrinthReplace bool) bool {
-	if !allowLabyrinthReplace || rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound {
+	if !allowLabyrinthReplace || rc == nil || !rc.Mode.LabyrinthsEnabled() || statusCode != http.StatusNotFound {
 		return false
 	}
 	if !rc.SessionCookieBound || rc.SessionHash == "" || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
@@ -664,12 +676,19 @@ func (s *Server) logAttackWaveAlert(rc *RequestContext, scope string, count int)
 	if s.logger == nil || rc == nil {
 		return
 	}
+	safeRoute := sanitizeLogValue(rc.Path, 128)
 	s.logger.Info(
 		"defense telemetry",
+		slog.String("ts_utc", time.Now().UTC().Format(time.RFC3339Nano)),
 		slog.String("event", "attack_wave_detected"),
+		slog.String("defense.action", "attack_wave_detected"),
+		slog.Bool("defense.is_decoy", false),
+		slog.String("defense.rule_id", "attack_wave_detected"),
 		slog.String("policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
+		slog.String("route", safeRoute),
+		slog.Int("status", rc.ResponseStatusCode),
 		slog.String("session_hash", rc.SessionHash),
 		slog.String("actor.class", string(rc.Actor.Class)),
 		slog.Int("defense.attack_wave_samples", count),
@@ -872,7 +891,7 @@ func (s *Server) isLabyrinth404TargetEligible(p string) bool {
 // GET/HEAD request, and the caller's session was ALREADY flagged before this response. Because
 // real non-404 routes and untainted visitors never match, genuine application traffic is untouched.
 func (s *Server) maybeBuild404LabyrinthResponse(rc *RequestContext, statusCode int, wasAlreadyFlagged bool) *extprocv3.ProcessingResponse {
-	if rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || rc.ScannerAllowlisted {
+	if rc == nil || !rc.Mode.LabyrinthsEnabled() || statusCode != http.StatusNotFound || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || rc.ScannerAllowlisted {
 		return nil
 	}
 	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {

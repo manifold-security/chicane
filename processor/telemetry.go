@@ -1,12 +1,20 @@
 package processor
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"math/rand/v2"
+	"net/http"
 	"strings"
+	"time"
 	"unicode"
+
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 )
+
+var staticModeBlockJSON = []byte(`{"error":"forbidden","blocked_by":"chicane"}`)
 
 // --- Synchronized Stats + Prometheus Metric Helpers ---
 
@@ -247,6 +255,67 @@ func (s *Server) incShadowWrite() {
 	s.metrics.shadowWrites.Inc()
 }
 
+func (s *Server) incBlockedResponse(statusCode int) {
+	s.stats.BlockedResponses.Add(1)
+	s.metrics.blockedResponses.Inc()
+	if statusCode == http.StatusForbidden {
+		s.stats.Block403.Add(1)
+		s.metrics.block403.Inc()
+	}
+}
+
+func (s *Server) shadowStatusCodeForPath(path string) int {
+	if cfg, ok := s.shadowPaths[path]; ok && cfg.successStatus != 0 {
+		return int(cfg.successStatus)
+	}
+	return http.StatusOK
+}
+
+// recordBlock403MetricsAndIntel updates blocked-response counters, actor-class stats, and
+// high-confidence attacker_intel for any HTTP 403 block emitted in ModeBlock.
+func (s *Server) recordBlock403MetricsAndIntel(rc *RequestContext, ruleID, reason string) string {
+	s.incBlockedResponse(http.StatusForbidden)
+	s.recordActorClass(rc.Actor.Class)
+	effRuleID := cmp.Or(ruleID, rc.MatchedCELRuleID, reason, "block_403")
+	if ip := s.clientIPForContext(rc); ip != "" {
+		if ipHash := s.HashIPForDecision(ip); ipHash != "" {
+			intelReason := "block_403:" + cmp.Or(effRuleID, reason, "block_403")
+			s.recordAttackerIntel(rc, ip, ipHash, intelReason, defaultAttackerIntelTTL)
+		}
+	}
+	return effRuleID
+}
+
+// buildBlock403Response returns a clean HTTP 403 Forbidden response for ModeBlock while emitting
+// structured block alert telemetry, attacker_intel / webhook alerts, and block counters.
+func (s *Server) buildBlock403Response(rc *RequestContext, action, ruleID, reason string) *extprocv3.ProcessingResponse {
+	effRuleID := s.recordBlock403MetricsAndIntel(rc, ruleID, cmp.Or(reason, action))
+	s.logTelemetry(
+		rc,
+		action,
+		slog.String("defense.rule_id", sanitizeLogValue(effRuleID, 128)),
+		slog.String("defense.block_reason", sanitizeLogValue(reason, 256)),
+		slog.Int("status", http.StatusForbidden),
+	)
+	var dbgHdrs map[string]string
+	if s.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      action,
+			"x-defense-actor-class": string(rc.Actor.Class),
+		}
+		if effRuleID != "" {
+			dbgHdrs["x-defense-rule-id"] = sanitizeLogValue(effRuleID, 128)
+		}
+	}
+	return s.immediateResponse(
+		typev3.StatusCode_Forbidden,
+		"application/json; charset=utf-8",
+		staticModeBlockJSON,
+		map[string]string{"cache-control": "no-store"},
+		dbgHdrs,
+	)
+}
+
 func (s *Server) incCDNFormProofMinted() {
 	s.stats.CDNFormProofsMinted.Add(1)
 	s.metrics.cdnFormProofsMinted.Inc()
@@ -351,6 +420,9 @@ func (s *Server) logTelemetry(rc *RequestContext, action string, extra ...slog.A
 // canary, labyrinth, shadow, or decoy_vhost hit (including observe-mode decoy sightings)
 // so SIEM/SOAR pipelines can reliably distinguish planted traps from real application routes.
 func isDecoyTelemetryEvent(rc *RequestContext, action string, extra []slog.Attr) bool {
+	if action == "block_403" || (rc != nil && rc.Mode == ModeBlock) {
+		return false
+	}
 	if rc != nil && (rc.DeceptionResponse || rc.ShadowRouted) {
 		return true
 	}
@@ -399,6 +471,79 @@ func isDecoyTelemetryEvent(rc *RequestContext, action string, extra []slog.Attr)
 	}
 }
 
+func (s *Server) telemetryStatusForAction(rc *RequestContext, action string, extra []slog.Attr) int {
+	switch action {
+	case "block_403":
+		return http.StatusForbidden
+	case "shadow_post_write", "shadow_header_write", "shadow_settlement_race_intercept":
+		return s.shadowStatusCodeForPath(rc.Path)
+	case "shadow_get_readback", "shadow_head_readback",
+		"token_waster_hop", "token_waster_dead_end", "labyrinth_404_decoy",
+		"near_miss_gate_step", "synthetic_auth_token_minted", "synthetic_auth_admin_read",
+		"decoy_vhost_landing", "intent_probe_bait_served", "intent_probe_disclosed":
+		if rc.Mode.DecoysEnabled() || rc.DeceptionResponse || rc.ShadowRouted {
+			return http.StatusOK
+		}
+		return 0
+	case "canary_hit", "cel_decoy_served":
+		if action == "canary_hit" && !rc.Mode.DecoysEnabled() {
+			return 0
+		}
+		for _, a := range extra {
+			if a.Key == "defense.decoy_id" {
+				if idx, ok := s.decoyIndexByID[a.Value.String()]; ok && idx >= 0 && idx < len(s.pol.Decoys) {
+					if sc := s.pol.Decoys[idx].StatusCode; sc != nil && *sc > 0 {
+						return *sc
+					}
+				}
+			}
+		}
+		return http.StatusOK
+	case "oversized_protected_body", "oversized_shadow_body", "oversized_near_miss_gate_body", "oversized_synthetic_auth_body", "body_oversized_rejected":
+		if rc.Mode.RealRouteEnforcementEnabled() || rc.DeceptionResponse || rc.ShadowRouted {
+			return http.StatusRequestEntityTooLarge
+		}
+		return 0
+	case "too_many_body_fields", "duplicate_json_key", "json_depth_exceeded", "malformed_form_encoding", "cognitive_probe_issued":
+		if rc.Mode.RealRouteEnforcementEnabled() || rc.DeceptionResponse || rc.ShadowRouted {
+			return http.StatusUnprocessableEntity
+		}
+		return 0
+	case "shadow_method_not_allowed":
+		return http.StatusMethodNotAllowed
+	default:
+		if rc.ResponseStatusCode > 0 {
+			return rc.ResponseStatusCode
+		}
+		return 0
+	}
+}
+
+func resolveTelemetryRuleID(rc *RequestContext, extra []slog.Attr) (ruleID string, explicit bool) {
+	var fallback string
+	for _, a := range extra {
+		switch a.Key {
+		case "defense.rule_id":
+			return a.Value.String(), true
+		case "cel.rule_id":
+			if fallback == "" {
+				fallback = a.Value.String()
+			}
+		case "defense.decoy_id", "defense.canary_decoy":
+			if fallback == "" {
+				fallback = a.Value.String()
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback, false
+	}
+	if rc != nil && rc.MatchedCELRuleID != "" {
+		return rc.MatchedCELRuleID, false
+	}
+	return "", false
+}
+
 func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, action string, extra ...slog.Attr) {
 	if !s.logger.Enabled(context.Background(), level) {
 		return
@@ -409,19 +554,30 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	} else if rc.ProtectedRoute != "" {
 		logPath = rc.ProtectedRoute
 	}
+	safeRoute := sanitizeLogValue(logPath, 128)
 	host := normalizeHost(rc.Headers[":authority"])
 	if host == "" {
 		host = normalizeHost(rc.Headers["host"])
 	}
+	ruleID, hasExplicitRuleID := resolveTelemetryRuleID(rc, extra)
+	hasExplicitStatus := false
+	for _, a := range extra {
+		if a.Key == "status" {
+			hasExplicitStatus = true
+			break
+		}
+	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 20+len(extra))
+	attrs := make([]slog.Attr, 0, 26+len(extra))
 	attrs = append(attrs,
+		slog.String("ts_utc", time.Now().UTC().Format(time.RFC3339Nano)),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
 		slog.String("http.host", sanitizeLogValue(host, 128)),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
-		slog.String("http.path", sanitizeLogValue(logPath, 128)),
+		slog.String("http.path", safeRoute),
+		slog.String("route", safeRoute),
 		slog.String("http.user_agent", sanitizeLogValue(rc.Headers["user-agent"], 128)),
 		slog.String("defense.action", action),
 		slog.Bool("defense.is_decoy", isDecoyTelemetryEvent(rc, action, extra)),
@@ -431,6 +587,12 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 		slog.String("defense.disclosed_model", rc.Actor.DisclosedModel),
 		slog.String("defense.disclosed_harness", rc.Actor.DisclosedHarness),
 	)
+	if !hasExplicitRuleID {
+		attrs = append(attrs, slog.String("defense.rule_id", sanitizeLogValue(ruleID, 128)))
+	}
+	if !hasExplicitStatus {
+		attrs = append(attrs, slog.Int("status", s.telemetryStatusForAction(rc, action, extra)))
+	}
 	attrs = appendDimensionLogAttrs(attrs, dims)
 	attrs = append(attrs, extra...)
 	s.logger.LogAttrs(context.Background(), level, "ext_proc defense decision", attrs...)
@@ -442,15 +604,34 @@ func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction E
 	if !s.logger.Enabled(context.Background(), slog.LevelInfo) || rc == nil || ev == nil {
 		return
 	}
+	safeRoute := sanitizeLogValue(ev.RouteTemplate, 128)
+	statusCode := 0
+	switch holdAction {
+	case EntityHoldBlock:
+		if rc.Mode == ModeBlock {
+			statusCode = http.StatusForbidden
+		} else if s.entityGraph != nil {
+			statusCode = s.entityGraph.holdStatus
+		} else {
+			statusCode = http.StatusForbidden
+		}
+	case EntityHoldShadow:
+		statusCode = s.shadowStatusCodeForPath(rc.Path)
+	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 20)
+	attrs := make([]slog.Attr, 0, 26)
 	attrs = append(attrs,
+		slog.String("ts_utc", time.Now().UTC().Format(time.RFC3339Nano)),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
-		slog.String("http.path", sanitizeLogValue(ev.RouteTemplate, 128)),
+		slog.String("http.path", safeRoute),
+		slog.String("route", safeRoute),
+		slog.Int("status", statusCode),
 		slog.String("defense.action", "entity_graph_hold"),
+		slog.Bool("defense.is_decoy", false),
+		slog.String("defense.rule_id", sanitizeLogValue(reason, 128)),
 		slog.String("defense.entity_hold_action", string(holdAction)),
 		slog.String("defense.tracked_action", ev.Action),
 		slog.String("defense.entity_hold_reason", sanitizeLogValue(reason, 256)),

@@ -119,6 +119,15 @@ func TestLoadHealthcheckIsolatedFromInvalidRuntimeEnv(t *testing.T) {
 }
 
 func TestLoadValidationErrorsAndCustomProviders(t *testing.T) {
+	t.Run("accepts decoy_alert and block modes", func(t *testing.T) {
+		for _, mode := range []string{"observe", "challenge", "decoy_alert", "block", "shadow"} {
+			t.Setenv("EXTPROC_MODE", mode)
+			cfg, err := Load()
+			require.NoError(t, err, "mode=%s", mode)
+			assert.Equal(t, mode, cfg.Mode)
+		}
+	})
+
 	t.Run("rejects case-mismatched or unknown mode", func(t *testing.T) {
 		t.Setenv("EXTPROC_MODE", "Observe")
 		_, err := Load()

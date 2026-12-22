@@ -117,7 +117,7 @@ func (s *SyntheticGraphQLTrapStage) now() time.Time {
 }
 
 func (s *SyntheticGraphQLTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.KYAVerified || rc.ScannerAllowlisted || !s.srv.handlesSyntheticGraphQL(rc) {
+	if rc == nil || rc.Mode == ModeBlock || rc.KYAVerified || rc.ScannerAllowlisted || !s.srv.handlesSyntheticGraphQL(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	gql, ok := s.srv.syntheticGraphQLByPath[rc.Path]
@@ -193,7 +193,7 @@ func (s *SyntheticGraphQLTrapStage) OnRequestHeaders(rc *RequestContext) Decisio
 }
 
 func (s *SyntheticGraphQLTrapStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc == nil || !rc.SyntheticGraphQLPending || rc.Mode == ModeObserve {
+	if rc == nil || !rc.SyntheticGraphQLPending || !rc.Mode.DecoysEnabled() {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.SyntheticGraphQLPending = false
@@ -273,7 +273,7 @@ func (s *SyntheticGraphQLTrapStage) recordTrapHit(rc *RequestContext, gql synthe
 		hitReason = "synthetic_graphql_trap_observed:" + gql.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
-	if rc.Mode == ModeShadow && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
+	if rc.Mode.LabyrinthsEnabled() && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
 		// Explicit synthetic JWT in credential headers is never ambiently attached by browsers,
 		// so always enforce shadow containment even if Sec-Fetch-Site/Origin looked cross-origin.
 		s.srv.syntheticAuthStage.enforceSyntheticJWT(rc, "canary_jwt_gql_use:"+gql.decoyID)
@@ -282,7 +282,7 @@ func (s *SyntheticGraphQLTrapStage) recordTrapHit(rc *RequestContext, gql synthe
 		rc,
 		"synthetic_graphql_trap_hit",
 		slog.String("defense.decoy_id", gql.decoyID),
-		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode == ModeShadow),
+		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode.LabyrinthsEnabled()),
 	)
 }
 

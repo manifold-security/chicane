@@ -181,6 +181,7 @@ func classifyIntelConfidence(reason string, hitCount int64) string {
 		"intent_probe:",
 		"near_miss_gate:",
 		"decoy_vhost_auth:",
+		"block_403:",
 	} {
 		if strings.HasPrefix(reason, highPrefix) {
 			return intelConfidenceHigh

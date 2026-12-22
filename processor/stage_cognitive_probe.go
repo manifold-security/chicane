@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"log/slog"
+	"net/http"
 	"strings"
 	"time"
 
@@ -61,6 +63,7 @@ func isValidUUIDv4(raw string) bool {
 
 func (s *CognitiveProbeStage) probeImmediateResponse(rc *RequestContext) Decision {
 	s.srv.incCognitiveProbe()
+	s.srv.logTelemetry(rc, "cognitive_probe_issued", slog.Int("status", http.StatusUnprocessableEntity))
 	var dbgHdrs map[string]string
 	if s.srv.debugHeaders {
 		dbgHdrs = map[string]string{
@@ -75,7 +78,7 @@ func (s *CognitiveProbeStage) probeImmediateResponse(rc *RequestContext) Decisio
 }
 
 func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc.Mode == ModeObserve || !rc.IsProtected || !rc.RequireFormRender {
+	if !rc.Mode.RealRouteEnforcementEnabled() || !rc.IsProtected || !rc.RequireFormRender {
 		return Decision{Kind: DecisionContinue}
 	}
 
@@ -176,6 +179,13 @@ func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
 					ImmediateResponse: s.srv.shadowWriteResponseForRequest(rc, rc.BodyMap, "cognitive_probe_llm_confirmed"),
 				}
 			}
+			if rc.Mode == ModeBlock {
+				s.srv.markShadowed(rc.SessionHash)
+				return Decision{
+					Kind:              DecisionImmediate,
+					ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", "cognitive_probe_llm_confirmed", "cognitive_probe_llm_confirmed"),
+				}
+			}
 			return Decision{Kind: DecisionContinue}
 		}
 		if delta < probeScriptReplayMaxSeconds {
@@ -195,6 +205,13 @@ func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
 				return Decision{
 					Kind:              DecisionImmediate,
 					ImmediateResponse: s.srv.shadowWriteResponseForRequest(rc, rc.BodyMap, "cognitive_probe_script_replay"),
+				}
+			}
+			if rc.Mode == ModeBlock {
+				s.srv.markShadowed(rc.SessionHash)
+				return Decision{
+					Kind:              DecisionImmediate,
+					ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", "cognitive_probe_script_replay", "cognitive_probe_script_replay"),
 				}
 			}
 			return s.probeImmediateResponse(rc)
@@ -225,8 +242,14 @@ func (s *SettlementStage) OnRequestBody(rc *RequestContext) Decision {
 	if s.srv.entityGraph == nil {
 		s.srv.scoreWrite(rc)
 	}
-	if rc.Mode == ModeShadow && !rc.IsScannerDeceptionExempt() {
+	if (rc.Mode == ModeShadow || rc.Mode == ModeBlock) && !rc.IsScannerDeceptionExempt() {
 		if !s.srv.stageWriteIfActive(rc.SessionHash, rc.Path) {
+			if rc.Mode == ModeBlock {
+				return Decision{
+					Kind:              DecisionImmediate,
+					ImmediateResponse: s.srv.buildBlock403Response(rc, "block_403", "settlement_race_intercept", "session_blocked"),
+				}
+			}
 			s.srv.incShadowResponse()
 			s.srv.logTelemetry(rc, "shadow_settlement_race_intercept")
 			return Decision{
