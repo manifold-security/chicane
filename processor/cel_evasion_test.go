@@ -601,6 +601,170 @@ func TestCELDecodedQuery(t *testing.T) {
 	}
 }
 
+const quarantinePolicyTemplate = `
+name: cel-quarantine
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+rules:
+  - id: settings-probe
+    action: shadow
+    QUARANTINE
+    when: 'method == "POST" && path == "/api/account/settings" && header(headers, "x-probe") != ""'
+  - id: search-probe
+    action: shadow
+    QUARANTINE
+    when: 'path == "/search" && decoded_query.contains("union select")'
+decoys:
+  - id: shadow-settings
+    type: stateful_shadow_crud
+    paths: ["/api/account/settings"]
+    confirmation_prefix: SET-
+    persist_fields: ["role"]
+`
+
+func quarantinePolicy(quarantineLine string) string {
+	const placeholder = "    QUARANTINE\n"
+	if quarantineLine != "" {
+		quarantineLine = "    " + quarantineLine + "\n"
+	}
+	return strings.ReplaceAll(quarantinePolicyTemplate, placeholder, quarantineLine)
+}
+
+type settingsWrite struct {
+	cookie string
+	probe  string
+}
+
+// shadowed reports whether the write was answered by the shadow store instead of the origin.
+func (w settingsWrite) shadowed(srv *Server) bool {
+	hdrs := map[string]string{
+		"cookie":                   w.cookie,
+		"x-envoy-external-address": evasionClientIP,
+		"content-type":             "application/json",
+	}
+	if w.probe != "" {
+		hdrs["x-probe"] = w.probe
+	}
+	rc, hdrDec := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", hdrs, false)
+	if hdrDec.Action == HTTPActionImmediate {
+		return true
+	}
+	return srv.EvaluateHTTPBody(rc, []byte(`{"role":"admin"}`), false).Action == HTTPActionImmediate
+}
+
+// A rule hit must outlive the request that caused it: the attacker's next move is a
+// variant that no longer matches the rule.
+func TestCELRuleQuarantine(t *testing.T) {
+	t.Parallel()
+
+	trip := settingsWrite{cookie: evasionSessionCookie, probe: "1"}
+	sameSession := settingsWrite{cookie: evasionSessionCookie}
+	otherSession := settingsWrite{cookie: "sid=evasion-bystander"}
+
+	t.Run("without quarantine only the matching request is shadowed", func(t *testing.T) {
+		srv := newEvasionServer(t, quarantinePolicy(""))
+
+		assert.True(t, trip.shadowed(srv))
+		assert.False(t, sameSession.shadowed(srv))
+	})
+
+	t.Run("quarantine follows the session", func(t *testing.T) {
+		srv := newEvasionServer(t, quarantinePolicy("quarantine: session"))
+
+		assert.False(t, sameSession.shadowed(srv), "clean before the rule fires")
+		assert.True(t, trip.shadowed(srv))
+		assert.True(t, sameSession.shadowed(srv))
+		assert.False(t, otherSession.shadowed(srv))
+	})
+
+	// Without the cookie a client is keyed by IP and User-Agent, which unrelated clients
+	// can share: one of them tripping the rule must not shadow the others.
+	t.Run("a client without the session cookie is not quarantined", func(t *testing.T) {
+		srv := newEvasionServer(t, quarantinePolicy("quarantine: session"))
+
+		assert.True(t, settingsWrite{probe: "1"}.shadowed(srv), "the matching request is still diverted")
+		assert.False(t, settingsWrite{}.shadowed(srv))
+	})
+
+	// Another site can make a visitor's browser request a matching URL with their cookie.
+	// That must not shadow the visitor's own later writes.
+	t.Run("a link from another site does not quarantine the visitor", func(t *testing.T) {
+		srv := newEvasionServer(t, quarantinePolicy("quarantine: session"))
+		followLink := func(userAgent string) {
+			srv.EvaluateHTTPHeaders(http.MethodGet, "/search?q=1+union+select+1", map[string]string{
+				"cookie":                   evasionSessionCookie,
+				"x-envoy-external-address": evasionClientIP,
+				"user-agent":               userAgent,
+			}, true)
+		}
+
+		followLink("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.4 Safari/605.1.15")
+		assert.False(t, sameSession.shadowed(srv), "browser navigation without origin metadata")
+
+		followLink("python-httpx/0.28")
+		assert.True(t, sameSession.shadowed(srv), "the same probe from a script")
+	})
+}
+
+func TestCELQuarantineGuards(t *testing.T) {
+	t.Parallel()
+	srv := newEvasionServer(t, quarantinePolicy("quarantine: session"))
+	quarantining := CELRuleSpec{ID: "r", Action: CELActionShadow, Quarantine: CELQuarantineSession}
+
+	for _, tc := range []struct {
+		name            string
+		spec            CELRuleSpec
+		adjust          func(rc *RequestContext)
+		wantQuarantined bool
+	}{
+		{name: "rule match", spec: quarantining, adjust: func(*RequestContext) {}, wantQuarantined: true},
+		{name: "rule without quarantine", spec: CELRuleSpec{ID: "r", Action: CELActionShadow}, adjust: func(*RequestContext) {}},
+		{name: "observe mode", spec: quarantining, adjust: func(rc *RequestContext) { rc.Mode = ModeObserve }},
+		{name: "allowlisted scanner", spec: quarantining, adjust: func(rc *RequestContext) { rc.MatchedCELAction = "" }},
+		{name: "signed partner write", spec: quarantining, adjust: func(rc *RequestContext) { rc.KYABodySHA256 = "pending" }},
+		{name: "client without the session cookie", spec: quarantining, adjust: func(rc *RequestContext) { rc.SessionCookieBound = false }},
+		{name: "cross-site request", spec: quarantining, adjust: func(rc *RequestContext) { rc.Headers["sec-fetch-site"] = "cross-site" }},
+		{name: "browser link without origin metadata", spec: quarantining, adjust: func(rc *RequestContext) {
+			rc.Method = http.MethodGet
+			rc.Headers["user-agent"] = "Mozilla/5.0 (X11; Linux x86_64; rv:126.0) Gecko/20100101 Firefox/126.0"
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rc := &RequestContext{
+				Mode:               ModeShadow,
+				Method:             http.MethodPost,
+				SessionHash:        "session-" + tc.name,
+				SessionCookieBound: true,
+				MatchedCELAction:   CELActionShadow,
+				Headers:            map[string]string{},
+			}
+			tc.adjust(rc)
+
+			srv.celStage.quarantine(rc, tc.spec)
+
+			assert.Equal(t, tc.wantQuarantined, srv.isLocallyShadowed(rc.SessionHash))
+		})
+	}
+}
+
+func TestCELRuleQuarantineValidation(t *testing.T) {
+	t.Parallel()
+
+	rule := func(action CELRuleAction, quarantine CELQuarantine) []CELRuleSpec {
+		return []CELRuleSpec{{ID: "r", Action: action, Quarantine: quarantine, When: "true"}}
+	}
+
+	_, err := compileCELRules(rule(CELActionShadow, CELQuarantineSession))
+	require.NoError(t, err)
+
+	_, err = compileCELRules(rule(CELActionObserve, CELQuarantineSession))
+	require.ErrorContains(t, err, "quarantine is only valid when action is")
+
+	_, err = compileCELRules(rule(CELActionShadow, "ip"))
+	require.ErrorContains(t, err, "unsupported quarantine")
+}
+
 // The shipped pack must bait probes whose keywords are percent-encoded.
 func TestWhiteboxPackBaitsEncodedProbes(t *testing.T) {
 	t.Parallel()

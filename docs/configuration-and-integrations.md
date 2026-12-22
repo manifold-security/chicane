@@ -159,8 +159,11 @@ rules:
     action: allow          # allow | observe | shadow | labyrinth | decoy
     decoy_id: sqli-bait    # required when action: decoy (text_template or json_template ID)
     actor_type: human      # optional: human | classic_script | ai_agent | unknown
+    quarantine: session    # optional, action: shadow only
     when: 'inCIDR(client_ip, "10.0.0.0/8")'
 ```
+
+`quarantine: session` keeps the session shadowed after the rule fires. Without it only the matching request is diverted, and a retry that the rule misses reaches the origin. The mark is the one the decoy stages set: it lasts about 30 minutes past the session's last request, diverts protected routes and routes with a `stateful_shadow_crud` decoy, and is shared across replicas when Valkey is configured. A client without the session cookie is never quarantined: it is keyed by IP and User-Agent, which unrelated clients can share. Cross-site browser requests never quarantine, so another site cannot shadow a visitor by linking to a matching URL. A client that labels its own requests cross-site avoids the mark too; in both cases the matching request is still diverted. A same-site link, embed or redirect to a matching URL, such as a user-posted image or a post-login `next=` target, does quarantine whoever follows it, and clients that present the same cookie value share the mark. Keep `quarantine` to rules that no same-site URL can trigger.
 
 **Available CEL variables:**
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)

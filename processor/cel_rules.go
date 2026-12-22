@@ -55,8 +55,17 @@ type CELRuleSpec struct {
 	Action    CELRuleAction `json:"action"`
 	DecoyID   string        `json:"decoy_id,omitempty"`
 	ActorType ActorClass    `json:"actor_type,omitempty"`
-	When      string        `json:"when"`
+	// Quarantine keeps the client shadowed after the rule fires, so a retry the rule
+	// misses is still diverted.
+	Quarantine CELQuarantine `json:"quarantine,omitempty"`
+	When       string        `json:"when"`
 }
+
+// CELQuarantine names what a shadow rule keeps diverting after it fires.
+type CELQuarantine string
+
+// CELQuarantineSession keeps the matching session shadowed.
+const CELQuarantineSession CELQuarantine = "session"
 
 type compiledCELRule struct {
 	spec             CELRuleSpec
@@ -202,6 +211,15 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			case ActorHuman, ActorClassicScript, ActorAIAgent, ActorUnknown:
 			default:
 				return nil, fmt.Errorf("rules[%d] (%q) has unsupported actor_type %q", i, id, spec.ActorType)
+			}
+		}
+
+		if spec.Quarantine != "" {
+			if spec.Action != CELActionShadow {
+				return nil, fmt.Errorf("rules[%d] (%q) quarantine is only valid when action is %q", i, id, CELActionShadow)
+			}
+			if spec.Quarantine != CELQuarantineSession {
+				return nil, fmt.Errorf("rules[%d] (%q) has unsupported quarantine %q (expected %q)", i, id, spec.Quarantine, CELQuarantineSession)
 			}
 		}
 
@@ -753,7 +771,34 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			ImmediateResponse: s.canary.buildCanaryResponse(decoyIdx, rc),
 		}
 	case CELActionShadow:
+		s.quarantine(rc, r.spec)
 		return Decision{Kind: DecisionContinue}
 	}
 	return Decision{Kind: DecisionContinue}
+}
+
+// quarantine marks the session shadowed when a quarantining rule fires, as the detection
+// stages do. Without it only the matching request is diverted, and a retry with a variant
+// the rule misses reaches the origin.
+func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
+	// MatchedCELAction is cleared for allowlisted scanners; observe mode never enforces.
+	if spec.Quarantine != CELQuarantineSession || rc.Mode != ModeShadow || rc.MatchedCELAction != CELActionShadow {
+		return
+	}
+	// A signed partner write goes to the origin whatever the rule says.
+	if rc.KYABodySHA256 != "" {
+		return
+	}
+	// Without the cookie the session is keyed by IP and User-Agent, which unrelated clients
+	// can share: one of them tripping the rule must not shadow the others.
+	if !rc.SessionCookieBound {
+		return
+	}
+	// Another site can make a visitor's browser send the matching request with their cookie,
+	// so quarantine under the same proof of origin the canary decoys ask for.
+	if isCrossOriginRequest(rc) || isMetadataAmbiguousBrowserGET(rc) {
+		return
+	}
+
+	s.srv.markShadowed(rc.SessionHash)
 }
