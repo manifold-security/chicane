@@ -386,6 +386,29 @@ func (s *Server) recordActorClass(cls ActorClass) {
 	}
 }
 
+func (s *Server) incIPIntelMatch(cat IPIntelCategory, verifiedAI bool) {
+	s.stats.IPIntelMatches.Add(1)
+	if verifiedAI {
+		s.stats.IPIntelVerifiedAIProvider.Add(1)
+	}
+	switch cat {
+	case IPIntelCategoryKnownSwarm:
+		s.stats.IPIntelKnownSwarm.Add(1)
+		s.metrics.ipIntelKnownSwarm.Inc()
+	case IPIntelCategoryAIProviderEgress:
+		s.metrics.ipIntelAIProvider.Inc()
+	case IPIntelCategoryProxy:
+		s.metrics.ipIntelProxy.Inc()
+	default:
+		s.metrics.ipIntelCustom.Inc()
+	}
+}
+
+func (s *Server) incIPIntelSpoofedAIUA() {
+	s.stats.IPIntelSpoofedAIUA.Add(1)
+	s.metrics.ipIntelSpoofedAIUA.Inc()
+}
+
 const benignCrawlerLogSampleEvery uint64 = 20
 
 func (s *Server) logElevatedActor(rc *RequestContext) {
@@ -593,6 +616,18 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	if !hasExplicitStatus {
 		attrs = append(attrs, slog.Int("status", s.telemetryStatusForAction(rc, action, extra)))
 	}
+	if rc.IPIntelCategory != "" {
+		attrs = append(attrs,
+			slog.String("defense.ip_intel.category", string(rc.IPIntelCategory)),
+			slog.String("defense.ip_intel.group", rc.IPIntelGroup),
+			slog.String("defense.ip_intel.provider", rc.IPIntelProvider),
+			slog.Bool("defense.ip_intel.known_swarm", rc.IPIntelKnownSwarm),
+			slog.Bool("defense.ip_intel.verified_ai_provider", rc.IPIntelVerifiedAIProvider),
+		)
+	}
+	if rc.IPIntelSpoofedAIUA {
+		attrs = append(attrs, slog.Bool("defense.ip_intel.spoofed_ai_ua", true))
+	}
 	attrs = appendDimensionLogAttrs(attrs, dims)
 	attrs = append(attrs, extra...)
 	s.logger.LogAttrs(context.Background(), level, "ext_proc defense decision", attrs...)
@@ -724,8 +759,16 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 		slog.Bool("defense.canary_ip_tainted", ev.CanaryIPTainted),
 		slog.Int64("defense.swarm_sessions", ev.SwarmSessions),
 		slog.Bool("defense.swarm_elevated", ev.SwarmElevated),
+		slog.Bool("defense.ip_intel.known_swarm", ev.IPIntelKnownSwarm),
+		slog.Bool("defense.ip_intel.verified_ai_provider", ev.IPIntelVerifiedAIProvider),
 		slog.Bool("defense.schema_repair", ev.SchemaRepair),
 	)
+	if ev.IPIntelCategory != "" {
+		attrs = append(attrs,
+			slog.String("defense.ip_intel.category", ev.IPIntelCategory),
+			slog.String("defense.ip_intel.group", ev.IPIntelGroup),
+		)
+	}
 	if rc.EntityHold {
 		attrs = append(attrs,
 			slog.Bool("defense.entity_hold", true),

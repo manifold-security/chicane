@@ -103,6 +103,12 @@ type promMetrics struct {
 	actorClassicScript        prometheus.Counter
 	actorAIAgent              prometheus.Counter
 	actorUnknown              prometheus.Counter
+	ipIntelMatches            *prometheus.CounterVec
+	ipIntelKnownSwarm         prometheus.Counter
+	ipIntelAIProvider         prometheus.Counter
+	ipIntelProxy              prometheus.Counter
+	ipIntelCustom             prometheus.Counter
+	ipIntelSpoofedAIUA        prometheus.Counter
 	trackedSessionsGauge      prometheus.GaugeFunc
 }
 
@@ -151,6 +157,16 @@ func newPromMetrics(
 			Help:        "Requests attributed by behavioral actor class.",
 			ConstLabels: perPolicyLabels,
 		}, []string{"class"}),
+		ipIntelMatches: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "extproc_ip_intel_matches_total",
+			Help:        "Requests matched by registered IP intelligence classifiers, labeled by primary category.",
+			ConstLabels: perPolicyLabels,
+		}, []string{"category"}),
+		ipIntelSpoofedAIUA: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_ip_intel_spoofed_ai_ua_total",
+			Help:        "Requests declaring an AI crawler User-Agent from an IP outside verified AI provider ranges.",
+			ConstLabels: perPolicyLabels,
+		}),
 		kyaVerifiedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "extproc_kya_verified_total",
 			Help:        "Total requests verified via cryptographic KYA signatures.",
@@ -518,10 +534,16 @@ func newPromMetrics(
 	m.intelWebhookContended = m.intelWebhookDeliveries.WithLabelValues("contended")
 	m.breadcrumbsHeader = m.breadcrumbsInjected.WithLabelValues("header")
 	m.breadcrumbsHTML = m.breadcrumbsInjected.WithLabelValues("html")
+	m.ipIntelKnownSwarm = m.ipIntelMatches.WithLabelValues(string(IPIntelCategoryKnownSwarm))
+	m.ipIntelAIProvider = m.ipIntelMatches.WithLabelValues(string(IPIntelCategoryAIProviderEgress))
+	m.ipIntelProxy = m.ipIntelMatches.WithLabelValues(string(IPIntelCategoryProxy))
+	m.ipIntelCustom = m.ipIntelMatches.WithLabelValues(string(IPIntelCategoryCustom))
 
 	reg.MustRegister(
 		m.requestsTotal,
 		m.actorClassTotal,
+		m.ipIntelMatches,
+		m.ipIntelSpoofedAIUA,
 		m.kyaVerifiedTotal,
 		m.monitorVerifiedTotal,
 		m.scannerAllowlistBypasses,

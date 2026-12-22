@@ -41,26 +41,31 @@ func TestDecisionStoreLifecycleAndValidation(t *testing.T) {
 	ds := NewDecisionStore(nil, "test:", 10*time.Minute)
 
 	// Invalid scope / action / expired decisions are rejected.
-	assert.False(t, ds.Publish(ActiveDecision{Scope: "bogus", Value: "abc", Action: ActionShadow}, now))
-	assert.False(t, ds.Publish(ActiveDecision{Scope: ScopeIP, Value: "abc", Action: "drop"}, now))
-	assert.False(t, ds.Publish(ActiveDecision{Scope: ScopeIP, Value: "abc", Action: ActionShadow, ExpiresAt: now.Add(-time.Minute).Unix()}, now))
+	ok, _ := ds.Publish(ActiveDecision{Scope: "bogus", Value: "abc", Action: ActionShadow}, now)
+	assert.False(t, ok)
+	ok, _ = ds.Publish(ActiveDecision{Scope: ScopeIP, Value: "abc", Action: "drop"}, now)
+	assert.False(t, ok)
+	ok, _ = ds.Publish(ActiveDecision{Scope: ScopeIP, Value: "abc", Action: ActionShadow, ExpiresAt: now.Add(-time.Minute).Unix()}, now)
+	assert.False(t, ok)
 
 	// Minimum 10s default TTL works even at fractional-second timestamps.
 	dsMin := NewDecisionStore(nil, "test:", 10*time.Second)
 	fracNow := time.Unix(now.Unix(), 750_000_000)
-	require.True(t, dsMin.Publish(ActiveDecision{Scope: ScopeIP, Value: "min-ttl-ip", Action: ActionShadow}, fracNow))
+	ok, _ = dsMin.Publish(ActiveDecision{Scope: ScopeIP, Value: "min-ttl-ip", Action: ActionShadow}, fracNow)
+	require.True(t, ok)
 	_, okMin := dsMin.Lookup([]DecisionKey{{Scope: ScopeIP, Value: "min-ttl-ip"}}, fracNow)
 	assert.True(t, okMin)
 
 	// Valid publish succeeds and resolves by priority order.
-	require.True(t, ds.Publish(ActiveDecision{
+	ok, _ = ds.Publish(ActiveDecision{
 		Scope:     ScopeIP,
 		Value:     "hashed-ip-1",
 		Action:    ActionLabyrinth,
 		ActorType: ActorAIAgent,
 		Reason:    "forensics_confirmed",
 		Source:    "forensics_replay",
-	}, now))
+	}, now)
+	require.True(t, ok)
 	assert.Equal(t, 1, ds.Count())
 
 	got, ok := ds.Lookup([]DecisionKey{

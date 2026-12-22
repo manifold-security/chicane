@@ -438,16 +438,22 @@ func (s *EntityGraphStage) extractEvent(rc *RequestContext, route *entityRouteCo
 	}
 	nowMs := now.UnixMilli()
 	ev := &EntityEvent{
-		Action:          route.action,
-		RouteTemplate:   route.routeTemplate,
-		IsProtected:     route.isProtected,
-		TimestampMs:     nowMs,
-		Session:         rc.SessionHash,
-		ReconTainted:    rc.HasSessionConfirmedReconTaint(),
-		CanaryIPTainted: rc.HasEnforcedCanaryIPTaint(),
-		SwarmSessions:   int64(rc.SwarmSessionCount),
-		SwarmElevated:   rc.EffectiveSwarmElevated(nowMs),
-		SchemaRepair:    rc.HasSessionConfirmedSchemaRepair(),
+		Action:                    route.action,
+		RouteTemplate:             route.routeTemplate,
+		IsProtected:               route.isProtected,
+		TimestampMs:               nowMs,
+		Session:                   rc.SessionHash,
+		ReconTainted:              rc.HasSessionConfirmedReconTaint(),
+		CanaryIPTainted:           rc.HasEnforcedCanaryIPTaint(),
+		SwarmSessions:             int64(rc.SwarmSessionCount),
+		SwarmElevated:             rc.EffectiveSwarmElevated(nowMs),
+		IPIntelKnownSwarm:         rc.IPIntelKnownSwarm,
+		IPIntelVerifiedAIProvider: rc.IPIntelVerifiedAIProvider,
+		IPIntelCategory:           string(rc.IPIntelCategory),
+		IPIntelGroup:              rc.IPIntelGroup,
+		IPIntelNonSwarmCategory:   string(rc.IPIntelNonSwarmCategory),
+		IPIntelNonSwarmGroup:      rc.IPIntelNonSwarmGroup,
+		SchemaRepair:              rc.HasSessionConfirmedSchemaRepair(),
 	}
 	setErr := func(field, reason string) {
 		if reason != "" && ev.ExtractionError == "" {

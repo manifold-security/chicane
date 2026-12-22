@@ -96,3 +96,28 @@ func TestSanitizePromptStringUTF8ByteCap(t *testing.T) {
 	assert.Equal(t, "🔥", SanitizePromptString("🔥", 4))
 	assert.Equal(t, "ab", SanitizePromptString("<a\x00b>", 4))
 }
+
+func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
+	t.Parallel()
+	got := SanitizeSnapshot(processor.ClusterSnapshot{
+		ClusterKey:                "sess-ip",
+		IPIntelCategory:           "known_swarm<x>",
+		IPIntelGroup:              "cluster-1\n<tag>",
+		IPIntelProvider:           "openai.gptbot",
+		IPIntelKnownSwarm:         true,
+		IPIntelVerifiedAIProvider: true,
+		IPIntelSpoofedAIUA:        true,
+		HeaderIdentityConflict:    true,
+		FetchMetadataConflict:     true,
+		HeadlessClientHints:       true,
+	})
+	assert.Equal(t, "known_swarmx", got.IPIntelCategory)
+	assert.Equal(t, "cluster-1tag", got.IPIntelGroup)
+	assert.Equal(t, "openai.gptbot", got.IPIntelProvider)
+	assert.True(t, got.IPIntelKnownSwarm)
+	assert.True(t, got.IPIntelVerifiedAIProvider)
+	assert.True(t, got.IPIntelSpoofedAIUA)
+	assert.True(t, got.HeaderIdentityConflict)
+	assert.True(t, got.FetchMetadataConflict)
+	assert.True(t, got.HeadlessClientHints)
+}

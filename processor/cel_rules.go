@@ -71,6 +71,13 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("canary_tripped", cel.BoolType),
 		cel.Variable("static_count", cel.IntType),
 		cel.Variable("dynamic_count", cel.IntType),
+		cel.Variable("ip_intel_category", cel.StringType),
+		cel.Variable("ip_intel_group", cel.StringType),
+		cel.Variable("ip_intel_provider", cel.StringType),
+		cel.Variable("ip_intel_known_swarm", cel.BoolType),
+		cel.Variable("ip_intel_verified_ai_provider", cel.BoolType),
+		cel.Variable("ip_intel_spoofed_ai_ua", cel.BoolType),
+		cel.Variable("ip_intel_tags", cel.ListType(cel.StringType)),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
 				[]*cel.Type{cel.StringType, cel.StringType},
@@ -265,22 +272,36 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		host = normalizeHost(rc.Headers["host"])
 	}
 	return map[string]any{
-		"method":               rc.Method,
-		"path":                 rc.Path,
-		"raw_path":             rc.RawPath,
-		"host":                 host,
-		"client_ip":            clientIP,
-		"user_agent":           rc.Headers["user-agent"],
-		"content_type":         rc.Headers["content-type"],
-		"sec_fetch_site":       rc.Headers["sec-fetch-site"],
-		"headers":              rc.Headers,
-		"is_protected":         rc.IsProtected,
-		"form_rendered":        rc.FormRendered,
-		"session_cookie_bound": rc.SessionCookieBound,
-		"canary_tripped":       rc.CanaryTripped,
-		"static_count":         int64(rc.StaticCount),
-		"dynamic_count":        int64(rc.DynamicCount),
+		"method":                        rc.Method,
+		"path":                          rc.Path,
+		"raw_path":                      rc.RawPath,
+		"host":                          host,
+		"client_ip":                     clientIP,
+		"user_agent":                    rc.Headers["user-agent"],
+		"content_type":                  rc.Headers["content-type"],
+		"sec_fetch_site":                rc.Headers["sec-fetch-site"],
+		"headers":                       rc.Headers,
+		"is_protected":                  rc.IsProtected,
+		"form_rendered":                 rc.FormRendered,
+		"session_cookie_bound":          rc.SessionCookieBound,
+		"canary_tripped":                rc.CanaryTripped,
+		"static_count":                  int64(rc.StaticCount),
+		"dynamic_count":                 int64(rc.DynamicCount),
+		"ip_intel_category":             string(rc.IPIntelCategory),
+		"ip_intel_group":                rc.IPIntelGroup,
+		"ip_intel_provider":             rc.IPIntelProvider,
+		"ip_intel_known_swarm":          rc.IPIntelKnownSwarm,
+		"ip_intel_verified_ai_provider": rc.IPIntelVerifiedAIProvider,
+		"ip_intel_spoofed_ai_ua":        rc.IPIntelSpoofedAIUA,
+		"ip_intel_tags":                 nonNilStrings(rc.IPIntelTags),
 	}
+}
+
+func nonNilStrings(in []string) []string {
+	if in == nil {
+		return []string{}
+	}
+	return in
 }
 
 func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {

@@ -91,6 +91,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rawUA := rc.Headers["user-agent"]
 	ua := sanitizeLogValue(rawUA, maxHeaderValueLen)
 	uaInfo := classifyUAInfo(ua)
+	rc.claimedAIProviderFamily = uaInfo.aiProviderFamily
 	// Only suppress passive elevated logs when the complete trimmed User-Agent header passed
 	// through sanitization unmodified (no truncation, control chars, or stripped tabs) and
 	// the request did not supply duplicate/ambiguous User-Agent headers.
@@ -102,8 +103,12 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if isOpenHackEngagementUUID(rc.Headers["x-openhack-engagement"]) {
 		declaredOffensiveHarness = "openhack"
 	}
+	anomalies := detectHeaderAnomalies(rc.Headers, ua)
+	rc.HeaderIdentityConflict = anomalies.identityConflict
+	rc.FetchMetadataConflict = anomalies.fetchConflict
+	rc.HeadlessClientHints = anomalies.headlessCH
 	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
-	hasBrowserNav := !rc.IsStatic && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
+	hasBrowserNav := !rc.IsStatic && !anomalies.any() && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string
 	if s.asyncStage != nil && !rc.IsStatic && !rc.DeferStaticCredit {
 		sampleEntry = s.canonicalSampleEntry(rc)
@@ -133,7 +138,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
-		rc.Actor = tel.classifyForRequest(hasBrowserNav, reqQuietLog)
+		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 		return
 	}
 
@@ -193,7 +198,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.CanaryTripped = tel.CanaryTripped
 	rc.ReconConfirmed = tel.ReconConfirmed
 	rc.AttackWaveTainted = tel.AttackWaveTainted
-	rc.Actor = tel.classifyForRequest(hasBrowserNav, reqQuietLog)
+	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 	if declaredOffensiveHarness != "" && !rc.SessionCookieBound && rc.Actor.Class != ActorAIAgent {
 		rc.Actor = ActorVerdict{
 			Class:            ActorAIAgent,

@@ -518,7 +518,18 @@ jobs:
             --app-version "$TAG" \
             --destination "$RUNNER_TEMP/charts"
           rm -f charts/chicane/LICENSE charts/chicane/NOTICE
-          helm push "$RUNNER_TEMP/charts/chicane-${VERSION}.tgz" "$CHART_OCI"
+          # GHCR can briefly 404 a manifest it just accepted, which fails helm's tag step; re-pushing is idempotent.
+          for attempt in 1 2 3 4 5; do
+            if helm push "$RUNNER_TEMP/charts/chicane-${VERSION}.tgz" "$CHART_OCI"; then
+              exit 0
+            fi
+            if [ "$attempt" -lt 5 ]; then
+              echo "::warning::helm push attempt ${attempt}/5 failed; retrying in $((attempt * 10))s"
+              sleep "$((attempt * 10))"
+            fi
+          done
+          echo "::error::helm push failed after 5 attempts"
+          exit 1
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0

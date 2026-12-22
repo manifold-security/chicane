@@ -187,9 +187,9 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 		(rc.ActiveDecision != nil && rc.ActiveDecision.Scope != ScopeSession) ||
 		(rc.EntityHold && entityMultiParty):
 		linkage = LinkageStrong
-	case rc.EntityHold || swarmElevated || rc.HasEnforcedCanaryIPTaint():
+	case rc.EntityHold || swarmElevated || rc.HasEnforcedCanaryIPTaint() || (rc.IPIntelKnownSwarm && (rc.CanaryTripped || rc.ReconConfirmed)):
 		linkage = LinkageModerate
-	case rc.CanaryTripped || rc.ReconConfirmed || rc.CanaryReplayObserved || watermarkBleed:
+	case rc.CanaryTripped || rc.ReconConfirmed || rc.CanaryReplayObserved || watermarkBleed || rc.IPIntelKnownSwarm:
 		linkage = LinkageWeak
 	}
 
@@ -235,6 +235,7 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 	case attestedProvenance && !compromisedSignal:
 		recAction = RecActionAllow
 	case rc.CanaryTripped || rc.ReconConfirmed || watermarkBleed ||
+		rc.IPIntelKnownSwarm || rc.IPIntelSpoofedAIUA ||
 		rc.MatchedCELAction == CELActionObserve ||
 		(rc.ActiveDecision != nil && rc.ActiveDecision.Action == ActionObserve) ||
 		rc.Actor.Class == ActorAIAgent || rc.Actor.Class == ActorClassicScript:
