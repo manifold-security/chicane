@@ -510,15 +510,31 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           CHART_OCI: oci://ghcr.io/${{ steps.meta.outputs.owner }}/charts
         run: |
+          set -euo pipefail
           printf '%s' "$GH_TOKEN" | helm registry login ghcr.io --username "$GITHUB_ACTOR" --password-stdin
+          trap 'rm -f charts/chicane/LICENSE charts/chicane/NOTICE' EXIT
           cp LICENSE NOTICE charts/chicane/
           mkdir -p "$RUNNER_TEMP/charts"
+          chart_tgz="$RUNNER_TEMP/charts/chicane-${VERSION}.tgz"
           helm package charts/chicane \
             --version "$VERSION" \
             --app-version "$TAG" \
             --destination "$RUNNER_TEMP/charts"
           rm -f charts/chicane/LICENSE charts/chicane/NOTICE
-          helm push "$RUNNER_TEMP/charts/chicane-${VERSION}.tgz" "$CHART_OCI"
+          # Retry pushing the exact same packaged .tgz (identical sha256 digest) so GHCR
+          # read-after-write replication catches up if Helm v4's immediate ORAS Tag hits 404.
+          for attempt in 1 2 3 4 5; do
+            if helm push "$chart_tgz" "$CHART_OCI"; then
+              break
+            fi
+            if [ "$attempt" -eq 5 ]; then
+              echo "::error::helm push failed after 5 attempts"
+              exit 1
+            fi
+            delay=$((attempt * 5))
+            echo "helm push attempt ${attempt} failed; retrying same archive in ${delay}s..." >&2
+            sleep "$delay"
+          done
 
       - name: Set up Go
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
