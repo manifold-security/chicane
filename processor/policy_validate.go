@@ -40,6 +40,31 @@ func (p *PolicySubset) Validate() error {
 	if p.Session.TrustCloudFrontJA4 && p.Session.TrustIngressJA4 {
 		return errors.New("session.trust_cloudfront_ja4 and session.trust_ingress_ja4 are mutually exclusive")
 	}
+	validateSessionEdgeHeader := func(field, raw string) error {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return nil
+		}
+		if trimmed != raw || len(trimmed) > 64 || !isSafeToken(trimmed) {
+			return fmt.Errorf("session.%s %q must be a safe HTTP header token up to 64 chars", field, raw)
+		}
+		switch strings.ToLower(trimmed) {
+		case "host", "cookie", "user-agent", "content-length", "content-type",
+			"x-forwarded-for", "x-forwarded-proto", "x-forwarded-host",
+			"x-ja4", "x-tls-ja4", MonitorTokenHeader, ScannerTokenHeader:
+			return fmt.Errorf("session.%s %q must not reuse a standard, forwarding, or reserved header", field, raw)
+		}
+		return nil
+	}
+	if err := validateSessionEdgeHeader("asn_header", p.Session.ASNHeader); err != nil {
+		return err
+	}
+	if err := validateSessionEdgeHeader("identity_header", p.Session.IdentityHeader); err != nil {
+		return err
+	}
+	if p.Session.ASNHeader != "" && p.Session.IdentityHeader != "" && strings.EqualFold(p.Session.ASNHeader, p.Session.IdentityHeader) {
+		return errors.New("session.asn_header and session.identity_header must be distinct headers")
+	}
 	if p.Session.CloudFrontOriginVerifyHeader.Set {
 		hdr := strings.TrimSpace(p.Session.CloudFrontOriginVerifyHeader.Value)
 		if hdr == "" {
@@ -266,9 +291,30 @@ func (p *PolicySubset) Validate() error {
 	if err := validateScannerAllowlistConfig(p.ScannerAllowlist); err != nil {
 		return err
 	}
-	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" {
+	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" || len(vh.RobotsDisallowPaths) > 0 {
 		if vh.Enabled && len(p.Hosts) == 0 {
 			return errors.New("decoy_vhost.enabled requires at least one explicit hostname in hosts")
+		}
+		if len(vh.RobotsDisallowPaths) > 0 && !vh.Enabled {
+			return errors.New("decoy_vhost.robots_disallow_paths requires decoy_vhost.enabled: true")
+		}
+		if len(vh.RobotsDisallowPaths) > maxDecoyVHostRobotsEntries {
+			return fmt.Errorf("decoy_vhost.robots_disallow_paths count %d exceeds maximum of %d", len(vh.RobotsDisallowPaths), maxDecoyVHostRobotsEntries)
+		}
+		seenRobots := make(map[string]struct{}, len(vh.RobotsDisallowPaths))
+		for i, rp := range vh.RobotsDisallowPaths {
+			if len(rp) < 2 || len(rp) > 128 || !strings.HasPrefix(rp, "/") || strings.ContainsAny(rp, "?#\\ \t\r\n") {
+				return fmt.Errorf("decoy_vhost.robots_disallow_paths[%d] %q must start with '/' and contain 2..128 safe path chars", i, rp)
+			}
+			for j := range len(rp) {
+				if rp[j] <= 0x20 || rp[j] > 0x7e {
+					return fmt.Errorf("decoy_vhost.robots_disallow_paths[%d] %q must contain printable ASCII only", i, rp)
+				}
+			}
+			if _, dup := seenRobots[rp]; dup {
+				return fmt.Errorf("decoy_vhost.robots_disallow_paths[%d] %q is duplicated", i, rp)
+			}
+			seenRobots[rp] = struct{}{}
 		}
 		if vh.Enabled && len(p.Routing.ProtectedWrites) > 0 {
 			return errors.New("decoy_vhost.enabled is a zero-upstream honeypot mode and cannot declare routing.protected_writes")
@@ -1549,6 +1595,12 @@ func policyHeaderConflict(p *PolicySubset, lowerHdr string) string {
 		if lowerHdr == fpHdr || (fpAttest != "" && lowerHdr == fpAttest) {
 			return "session.cdn_form_proof headers"
 		}
+	}
+	if p.Session.ASNHeader != "" && lowerHdr == strings.ToLower(strings.TrimSpace(p.Session.ASNHeader)) {
+		return "session.asn_header"
+	}
+	if p.Session.IdentityHeader != "" && lowerHdr == strings.ToLower(strings.TrimSpace(p.Session.IdentityHeader)) {
+		return "session.identity_header"
 	}
 	checkExtract := func(ex *EntityExtractSpec, scope string) string {
 		if ex == nil {

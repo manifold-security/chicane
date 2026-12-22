@@ -15,13 +15,14 @@ import (
 )
 
 const (
-	defaultDecoyVHostSiteName = "Internal Staging Portal"
-	defaultDecoyVHostTaintTTL = 1800
-	minDecoyVHostTaintTTL     = 60
-	maxDecoyVHostTaintTTL     = 86400
-	maxDecoyVHostSiteNameLen  = 80
-	maxDecoyVHostLandingBytes = 64 * 1024
-	maxDecoyVHostTaintTargets = 32
+	defaultDecoyVHostSiteName  = "Internal Staging Portal"
+	defaultDecoyVHostTaintTTL  = 1800
+	minDecoyVHostTaintTTL      = 60
+	maxDecoyVHostTaintTTL      = 86400
+	maxDecoyVHostSiteNameLen   = 80
+	maxDecoyVHostLandingBytes  = 64 * 1024
+	maxDecoyVHostTaintTargets  = 32
+	maxDecoyVHostRobotsEntries = 16
 )
 
 // DecoyVHostConfig turns a policy into a zero-upstream dedicated decoy subdomain (e.g.,
@@ -30,13 +31,31 @@ const (
 // real backend is required. Enforced hits can propagate IP taint to sibling policies in the same
 // Router (and across replicas via Valkey).
 type DecoyVHostConfig struct {
-	Enabled           bool     `json:"enabled"`
-	SiteName          string   `json:"site_name,omitempty"`
-	RobotsDisallowAll *bool    `json:"robots_disallow_all,omitempty"`
-	LandingHTML       string   `json:"landing_html,omitempty"`
-	CrossPolicyTaint  bool     `json:"cross_policy_taint,omitempty"`
-	TaintTargets      []string `json:"taint_targets,omitempty"`
-	TaintTTLSeconds   int      `json:"taint_ttl_seconds,omitempty"`
+	Enabled             bool     `json:"enabled"`
+	SiteName            string   `json:"site_name,omitempty"`
+	RobotsDisallowAll   *bool    `json:"robots_disallow_all,omitempty"`
+	RobotsDisallowPaths []string `json:"robots_disallow_paths,omitempty"`
+	LandingHTML         string   `json:"landing_html,omitempty"`
+	CrossPolicyTaint    bool     `json:"cross_policy_taint,omitempty"`
+	TaintTargets        []string `json:"taint_targets,omitempty"`
+	TaintTTLSeconds     int      `json:"taint_ttl_seconds,omitempty"`
+}
+
+func (c DecoyVHostConfig) renderRobotsTxt() []byte {
+	var b strings.Builder
+	b.WriteString("User-agent: *\n")
+	for _, p := range c.RobotsDisallowPaths {
+		trimmed := strings.TrimSpace(p)
+		if trimmed != "" {
+			b.WriteString("Disallow: ")
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+		}
+	}
+	if c.robotsDisallowAll() {
+		b.WriteString("Disallow: /\n")
+	}
+	return []byte(b.String())
 }
 
 func (c DecoyVHostConfig) robotsDisallowAll() bool {
@@ -107,10 +126,10 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 
 	// Serve /robots.txt without tainting so polite search/compliance crawlers never trigger
 	// cross-policy taint propagation.
-	if cfg.robotsDisallowAll() && rc.Path == "/robots.txt" && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
+	if (cfg.robotsDisallowAll() || len(cfg.RobotsDisallowPaths) > 0) && rc.Path == "/robots.txt" && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
 		var body []byte
 		if wireMethod == http.MethodGet {
-			body = []byte("User-agent: *\nDisallow: /\n")
+			body = cfg.renderRobotsTxt()
 		}
 		return Decision{
 			Kind: DecisionImmediate,

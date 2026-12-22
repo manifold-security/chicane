@@ -47,6 +47,7 @@ var (
 	evMetronomic                = []string{"metronomic_fixed_interval_cadence", "zero_static_assets"}
 	evCanaryThink               = []string{"exhaustive_canary_enumeration", "llm_inference_think_time_band"}
 	evPassiveLLM                = []string{"llm_inference_think_time_band", "zero_static_assets"}
+	evErrorDrivenExploration    = []string{"error_driven_exploration", "zero_static_assets"}
 	evHumanBasic                = []string{"browser_subresources_or_form_render"}
 	evHumanSecFetch             = []string{"browser_subresources_or_form_render", "sec_fetch_metadata_present"}
 	evHumanNavHeaders           = []string{"browser_navigation_headers_present"}
@@ -73,9 +74,10 @@ var (
 	// Wire-observable prefixes of autonomous offensive agent frameworks (AOFs),
 	// matching exact User-Agent prefixes rather than broad substrings to prevent false positives:
 	//   - artex-enrich/ (ARTEX / ARTEX-Ultra enrich/enrich.go asset prober)
+	//   - artex-probe/  (ARTEX probe variant observed in the wild, e.g. ARTEX-probe/0.4)
 	//   - norma/        (ARTEX / ARTEX-Ultra norma SDK WebFetch, including ReadOnlyMode first contact)
 	offensiveAgentUAPrefixes = [...]string{
-		"artex-enrich/", "norma/",
+		"artex-enrich/", "artex-probe/", "norma/",
 	}
 
 	// Targeted security scanners supplemented alongside crawlerdetect (checked before benign
@@ -186,6 +188,12 @@ type SessionTelemetry struct {
 	lastProtected4xxRoute      string
 	lastProtected4xxAt         time.Time
 	lastProtectedClearedAt     time.Time
+	errorExploreSlots          [errorExploreMaxSlots]errorExploreSlot
+	errorExploreCount          int
+	errorExploreNextAlertSec   float64
+	ErrorExplorationFlagged    bool
+	ErrorExplorationRetries    int
+	ErrorExplorationRoutes     int
 	uaCategory                 uaKind
 	DisclosedModel             string
 	DisclosedHarness           string
@@ -766,6 +774,13 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			Class:      ActorAIAgent,
 			Confidence: 0.74,
 			Evidence:   evPassiveLLM,
+		}
+	}
+	if st.ErrorExplorationFlagged && st.StaticCount == 0 && !st.FormRendered && st.SecFetchCount == 0 && (gs.count == 0 || gs.median >= 0.25) {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.78,
+			Evidence:   evErrorDrivenExploration,
 		}
 	}
 

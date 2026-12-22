@@ -47,6 +47,7 @@ type ResponseBreadcrumbSpec struct {
 	PathPrefixes []string          `json:"path_prefixes,omitempty"`
 	TargetPath   string            `json:"target_path"`
 	ContentTypes []string          `json:"content_types,omitempty"`
+	StatusCodes  []int             `json:"status_codes,omitempty"`
 	LinkRel      string            `json:"link_rel,omitempty"`
 	Headers      map[string]string `json:"headers,omitempty"`
 	HTMLHeadLink bool              `json:"html_head_link,omitempty"`
@@ -67,6 +68,7 @@ type compiledBreadcrumb struct {
 	wireTargetPath  string // RFC 3986 percent-encoded origin-relative URI path
 	labyrinthOnly   bool
 	contentTypes    map[string]struct{} // nil uses defaultBreadcrumbContentTypes
+	statusCodes     map[int]struct{}    // nil defaults strictly to 200 OK
 	linkValue       string
 	headers         []deceptionHeaderKV
 	htmlSnippet     []byte
@@ -429,6 +431,30 @@ func validateResponseBreadcrumbs(
 				}
 			}
 		}
+		if len(b.StatusCodes) > 0 {
+			if len(b.StatusCodes) > 4 {
+				return fmt.Errorf("response_breadcrumbs[%d] (%q) status_codes count %d exceeds maximum of 4", i, b.ID, len(b.StatusCodes))
+			}
+			seenSC := make(map[int]struct{}, len(b.StatusCodes))
+			hasNon200 := false
+			for j, code := range b.StatusCodes {
+				switch code {
+				case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+					if code != http.StatusOK {
+						hasNon200 = true
+					}
+				default:
+					return fmt.Errorf("response_breadcrumbs[%d] (%q) status_codes[%d] %d must be one of 200, 400, 404, 422", i, b.ID, j, code)
+				}
+				if _, dup := seenSC[code]; dup {
+					return fmt.Errorf("response_breadcrumbs[%d] (%q) status_codes contains duplicate status %d", i, b.ID, code)
+				}
+				seenSC[code] = struct{}{}
+			}
+			if hasNon200 && !hasHeaderCue {
+				return fmt.Errorf("response_breadcrumbs[%d] (%q) uses non-200 status_codes without link_rel or headers (error-status breadcrumbs are header-only)", i, b.ID)
+			}
+		}
 	}
 	return nil
 }
@@ -467,6 +493,19 @@ func validateResponseBreadcrumbsYAMLValue(raw any) error {
 					if _, isStr := el.(string); !isStr {
 						return fmt.Errorf("response_breadcrumbs[%d].%s[%d] must be a string", i, listKey, j)
 					}
+				}
+			}
+		}
+		if rawSC, hasSC := m["status_codes"]; hasSC {
+			seq, isSeq := rawSC.([]any)
+			if !isSeq {
+				return fmt.Errorf("response_breadcrumbs[%d].status_codes must be a list of integers", i)
+			}
+			for j, el := range seq {
+				switch el.(type) {
+				case int, int64, uint64:
+				default:
+					return fmt.Errorf("response_breadcrumbs[%d].status_codes[%d] must be an integer", i, j)
 				}
 			}
 		}
@@ -520,6 +559,17 @@ func validateResponseBreadcrumbsRawJSON(top map[string]json.RawMessage, scope st
 				for j, el := range listElems {
 					if string(bytes.TrimSpace(el)) == "null" {
 						return fmt.Errorf("%s.%s[%d] must be a string, not null", entryScope, fk, j)
+					}
+				}
+			case "status_codes":
+				var scElems []json.RawMessage
+				if decErr := json.Unmarshal(fv, &scElems); decErr != nil {
+					return fmt.Errorf("decode %s.status_codes: %w", entryScope, decErr)
+				}
+				for j, el := range scElems {
+					var sc int
+					if decErr := json.Unmarshal(el, &sc); decErr != nil {
+						return fmt.Errorf("%s.status_codes[%d] must be an integer", entryScope, j)
 					}
 				}
 			case "headers":
@@ -596,6 +646,12 @@ func compileResponseBreadcrumbs(pol *PolicySubset) ([]compiledBreadcrumb, bool) 
 			cb.contentTypes = make(map[string]struct{}, len(b.ContentTypes))
 			for _, ct := range b.ContentTypes {
 				cb.contentTypes[strings.ToLower(strings.TrimSpace(ct))] = struct{}{}
+			}
+		}
+		if len(b.StatusCodes) > 0 {
+			cb.statusCodes = make(map[int]struct{}, len(b.StatusCodes))
+			for _, sc := range b.StatusCodes {
+				cb.statusCodes[sc] = struct{}{}
 			}
 		}
 		if b.LinkRel != "" && isAllowedBreadcrumbLinkRel(b.LinkRel) {
@@ -929,7 +985,7 @@ func (s *Server) markHTMLBreadcrumbEligibility(rc *RequestContext) {
 	}
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) {
+		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
 			continue
 		}
 		if b.matchesPath(rc.Path, rc.PathTrailingSlash) {
@@ -939,11 +995,19 @@ func (s *Server) markHTMLBreadcrumbEligibility(rc *RequestContext) {
 	}
 }
 
+func (b *compiledBreadcrumb) matchesStatus(statusCode int) bool {
+	if len(b.statusCodes) == 0 {
+		return statusCode == http.StatusOK
+	}
+	_, ok := b.statusCodes[statusCode]
+	return ok
+}
+
 // ResponseBreadcrumbStage emits configured HTTP Link and X-* discovery headers on genuine
-// upstream 200 OK GET responses when upstream response header metadata is present (Envoy ext_proc
-// and standalone HTTP proxy modes via EvaluateHTTPResponseWithHeadersContext), while preventing
-// shared downstream and CDN caches from replaying decorated or caller-exempted variants across
-// differing caller identities.
+// upstream GET responses (default 200 OK, or opt-in 400/404/422 via status_codes) when upstream
+// response header metadata is present (Envoy ext_proc and standalone HTTP proxy modes via
+// EvaluateHTTPResponseWithHeadersContext), while preventing shared downstream and CDN caches from
+// replaying decorated or caller-exempted variants across differing caller identities.
 type ResponseBreadcrumbStage struct{ srv *Server }
 
 func (s *ResponseBreadcrumbStage) Name() string { return "response_breadcrumbs" }
@@ -952,7 +1016,12 @@ func (s *ResponseBreadcrumbStage) OnResponseHeaders(rc *RequestContext) map[stri
 	if s == nil || s.srv == nil || !rc.ResponseHeadersPresent || !s.srv.isBreadcrumbBaseRouteCandidate(rc) {
 		return nil
 	}
-	if rc.ResponseStatusCode != http.StatusOK || rc.DeceptionResponse || rc.EntityHoldBlocked || rc.mutationStaged() {
+	if rc.DeceptionResponse || rc.EntityHoldBlocked || rc.mutationStaged() {
+		return nil
+	}
+	switch rc.ResponseStatusCode {
+	case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusUnprocessableEntity:
+	default:
 		return nil
 	}
 	mediaType := parseBareMediaType(rc.ResponseContentType)
@@ -972,8 +1041,11 @@ func (s *ResponseBreadcrumbStage) OnResponseHeaders(rc *RequestContext) map[stri
 		if b.labyrinthOnly && rc.Mode != ModeShadow {
 			continue
 		}
+		if !b.matchesStatus(rc.ResponseStatusCode) {
+			continue
+		}
 		hasHeaderSurface := b.linkValue != "" || len(b.headers) > 0
-		hasHTMLSurface := rc.HTMLBreadcrumbsSupported && len(b.htmlSnippet) > 0 && mediaType == "text/html" && !ccSummary.noTransform
+		hasHTMLSurface := rc.ResponseStatusCode == http.StatusOK && rc.HTMLBreadcrumbsSupported && len(b.htmlSnippet) > 0 && mediaType == "text/html" && !ccSummary.noTransform
 		if !hasHeaderSurface && !hasHTMLSurface {
 			continue
 		}
@@ -1503,7 +1575,7 @@ func (s *Server) MaybeInjectHTMLBreadcrumbs(rc *RequestContext, resp *http.Respo
 	)
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) {
+		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
 			continue
 		}
 		if !b.matchesPath(rc.Path, rc.PathTrailingSlash) || !b.matchesContentType("text/html") {

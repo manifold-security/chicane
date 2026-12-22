@@ -56,16 +56,17 @@ type SiteFingerprint struct {
 
 // ScaffoldOptions configures site-cloned decoy policy generation.
 type ScaffoldOptions struct {
-	SourceURL        string
-	HTMLContent      string
-	ResponseHeaders  http.Header
-	DecoyHosts       []string
-	PolicyName       string
-	SiteName         string
-	CrossPolicyTaint bool
-	TaintTargets     []string
-	TaintTTLSeconds  int
-	AllowPrivate     bool
+	SourceURL          string
+	HTMLContent        string
+	ResponseHeaders    http.Header
+	DecoyHosts         []string
+	PolicyName         string
+	SiteName           string
+	CrossPolicyTaint   bool
+	TaintTargets       []string
+	TaintTTLSeconds    int
+	IncludeRobotsTraps bool
+	AllowPrivate       bool
 }
 
 // ScaffoldResult summarizes a generated decoy policy and its verified kill-chain audit score.
@@ -556,6 +557,15 @@ func ScaffoldDecoyPolicyYAML(ctx context.Context, opts ScaffoldOptions) ([]byte,
 			}
 			if len(opts.TaintTargets) > 0 {
 				m["taint_targets"] = opts.TaintTargets
+			}
+			if opts.IncludeRobotsTraps {
+				m["robots_disallow_paths"] = []string{
+					"/api/internal/auth/token",
+					"/api/v2/internal/backup-unlock",
+					"/internal/sts/credentials",
+					"/internal/mcp",
+					"/api/v2/internal/audit-leases",
+				}
 			}
 			return m
 		}(),

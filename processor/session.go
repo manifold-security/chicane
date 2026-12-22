@@ -198,6 +198,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.CanaryTripped = tel.CanaryTripped
 	rc.ReconConfirmed = tel.ReconConfirmed
 	rc.AttackWaveTainted = tel.AttackWaveTainted
+	rc.ErrorExplorationFlagged = tel.ErrorExplorationFlagged
+	rc.ErrorExplorationRetries = tel.ErrorExplorationRetries
+	rc.ErrorExplorationRoutes = tel.ErrorExplorationRoutes
 	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 	if declaredOffensiveHarness != "" && !rc.SessionCookieBound && rc.Actor.Class != ActorAIAgent {
 		rc.Actor = ActorVerdict{

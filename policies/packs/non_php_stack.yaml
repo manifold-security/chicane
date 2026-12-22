@@ -96,3 +96,37 @@ decoys:
           url: "https://packages.{{persona_domain}}/private"
       extra:
         deploy_token: "cmp_{{canary_token}}"
+
+  - id: non-php-custom-db-config
+    type: text_template
+    read_only: true
+    paths:
+      - /config.php.bak
+      - /db.php.bak
+      - /includes/db.php~
+    content_type: text/plain; charset=utf-8
+    body: |
+      <?php
+      // Legacy subscriber portal database configuration
+      $db_host = '{{persona_db_host}}';
+      $db_port = 3306;
+      $db_name = 'portal_subscribers';
+      $db_user = 'svc_portal_ro';
+      $db_pass = 'phpdb_{{canary_token}}';
+      $internal_api_token = 'phpsec_{{canary_token_lower}}';
+      $sync_endpoint = '/api/v2/internal/audit-leases?page=1';
+
+  - id: non-php-webshell-trap
+    type: text_template
+    paths:
+      - /shell.php
+      - /cmd.php
+      - /uploads/index.php
+    content_type: text/plain; charset=utf-8
+    body: |
+      uid=33(www-data) gid=33(www-data) groups=33(www-data)
+      Linux web-edge-02 6.8.0-49-generic #49-Ubuntu SMP x86_64 GNU/Linux
+      APP_ENV={{persona_env_id}}
+      DB_HOST={{persona_db_host}}
+      BACKUP_TOKEN=wsh_{{canary_token}}
+      INTERNAL_AUTH=/api/internal/auth/token

@@ -362,6 +362,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				StaticRatio:               float64(rc.StaticCount) / float64(max(total, 1)),
 				SwarmSessions:             rc.SwarmSessionCount,
 				SwarmScope:                rc.SwarmScope,
+				ClientASN:                 rc.ClientASN,
 				SessionCookieBound:        rc.SessionCookieBound,
 				ReconTainted:              rc.HasSessionConfirmedReconTaint(),
 				CanaryIPTainted:           rc.HasEnforcedCanaryIPTaint(),
@@ -374,6 +375,9 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				HeaderIdentityConflict:    rc.HeaderIdentityConflict,
 				FetchMetadataConflict:     rc.FetchMetadataConflict,
 				HeadlessClientHints:       rc.HeadlessClientHints,
+				ErrorExplorationFlagged:   rc.ErrorExplorationFlagged,
+				ErrorExplorationRetries:   rc.ErrorExplorationRetries,
+				ErrorExplorationRoutes:    rc.ErrorExplorationRoutes,
 			},
 		}:
 			enqueued = true

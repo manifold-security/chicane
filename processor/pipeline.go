@@ -61,6 +61,7 @@ type RequestContext struct {
 	CloudFrontJA4               string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
 	ClientIP                    string              // canonical client IP when resolved at the adapter boundary
 	ClientIPResolved            bool                // true when ClientIP was authoritatively resolved by the adapter
+	ClientASN                   string              // canonical attested ASN (e.g. "AS13335") when session.asn_header is configured
 	VerifiedClientIP            string              // verified client IP eligible for CIDR authorization (excludes front-proxy socket fallback and unverified 0-hop XFF)
 	VerifiedClientIPSet         bool                // true when the adapter explicitly evaluated VerifiedClientIP
 	EndOfStream                 bool
@@ -135,6 +136,9 @@ type RequestContext struct {
 	CanaryIPTaintEnforced       bool
 	AttackWaveTainted           bool // cookie-bound session previously crossed the 404 attack-wave threshold
 	AttackWaveFlagged           bool
+	ErrorExplorationFlagged     bool
+	ErrorExplorationRetries     int
+	ErrorExplorationRoutes      int
 	SwarmSessionCount           int
 	SwarmScope                  string
 	SwarmBucketKey              string
@@ -295,6 +299,7 @@ type ClusterSnapshot struct {
 	StaticRatio               float64    `json:"static_ratio"`
 	SwarmSessions             int        `json:"swarm_sessions,omitempty"`
 	SwarmScope                string     `json:"swarm_scope,omitempty"`
+	ClientASN                 string     `json:"client_asn,omitempty"`
 	SessionCookieBound        bool       `json:"session_cookie_bound,omitempty"`
 	ReconTainted              bool       `json:"recon_tainted,omitempty"`
 	CanaryIPTainted           bool       `json:"canary_ip_tainted,omitempty"`
@@ -307,6 +312,9 @@ type ClusterSnapshot struct {
 	HeaderIdentityConflict    bool       `json:"header_identity_conflict,omitempty"`
 	FetchMetadataConflict     bool       `json:"fetch_metadata_conflict,omitempty"`
 	HeadlessClientHints       bool       `json:"headless_client_hints,omitempty"`
+	ErrorExplorationFlagged   bool       `json:"error_exploration_flagged,omitempty"`
+	ErrorExplorationRetries   int        `json:"error_exploration_retries,omitempty"`
+	ErrorExplorationRoutes    int        `json:"error_exploration_routes,omitempty"`
 }
 
 // EvaluatorVerdict is returned asynchronously by an AsyncEvaluator.

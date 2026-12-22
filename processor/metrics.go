@@ -23,6 +23,7 @@ type promMetrics struct {
 	canaryTokenReplays        prometheus.Counter
 	swarmBreadthAlerts        prometheus.Counter
 	attackWaveAlerts          prometheus.Counter
+	errorExplorationAlerts    prometheus.Counter
 	labyrinth404Decoys        prometheus.Counter
 	nearMissGateSteps         prometheus.Counter
 	syntheticAuthTokensMinted prometheus.Counter
@@ -203,6 +204,11 @@ func newPromMetrics(
 		attackWaveAlerts: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "extproc_attack_wave_alerts_total",
 			Help:        "Rate-limited alerts when distinct suspicious 404 or exploit-query probes per session or IP exceed attack-wave thresholds.",
+			ConstLabels: perPolicyLabels,
+		}),
+		errorExplorationAlerts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_error_exploration_alerts_total",
+			Help:        "Rate-limited alerts when non-browser sessions exhibit error-driven exploration (repeated mutated 4xx/5xx retries or multi-route error probing).",
 			ConstLabels: perPolicyLabels,
 		}),
 		labyrinth404Decoys: prometheus.NewCounter(prometheus.CounterOpts{
@@ -540,6 +546,7 @@ func newPromMetrics(
 		m.canaryTokenReplays,
 		m.swarmBreadthAlerts,
 		m.attackWaveAlerts,
+		m.errorExplorationAlerts,
 		m.labyrinth404Decoys,
 		m.nearMissGateSteps,
 		m.syntheticAuthTokensMinted,

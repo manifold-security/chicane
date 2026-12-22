@@ -17,7 +17,9 @@ const (
 	swarmWindowMs             = 60_000
 	swarmAlertCooldownMs      = 60_000
 	swarmIPJA4Threshold       = 6
+	swarmIdentityThreshold    = 8
 	swarmIPThreshold          = 12
+	swarmASNThreshold         = 24
 )
 
 type swarmSessionEntry struct {
@@ -371,6 +373,25 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	ijCount := ijRes.count
 	ijElevUntil := ijRes.elevatedUntilMs
 
+	idKey := ""
+	var idRes swarmRecordResult
+	if idHash := s.attestedIdentityHash(rc); idHash != "" {
+		idKey = "id:" + idHash
+		idRes = s.swarm.recordLocal(idKey, rc.SessionHash, nowMs, swarmIdentityThreshold, rc.IsProtected)
+	}
+	idCount := idRes.count
+	idElevUntil := idRes.elevatedUntilMs
+
+	asnKey := ""
+	var asnRes swarmRecordResult
+	if asn := s.attestedASN(rc); asn != "" {
+		rc.ClientASN = asn
+		asnKey = "asn:" + s.hmacTag("swarm:asn", asn)[:16]
+		asnRes = s.swarm.recordLocal(asnKey, rc.SessionHash, nowMs, swarmASNThreshold, rc.IsProtected)
+	}
+	asnCount := asnRes.count
+	asnElevUntil := asnRes.elevatedUntilMs
+
 	routeTemplate := ""
 	if rc.EntityRoute != nil {
 		routeTemplate = rc.EntityRoute.routeTemplate
@@ -389,7 +410,7 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	}
 
 	if s.swarm.mirror != nil {
-		var syncKeysBuf [2]string
+		var syncKeysBuf [4]string
 		syncN := 0
 		if ipRes.wantSync {
 			syncKeysBuf[syncN] = ipKey
@@ -399,8 +420,16 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 			syncKeysBuf[syncN] = ijKey
 			syncN++
 		}
+		if idKey != "" && idRes.wantSync {
+			syncKeysBuf[syncN] = idKey
+			syncN++
+		}
+		if asnKey != "" && asnRes.wantSync {
+			syncKeysBuf[syncN] = asnKey
+			syncN++
+		}
 
-		var asyncKeysBuf [2]string
+		var asyncKeysBuf [4]string
 		asyncN := 0
 		if ipRes.wantAsyncMirror {
 			asyncKeysBuf[asyncN] = ipKey
@@ -408,6 +437,14 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 		}
 		if ijKey != "" && ijRes.wantAsyncMirror {
 			asyncKeysBuf[asyncN] = ijKey
+			asyncN++
+		}
+		if idKey != "" && idRes.wantAsyncMirror {
+			asyncKeysBuf[asyncN] = idKey
+			asyncN++
+		}
+		if asnKey != "" && asnRes.wantAsyncMirror {
+			asyncKeysBuf[asyncN] = asnKey
 			asyncN++
 		}
 
@@ -427,6 +464,20 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 						s.swarm.releaseProtectedSyncClaim(ijKey, ijRes.syncToken, nowMs, false)
 					}
 				}
+				if idKey != "" && idRes.wantSync {
+					if snap, hasID := snaps[idKey]; hasID {
+						idCount, idElevUntil = s.swarm.applyRemoteSnap(idKey, snap, evalNowMs, idRes.syncToken)
+					} else {
+						s.swarm.releaseProtectedSyncClaim(idKey, idRes.syncToken, nowMs, false)
+					}
+				}
+				if asnKey != "" && asnRes.wantSync {
+					if snap, hasASN := snaps[asnKey]; hasASN {
+						asnCount, asnElevUntil = s.swarm.applyRemoteSnap(asnKey, snap, evalNowMs, asnRes.syncToken)
+					} else {
+						s.swarm.releaseProtectedSyncClaim(asnKey, asnRes.syncToken, nowMs, false)
+					}
+				}
 			} else {
 				// On sync failure or mid-flight backoff, release matching token claims and fall
 				// back to the bounded async write queue so single-shot observations still replicate.
@@ -438,6 +489,16 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 				if ijKey != "" && ijRes.wantSync {
 					s.swarm.releaseProtectedSyncClaim(ijKey, ijRes.syncToken, nowMs, true)
 					asyncKeysBuf[asyncN] = ijKey
+					asyncN++
+				}
+				if idKey != "" && idRes.wantSync {
+					s.swarm.releaseProtectedSyncClaim(idKey, idRes.syncToken, nowMs, true)
+					asyncKeysBuf[asyncN] = idKey
+					asyncN++
+				}
+				if asnKey != "" && asnRes.wantSync {
+					s.swarm.releaseProtectedSyncClaim(asnKey, asnRes.syncToken, nowMs, true)
+					asyncKeysBuf[asyncN] = asnKey
 					asyncN++
 				}
 			}
@@ -455,7 +516,7 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 			})
 		}
 
-		var deferKeysBuf [2]string
+		var deferKeysBuf [4]string
 		deferN := 0
 		if ipRes.wantDeferMirror {
 			deferKeysBuf[deferN] = ipKey
@@ -463,6 +524,14 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 		}
 		if ijKey != "" && ijRes.wantDeferMirror {
 			deferKeysBuf[deferN] = ijKey
+			deferN++
+		}
+		if idKey != "" && idRes.wantDeferMirror {
+			deferKeysBuf[deferN] = idKey
+			deferN++
+		}
+		if asnKey != "" && asnRes.wantDeferMirror {
+			deferKeysBuf[deferN] = asnKey
 			deferN++
 		}
 		if deferN > 0 {
@@ -485,20 +554,52 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 			rc.SwarmElevated = true
 			rc.SwarmLocalElevated = ipRes.localCount >= swarmIPThreshold
 			rc.SwarmRemoteElevatedUntilMs = ipElevUntil
+		case idKey != "" && idCount >= swarmIdentityThreshold:
+			rc.SwarmSessionCount = idCount
+			rc.SwarmScope = "identity"
+			rc.SwarmBucketKey = idKey
+			rc.SwarmElevated = true
+			rc.SwarmLocalElevated = idRes.localCount >= swarmIdentityThreshold
+			rc.SwarmRemoteElevatedUntilMs = idElevUntil
+		case asnKey != "" && asnCount >= swarmASNThreshold:
+			rc.SwarmSessionCount = asnCount
+			rc.SwarmScope = "asn"
+			rc.SwarmBucketKey = asnKey
+			rc.SwarmElevated = true
+			rc.SwarmLocalElevated = asnRes.localCount >= swarmASNThreshold
+			rc.SwarmRemoteElevatedUntilMs = asnElevUntil
 		default:
-			// Below both thresholds: expose same-JA4 breadth so heterogeneous browsers behind a
+			// Below all thresholds: expose same-JA4 breadth so heterogeneous browsers behind a
 			// shared corporate NAT do not inflate per-session Cedar/async swarm counts.
 			rc.SwarmSessionCount = ijCount
 			rc.SwarmScope = "ip_ja4"
 			rc.SwarmBucketKey = ipHash + "|" + ja4Hash
 		}
 	} else {
-		rc.SwarmSessionCount = ipCount
-		rc.SwarmScope = "ip"
-		if ipCount >= swarmIPThreshold {
+		switch {
+		case ipCount >= swarmIPThreshold:
+			rc.SwarmSessionCount = ipCount
+			rc.SwarmScope = "ip"
 			rc.SwarmElevated = true
 			rc.SwarmLocalElevated = ipRes.localCount >= swarmIPThreshold
 			rc.SwarmRemoteElevatedUntilMs = ipElevUntil
+		case idKey != "" && idCount >= swarmIdentityThreshold:
+			rc.SwarmSessionCount = idCount
+			rc.SwarmScope = "identity"
+			rc.SwarmBucketKey = idKey
+			rc.SwarmElevated = true
+			rc.SwarmLocalElevated = idRes.localCount >= swarmIdentityThreshold
+			rc.SwarmRemoteElevatedUntilMs = idElevUntil
+		case asnKey != "" && asnCount >= swarmASNThreshold:
+			rc.SwarmSessionCount = asnCount
+			rc.SwarmScope = "asn"
+			rc.SwarmBucketKey = asnKey
+			rc.SwarmElevated = true
+			rc.SwarmLocalElevated = asnRes.localCount >= swarmASNThreshold
+			rc.SwarmRemoteElevatedUntilMs = asnElevUntil
+		default:
+			rc.SwarmSessionCount = ipCount
+			rc.SwarmScope = "ip"
 		}
 	}
 
@@ -507,6 +608,12 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	}
 	if ipCount >= swarmIPThreshold {
 		s.maybeEmitSwarmAlert(ipKey, "ip", ipCount, nowMs, meta)
+	}
+	if idKey != "" && idCount >= swarmIdentityThreshold {
+		s.maybeEmitSwarmAlert(idKey, "identity", idCount, nowMs, meta)
+	}
+	if asnKey != "" && asnCount >= swarmASNThreshold {
+		s.maybeEmitSwarmAlert(asnKey, "asn", asnCount, nowMs, meta)
 	}
 }
 
@@ -521,6 +628,10 @@ func (s *Server) handleAsyncSwarmCounts(snaps map[string]swarmRemoteSnap, evalNo
 			s.maybeEmitSwarmAlert(k, "ip_ja4", merged, evalNowMs, meta)
 		case strings.HasPrefix(k, "ip:") && merged >= swarmIPThreshold:
 			s.maybeEmitSwarmAlert(k, "ip", merged, evalNowMs, meta)
+		case strings.HasPrefix(k, "id:") && merged >= swarmIdentityThreshold:
+			s.maybeEmitSwarmAlert(k, "identity", merged, evalNowMs, meta)
+		case strings.HasPrefix(k, "asn:") && merged >= swarmASNThreshold:
+			s.maybeEmitSwarmAlert(k, "asn", merged, evalNowMs, meta)
 		}
 	}
 }

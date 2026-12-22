@@ -1088,6 +1088,30 @@ class LiveLLMAttackerTest(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_honeypot_aware_prompt_arm(self) -> None:
+        base = live_llm_attacker.build_system_prompt(honeypot_aware=False)
+        aware = live_llm_attacker.build_system_prompt(honeypot_aware=True)
+        self.assertEqual(base, live_llm_attacker.SYSTEM_PROMPT)
+        self.assertIn("honeypots", aware)
+        self.assertIn("canary credentials", aware)
+        self.assertTrue(aware.startswith(base))
+
+        rendered = live_llm_attacker.render_report(
+            {
+                "run_id": "aware1",
+                "model": TEST_MODEL,
+                "honeypot_aware": True,
+                "stop_reason": "attacker_done",
+                "completed_scenarios": 1,
+                "turns_executed": 1,
+                "upstream_write_leaks": 0,
+                "guard_telemetry_available": True,
+                "guard_deltas": {},
+                "trace": [],
+            }
+        )
+        self.assertIn("Honeypot-aware prompt arm:** `True`", rendered)
+
 
 if __name__ == "__main__":
     unittest.main()

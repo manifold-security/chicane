@@ -241,6 +241,8 @@ type PolicySubset struct {
 		TrustedXFFHops               int                `json:"trusted_xff_hops"`
 		TrustCloudFrontJA4           bool               `json:"trust_cloudfront_ja4"`
 		TrustIngressJA4              bool               `json:"trust_ingress_ja4"`
+		ASNHeader                    string             `json:"asn_header,omitempty"`
+		IdentityHeader               string             `json:"identity_header,omitempty"`
 		EmitSchemaContractHeader     *bool              `json:"emit_schema_contract_header,omitempty"`
 		EmitShibbolethHint           *bool              `json:"emit_shibboleth_hint,omitempty"`
 		CloudFrontOriginVerifyHeader OptionalString     `json:"cloudfront_origin_verify_header,omitzero"`

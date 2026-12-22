@@ -106,6 +106,7 @@ var (
 		"path_prefixes":  {},
 		"target_path":    {},
 		"content_types":  {},
+		"status_codes":   {},
 		"link_rel":       {},
 		"headers":        {},
 		"html_head_link": {},
@@ -165,13 +166,14 @@ var (
 		"request_id_header": {},
 	}
 	allowedDecoyVHostKeys = map[string]struct{}{
-		"enabled":             {},
-		"site_name":           {},
-		"robots_disallow_all": {},
-		"landing_html":        {},
-		"cross_policy_taint":  {},
-		"taint_targets":       {},
-		"taint_ttl_seconds":   {},
+		"enabled":               {},
+		"site_name":             {},
+		"robots_disallow_all":   {},
+		"robots_disallow_paths": {},
+		"landing_html":          {},
+		"cross_policy_taint":    {},
+		"taint_targets":         {},
+		"taint_ttl_seconds":     {},
 	}
 	allowedSessionKeys = map[string]struct{}{
 		"cookie_name":                     {},
@@ -179,6 +181,8 @@ var (
 		"trusted_xff_hops":                {},
 		"trust_cloudfront_ja4":            {},
 		"trust_ingress_ja4":               {},
+		"asn_header":                      {},
+		"identity_header":                 {},
 		"emit_schema_contract_header":     {},
 		"emit_shibboleth_hint":            {},
 		"cloudfront_origin_verify_header": {},
@@ -605,6 +609,13 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					return errors.New("site policy session.emit_shibboleth_hint must be a boolean, not null")
 				}
 			}
+			for _, hdrField := range []string{"asn_header", "identity_header"} {
+				if rawHdr, hasHdr := sessObj[hdrField]; hasHdr {
+					if string(bytes.TrimSpace(rawHdr)) == "null" {
+						return fmt.Errorf("site policy session.%s must be a string, not null", hdrField)
+					}
+				}
+			}
 			if rawMonPaths, hasMP := sessObj["monitor_paths"]; hasMP {
 				if string(bytes.TrimSpace(rawMonPaths)) == "null" {
 					return errors.New("site policy session.monitor_paths must be a list of paths, not null")
@@ -719,6 +730,17 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				trimmed := strings.TrimSpace(string(v))
 				if trimmed == "null" {
 					return fmt.Errorf("site policy decoy_vhost.%s must not be null", k)
+				}
+				if k == "robots_disallow_paths" {
+					var rpElems []json.RawMessage
+					if decErr := json.Unmarshal(v, &rpElems); decErr != nil {
+						return fmt.Errorf("decode site policy decoy_vhost.robots_disallow_paths: %w", decErr)
+					}
+					for i, el := range rpElems {
+						if string(bytes.TrimSpace(el)) == "null" {
+							return fmt.Errorf("site policy decoy_vhost.robots_disallow_paths[%d] must be a string, not null", i)
+						}
+					}
 				}
 				if k == "taint_ttl_seconds" {
 					var ttlVal int

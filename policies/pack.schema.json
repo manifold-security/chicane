@@ -669,6 +669,16 @@
               "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$"
             }
           },
+          "status_codes": {
+            "type": "array",
+            "minItems": 1,
+            "maxItems": 4,
+            "uniqueItems": true,
+            "items": {
+              "type": "integer",
+              "enum": [200, 400, 404, 422]
+            }
+          },
           "link_rel": {
             "type": "string",
             "enum": ["alternate", "service-desc", "service-doc", "describedby"]
