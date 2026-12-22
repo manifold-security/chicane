@@ -85,6 +85,9 @@ func (s *Server) canonicalSampleEntry(rc *RequestContext) string {
 }
 
 func (s *Server) updateSessionTelemetry(rc *RequestContext) {
+	if rc.RequestArrivedAt.IsZero() {
+		rc.RequestArrivedAt = time.Now()
+	}
 	sh := s.shardFor(rc.SessionHash)
 	rc.Shard = sh
 
@@ -118,11 +121,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	// without forwarded address metadata), keep telemetry ephemeral so unrelated clients
 	// sharing a User-Agent never collide on shared session state or shadow markers.
 	if rc.SessionHash == "" {
-		now := time.Now()
-		if rc.RequestArrivedAt.IsZero() {
-			rc.RequestArrivedAt = now
-		}
-		nowSec := float64(now.UnixNano()) / 1e9
+		nowSec := float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 		tel := &SessionTelemetry{}
 		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
 		if disclosedModel != "" {
@@ -149,11 +148,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	sh.mu.Lock()
 	// Capture the cadence timestamp under the shard lock (after any cache-miss UA classification)
 	// so concurrent requests sharing a session always append monotonically ordered timestamps.
-	now := time.Now()
-	if rc.RequestArrivedAt.IsZero() {
-		rc.RequestArrivedAt = now
-	}
-	nowNano := now.UnixNano()
+	nowNano := time.Now().UnixNano()
 	nowSec := float64(nowNano) / 1e9
 	expNano := nowNano + sessionTTL.Nanoseconds()
 	var tel *SessionTelemetry

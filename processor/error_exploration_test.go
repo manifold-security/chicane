@@ -156,9 +156,10 @@ func TestErrorDrivenExplorationMutatedRetriesAndMultiRoute(t *testing.T) {
 	assert.Equal(t, 0, routesAfterExpiry)
 	assert.False(t, flaggedAfterExpiry)
 
-	// 8. Query/body length-prefixing preserves boundary even with literal '|' characters, and
-	//    RequestArrivedAt is populated on ordinary ingress without entity_graph enabled.
-	assert.NotEqual(t, hashExplorationInput("/api?a|b", nil), hashExplorationInput("/api?a", []byte("b")))
+	// 8. Query/body length-prefixing preserves boundary even with literal '|' characters, templated
+	//    paths distinguish IDs, and RequestArrivedAt is populated without entity_graph enabled.
+	assert.NotEqual(t, hashExplorationInput("/api", "/api", "/api?a|b", nil), hashExplorationInput("/api", "/api", "/api?a", []byte("b")))
+	assert.NotEqual(t, hashExplorationInput("/items/1", "/items/{id}", "/items/1", nil), hashExplorationInput("/items/2", "/items/{id}", "/items/2", nil))
 	rcArrival, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/check", map[string]string{"cookie": "sid=arrival-check"}, true)
 	assert.False(t, rcArrival.RequestArrivedAt.IsZero())
 }

@@ -22,7 +22,7 @@ type errorExploreSlot struct {
 	routeKey   uint64
 	inputHash  uint64
 	createdAt  float64 // immutable creation timestamp used for 60s expiry (duplicate retries never extend old mutations)
-	lastErrAt  float64 // latest completion timestamp used for causal-retry comparison
+	firstErrAt float64 // earliest error completion timestamp used for causal-retry comparison (never erased by late duplicates)
 	causalNext bool    // true only when this request began after an earlier qualifying error on the same routeKey
 }
 
@@ -59,11 +59,25 @@ func hashExplorationRoute(method, routeKey string) uint64 {
 	return h.Sum64()
 }
 
-// hashExplorationInput hashes length-prefixed query parameters (available on all routes) and
-// inspected request bodies (available on body-buffered protected/tracked routes). Length-prefixing
-// preserves the query/body boundary even when either field contains delimiter characters.
-func hashExplorationInput(rawPath string, rawBody []byte) uint64 {
+// hashExplorationInput hashes length-prefixed path variation (on templated routes), query
+// parameters (available on all routes), and inspected request bodies (available on body-buffered
+// protected/tracked routes). Length-prefixing preserves boundaries even with delimiter characters.
+func hashExplorationInput(normPath, routeKey, rawPath string, rawBody []byte) uint64 {
 	h := fnv.New64a()
+	var lenBuf [8]byte
+	// Include concrete path when collapsed onto a template (e.g. /items/1 vs /items/2 on /items/{id}).
+	pathVar := ""
+	if routeKey != normPath {
+		pathVar = normPath
+		if len(pathVar) > errorExploreMaxBodyDigestLen {
+			pathVar = pathVar[:errorExploreMaxBodyDigestLen]
+		}
+	}
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(pathVar)))
+	_, _ = h.Write(lenBuf[:])
+	if pathVar != "" {
+		_, _ = h.Write([]byte(pathVar))
+	}
 	query := ""
 	if _, q, hasQ := strings.Cut(rawPath, "?"); hasQ {
 		query = q
@@ -71,7 +85,6 @@ func hashExplorationInput(rawPath string, rawBody []byte) uint64 {
 			query = query[:errorExploreMaxBodyDigestLen]
 		}
 	}
-	var lenBuf [8]byte
 	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(query)))
 	_, _ = h.Write(lenBuf[:])
 	if query != "" {
@@ -146,13 +159,13 @@ func (st *SessionTelemetry) recordErrorExploration(reqStartSec, respSec float64,
 		slot := &st.errorExploreSlots[i]
 		if slot.routeKey == routeKey {
 			if slot.inputHash == inputHash {
-				if respSec > slot.lastErrAt {
-					slot.lastErrAt = respSec
+				if respSec < slot.firstErrAt {
+					slot.firstErrAt = respSec
 				}
 				found = true
 				break
 			}
-			if reqStartSec > 0 && reqStartSec > slot.lastErrAt {
+			if reqStartSec > 0 && reqStartSec > slot.firstErrAt {
 				causalNext = true
 			}
 		}
@@ -162,7 +175,7 @@ func (st *SessionTelemetry) recordErrorExploration(reqStartSec, respSec float64,
 			routeKey:   routeKey,
 			inputHash:  inputHash,
 			createdAt:  respSec,
-			lastErrAt:  respSec,
+			firstErrAt: respSec,
 			causalNext: causalNext,
 		}
 		if st.errorExploreCount < errorExploreMaxSlots {
@@ -197,7 +210,7 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 	if !isExplorationErrorStatus(statusCode) {
 		return
 	}
-	if rc.StaticFastPath || rc.IsStatic || rc.DeceptionResponse || rc.KYAVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() {
+	if rc.StaticFastPath || rc.IsStatic || rc.DeceptionResponse || rc.BypassFurther || rc.KYAVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() {
 		return
 	}
 	if rc.Method == http.MethodOptions || rc.Method == http.MethodHead {
@@ -207,8 +220,9 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 	if sh == nil {
 		sh = s.shardFor(rc.SessionHash)
 	}
-	routeKey := hashExplorationRoute(rc.Method, canonicalExplorationRoute(rc))
-	inputHash := hashExplorationInput(rc.RawPath, rc.RawBody)
+	canonRoute := canonicalExplorationRoute(rc)
+	routeKey := hashExplorationRoute(rc.Method, canonRoute)
+	inputHash := hashExplorationInput(rc.Path, canonRoute, rc.RawPath, rc.RawBody)
 	respSec := float64(now.UnixNano()) / 1e9
 	var reqStartSec float64
 	if !rc.RequestArrivedAt.IsZero() {
