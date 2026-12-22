@@ -647,15 +647,9 @@ type IPDecisionInput struct {
 }
 
 // PublishIPDecision hashes a validated /32 or /128 client IP with the server's policy salt
-// and publishes a bounded-TTL ScopeIP ActiveDecision into the local + Valkey DecisionStore.
-func (s *Server) PublishIPDecision(in IPDecisionInput) (bool, error) {
-	ok, _, err := s.PublishIPDecisionWithStatus(in)
-	return ok, err
-}
-
-// PublishIPDecisionWithStatus behaves like PublishIPDecision and also reports whether the async
-// Valkey mirror enqueue dropped due to write-queue saturation.
-func (s *Server) PublishIPDecisionWithStatus(in IPDecisionInput) (published bool, mirrorDropped bool, err error) {
+// and publishes a bounded-TTL ScopeIP ActiveDecision into the local + Valkey DecisionStore,
+// returning whether the local publish succeeded and whether the async Valkey mirror enqueue dropped.
+func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDropped bool, err error) {
 	if s == nil || s.decisions == nil {
 		return false, false, errors.New("decision store unavailable")
 	}
@@ -746,7 +740,7 @@ func (s *Server) PublishIPDecisionWithStatus(in IPDecisionInput) (published bool
 	if valErr := dec.Validate(now); valErr != nil {
 		return false, false, valErr
 	}
-	pub, dropped := s.decisions.PublishWithStatus(dec, now)
+	pub, dropped := s.decisions.Publish(dec, now)
 	return pub, dropped, nil
 }
 
@@ -759,7 +753,7 @@ func (s *Server) PublishIPDecisionsBatch(inputs []IPDecisionInput) (int, error) 
 	}
 	published := 0
 	for i, in := range inputs {
-		ok, err := s.PublishIPDecision(in)
+		ok, _, err := s.PublishIPDecision(in)
 		if err != nil {
 			return published, fmt.Errorf("decisions[%d] (%q): %w", i, in.IP, err)
 		}
@@ -771,15 +765,9 @@ func (s *Server) PublishIPDecisionsBatch(inputs []IPDecisionInput) (int, error) 
 }
 
 // PublishIPDecision publishes an exact /32 or /128 IP decision to a specific named policy
-// (or to every policy served by Router when policyName is empty).
-func (r *Router) PublishIPDecision(policyName string, in IPDecisionInput) (int, error) {
-	n, _, err := r.PublishIPDecisionWithStatus(policyName, in)
-	return n, err
-}
-
-// PublishIPDecisionWithStatus publishes an exact /32 or /128 IP decision and returns both the
-// count of local policy publications and the count of Valkey mirror enqueue drops.
-func (r *Router) PublishIPDecisionWithStatus(policyName string, in IPDecisionInput) (published int, mirrorDropped int, err error) {
+// (or to every policy served by Router when policyName is empty), returning both the count
+// of local policy publications and the count of Valkey mirror enqueue drops.
+func (r *Router) PublishIPDecision(policyName string, in IPDecisionInput) (published int, mirrorDropped int, err error) {
 	if r == nil {
 		return 0, 0, errors.New("nil router")
 	}
@@ -790,7 +778,7 @@ func (r *Router) PublishIPDecisionWithStatus(policyName string, in IPDecisionInp
 			continue
 		}
 		matched++
-		ok, dropped, pubErr := srv.PublishIPDecisionWithStatus(in)
+		ok, dropped, pubErr := srv.PublishIPDecision(in)
 		if pubErr != nil {
 			return published, mirrorDropped, pubErr
 		}

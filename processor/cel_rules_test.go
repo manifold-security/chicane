@@ -113,14 +113,15 @@ decoys:
 		// 3. Internal CIDR allow MUST NOT override an active CrowdSec/Valkey shadow decision.
 		sessHash := srv.sessionHashFromHeaders(map[string]string{"cookie": "sid=active-shadow-sess"})
 		now := time.Now()
-		require.True(t, srv.decisions.Publish(ActiveDecision{
+		published, _ := srv.decisions.Publish(ActiveDecision{
 			Scope:     ScopeSession,
 			Value:     sessHash,
 			Action:    ActionShadow,
 			Reason:    "unit_test_shadow",
 			Source:    "test",
 			ExpiresAt: now.Add(5 * time.Minute).Unix(),
-		}, now))
+		}, now)
+		require.True(t, published)
 		rc1d, dec1d := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/submit", map[string]string{
 			"x-envoy-external-address": "10.1.2.3",
 			"cookie":                   "sid=active-shadow-sess",

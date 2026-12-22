@@ -504,19 +504,19 @@ func TestPublishIPDecisionToDecisionStore(t *testing.T) {
 	defer func() { _ = srv.Close() }()
 
 	// Reject non-host CIDR, private IP, overflow TTLSeconds, and unsupported actions.
-	_, err := srv.PublishIPDecision(IPDecisionInput{IP: "8.8.8.0/24", Action: ActionShadow})
+	_, _, err := srv.PublishIPDecision(IPDecisionInput{IP: "8.8.8.0/24", Action: ActionShadow})
 	require.Error(t, err)
-	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "10.0.0.5", Action: ActionShadow})
+	_, _, err = srv.PublishIPDecision(IPDecisionInput{IP: "10.0.0.5", Action: ActionShadow})
 	require.Error(t, err)
-	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: "block"})
+	_, _, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: "block"})
 	require.Error(t, err)
-	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: ActionShadow, TTLSeconds: 9223372037})
+	_, _, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: ActionShadow, TTLSeconds: 9223372037})
 	require.Error(t, err)
-	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: ActionShadow, TTLSeconds: -10})
+	_, _, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: ActionShadow, TTLSeconds: -10})
 	require.Error(t, err)
 
 	// Publish valid /32 swarm IOC into DecisionStore.
-	ok, err := srv.PublishIPDecision(IPDecisionInput{
+	ok, dropped, err := srv.PublishIPDecision(IPDecisionInput{
 		IP:         "45.153.126.223/32",
 		Action:     ActionShadow,
 		ActorType:  ActorAIAgent,
@@ -526,6 +526,7 @@ func TestPublishIPDecisionToDecisionStore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.True(t, ok)
+	assert.False(t, dropped)
 
 	// Subsequent request from that IP matches the active decision on the hot path.
 	rc, _ := srv.EvaluateHTTPHeadersWithOptions(
@@ -558,7 +559,7 @@ func TestPublishIPDecisionToDecisionStore(t *testing.T) {
 	})
 	require.NoError(t, err)
 
-	n, err := router.PublishIPDecision("", IPDecisionInput{
+	n, droppedN, err := router.PublishIPDecision("", IPDecisionInput{
 		IP:         "91.92.240.238",
 		Action:     ActionObserve,
 		Reason:     "known_swarm",
@@ -566,8 +567,9 @@ func TestPublishIPDecisionToDecisionStore(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Equal(t, 2, n)
+	assert.Equal(t, 0, droppedN)
 
-	_, err = router.PublishIPDecision("missing-policy", IPDecisionInput{IP: "91.92.240.238", Action: ActionObserve})
+	_, _, err = router.PublishIPDecision("missing-policy", IPDecisionInput{IP: "91.92.240.238", Action: ActionObserve})
 	require.Error(t, err)
 
 	require.NoError(t, router.Close())

@@ -156,15 +156,9 @@ func (ds *DecisionStore) redisKey(scope DecisionScope, value string) string {
 	return ds.keyPrefix + "dec:" + string(scope) + ":" + value
 }
 
-// Publish stores a decision locally and mirrors it asynchronously to Valkey/Redis with bounded TTL.
-func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
-	ok, _ := ds.PublishWithStatus(dec, now)
-	return ok
-}
-
-// PublishWithStatus stores a decision locally and mirrors it asynchronously to Valkey/Redis,
+// Publish stores a decision locally and mirrors it asynchronously to Valkey/Redis with bounded TTL,
 // returning whether the local publish succeeded and whether the async Valkey mirror enqueue dropped.
-func (ds *DecisionStore) PublishWithStatus(dec ActiveDecision, now time.Time) (published bool, mirrorDropped bool) {
+func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) (published bool, mirrorDropped bool) {
 	if ds == nil {
 		return false, false
 	}

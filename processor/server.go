@@ -1613,7 +1613,8 @@ func (s *Server) attestedSwarmJA4(rc *RequestContext) string {
 
 // PublishDecision inserts a canonical ActiveDecision into the local LRU and mirrors it to Valkey.
 func (s *Server) PublishDecision(dec ActiveDecision) bool {
-	return s.decisions.Publish(dec, time.Now())
+	ok, _ := s.decisions.Publish(dec, time.Now())
+	return ok
 }
 
 func (s *Server) StatsSnapshot() map[string]any {

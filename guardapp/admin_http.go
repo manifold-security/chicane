@@ -295,7 +295,7 @@ func newAdminAndHealthServers(
 		published := 0
 		mirrorDropped := 0
 		for i, item := range req.Decisions {
-			n, dropped, pubErr := router.PublishIPDecisionWithStatus(targetPolicy, item)
+			n, dropped, pubErr := router.PublishIPDecision(targetPolicy, item)
 			if pubErr != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
