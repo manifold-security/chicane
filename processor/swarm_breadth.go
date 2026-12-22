@@ -356,6 +356,12 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	if s.swarm == nil || rc == nil || (rc.IsStatic && !rc.IsProtected) || rc.SwarmScope != "" || ipHash == "" || rc.SessionHash == "" {
 		return
 	}
+	// Exempt verified official AI provider egress (e.g. ChatGPT-User / Claude SAIL hosted agents
+	// shared across legitimate end-user queries) from concurrent session-breadth alerts unless
+	// the request also matched a known swarm IOC, spoofed another provider's UA, or touched decoys.
+	if rc.IPIntelVerifiedAIProvider && !rc.IPIntelKnownSwarm && !rc.IPIntelSpoofedAIUA && !rc.CanaryTripped && !rc.ReconConfirmed {
+		return
+	}
 	nowMs := now.UnixMilli()
 	ipKey := "ip:" + ipHash
 	ipRes := s.swarm.recordLocal(ipKey, rc.SessionHash, nowMs, swarmIPThreshold, rc.IsProtected)

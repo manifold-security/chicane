@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net"
 	"net/http"
@@ -239,6 +240,65 @@ func newAdminAndHealthServers(
 		if _, err := w.Write(payload); err != nil {
 			logger.Warn("write extproc intel response failed", "err", err)
 		}
+	})
+	mux.HandleFunc("POST /_extproc/decisions", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "decision_ingest_disabled", "/_extproc/decisions") {
+			return
+		}
+		const maxDecisionBodyBytes = 1 << 20
+		body, readErr := io.ReadAll(io.LimitReader(r.Body, maxDecisionBodyBytes+1))
+		if readErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"read_failed","message":"Failed to read request body."}`))
+			return
+		}
+		if len(body) > maxDecisionBodyBytes {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = w.Write([]byte(`{"error":"body_too_large","message":"Request body exceeds 1 MiB limit."}`))
+			return
+		}
+		var req struct {
+			Policy    string                      `json:"policy,omitempty"`
+			Decisions []processor.IPDecisionInput `json:"decisions"`
+		}
+		dec := json.NewDecoder(strings.NewReader(string(body)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_json","message":"Expected JSON object with decisions array."}`))
+			return
+		}
+		if len(req.Decisions) == 0 || len(req.Decisions) > 4096 {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_batch","message":"decisions must contain between 1 and 4096 entries."}`))
+			return
+		}
+		published := 0
+		for i, item := range req.Decisions {
+			n, pubErr := router.PublishIPDecision(req.Policy, item)
+			if pubErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"error":     "invalid_decision",
+					"index":     i,
+					"published": published,
+					"message":   pubErr.Error(),
+				})
+				return
+			}
+			published += n
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"accepted":  len(req.Decisions),
+			"published": published,
+		})
 	})
 	adminSrv := &http.Server{
 		Addr:              cfg.AdminAddr,

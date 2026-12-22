@@ -53,14 +53,19 @@ var (
 	evCELOverride               = []string{"cel_rule_actor_override"}
 	evDecisionOverride          = []string{"active_decision_actor_override"}
 	evCanaryFallback            = []string{"canary_probe_hit"}
+	evHeaderIdentityConflict    = []string{"header_identity_conflict"}
+	evFetchMetadataConflict     = []string{"fetch_metadata_conflict"}
+	evHeadlessClientHints       = []string{"headless_client_hints"}
+	evSpoofedAIUA               = []string{"declared_ai_crawler_ua", "spoofed_ai_ua"}
 	evInsufficient              = []string{"insufficient_session_history"}
 
 	// Overlay of declared AI/RAG indexing crawlers (aligned with ai-robots-txt/ai.robots.txt)
 	// so telemetry separates declared_ai_crawler_ua from generic crawlers/scripts detected by
 	// github.com/x-way/crawlerdetect, while reserving ai_agent for adaptive agent behavior.
 	aiCrawlerUATokens = [...]string{
-		"gptbot", "oai-searchbot", "claudebot", "claude-web",
-		"anthropic-ai", "perplexitybot", "linkupbot", "keenablebot", "exasearchbot", "ccbot",
+		"gptbot", "chatgpt-user", "oai-searchbot", "claudebot", "claude-web",
+		"anthropic-ai", "perplexitybot", "perplexity-user", "mistralai-user", "duckassistbot",
+		"linkupbot", "keenablebot", "exasearchbot", "ccbot",
 		"amazonbot", "meta-externalagent", "cohere-ai", "diffbot", "youbot",
 		"firecrawl", "applebot-extended",
 	}
@@ -113,6 +118,7 @@ var (
 
 type uaClassInfo struct {
 	kind             uaKind
+	aiProviderFamily string
 	quietElevatedLog bool
 }
 
@@ -250,6 +256,120 @@ func (st *SessionTelemetry) recordSamplePath(entry string) {
 	}
 }
 
+// headerAnomalies captures deterministic L7 header consistency contradictions that indicate
+// spoofed or headless automation without relying on external threat feeds.
+type headerAnomalies struct {
+	identityConflict bool
+	fetchConflict    bool
+	headlessCH       bool
+}
+
+func (a headerAnomalies) any() bool {
+	return a.identityConflict || a.fetchConflict || a.headlessCH
+}
+
+func (a headerAnomalies) evidence() []string {
+	switch {
+	case a.headlessCH:
+		return evHeadlessClientHints
+	case a.identityConflict:
+		return evHeaderIdentityConflict
+	case a.fetchConflict:
+		return evFetchMetadataConflict
+	default:
+		return nil
+	}
+}
+
+// detectHeaderAnomalies checks for unambiguous contradictions between User-Agent, Client Hints
+// (Sec-CH-UA / Sec-CH-UA-Platform), and Fetch Metadata (Sec-Fetch-Mode / Dest / User).
+func detectHeaderAnomalies(hdrs map[string]string, ua string) headerAnomalies {
+	var out headerAnomalies
+	if len(hdrs) == 0 {
+		return out
+	}
+
+	uaLow := strings.ToLower(strings.TrimSpace(ua))
+	chUA := strings.ToLower(strings.TrimSpace(hdrs["sec-ch-ua"]))
+	chPlatform := strings.ToLower(strings.Trim(strings.TrimSpace(hdrs["sec-ch-ua-platform"]), `"`))
+
+	if chUA != "" && containsCHBrand(chUA, "headlesschrome") {
+		out.headlessCH = true
+	}
+
+	if uaLow != "" && (chUA != "" || chPlatform != "") {
+		uaChromium := containsProductToken(uaLow, "chrome") ||
+			containsProductToken(uaLow, "chromium") ||
+			containsProductToken(uaLow, "edg") ||
+			containsProductToken(uaLow, "headlesschrome")
+		uaFirefox := containsProductToken(uaLow, "firefox")
+		uaSafari := containsProductToken(uaLow, "safari")
+		uaBrowser := uaChromium || uaFirefox || uaSafari
+
+		if chUA != "" {
+			chChromium := containsCHBrand(chUA, "chromium") ||
+				containsCHBrand(chUA, "headlesschrome") ||
+				strings.Contains(chUA, "google chrome")
+			chFirefox := containsCHBrand(chUA, "firefox")
+			if (uaFirefox && !uaChromium && chChromium) || (uaChromium && !uaFirefox && chFirefox) {
+				out.identityConflict = true
+			}
+		}
+
+		if uaBrowser && chPlatform != "" {
+			isWindowsUA := strings.Contains(uaLow, "windows nt")
+			isAndroidUA := strings.Contains(uaLow, "android")
+			isMacUA := strings.Contains(uaLow, "macintosh") && !strings.Contains(uaLow, "iphone") && !strings.Contains(uaLow, "ipad")
+			switch {
+			case isWindowsUA && (chPlatform == "android" || chPlatform == "macos" || chPlatform == "ios"):
+				out.identityConflict = true
+			case isAndroidUA && (chPlatform == "windows" || chPlatform == "macos" || chPlatform == "ios"):
+				out.identityConflict = true
+			case isMacUA && (chPlatform == "windows" || chPlatform == "android"):
+				out.identityConflict = true
+			}
+		}
+	}
+
+	fetchMode := strings.ToLower(strings.TrimSpace(hdrs["sec-fetch-mode"]))
+	fetchDest := strings.ToLower(strings.TrimSpace(hdrs["sec-fetch-dest"]))
+	fetchUser := strings.TrimSpace(hdrs["sec-fetch-user"])
+	switch fetchMode {
+	case "navigate":
+		switch fetchDest {
+		case "image", "script", "style", "font":
+			out.fetchConflict = true
+		}
+	case "cors", "no-cors", "same-origin", "websocket":
+		if fetchUser == "?1" {
+			out.fetchConflict = true
+		}
+	}
+
+	return out
+}
+
+// containsCHBrand matches a lowercased brand token inside an RFC 8941 Sec-CH-UA header
+// (where brands are quoted strings like `"HeadlessChrome";v="131"`).
+func containsCHBrand(chLow, tok string) bool {
+	offset := 0
+	for offset <= len(chLow)-len(tok) {
+		rel := strings.Index(chLow[offset:], tok)
+		if rel < 0 {
+			return false
+		}
+		start := offset + rel
+		end := start + len(tok)
+		leftOK := start == 0 || chLow[start-1] == '"' || chLow[start-1] == ' ' || chLow[start-1] == '\t' || chLow[start-1] == ',' || chLow[start-1] == ';'
+		rightOK := end == len(chLow) || chLow[end] == '"' || chLow[end] == ' ' || chLow[end] == '\t' || chLow[end] == ';' || chLow[end] == ',' || chLow[end] == '/'
+		if leftOK && rightOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
+}
+
 // isBrowserNavigationHeaders reports whether a request bears full top-level HTML document
 // Fetch Metadata so first-hit / CDN-cached page loads can emit an advisory human verdict.
 func isBrowserNavigationHeaders(hdrs map[string]string) bool {
@@ -363,7 +483,10 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 	}
 	for _, tok := range aiCrawlerUATokens {
 		if strings.Contains(uaLow, tok) {
-			return uaClassInfo{kind: uaKindAICrawler}
+			return uaClassInfo{
+				kind:             uaKindAICrawler,
+				aiProviderFamily: aiProviderFamilyForToken(tok),
+			}
 		}
 	}
 	// Check explicit security scanners before benign crawler tokens so spoofed scanner UAs
@@ -401,6 +524,27 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 	return uaClassInfo{}
 }
 
+func aiProviderFamilyForToken(tok string) string {
+	switch tok {
+	case "gptbot", "chatgpt-user", "oai-searchbot":
+		return "openai"
+	case "claudebot", "claude-web", "anthropic-ai":
+		return "anthropic"
+	case "perplexitybot", "perplexity-user":
+		return "perplexity"
+	case "mistralai-user":
+		return "mistral"
+	case "duckassistbot":
+		return "duckduckgo"
+	case "amazonbot":
+		return "amazon"
+	case "applebot-extended":
+		return "apple"
+	default:
+		return ""
+	}
+}
+
 // containsProductToken reports whether tok appears in a lowercased User-Agent string as an
 // independent product token (bounded on the left by start-of-string, whitespace, '(', or ';',
 // and on the right by end-of-string, '/', whitespace, ')', ';', ',', '-', or '_'), preventing
@@ -435,7 +579,17 @@ func shouldSampleBenignElevatedLog(rc *RequestContext) bool {
 		return false
 	}
 	isReadOnly := rc.Method == http.MethodGet || rc.Method == http.MethodHead
-	return isReadOnly && !rc.SuspiciousPath && !rc.CanaryTripped && !rc.IsProtected && rc.MatchedCELRuleID == "" && rc.ActiveDecision == nil
+	return isReadOnly &&
+		!rc.SuspiciousPath &&
+		!rc.CanaryTripped &&
+		!rc.IsProtected &&
+		rc.MatchedCELRuleID == "" &&
+		rc.ActiveDecision == nil &&
+		!rc.IPIntelKnownSwarm &&
+		!rc.IPIntelSpoofedAIUA &&
+		!rc.HeaderIdentityConflict &&
+		!rc.FetchMetadataConflict &&
+		!rc.HeadlessClientHints
 }
 
 // Classify evaluates active capability proofs first, then falls back to passive cadence & browser invariants.
@@ -654,15 +808,31 @@ func isCanaryThink(st *SessionTelemetry, gs gapStats) bool {
 			(gs.thinkCount >= 2 && gs.thinkCount*4 >= gs.count && gs.mean >= 0.8 && gs.mean <= 30.0))
 }
 
-// classifyForRequest evaluates session telemetry and applies request-scoped advisory fallbacks
-// (such as first-hit browser Fetch Metadata navigation and per-request benign-crawler log
-// suppression) without persisting them past the current request.
-func (st *SessionTelemetry) classifyForRequest(hasBrowserNav bool, reqQuietLog bool) ActorVerdict {
+// classifyForRequestWithAnomalies evaluates session telemetry and applies request-scoped advisory
+// fallbacks (such as first-hit browser Fetch Metadata navigation, per-request benign-crawler log
+// suppression, and L7 header contradiction checks) without persisting them past the current request.
+func (st *SessionTelemetry) classifyForRequestWithAnomalies(hasBrowserNav bool, reqQuietLog bool, anomalies headerAnomalies) ActorVerdict {
 	v := st.Classify()
+	if anomalies.any() {
+		// Contradictory Client Hints / Fetch Metadata disqualify advisory browser navigation and
+		// elevate unclassified or low-confidence browser claims to classic_script without
+		// downgrading higher-confidence active proofs or AI agent verdicts.
+		switch v.Class {
+		case ActorUnknown, ActorHuman:
+			return ActorVerdict{
+				Class:      ActorClassicScript,
+				Confidence: 0.86,
+				Evidence:   anomalies.evidence(),
+			}
+		case ActorClassicScript:
+			// Never silence elevated logs when headers contradict each other.
+			reqQuietLog = false
+		}
+	}
 	if reqQuietLog && v.Class == ActorClassicScript && slices.Equal(v.Evidence, evScriptUA) {
 		v.QuietElevatedLog = true
 	}
-	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped {
+	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped && !anomalies.any() {
 		return ActorVerdict{
 			Class:        ActorHuman,
 			Confidence:   0.72,

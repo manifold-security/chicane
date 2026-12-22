@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -38,6 +39,7 @@ type Router struct {
 	hostFallbacks      atomic.Int64
 	fallbackLogLimiter *rate.Limiter
 	sharedIntelWebhook *intelWebhookPusher
+	ipClassifiers      []IPClassifier
 	logger             *slog.Logger
 }
 
@@ -188,6 +190,7 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		srvOpts.StripMonitorHeader = opts.StripMonitorHeader || anyMonitorTokens
 		srvOpts.StripScannerHeader = opts.StripScannerHeader || anyScannerTokens
 		srvOpts.sharedIntelWebhook = sharedIntelHook
+		srvOpts.routerOwnedIPClassifiers = true
 		if opts.EvaluatorForPolicy != nil {
 			srvOpts.Evaluator = opts.EvaluatorForPolicy(pol)
 		}
@@ -276,6 +279,7 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		hostFallbackMetric: hostFallbackMetric,
 		fallbackLogLimiter: rate.NewLimiter(rate.Every(10*time.Second), 3),
 		sharedIntelWebhook: sharedIntelHook,
+		ipClassifiers:      slices.Clone(opts.IPClassifiers),
 		logger:             logger,
 	}, nil
 }
@@ -515,6 +519,13 @@ func (r *Router) Close() error {
 	for _, srv := range r.servers {
 		if err := srv.Close(); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	for _, cls := range r.ipClassifiers {
+		if closer, ok := cls.(io.Closer); ok {
+			if err := closer.Close(); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

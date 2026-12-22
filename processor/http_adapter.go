@@ -245,6 +245,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
 		s.recordOriginVerifyFailure()
 	}
+	s.evaluateIPIntel(rc)
 
 	var reqHeaderMut map[string]string
 	reqRemoveHdrs := s.baseRemoveHeaders(false)

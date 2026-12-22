@@ -150,6 +150,18 @@ type RequestContext struct {
 	MatchedCELRuleID            string
 	MatchedCELAction            CELRuleAction
 	Actor                       ActorVerdict
+	claimedAIProviderFamily     string
+	HeaderIdentityConflict      bool
+	FetchMetadataConflict       bool
+	HeadlessClientHints         bool
+	IPIntelMatches              []IPIntelMatch
+	IPIntelCategory             IPIntelCategory
+	IPIntelGroup                string
+	IPIntelProvider             string
+	IPIntelTags                 []string
+	IPIntelKnownSwarm           bool
+	IPIntelVerifiedAIProvider   bool
+	IPIntelSpoofedAIUA          bool
 	BypassFurther               bool
 	EntityRoute                 *entityRouteConfig
 	MatchedPathSegments         []string
@@ -272,18 +284,27 @@ type ResponseHeaderStage interface {
 // ClusterSnapshot is the compact behavioral summary passed asynchronously to an optional
 // scoring webhook or custom AsyncEvaluator off the request hot path.
 type ClusterSnapshot struct {
-	Trajectory         Trajectory `json:"trajectory,omitzero"`
-	ClusterKey         string     `json:"cluster_key"`
-	SessionCount       int        `json:"session_count"`
-	SamplePaths        []string   `json:"sample_paths"`
-	UserAgent          string     `json:"user_agent"`
-	ActorClass         string     `json:"actor_class"`
-	StaticRatio        float64    `json:"static_ratio"`
-	SwarmSessions      int        `json:"swarm_sessions,omitempty"`
-	SwarmScope         string     `json:"swarm_scope,omitempty"`
-	SessionCookieBound bool       `json:"session_cookie_bound,omitempty"`
-	ReconTainted       bool       `json:"recon_tainted,omitempty"`
-	CanaryIPTainted    bool       `json:"canary_ip_tainted,omitempty"`
+	Trajectory                Trajectory `json:"trajectory,omitzero"`
+	ClusterKey                string     `json:"cluster_key"`
+	SessionCount              int        `json:"session_count"`
+	SamplePaths               []string   `json:"sample_paths"`
+	UserAgent                 string     `json:"user_agent"`
+	ActorClass                string     `json:"actor_class"`
+	StaticRatio               float64    `json:"static_ratio"`
+	SwarmSessions             int        `json:"swarm_sessions,omitempty"`
+	SwarmScope                string     `json:"swarm_scope,omitempty"`
+	SessionCookieBound        bool       `json:"session_cookie_bound,omitempty"`
+	ReconTainted              bool       `json:"recon_tainted,omitempty"`
+	CanaryIPTainted           bool       `json:"canary_ip_tainted,omitempty"`
+	IPIntelCategory           string     `json:"ip_intel_category,omitempty"`
+	IPIntelGroup              string     `json:"ip_intel_group,omitempty"`
+	IPIntelProvider           string     `json:"ip_intel_provider,omitempty"`
+	IPIntelKnownSwarm         bool       `json:"ip_intel_known_swarm,omitempty"`
+	IPIntelVerifiedAIProvider bool       `json:"ip_intel_verified_ai_provider,omitempty"`
+	IPIntelSpoofedAIUA        bool       `json:"ip_intel_spoofed_ai_ua,omitempty"`
+	HeaderIdentityConflict    bool       `json:"header_identity_conflict,omitempty"`
+	FetchMetadataConflict     bool       `json:"fetch_metadata_conflict,omitempty"`
+	HeadlessClientHints       bool       `json:"headless_client_hints,omitempty"`
 }
 
 // EvaluatorVerdict is returned asynchronously by an AsyncEvaluator.

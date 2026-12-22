@@ -45,6 +45,8 @@ type Options struct {
 	NewEvaluator               func(cfg *config.Config) (processor.AsyncEvaluator, error)
 	IsMissingEvaluatorKey      func(err error) bool
 	OnAsyncVerdict             func(ctx context.Context, snap processor.ClusterSnapshot, v processor.EvaluatorVerdict, enf bool)
+	IPClassifiers              []processor.IPClassifier
+	NewIPClassifiers           func(cfg *config.Config, logger *slog.Logger) ([]processor.IPClassifier, error)
 }
 
 func (o Options) withDefaults() Options {
@@ -250,6 +252,18 @@ func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*process
 		}
 	}
 
+	var ipClassifiers []processor.IPClassifier
+	if len(opts.IPClassifiers) > 0 {
+		ipClassifiers = append(ipClassifiers, opts.IPClassifiers...)
+	}
+	if opts.NewIPClassifiers != nil {
+		built, clsErr := opts.NewIPClassifiers(cfg, logger)
+		if clsErr != nil {
+			return nil, "", fmt.Errorf("init IP classifiers: %w", clsErr)
+		}
+		ipClassifiers = append(ipClassifiers, built...)
+	}
+
 	var evalRate rate.Limit
 	if cfg.EvaluatorRPS > 0 {
 		evalRate = rate.Limit(cfg.EvaluatorRPS)
@@ -269,6 +283,7 @@ func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*process
 		DebugHeaders:        cfg.DebugHeaders,
 		IntelWebhookURL:     cfg.IntelWebhookURL,
 		IntelWebhookSecret:  cfg.IntelWebhookSecret,
+		IPClassifiers:       ipClassifiers,
 	})
 	if err != nil {
 		return nil, "", fmt.Errorf("init policy router: %w", err)
