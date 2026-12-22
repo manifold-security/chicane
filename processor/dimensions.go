@@ -187,7 +187,7 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 		(rc.ActiveDecision != nil && rc.ActiveDecision.Scope != ScopeSession) ||
 		(rc.EntityHold && entityMultiParty):
 		linkage = LinkageStrong
-	case rc.EntityHold || swarmElevated || rc.HasEnforcedCanaryIPTaint() || (rc.IPIntelKnownSwarm && (rc.CanaryTripped || rc.ReconConfirmed || rc.IsProtected)):
+	case rc.EntityHold || swarmElevated || rc.HasEnforcedCanaryIPTaint() || (rc.IPIntelKnownSwarm && (rc.CanaryTripped || rc.ReconConfirmed)):
 		linkage = LinkageModerate
 	case rc.CanaryTripped || rc.ReconConfirmed || rc.CanaryReplayObserved || watermarkBleed || rc.IPIntelKnownSwarm:
 		linkage = LinkageWeak

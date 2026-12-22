@@ -2259,16 +2259,23 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 	// Mask shared-network signals (canaryIPTainted, swarmElevated, swarmSessions, ipIntelKnownSwarm)
 	// in Cedar context for public_accountless policies, since those policies have no
 	// account/destination/credential entities to corroborate NAT-shared egress signals
-	// (audit telemetry still retains ev.*).
+	// (audit telemetry still retains ev.*). When masking a known_swarm match, also clear
+	// ipIntelCategory and ipIntelGroup so rules cannot read the masked swarm signal indirectly.
 	ctxCanaryIP := ev.CanaryIPTainted
 	ctxSwarmSessions := ev.SwarmSessions
 	ctxSwarmElevated := ev.SwarmElevated
 	ctxIPIntelKnownSwarm := ev.IPIntelKnownSwarm
+	ctxIPIntelCategory := ev.IPIntelCategory
+	ctxIPIntelGroup := ev.IPIntelGroup
 	if g.publicAccountless {
 		ctxCanaryIP = false
 		ctxSwarmSessions = 0
 		ctxSwarmElevated = false
-		ctxIPIntelKnownSwarm = false
+		if ctxIPIntelKnownSwarm || ctxIPIntelCategory == string(IPIntelCategoryKnownSwarm) {
+			ctxIPIntelKnownSwarm = false
+			ctxIPIntelCategory = ""
+			ctxIPIntelGroup = ""
+		}
 	}
 
 	if ev.InflightID != 0 {
@@ -2351,8 +2358,8 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 			"swarmElevated":             cedar.Boolean(ctxSwarmElevated),
 			"ipIntelKnownSwarm":         cedar.Boolean(ctxIPIntelKnownSwarm),
 			"ipIntelVerifiedAIProvider": cedar.Boolean(ev.IPIntelVerifiedAIProvider),
-			"ipIntelCategory":           cedar.String(ev.IPIntelCategory),
-			"ipIntelGroup":              cedar.String(ev.IPIntelGroup),
+			"ipIntelCategory":           cedar.String(ctxIPIntelCategory),
+			"ipIntelGroup":              cedar.String(ctxIPIntelGroup),
 			"schemaRepair":              cedar.Boolean(ev.SchemaRepair),
 			"extractionFailed":          cedar.Boolean(ev.ExtractionError != ""),
 			"destination":               dstRec,
@@ -2475,8 +2482,8 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 			"swarmElevated":             cedar.Boolean(ctxSwarmElevated),
 			"ipIntelKnownSwarm":         cedar.Boolean(ctxIPIntelKnownSwarm),
 			"ipIntelVerifiedAIProvider": cedar.Boolean(ev.IPIntelVerifiedAIProvider),
-			"ipIntelCategory":           cedar.String(ev.IPIntelCategory),
-			"ipIntelGroup":              cedar.String(ev.IPIntelGroup),
+			"ipIntelCategory":           cedar.String(ctxIPIntelCategory),
+			"ipIntelGroup":              cedar.String(ctxIPIntelGroup),
 			"schemaRepair":              cedar.Boolean(ev.SchemaRepair),
 			"extractionFailed":          cedar.Boolean(ev.ExtractionError != ""),
 			"destination":               dstRec,

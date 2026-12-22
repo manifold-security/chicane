@@ -190,6 +190,7 @@ func TestParseAndValidatePublicPrefix(t *testing.T) {
 		"192.168.1.0/24",
 		"127.0.0.1",
 		"198.51.100.1",   // TEST-NET-2 reserved
+		"2001:2::1",      // IPv6 benchmarking (RFC 5180)
 		"2001:db8::/32",  // documentation
 		"8.0.0.0/8",      // broader than /10
 		"8.8.8.1/24",     // unmasked host bits
@@ -502,12 +503,16 @@ func TestPublishIPDecisionToDecisionStore(t *testing.T) {
 	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
 	defer func() { _ = srv.Close() }()
 
-	// Reject non-host CIDR, private IP, and unsupported actions.
+	// Reject non-host CIDR, private IP, overflow TTLSeconds, and unsupported actions.
 	_, err := srv.PublishIPDecision(IPDecisionInput{IP: "8.8.8.0/24", Action: ActionShadow})
 	require.Error(t, err)
 	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "10.0.0.5", Action: ActionShadow})
 	require.Error(t, err)
 	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: "block"})
+	require.Error(t, err)
+	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: ActionShadow, TTLSeconds: 9223372037})
+	require.Error(t, err)
+	_, err = srv.PublishIPDecision(IPDecisionInput{IP: "45.153.126.223", Action: ActionShadow, TTLSeconds: -10})
 	require.Error(t, err)
 
 	// Publish valid /32 swarm IOC into DecisionStore.
@@ -709,7 +714,8 @@ func TestVerifiedAIProviderExemptFromSwarmBreadthAndRadixLongestPrefix(t *testin
 	require.Len(t, v6Matches, 1)
 	assert.Equal(t, "anthropic.agent", v6Matches[0].Provider)
 
-	// 15 concurrent distinct sessions from verified AI provider egress IP do NOT trip SwarmElevated.
+	// 15 concurrent distinct sessions from verified AI provider egress IP keep recording breadth
+	// for policy/entity-graph evaluation while suppressing noisy swarm breadth alert emissions.
 	pol := newIPIntelTestPolicy("swarm-exempt")
 	srv := NewServer(pol, nil, Options{
 		Mode:          ModeObserve,
@@ -718,7 +724,7 @@ func TestVerifiedAIProviderExemptFromSwarmBreadthAndRadixLongestPrefix(t *testin
 	defer func() { _ = srv.Close() }()
 
 	for i := range 15 {
-		rc, _ := srv.EvaluateHTTPHeadersWithOptions(
+		_, _ = srv.EvaluateHTTPHeadersWithOptions(
 			http.MethodGet,
 			"/articles",
 			map[string]string{
@@ -733,9 +739,129 @@ func TestVerifiedAIProviderExemptFromSwarmBreadthAndRadixLongestPrefix(t *testin
 				VerifiedClientIPSet: true,
 			},
 		)
-		assert.False(t, rc.SwarmElevated)
 	}
 	assert.Equal(t, int64(0), srv.StatsSnapshot()["swarm_breadth_alerts"])
+}
+
+func TestOCRRegressionFixes(t *testing.T) {
+	t.Parallel()
+
+	// 1. URL-only mention of "gptbot" in unrelated UA must NOT trigger spoofed_ai_ua.
+	providerCls, err := NewPrefixIPClassifier("providers", nil)
+	require.NoError(t, err)
+	require.NoError(t, providerCls.ReplaceWithVerifiedAIProviders([]PrefixIntelEntry{
+		{
+			Prefix: netip.MustParsePrefix("20.15.240.0/24"),
+			Match: IPIntelMatch{
+				Category: IPIntelCategoryAIProviderEgress,
+				Provider: "openai.gptbot",
+				Tags:     []string{"verified"},
+			},
+		},
+	}, map[string]time.Time{"openai": {}}))
+
+	// 2. Non-official proxy match carrying Provider="openai.gptbot" must NOT suppress spoofed_ai_ua,
+	//    and expired matches from custom IPClassifierFunc must be filtered out.
+	now := time.Now().UTC()
+	customCls := IPClassifierFunc{
+		ClassifierName: "custom",
+		Classify: func(addr netip.Addr, _ time.Time) []IPIntelMatch {
+			if addr == netip.MustParseAddr("1.1.1.1") {
+				return []IPIntelMatch{
+					{
+						Category: IPIntelCategoryProxy,
+						Provider: "openai.gptbot",
+					},
+					{
+						Category:  IPIntelCategoryAIProviderEgress,
+						Provider:  "openai.gptbot",
+						ExpiresAt: now.Add(-time.Minute), // expired!
+					},
+				}
+			}
+			return nil
+		},
+	}
+
+	pol := newIPIntelTestPolicy("ocr-regressions")
+	srv := NewServer(pol, nil, Options{
+		Mode:          ModeObserve,
+		IPClassifiers: []IPClassifier{providerCls, customCls},
+	})
+	defer func() { _ = srv.Close() }()
+
+	rcURLOnly, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/docs",
+		map[string]string{"user-agent": "AcmeIndexer/1.0 (+https://example.com/docs/gptbot)"},
+		true,
+		HTTPRequestOptions{VerifiedClientIP: "1.1.1.1", VerifiedClientIPSet: true},
+	)
+	assert.False(t, rcURLOnly.IPIntelSpoofedAIUA)
+
+	rcFakeProxy, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/docs",
+		map[string]string{"user-agent": "Mozilla/5.0 (compatible; GPTBot/1.2)"},
+		true,
+		HTTPRequestOptions{VerifiedClientIP: "1.1.1.1", VerifiedClientIPSet: true},
+	)
+	assert.True(t, rcFakeProxy.IPIntelSpoofedAIUA)
+	assert.False(t, rcFakeProxy.IPIntelVerifiedAIProvider)
+
+	// 3. Mutating returned Match.Tags must NOT corrupt the immutable PrefixIPClassifier snapshot.
+	m1 := providerCls.ClassifyIP(netip.MustParseAddr("20.15.240.9"), now)
+	require.Len(t, m1, 1)
+	m1[0].Tags[0] = "mutated"
+	m2 := providerCls.ClassifyIP(netip.MustParseAddr("20.15.240.9"), now)
+	require.Len(t, m2, 1)
+	assert.Equal(t, "verified", m2[0].Tags[0])
+
+	// 4. Contradictory Fetch Metadata must NOT increment SecFetchCount.
+	rcBadFetch, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/page",
+		map[string]string{
+			"cookie":         "sid=bad-fetch-sess",
+			"sec-fetch-site": "same-origin",
+			"sec-fetch-mode": "navigate",
+			"sec-fetch-dest": "image",
+		},
+		true,
+		HTTPRequestOptions{VerifiedClientIP: "1.1.1.1", VerifiedClientIPSet: true},
+	)
+	assert.True(t, rcBadFetch.FetchMetadataConflict)
+	assert.Equal(t, 0, rcBadFetch.Telemetry.SecFetchCount)
+
+	// 5. public_accountless Cedar context masks ipIntelCategory and ipIntelGroup when masking swarm.
+	cedarByCategory := `
+@id("hold-by-category")
+@action("block")
+permit(principal == Service::"guard", action == Action::"hold", resource) when {
+  context.ipIntelCategory == "known_swarm"
+};
+`
+	swarmCls, err := NewPrefixIPClassifier("swarm", []PrefixIntelEntry{{
+		Prefix: netip.MustParsePrefix("45.153.126.223/32"),
+		Match:  IPIntelMatch{Category: IPIntelCategoryKnownSwarm, Group: "cluster-x"},
+	}})
+	require.NoError(t, err)
+	reqForm := false
+	polPub := newIPIntelTestPolicy("pub-mask-cat")
+	polPub.Routing.ProtectedWrites = []ProtectedWriteSpec{{
+		Method: http.MethodPost, Path: "/api/apply", Action: "apply", RequireFormRender: &reqForm,
+	}}
+	polPub.EntityGraph = EntityGraphConfig{Enabled: true, HoldAction: EntityHoldBlock, PublicAccountless: true}
+	require.NoError(t, polPub.EntityGraph.AddInlineCedarPolicy("hold-by-cat", []byte(cedarByCategory)))
+	srvPub := NewServer(polPub, nil, Options{Mode: ModeShadow, IPClassifiers: []IPClassifier{swarmCls}})
+	defer func() { _ = srvPub.Close() }()
+	rcPub, _ := srvPub.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost, "/api/apply", map[string]string{"content-type": "application/json"}, false,
+		HTTPRequestOptions{Context: context.Background(), VerifiedClientIP: "45.153.126.223", VerifiedClientIPSet: true},
+	)
+	decPub := srvPub.EvaluateHTTPBody(rcPub, []byte(`{"x":1}`), false)
+	assert.Equal(t, HTTPActionContinue, decPub.Action)
+	assert.False(t, rcPub.EntityHold)
 }
 
 func BenchmarkPrefixIPClassifierRadixTrie3000CIDRs(b *testing.B) {

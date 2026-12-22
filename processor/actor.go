@@ -481,11 +481,17 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
 	}
+	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
+	nonURLLow := strings.ToLower(nonURL)
 	for _, tok := range aiCrawlerUATokens {
 		if strings.Contains(uaLow, tok) {
+			fam := ""
+			if containsProductToken(nonURLLow, tok) {
+				fam = aiProviderFamilyForToken(tok)
+			}
 			return uaClassInfo{
 				kind:             uaKindAICrawler,
-				aiProviderFamily: aiProviderFamilyForToken(tok),
+				aiProviderFamily: fam,
 			}
 		}
 	}
@@ -505,7 +511,6 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 	// then strip the recognized benign token and run crawlerdetect on the remainder so mixed
 	// identities (e.g. "Apache-HttpClient/4.5 (compatible; Googlebot/2.1)" or "curl/8.7.1 ...")
 	// are still detected as classic_script without log suppression.
-	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
 	if benignMonitorOrSearchUARe.MatchString(nonURL) {
 		remainder := benignMonitorOrSearchUARe.ReplaceAllString(nonURL, " ")
 		if !crawlerdetect.IsCrawler(remainder) && !extraMonitorFallbackRe.MatchString(remainder) {

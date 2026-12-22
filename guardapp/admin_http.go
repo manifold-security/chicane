@@ -278,26 +278,30 @@ func newAdminAndHealthServers(
 			return
 		}
 		published := 0
+		mirrorDropped := 0
 		for i, item := range req.Decisions {
-			n, pubErr := router.PublishIPDecision(req.Policy, item)
+			n, dropped, pubErr := router.PublishIPDecisionWithStatus(req.Policy, item)
 			if pubErr != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)
 				_ = json.NewEncoder(w).Encode(map[string]any{
-					"error":     "invalid_decision",
-					"index":     i,
-					"published": published,
-					"message":   pubErr.Error(),
+					"error":          "invalid_decision",
+					"index":          i,
+					"published":      published,
+					"mirror_dropped": mirrorDropped,
+					"message":        pubErr.Error(),
 				})
 				return
 			}
 			published += n
+			mirrorDropped += dropped
 		}
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_ = json.NewEncoder(w).Encode(map[string]any{
-			"accepted":  len(req.Decisions),
-			"published": published,
+			"accepted":       len(req.Decisions),
+			"published":      published,
+			"mirror_dropped": mirrorDropped,
 		})
 	})
 	adminSrv := &http.Server{

@@ -44,11 +44,20 @@ type IPClassifier interface {
 // AIProviderVerifier may optionally be implemented by an IPClassifier that maintains live
 // verified AI provider/crawler IP ranges. When VerifiesAIProvider(family, now) returns true
 // for a request's declared AI crawler provider family (e.g. "openai", "anthropic", "perplexity"),
-// arriving from an authoritative client IP that does not match that provider family is flagged
-// as spoofed_ai_ua. Unverified families (e.g. crawlers without published IP feeds or feeds
-// currently degraded/expired) return false so they never false-positive.
+// arriving from an authoritative client IP that does not match an official ai_provider_egress
+// range for that provider family is flagged as spoofed_ai_ua. Unverified families (e.g. crawlers
+// without published IP feeds or feeds currently degraded/expired) return false so they never
+// false-positive.
 type AIProviderVerifier interface {
 	VerifiesAIProvider(family string, now time.Time) bool
+}
+
+// AtomicAIProviderClassifier may optionally be implemented by an IPClassifier to return both
+// IP matches and provider-family verification status from a single atomic snapshot, avoiding
+// generation skew across concurrent feed refreshes.
+type AtomicAIProviderClassifier interface {
+	IPClassifier
+	ClassifyIPWithProviderCheck(addr netip.Addr, claimedFamily string, now time.Time) (matches []IPIntelMatch, familyVerified bool)
 }
 
 // IPClassifierFunc adapts a plain function into an IPClassifier.
@@ -154,9 +163,15 @@ var (
 			"198.51.100.0/24",
 			"203.0.113.0/24",
 			"224.0.0.0/3",
+			"64:ff9b::/96",
+			"64:ff9b:1::/48",
+			"100::/64",
 			"2001::/32",
+			"2001:2::/48",
 			"2001:3::/32",
 			"2001:4:112::/48",
+			"2001:10::/28",
+			"2001:20::/28",
 			"2001:db8::/32",
 			"2002::/16",
 			"2620:4f:8000::/48",
@@ -286,6 +301,13 @@ func insertPrefixTrie6(nodes *[]prefixTrieNode, octets [16]byte, bits int, m IPI
 	(*nodes)[cur].matches = append((*nodes)[cur].matches, m)
 }
 
+func cloneMatch(m IPIntelMatch) IPIntelMatch {
+	if len(m.Tags) > 0 {
+		m.Tags = slices.Clone(m.Tags)
+	}
+	return m
+}
+
 // lookupPrefixTrie4 walks at most 32 flat-slice nodes and appends non-expired matches
 // ordered from longest prefix to shortest prefix.
 func lookupPrefixTrie4(nodes []prefixTrieNode, octets [4]byte, now time.Time, out []IPIntelMatch) []IPIntelMatch {
@@ -316,7 +338,7 @@ func lookupPrefixTrie4(nodes []prefixTrieNode, octets [4]byte, now time.Time, ou
 			if !m.ExpiresAt.IsZero() && !now.Before(m.ExpiresAt) {
 				continue
 			}
-			out = append(out, m)
+			out = append(out, cloneMatch(m))
 		}
 	}
 	return out
@@ -352,7 +374,7 @@ func lookupPrefixTrie6(nodes []prefixTrieNode, octets [16]byte, now time.Time, o
 			if !m.ExpiresAt.IsZero() && !now.Before(m.ExpiresAt) {
 				continue
 			}
-			out = append(out, m)
+			out = append(out, cloneMatch(m))
 		}
 	}
 	return out
@@ -363,6 +385,7 @@ type prefixSnapshot struct {
 	v4Trie    []prefixTrieNode
 	v6Trie    []prefixTrieNode
 	cidrCount int
+	verified  *verifiedFamiliesSnapshot
 }
 
 type verifiedFamiliesSnapshot struct {
@@ -370,14 +393,32 @@ type verifiedFamiliesSnapshot struct {
 	families map[string]time.Time // zero time = non-expiring; non-zero = valid until
 }
 
+func (v *verifiedFamiliesSnapshot) verifies(family string, now time.Time) bool {
+	if v == nil {
+		return false
+	}
+	fam := strings.ToLower(strings.TrimSpace(family))
+	if fam == "" {
+		return false
+	}
+	if v.all {
+		return true
+	}
+	exp, ok := v.families[fam]
+	if !ok {
+		return false
+	}
+	return exp.IsZero() || now.Before(exp)
+}
+
 // PrefixIPClassifier is a concurrency-safe, lock-free IPClassifier backed by Go stdlib net/netip.
 // Exact host matches (/32 IPv4 and /128 IPv6) resolve in O(1) via hash lookup; network ranges
 // resolve in <= 32 (IPv4) or <= 128 (IPv6) steps via an immutable flat-slice binary radix trie
-// swapped atomically via Replace.
+// swapped atomically together with provider-family verification metadata via Replace /
+// ReplaceWithVerifiedAIProviders.
 type PrefixIPClassifier struct {
-	name     string
-	verified atomic.Pointer[verifiedFamiliesSnapshot]
-	snap     atomic.Pointer[prefixSnapshot]
+	name string
+	snap atomic.Pointer[prefixSnapshot]
 }
 
 // NewPrefixIPClassifier constructs a PrefixIPClassifier from validated entries.
@@ -405,11 +446,11 @@ func (c *PrefixIPClassifier) SetVerifiesAIProviders(enabled bool) {
 	if c == nil {
 		return
 	}
-	if !enabled {
-		c.verified.Store(nil)
-		return
+	var v *verifiedFamiliesSnapshot
+	if enabled {
+		v = &verifiedFamiliesSnapshot{all: true}
 	}
-	c.verified.Store(&verifiedFamiliesSnapshot{all: true})
+	c.swapVerified(v)
 }
 
 // SetVerifiedAIProviderFamilies atomically updates the map of provider families (e.g. "openai",
@@ -419,9 +460,12 @@ func (c *PrefixIPClassifier) SetVerifiedAIProviderFamilies(families map[string]t
 	if c == nil {
 		return
 	}
+	c.swapVerified(normalizeVerifiedFamilies(families))
+}
+
+func normalizeVerifiedFamilies(families map[string]time.Time) *verifiedFamiliesSnapshot {
 	if len(families) == 0 {
-		c.verified.Store(nil)
-		return
+		return nil
 	}
 	norm := make(map[string]time.Time, len(families))
 	for k, exp := range families {
@@ -429,7 +473,26 @@ func (c *PrefixIPClassifier) SetVerifiedAIProviderFamilies(families map[string]t
 			norm[fam] = exp
 		}
 	}
-	c.verified.Store(&verifiedFamiliesSnapshot{families: norm})
+	if len(norm) == 0 {
+		return nil
+	}
+	return &verifiedFamiliesSnapshot{families: norm}
+}
+
+func (c *PrefixIPClassifier) swapVerified(v *verifiedFamiliesSnapshot) {
+	for {
+		cur := c.snap.Load()
+		var next prefixSnapshot
+		if cur != nil {
+			next = *cur
+		} else {
+			next.hosts = make(map[netip.Addr][]IPIntelMatch)
+		}
+		next.verified = v
+		if c.snap.CompareAndSwap(cur, &next) {
+			return
+		}
+	}
 }
 
 // VerifiesAIProvider reports whether family currently has complete, non-expired IP coverage.
@@ -437,31 +500,40 @@ func (c *PrefixIPClassifier) VerifiesAIProvider(family string, now time.Time) bo
 	if c == nil {
 		return false
 	}
-	v := c.verified.Load()
-	if v == nil {
+	s := c.snap.Load()
+	if s == nil {
 		return false
 	}
-	fam := strings.ToLower(strings.TrimSpace(family))
-	if fam == "" {
-		return false
-	}
-	if v.all {
-		return true
-	}
-	exp, ok := v.families[fam]
-	if !ok {
-		return false
-	}
-	return exp.IsZero() || now.Before(exp)
+	return s.verified.verifies(family, now)
 }
 
-// Replace atomically replaces the classifier's snapshot with a new set of prefix entries.
+// Replace atomically replaces the classifier's prefix snapshot while preserving its current
+// verified AI provider family configuration.
 func (c *PrefixIPClassifier) Replace(entries []PrefixIntelEntry) error {
 	if c == nil {
 		return errors.New("nil PrefixIPClassifier")
 	}
+	var existingVerified *verifiedFamiliesSnapshot
+	if cur := c.snap.Load(); cur != nil {
+		existingVerified = cur.verified
+	}
+	return c.replaceSnapshot(entries, existingVerified)
+}
+
+// ReplaceWithVerifiedAIProviders atomically publishes both prefix ranges and verified AI
+// provider family metadata in a single snapshot swap so concurrent request evaluations never
+// observe mixed generations across a feed refresh.
+func (c *PrefixIPClassifier) ReplaceWithVerifiedAIProviders(entries []PrefixIntelEntry, families map[string]time.Time) error {
+	if c == nil {
+		return errors.New("nil PrefixIPClassifier")
+	}
+	return c.replaceSnapshot(entries, normalizeVerifiedFamilies(families))
+}
+
+func (c *PrefixIPClassifier) replaceSnapshot(entries []PrefixIntelEntry, verified *verifiedFamiliesSnapshot) error {
 	s := &prefixSnapshot{
-		hosts: make(map[netip.Addr][]IPIntelMatch),
+		hosts:    make(map[netip.Addr][]IPIntelMatch),
+		verified: verified,
 	}
 	for i, ent := range entries {
 		if !ent.Prefix.IsValid() {
@@ -520,12 +592,19 @@ func (c *PrefixIPClassifier) EntryCount() int {
 // ClassifyIP returns all non-expired matches for addr (exact host matches first, followed by
 // CIDR radix-trie matches from longest prefix to shortest).
 func (c *PrefixIPClassifier) ClassifyIP(addr netip.Addr, now time.Time) []IPIntelMatch {
+	matches, _ := c.ClassifyIPWithProviderCheck(addr, "", now)
+	return matches
+}
+
+// ClassifyIPWithProviderCheck atomically evaluates both IP prefix matches and provider-family
+// verification against the exact same immutable snapshot.
+func (c *PrefixIPClassifier) ClassifyIPWithProviderCheck(addr netip.Addr, claimedFamily string, now time.Time) ([]IPIntelMatch, bool) {
 	if c == nil || !addr.IsValid() {
-		return nil
+		return nil, false
 	}
 	s := c.snap.Load()
 	if s == nil {
-		return nil
+		return nil, false
 	}
 	addr = addr.Unmap()
 	var out []IPIntelMatch
@@ -534,7 +613,7 @@ func (c *PrefixIPClassifier) ClassifyIP(addr netip.Addr, now time.Time) []IPInte
 			if !m.ExpiresAt.IsZero() && !now.Before(m.ExpiresAt) {
 				continue
 			}
-			out = append(out, m)
+			out = append(out, cloneMatch(m))
 		}
 	}
 	if addr.Is4() {
@@ -542,7 +621,8 @@ func (c *PrefixIPClassifier) ClassifyIP(addr netip.Addr, now time.Time) []IPInte
 	} else {
 		out = lookupPrefixTrie6(s.v6Trie, addr.As16(), now, out)
 	}
-	return out
+	verified := claimedFamily != "" && s.verified.verifies(claimedFamily, now)
+	return out, verified
 }
 
 // IPDecisionInput describes an exact /32 (IPv4) or /128 (IPv6) IP decision to publish into
@@ -561,37 +641,44 @@ type IPDecisionInput struct {
 // PublishIPDecision hashes a validated /32 or /128 client IP with the server's policy salt
 // and publishes a bounded-TTL ScopeIP ActiveDecision into the local + Valkey DecisionStore.
 func (s *Server) PublishIPDecision(in IPDecisionInput) (bool, error) {
+	ok, _, err := s.PublishIPDecisionWithStatus(in)
+	return ok, err
+}
+
+// PublishIPDecisionWithStatus behaves like PublishIPDecision and also reports whether the async
+// Valkey mirror enqueue dropped due to write-queue saturation.
+func (s *Server) PublishIPDecisionWithStatus(in IPDecisionInput) (published bool, mirrorDropped bool, err error) {
 	if s == nil || s.decisions == nil {
-		return false, errors.New("decision store unavailable")
+		return false, false, errors.New("decision store unavailable")
 	}
 	raw := strings.TrimSpace(in.IP)
 	if raw == "" {
-		return false, errors.New("ip is required")
+		return false, false, errors.New("ip is required")
 	}
 	var addr netip.Addr
 	if strings.ContainsRune(raw, '/') {
-		pfx, err := netip.ParsePrefix(raw)
-		if err != nil {
-			return false, fmt.Errorf("invalid ip/cidr %q: %w", in.IP, err)
+		pfx, parseErr := netip.ParsePrefix(raw)
+		if parseErr != nil {
+			return false, false, fmt.Errorf("invalid ip/cidr %q: %w", in.IP, parseErr)
 		}
 		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
 			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
 		}
 		if !pfx.IsSingleIP() {
-			return false, fmt.Errorf("decision bus requires a single host IP (/32 or /128), got %q", in.IP)
+			return false, false, fmt.Errorf("decision bus requires a single host IP (/32 or /128), got %q", in.IP)
 		}
 		addr = pfx.Addr().Unmap()
 	} else {
-		parsed, err := netip.ParseAddr(raw)
-		if err != nil || parsed.Zone() != "" {
-			return false, fmt.Errorf("invalid ip %q", in.IP)
+		parsed, parseErr := netip.ParseAddr(raw)
+		if parseErr != nil || parsed.Zone() != "" {
+			return false, false, fmt.Errorf("invalid ip %q", in.IP)
 		}
 		addr = parsed.Unmap()
 	}
 	if !in.AllowPrivate {
 		hostPfx := netip.PrefixFrom(addr, addr.BitLen())
-		if err := ValidatePublicPrefix(hostPfx, 32, 128); err != nil {
-			return false, err
+		if valErr := ValidatePublicPrefix(hostPfx, 32, 128); valErr != nil {
+			return false, false, valErr
 		}
 	}
 
@@ -602,25 +689,35 @@ func (s *Server) PublishIPDecision(in IPDecisionInput) (bool, error) {
 	switch action {
 	case ActionObserve, ActionShadow, ActionLabyrinth:
 	default:
-		return false, fmt.Errorf("unsupported decision action %q (expected observe, shadow, or labyrinth)", in.Action)
+		return false, false, fmt.Errorf("unsupported decision action %q (expected observe, shadow, or labyrinth)", in.Action)
 	}
 
 	actorType := ActorClass(strings.ToLower(strings.TrimSpace(string(in.ActorType))))
 	switch actorType {
 	case "", ActorUnknown, ActorHuman, ActorClassicScript, ActorAIAgent:
 	default:
-		return false, fmt.Errorf("unsupported actor_type %q", in.ActorType)
+		return false, false, fmt.Errorf("unsupported actor_type %q", in.ActorType)
 	}
 
-	ttl := in.TTL
-	if ttl <= 0 && in.TTLSeconds > 0 {
-		ttl = time.Duration(in.TTLSeconds) * time.Second
+	if in.TTL < 0 || in.TTLSeconds < 0 {
+		return false, false, fmt.Errorf("ttl must not be negative")
 	}
-	if ttl <= 0 {
+	var ttl time.Duration
+	switch {
+	case in.TTL > 0:
+		ttl = in.TTL
+	case in.TTLSeconds > 0:
+		minSec := int64(minDecisionTTL / time.Second)
+		maxSec := int64(maxDecisionTTL / time.Second)
+		if in.TTLSeconds < minSec || in.TTLSeconds > maxSec {
+			return false, false, fmt.Errorf("ttl_seconds %d out of allowed range [%d, %d]", in.TTLSeconds, minSec, maxSec)
+		}
+		ttl = time.Duration(in.TTLSeconds) * time.Second
+	default:
 		ttl = s.decisions.defaultTTL
 	}
 	if ttl < minDecisionTTL || ttl > maxDecisionTTL {
-		return false, fmt.Errorf("ttl %s out of allowed range [%s, %s]", ttl, minDecisionTTL, maxDecisionTTL)
+		return false, false, fmt.Errorf("ttl %s out of allowed range [%s, %s]", ttl, minDecisionTTL, maxDecisionTTL)
 	}
 
 	now := time.Now()
@@ -634,10 +731,11 @@ func (s *Server) PublishIPDecision(in IPDecisionInput) (bool, error) {
 		Source:    cmp.Or(sanitizeLogValue(in.Source, maxDecisionSourceLen), "ip_intel"),
 		ExpiresAt: now.Add(ttl).Unix(),
 	}
-	if err := dec.Validate(now); err != nil {
-		return false, err
+	if valErr := dec.Validate(now); valErr != nil {
+		return false, false, valErr
 	}
-	return s.decisions.Publish(dec, now), nil
+	pub, dropped := s.decisions.PublishWithStatus(dec, now)
+	return pub, dropped, nil
 }
 
 // PublishIPDecisionsBatch validates and publishes up to maxBatchSize exact /32 or /128 IP
@@ -663,29 +761,38 @@ func (s *Server) PublishIPDecisionsBatch(inputs []IPDecisionInput) (int, error) 
 // PublishIPDecision publishes an exact /32 or /128 IP decision to a specific named policy
 // (or to every policy served by Router when policyName is empty).
 func (r *Router) PublishIPDecision(policyName string, in IPDecisionInput) (int, error) {
+	n, _, err := r.PublishIPDecisionWithStatus(policyName, in)
+	return n, err
+}
+
+// PublishIPDecisionWithStatus publishes an exact /32 or /128 IP decision and returns both the
+// count of local policy publications and the count of Valkey mirror enqueue drops.
+func (r *Router) PublishIPDecisionWithStatus(policyName string, in IPDecisionInput) (published int, mirrorDropped int, err error) {
 	if r == nil {
-		return 0, errors.New("nil router")
+		return 0, 0, errors.New("nil router")
 	}
 	target := strings.TrimSpace(policyName)
 	matched := 0
-	published := 0
 	for _, srv := range r.servers {
 		if target != "" && srv.pol.Name != target {
 			continue
 		}
 		matched++
-		ok, err := srv.PublishIPDecision(in)
-		if err != nil {
-			return published, err
+		ok, dropped, pubErr := srv.PublishIPDecisionWithStatus(in)
+		if pubErr != nil {
+			return published, mirrorDropped, pubErr
 		}
 		if ok {
 			published++
 		}
+		if dropped {
+			mirrorDropped++
+		}
 	}
 	if target != "" && matched == 0 {
-		return 0, fmt.Errorf("unknown policy %q", policyName)
+		return 0, 0, fmt.Errorf("unknown policy %q", policyName)
 	}
-	return published, nil
+	return published, mirrorDropped, nil
 }
 
 // evaluateIPIntel runs all registered IPClassifiers against the request's authoritative client IP
@@ -713,13 +820,27 @@ func (s *Server) evaluateIPIntel(rc *RequestContext) {
 		if cls == nil {
 			continue
 		}
-		if claimedFamily != "" && !familyVerified {
-			if verifier, ok := cls.(AIProviderVerifier); ok && verifier.VerifiesAIProvider(claimedFamily, now) {
+		var ms []IPIntelMatch
+		if atomicCls, ok := cls.(AtomicAIProviderClassifier); ok {
+			var verified bool
+			ms, verified = atomicCls.ClassifyIPWithProviderCheck(addr, claimedFamily, now)
+			if verified {
 				familyVerified = true
 			}
+		} else {
+			if claimedFamily != "" && !familyVerified {
+				if verifier, ok := cls.(AIProviderVerifier); ok && verifier.VerifiesAIProvider(claimedFamily, now) {
+					familyVerified = true
+				}
+			}
+			ms = cls.ClassifyIP(addr, now)
 		}
-		if ms := cls.ClassifyIP(addr, now); len(ms) > 0 {
-			matches = append(matches, ms...)
+		for _, m := range ms {
+			// Enforce ExpiresAt centrally across every IPClassifier implementation.
+			if !m.ExpiresAt.IsZero() && !now.Before(m.ExpiresAt) {
+				continue
+			}
+			matches = append(matches, cloneMatch(m))
 		}
 	}
 
@@ -735,9 +856,9 @@ func (s *Server) evaluateIPIntel(rc *RequestContext) {
 			}
 			if cat == IPIntelCategoryAIProviderEgress {
 				rc.IPIntelVerifiedAIProvider = true
-			}
-			if claimedFamily != "" && providerMatchesFamily(m.Provider, claimedFamily) {
-				familyMatched = true
+				if claimedFamily != "" && providerMatchesFamily(m.Provider, claimedFamily) {
+					familyMatched = true
+				}
 			}
 			if r := ipIntelCategoryRank(cat); r > bestRank {
 				bestRank = r
@@ -757,7 +878,8 @@ func (s *Server) evaluateIPIntel(rc *RequestContext) {
 
 	// Spoofed AI UA detection: only when a live verifier confirms complete, non-expired IP
 	// coverage for the specific declared AI provider family (e.g. "openai" vs "anthropic"),
-	// flag requests whose authoritative client IP did not match that family's ranges.
+	// flag requests whose authoritative client IP did not match an official ai_provider_egress
+	// range for that family.
 	if familyVerified && !familyMatched {
 		rc.IPIntelSpoofedAIUA = true
 		s.incIPIntelSpoofedAIUA()

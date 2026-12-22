@@ -356,12 +356,6 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	if s.swarm == nil || rc == nil || (rc.IsStatic && !rc.IsProtected) || rc.SwarmScope != "" || ipHash == "" || rc.SessionHash == "" {
 		return
 	}
-	// Exempt verified official AI provider egress (e.g. ChatGPT-User / Claude SAIL hosted agents
-	// shared across legitimate end-user queries) from concurrent session-breadth alerts unless
-	// the request also matched a known swarm IOC, spoofed another provider's UA, or touched decoys.
-	if rc.IPIntelVerifiedAIProvider && !rc.IPIntelKnownSwarm && !rc.IPIntelSpoofedAIUA && !rc.CanaryTripped && !rc.ReconConfirmed {
-		return
-	}
 	nowMs := now.UnixMilli()
 	ipKey := "ip:" + ipHash
 	ipRes := s.swarm.recordLocal(ipKey, rc.SessionHash, nowMs, swarmIPThreshold, rc.IsProtected)
@@ -381,12 +375,17 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	if rc.EntityRoute != nil {
 		routeTemplate = rc.EntityRoute.routeTemplate
 	}
+	// Keep collecting breadth for policy/entity-graph evaluation, but suppress noisy alert
+	// emissions for uncorroborated verified official AI provider egress (e.g. ChatGPT-User /
+	// Claude SAIL shared egress) unless it matched a known swarm IOC, spoofed a UA, or hit decoys.
+	suppressAlert := rc.IPIntelVerifiedAIProvider && !rc.IPIntelKnownSwarm && !rc.IPIntelSpoofedAIUA && !rc.CanaryTripped && !rc.ReconConfirmed
 	meta := swarmAlertMeta{
 		mode:          rc.Mode,
 		method:        rc.Method,
 		sessionHash:   rc.SessionHash,
 		actorClass:    rc.Actor.Class,
 		routeTemplate: routeTemplate,
+		suppressAlert: suppressAlert,
 	}
 
 	if s.swarm.mirror != nil {
@@ -541,7 +540,7 @@ func (s *Server) handleSwarmAlertResult(alert swarmAlertOp, emit bool) {
 // cross-replica Valkey mirror is active, dispatches the SET NX dedup check to the background
 // worker so request stages never wait on alert RPCs.
 func (s *Server) maybeEmitSwarmAlert(key, scope string, count int, nowMs int64, meta swarmAlertMeta) {
-	if s.swarm == nil || !s.swarm.tryClaimAlert(key, nowMs) {
+	if s.swarm == nil || meta.suppressAlert || !s.swarm.tryClaimAlert(key, nowMs) {
 		return
 	}
 	if s.swarm.mirror != nil {

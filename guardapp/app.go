@@ -253,6 +253,7 @@ func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*process
 	}
 
 	var ipClassifiers []processor.IPClassifier
+	var builtIPClassifiers []processor.IPClassifier
 	if len(opts.IPClassifiers) > 0 {
 		ipClassifiers = append(ipClassifiers, opts.IPClassifiers...)
 	}
@@ -261,6 +262,7 @@ func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*process
 		if clsErr != nil {
 			return nil, "", fmt.Errorf("init IP classifiers: %w", clsErr)
 		}
+		builtIPClassifiers = built
 		ipClassifiers = append(ipClassifiers, built...)
 	}
 
@@ -286,6 +288,11 @@ func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*process
 		IPClassifiers:       ipClassifiers,
 	})
 	if err != nil {
+		for _, cls := range builtIPClassifiers {
+			if closer, ok := cls.(io.Closer); ok {
+				_ = closer.Close()
+			}
+		}
 		return nil, "", fmt.Errorf("init policy router: %w", err)
 	}
 	return router, mode, nil

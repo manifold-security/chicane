@@ -33,6 +33,7 @@ type swarmAlertMeta struct {
 	sessionHash   string
 	actorClass    ActorClass
 	routeTemplate string
+	suppressAlert bool
 }
 
 type swarmRedisWriteOp struct {

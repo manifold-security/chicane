@@ -158,8 +158,15 @@ func (ds *DecisionStore) redisKey(scope DecisionScope, value string) string {
 
 // Publish stores a decision locally and mirrors it asynchronously to Valkey/Redis with bounded TTL.
 func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
+	ok, _ := ds.PublishWithStatus(dec, now)
+	return ok
+}
+
+// PublishWithStatus stores a decision locally and mirrors it asynchronously to Valkey/Redis,
+// returning whether the local publish succeeded and whether the async Valkey mirror enqueue dropped.
+func (ds *DecisionStore) PublishWithStatus(dec ActiveDecision, now time.Time) (published bool, mirrorDropped bool) {
 	if ds == nil {
-		return false
+		return false, false
 	}
 	dec.Value = strings.TrimSpace(dec.Value)
 	dec.Source = sanitizeLogValue(cmp.Or(strings.TrimSpace(dec.Source), "extproc"), maxDecisionSourceLen)
@@ -177,7 +184,7 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
 	} else {
 		remainingSec := dec.ExpiresAt - now.Unix()
 		if remainingSec < int64(minDecisionTTL.Seconds()) {
-			return false
+			return false, false
 		}
 		ttl = time.Duration(remainingSec) * time.Second
 		if ttl > maxDecisionTTL {
@@ -186,10 +193,9 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
 		}
 	}
 	if err := dec.Validate(now); err != nil {
-		return false
+		return false, false
 	}
 
-	mirrorDropped := false
 	if ds.redis.Enabled() {
 		if payload, err := json.Marshal(dec); err == nil {
 			ttlSec := max(int(ttl.Seconds()), int(minDecisionTTL.Seconds()))
@@ -211,7 +217,7 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
 	ds.caches.posCache.Add(ck, entry)
 	ds.caches.negCache.Remove(ck)
 	ds.caches.mu.Unlock()
-	return true
+	return true, mirrorDropped
 }
 
 // Lookup checks candidate (scope, value) keys in strict priority order. Higher-priority uncached

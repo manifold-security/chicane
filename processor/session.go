@@ -103,11 +103,11 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if isOpenHackEngagementUUID(rc.Headers["x-openhack-engagement"]) {
 		declaredOffensiveHarness = "openhack"
 	}
-	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
 	rc.HeaderIdentityConflict = anomalies.identityConflict
 	rc.FetchMetadataConflict = anomalies.fetchConflict
 	rc.HeadlessClientHints = anomalies.headlessCH
+	hasSecFetch := rc.Headers["sec-fetch-site"] != "" && !anomalies.any()
 	hasBrowserNav := !rc.IsStatic && !anomalies.any() && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string
 	if s.asyncStage != nil && !rc.IsStatic && !rc.DeferStaticCredit {
