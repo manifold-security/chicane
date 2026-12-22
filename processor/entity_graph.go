@@ -219,6 +219,8 @@ type EntityEvent struct {
 	IPIntelVerifiedAIProvider bool
 	IPIntelCategory           string
 	IPIntelGroup              string
+	IPIntelNonSwarmCategory   string
+	IPIntelNonSwarmGroup      string
 	SchemaRepair              bool
 	StagedUnconfirmed         bool
 	MissingAccount            bool
@@ -2273,8 +2275,8 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 		ctxSwarmElevated = false
 		if ctxIPIntelKnownSwarm || ctxIPIntelCategory == string(IPIntelCategoryKnownSwarm) {
 			ctxIPIntelKnownSwarm = false
-			ctxIPIntelCategory = ""
-			ctxIPIntelGroup = ""
+			ctxIPIntelCategory = ev.IPIntelNonSwarmCategory
+			ctxIPIntelGroup = ev.IPIntelNonSwarmGroup
 		}
 	}
 

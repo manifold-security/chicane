@@ -646,7 +646,11 @@ func (s *Server) evaluateResponseCore(
 			}
 			rc.FormRendered = true
 			rc.FormExpiresAt = rc.Telemetry.FormExpiresAt
-			rc.Actor = rc.Telemetry.Classify()
+			rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
+				identityConflict: rc.HeaderIdentityConflict,
+				fetchConflict:    rc.FetchMetadataConflict,
+				headlessCH:       rc.HeadlessClientHints,
+			})
 			sh.mu.Unlock()
 		} else {
 			// Always publish srepclr asynchronously on every 2xx form render (decoupled from the
@@ -676,7 +680,11 @@ func (s *Server) evaluateResponseCore(
 				}
 				rc.FormRendered = true
 				rc.FormExpiresAt = rc.Telemetry.FormExpiresAt
-				rc.Actor = rc.Telemetry.Classify()
+				rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
+					identityConflict: rc.HeaderIdentityConflict,
+					fetchConflict:    rc.FetchMetadataConflict,
+					headlessCH:       rc.HeadlessClientHints,
+				})
 				sh.mu.Unlock()
 			}
 		}

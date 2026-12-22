@@ -93,4 +93,16 @@ func TestInitRouterWithMultipleIPClassifiersAndAdminDecisionIngest(t *testing.T)
 	recBad := httptest.NewRecorder()
 	adminSrv.Handler.ServeHTTP(recBad, reqBad)
 	assert.Equal(t, http.StatusBadRequest, recBad.Code)
+
+	// Explicit null or non-string policy rejected with 400 (cannot silently fan out globally).
+	for _, payload := range []string{
+		`{"policy":null,"decisions":[{"ip":"45.153.126.223","action":"observe"}]}`,
+		`{"policy":123,"decisions":[{"ip":"45.153.126.223","action":"observe"}]}`,
+	} {
+		reqNull := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", bytes.NewBufferString(payload))
+		reqNull.Header.Set("Authorization", "Bearer test-admin-secret")
+		recNull := httptest.NewRecorder()
+		adminSrv.Handler.ServeHTTP(recNull, reqNull)
+		assert.Equal(t, http.StatusBadRequest, recNull.Code)
+	}
 }

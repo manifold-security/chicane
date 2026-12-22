@@ -817,7 +817,8 @@ func TestOCRRegressionFixes(t *testing.T) {
 	require.Len(t, m2, 1)
 	assert.Equal(t, "verified", m2[0].Tags[0])
 
-	// 4. Contradictory Fetch Metadata must NOT increment SecFetchCount.
+	// 4. Contradictory Fetch Metadata still flags FetchMetadataConflict and avoids advisory human
+	//    classification without clearing SecFetchCount (which would falsely trip isPassiveLLM).
 	rcBadFetch, _ := srv.EvaluateHTTPHeadersWithOptions(
 		http.MethodGet,
 		"/page",
@@ -831,9 +832,78 @@ func TestOCRRegressionFixes(t *testing.T) {
 		HTTPRequestOptions{VerifiedClientIP: "1.1.1.1", VerifiedClientIPSet: true},
 	)
 	assert.True(t, rcBadFetch.FetchMetadataConflict)
-	assert.Equal(t, 0, rcBadFetch.Telemetry.SecFetchCount)
+	assert.Equal(t, 1, rcBadFetch.Telemetry.SecFetchCount)
+	assert.Equal(t, ActorClassicScript, rcBadFetch.Actor.Class)
 
-	// 5. public_accountless Cedar context masks ipIntelCategory and ipIntelGroup when masking swarm.
+	// 5. Quoted Sec-CH-UA brand matching is exact (no substring false positives).
+	rcAcmeBrand, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/page",
+		map[string]string{
+			"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+			"sec-ch-ua":  `"Acme HeadlessChrome";v="131", "Chromium";v="131"`,
+		},
+		true,
+		HTTPRequestOptions{VerifiedClientIP: "1.1.1.1", VerifiedClientIPSet: true},
+	)
+	assert.False(t, rcAcmeBrand.HeadlessClientHints)
+	assert.False(t, rcAcmeBrand.HeaderIdentityConflict)
+
+	// 6. URL mention of another AI token does not shadow a real AI crawler token in the UA.
+	assert.Equal(t, "anthropic", classifyUAInfo("ClaudeBot/1.0 (+https://example.com/gptbot)").aiProviderFamily)
+
+	// 7. IANA 2001::/23 special-purpose IPv6 block is rejected by ParsePublicPrefixOrAddr.
+	_, err = ParsePublicPrefixOrAddr("2001:100::1", 0, 0)
+	require.Error(t, err)
+
+	// 8. Replace preserves previously configured verified AI provider families.
+	require.NoError(t, providerCls.Replace([]PrefixIntelEntry{
+		{
+			Prefix: netip.MustParsePrefix("20.15.240.0/24"),
+			Match: IPIntelMatch{
+				Category: IPIntelCategoryAIProviderEgress,
+				Group:    "provider-pool",
+				Provider: "openai.gptbot",
+			},
+		},
+	}))
+	assert.True(t, providerCls.VerifiesAIProvider("openai", now))
+
+	// 9. public_accountless Cedar context masks swarm and falls back to non-swarm category/group,
+	//    while verified AI provider stats increment even when primary category is known_swarm.
+	cedarFallback := `
+@id("hold-non-swarm-fallback")
+@action("block")
+permit(principal == Service::"guard", action == Action::"hold", resource) when {
+  !context.ipIntelKnownSwarm &&
+  context.ipIntelCategory == "ai_provider_egress" &&
+  context.ipIntelGroup == "provider-pool"
+};
+`
+	dualSwarmCls, err := NewPrefixIPClassifier("dual-swarm", []PrefixIntelEntry{{
+		Prefix: netip.MustParsePrefix("20.15.240.55/32"),
+		Match:  IPIntelMatch{Category: IPIntelCategoryKnownSwarm, Group: "cluster-x"},
+	}})
+	require.NoError(t, err)
+	reqForm := false
+	polPub := newIPIntelTestPolicy("pub-mask-fallback")
+	polPub.Routing.ProtectedWrites = []ProtectedWriteSpec{{
+		Method: http.MethodPost, Path: "/api/apply", Action: "apply", RequireFormRender: &reqForm,
+	}}
+	polPub.EntityGraph = EntityGraphConfig{Enabled: true, HoldAction: EntityHoldBlock, PublicAccountless: true}
+	require.NoError(t, polPub.EntityGraph.AddInlineCedarPolicy("hold-fallback", []byte(cedarFallback)))
+	srvPub := NewServer(polPub, nil, Options{Mode: ModeShadow, IPClassifiers: []IPClassifier{dualSwarmCls, providerCls}})
+	defer func() { _ = srvPub.Close() }()
+	rcPub, _ := srvPub.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost, "/api/apply", map[string]string{"content-type": "application/json"}, false,
+		HTTPRequestOptions{Context: context.Background(), VerifiedClientIP: "20.15.240.55", VerifiedClientIPSet: true},
+	)
+	_ = srvPub.EvaluateHTTPBody(rcPub, []byte(`{"x":1}`), false)
+	assert.True(t, rcPub.EntityHold)
+	assert.NotEmpty(t, rcPub.EntityHoldReason)
+	assert.Equal(t, int64(1), srvPub.StatsSnapshot()["ip_intel_verified_ai"])
+
+	// Also verify pure swarm IP (no secondary category) masks category to empty on public_accountless.
 	cedarByCategory := `
 @id("hold-by-category")
 @action("block")
@@ -846,22 +916,21 @@ permit(principal == Service::"guard", action == Action::"hold", resource) when {
 		Match:  IPIntelMatch{Category: IPIntelCategoryKnownSwarm, Group: "cluster-x"},
 	}})
 	require.NoError(t, err)
-	reqForm := false
-	polPub := newIPIntelTestPolicy("pub-mask-cat")
-	polPub.Routing.ProtectedWrites = []ProtectedWriteSpec{{
+	polPubPure := newIPIntelTestPolicy("pub-mask-cat")
+	polPubPure.Routing.ProtectedWrites = []ProtectedWriteSpec{{
 		Method: http.MethodPost, Path: "/api/apply", Action: "apply", RequireFormRender: &reqForm,
 	}}
-	polPub.EntityGraph = EntityGraphConfig{Enabled: true, HoldAction: EntityHoldBlock, PublicAccountless: true}
-	require.NoError(t, polPub.EntityGraph.AddInlineCedarPolicy("hold-by-cat", []byte(cedarByCategory)))
-	srvPub := NewServer(polPub, nil, Options{Mode: ModeShadow, IPClassifiers: []IPClassifier{swarmCls}})
-	defer func() { _ = srvPub.Close() }()
-	rcPub, _ := srvPub.EvaluateHTTPHeadersWithOptions(
+	polPubPure.EntityGraph = EntityGraphConfig{Enabled: true, HoldAction: EntityHoldBlock, PublicAccountless: true}
+	require.NoError(t, polPubPure.EntityGraph.AddInlineCedarPolicy("hold-by-cat", []byte(cedarByCategory)))
+	srvPubPure := NewServer(polPubPure, nil, Options{Mode: ModeShadow, IPClassifiers: []IPClassifier{swarmCls}})
+	defer func() { _ = srvPubPure.Close() }()
+	rcPubPure, _ := srvPubPure.EvaluateHTTPHeadersWithOptions(
 		http.MethodPost, "/api/apply", map[string]string{"content-type": "application/json"}, false,
 		HTTPRequestOptions{Context: context.Background(), VerifiedClientIP: "45.153.126.223", VerifiedClientIPSet: true},
 	)
-	decPub := srvPub.EvaluateHTTPBody(rcPub, []byte(`{"x":1}`), false)
-	assert.Equal(t, HTTPActionContinue, decPub.Action)
-	assert.False(t, rcPub.EntityHold)
+	decPubPure := srvPubPure.EvaluateHTTPBody(rcPubPure, []byte(`{"x":1}`), false)
+	assert.Equal(t, HTTPActionContinue, decPubPure.Action)
+	assert.False(t, rcPubPure.EntityHold)
 }
 
 func BenchmarkPrefixIPClassifierRadixTrie3000CIDRs(b *testing.B) {

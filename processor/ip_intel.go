@@ -166,12 +166,7 @@ var (
 			"64:ff9b::/96",
 			"64:ff9b:1::/48",
 			"100::/64",
-			"2001::/32",
-			"2001:2::/48",
-			"2001:3::/32",
-			"2001:4:112::/48",
-			"2001:10::/28",
-			"2001:20::/28",
+			"2001::/23",
 			"2001:db8::/32",
 			"2002::/16",
 			"2620:4f:8000::/48",
@@ -507,17 +502,26 @@ func (c *PrefixIPClassifier) VerifiesAIProvider(family string, now time.Time) bo
 	return s.verified.verifies(family, now)
 }
 
-// Replace atomically replaces the classifier's prefix snapshot while preserving its current
-// verified AI provider family configuration.
+// Replace atomically replaces the classifier's prefix snapshot while preserving whichever
+// verified AI provider family metadata is active on the snapshot actually being replaced.
 func (c *PrefixIPClassifier) Replace(entries []PrefixIntelEntry) error {
 	if c == nil {
 		return errors.New("nil PrefixIPClassifier")
 	}
-	var existingVerified *verifiedFamiliesSnapshot
-	if cur := c.snap.Load(); cur != nil {
-		existingVerified = cur.verified
+	base, err := c.buildSnapshot(entries, nil)
+	if err != nil {
+		return err
 	}
-	return c.replaceSnapshot(entries, existingVerified)
+	for {
+		cur := c.snap.Load()
+		next := *base
+		if cur != nil {
+			next.verified = cur.verified
+		}
+		if c.snap.CompareAndSwap(cur, &next) {
+			return nil
+		}
+	}
 }
 
 // ReplaceWithVerifiedAIProviders atomically publishes both prefix ranges and verified AI
@@ -527,17 +531,22 @@ func (c *PrefixIPClassifier) ReplaceWithVerifiedAIProviders(entries []PrefixInte
 	if c == nil {
 		return errors.New("nil PrefixIPClassifier")
 	}
-	return c.replaceSnapshot(entries, normalizeVerifiedFamilies(families))
+	s, err := c.buildSnapshot(entries, normalizeVerifiedFamilies(families))
+	if err != nil {
+		return err
+	}
+	c.snap.Store(s)
+	return nil
 }
 
-func (c *PrefixIPClassifier) replaceSnapshot(entries []PrefixIntelEntry, verified *verifiedFamiliesSnapshot) error {
+func (c *PrefixIPClassifier) buildSnapshot(entries []PrefixIntelEntry, verified *verifiedFamiliesSnapshot) (*prefixSnapshot, error) {
 	s := &prefixSnapshot{
 		hosts:    make(map[netip.Addr][]IPIntelMatch),
 		verified: verified,
 	}
 	for i, ent := range entries {
 		if !ent.Prefix.IsValid() {
-			return fmt.Errorf("entries[%d]: invalid prefix", i)
+			return nil, fmt.Errorf("entries[%d]: invalid prefix", i)
 		}
 		pfx := ent.Prefix.Masked()
 		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
@@ -569,8 +578,7 @@ func (c *PrefixIPClassifier) replaceSnapshot(entries []PrefixIntelEntry, verifie
 			s.cidrCount++
 		}
 	}
-	c.snap.Store(s)
-	return nil
+	return s, nil
 }
 
 // EntryCount returns the total number of host and CIDR entries currently loaded.
@@ -721,6 +729,10 @@ func (s *Server) PublishIPDecisionWithStatus(in IPDecisionInput) (published bool
 	}
 
 	now := time.Now()
+	expUnix := now.Add(ttl).Unix()
+	if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
+		expUnix++
+	}
 	ipHash := s.HashIPForDecision(addr.String())
 	dec := ActiveDecision{
 		Scope:     ScopeIP,
@@ -729,7 +741,7 @@ func (s *Server) PublishIPDecisionWithStatus(in IPDecisionInput) (published bool
 		ActorType: actorType,
 		Reason:    sanitizeLogValue(in.Reason, maxDecisionReasonLen),
 		Source:    cmp.Or(sanitizeLogValue(in.Source, maxDecisionSourceLen), "ip_intel"),
-		ExpiresAt: now.Add(ttl).Unix(),
+		ExpiresAt: expUnix,
 	}
 	if valErr := dec.Validate(now); valErr != nil {
 		return false, false, valErr
@@ -848,6 +860,7 @@ func (s *Server) evaluateIPIntel(rc *RequestContext) {
 	if len(matches) > 0 {
 		rc.IPIntelMatches = matches
 		bestRank := -1
+		bestNonSwarmRank := -1
 		var tags []string
 		for _, m := range matches {
 			cat := normalizeIPIntelCategory(m.Category)
@@ -860,11 +873,17 @@ func (s *Server) evaluateIPIntel(rc *RequestContext) {
 					familyMatched = true
 				}
 			}
-			if r := ipIntelCategoryRank(cat); r > bestRank {
+			r := ipIntelCategoryRank(cat)
+			if r > bestRank {
 				bestRank = r
 				rc.IPIntelCategory = cat
 				rc.IPIntelGroup = m.Group
 				rc.IPIntelProvider = m.Provider
+			}
+			if cat != IPIntelCategoryKnownSwarm && r > bestNonSwarmRank {
+				bestNonSwarmRank = r
+				rc.IPIntelNonSwarmCategory = cat
+				rc.IPIntelNonSwarmGroup = m.Group
 			}
 			for _, t := range m.Tags {
 				if t != "" && !slices.Contains(tags, t) {
@@ -873,7 +892,7 @@ func (s *Server) evaluateIPIntel(rc *RequestContext) {
 			}
 		}
 		rc.IPIntelTags = tags
-		s.incIPIntelMatch(rc.IPIntelCategory)
+		s.incIPIntelMatch(rc.IPIntelCategory, rc.IPIntelVerifiedAIProvider)
 	}
 
 	// Spoofed AI UA detection: only when a live verifier confirms complete, non-expired IP

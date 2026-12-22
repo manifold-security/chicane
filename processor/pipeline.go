@@ -158,6 +158,8 @@ type RequestContext struct {
 	IPIntelCategory             IPIntelCategory
 	IPIntelGroup                string
 	IPIntelProvider             string
+	IPIntelNonSwarmCategory     IPIntelCategory
+	IPIntelNonSwarmGroup        string
 	IPIntelTags                 []string
 	IPIntelKnownSwarm           bool
 	IPIntelVerifiedAIProvider   bool

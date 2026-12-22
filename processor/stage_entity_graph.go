@@ -438,6 +438,8 @@ func (s *EntityGraphStage) extractEvent(rc *RequestContext, route *entityRouteCo
 		IPIntelVerifiedAIProvider: rc.IPIntelVerifiedAIProvider,
 		IPIntelCategory:           string(rc.IPIntelCategory),
 		IPIntelGroup:              rc.IPIntelGroup,
+		IPIntelNonSwarmCategory:   string(rc.IPIntelNonSwarmCategory),
+		IPIntelNonSwarmGroup:      rc.IPIntelNonSwarmGroup,
 		SchemaRepair:              rc.HasSessionConfirmedSchemaRepair(),
 	}
 	setErr := func(field, reason string) {

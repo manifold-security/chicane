@@ -196,24 +196,29 @@ func (ds *DecisionStore) PublishWithStatus(dec ActiveDecision, now time.Time) (p
 		return false, false
 	}
 
+	var payloadStr string
+	var ttlSec int
 	if ds.redis.Enabled() {
 		if payload, err := json.Marshal(dec); err == nil {
-			ttlSec := max(int(ttl.Seconds()), int(minDecisionTTL.Seconds()))
-			if !ds.redis.TrySetEXAsync(ds.redisKey(dec.Scope, dec.Value), string(payload), ttlSec) {
-				ds.caches.droppedWrites.Add(1)
-				mirrorDropped = true
-			}
+			payloadStr = string(payload)
+			ttlSec = max(int(ttl.Seconds()), int(minDecisionTTL.Seconds()))
 		}
 	}
 
 	ck := decisionCacheKey(dec.Scope, dec.Value)
+	ds.caches.mu.Lock()
+	if payloadStr != "" {
+		if !ds.redis.TrySetEXAsync(ds.redisKey(dec.Scope, dec.Value), payloadStr, ttlSec) {
+			ds.caches.droppedWrites.Add(1)
+			mirrorDropped = true
+		}
+	}
 	entry := cachedDecision{
 		decision:      dec,
 		refreshAfter:  now.Add(ds.cacheSyncTT).UnixMilli(),
 		localWriteAt:  now.UnixNano(),
 		mirrorDropped: mirrorDropped,
 	}
-	ds.caches.mu.Lock()
 	ds.caches.posCache.Add(ck, entry)
 	ds.caches.negCache.Remove(ck)
 	ds.caches.mu.Unlock()

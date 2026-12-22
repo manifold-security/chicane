@@ -260,7 +260,7 @@ func newAdminAndHealthServers(
 			return
 		}
 		var req struct {
-			Policy    string                      `json:"policy,omitempty"`
+			Policy    json.RawMessage             `json:"policy,omitempty"`
 			Decisions []processor.IPDecisionInput `json:"decisions"`
 		}
 		dec := json.NewDecoder(strings.NewReader(string(body)))
@@ -271,6 +271,21 @@ func newAdminAndHealthServers(
 			_, _ = w.Write([]byte(`{"error":"invalid_json","message":"Expected JSON object with decisions array."}`))
 			return
 		}
+		var targetPolicy string
+		if len(req.Policy) > 0 {
+			if strings.TrimSpace(string(req.Policy)) == "null" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_policy","message":"policy must be a string or omitted, not null."}`))
+				return
+			}
+			if err := json.Unmarshal(req.Policy, &targetPolicy); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_policy","message":"policy must be a string."}`))
+				return
+			}
+		}
 		if len(req.Decisions) == 0 || len(req.Decisions) > 4096 {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
@@ -280,7 +295,7 @@ func newAdminAndHealthServers(
 		published := 0
 		mirrorDropped := 0
 		for i, item := range req.Decisions {
-			n, dropped, pubErr := router.PublishIPDecisionWithStatus(req.Policy, item)
+			n, dropped, pubErr := router.PublishIPDecisionWithStatus(targetPolicy, item)
 			if pubErr != nil {
 				w.Header().Set("Content-Type", "application/json")
 				w.WriteHeader(http.StatusBadRequest)

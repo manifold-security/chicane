@@ -317,14 +317,16 @@ func (s *Server) recordActorClass(cls ActorClass) {
 	}
 }
 
-func (s *Server) incIPIntelMatch(cat IPIntelCategory) {
+func (s *Server) incIPIntelMatch(cat IPIntelCategory, verifiedAI bool) {
 	s.stats.IPIntelMatches.Add(1)
+	if verifiedAI {
+		s.stats.IPIntelVerifiedAIProvider.Add(1)
+	}
 	switch cat {
 	case IPIntelCategoryKnownSwarm:
 		s.stats.IPIntelKnownSwarm.Add(1)
 		s.metrics.ipIntelKnownSwarm.Inc()
 	case IPIntelCategoryAIProviderEgress:
-		s.stats.IPIntelVerifiedAIProvider.Add(1)
 		s.metrics.ipIntelAIProvider.Inc()
 	case IPIntelCategoryProxy:
 		s.metrics.ipIntelProxy.Inc()

@@ -107,7 +107,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.HeaderIdentityConflict = anomalies.identityConflict
 	rc.FetchMetadataConflict = anomalies.fetchConflict
 	rc.HeadlessClientHints = anomalies.headlessCH
-	hasSecFetch := rc.Headers["sec-fetch-site"] != "" && !anomalies.any()
+	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
 	hasBrowserNav := !rc.IsStatic && !anomalies.any() && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string
 	if s.asyncStage != nil && !rc.IsStatic && !rc.DeferStaticCredit {

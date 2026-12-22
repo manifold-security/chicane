@@ -309,7 +309,7 @@ func detectHeaderAnomalies(hdrs map[string]string, ua string) headerAnomalies {
 		if chUA != "" {
 			chChromium := containsCHBrand(chUA, "chromium") ||
 				containsCHBrand(chUA, "headlesschrome") ||
-				strings.Contains(chUA, "google chrome")
+				containsCHBrand(chUA, "google chrome")
 			chFirefox := containsCHBrand(chUA, "firefox")
 			if (uaFirefox && !uaChromium && chChromium) || (uaChromium && !uaFirefox && chFirefox) {
 				out.identityConflict = true
@@ -349,23 +349,19 @@ func detectHeaderAnomalies(hdrs map[string]string, ua string) headerAnomalies {
 	return out
 }
 
-// containsCHBrand matches a lowercased brand token inside an RFC 8941 Sec-CH-UA header
-// (where brands are quoted strings like `"HeadlessChrome";v="131"`).
-func containsCHBrand(chLow, tok string) bool {
-	offset := 0
-	for offset <= len(chLow)-len(tok) {
-		rel := strings.Index(chLow[offset:], tok)
-		if rel < 0 {
-			return false
+// containsCHBrand parses comma-separated RFC 8941 Sec-CH-UA brand items (e.g.
+// `"Google Chrome";v="131", "Chromium";v="131"`) and compares complete unquoted brand names
+// so parameter values or composite brand names like `"Acme HeadlessChrome"` do not false-positive.
+func containsCHBrand(chLow, target string) bool {
+	for item := range strings.SplitSeq(chLow, ",") {
+		brandPart, _, _ := strings.Cut(strings.TrimSpace(item), ";")
+		brandPart = strings.TrimSpace(brandPart)
+		if len(brandPart) >= 2 && brandPart[0] == '"' && brandPart[len(brandPart)-1] == '"' {
+			brandPart = strings.TrimSpace(brandPart[1 : len(brandPart)-1])
 		}
-		start := offset + rel
-		end := start + len(tok)
-		leftOK := start == 0 || chLow[start-1] == '"' || chLow[start-1] == ' ' || chLow[start-1] == '\t' || chLow[start-1] == ',' || chLow[start-1] == ';'
-		rightOK := end == len(chLow) || chLow[end] == '"' || chLow[end] == ' ' || chLow[end] == '\t' || chLow[end] == ';' || chLow[end] == ',' || chLow[end] == '/'
-		if leftOK && rightOK {
+		if brandPart == target {
 			return true
 		}
-		offset = start + 1
 	}
 	return false
 }
@@ -483,16 +479,23 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 	}
 	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
 	nonURLLow := strings.ToLower(nonURL)
+	matchedAICrawler := false
+	providerFamily := ""
 	for _, tok := range aiCrawlerUATokens {
-		if strings.Contains(uaLow, tok) {
-			fam := ""
-			if containsProductToken(nonURLLow, tok) {
-				fam = aiProviderFamilyForToken(tok)
+		if containsProductToken(nonURLLow, tok) {
+			matchedAICrawler = true
+			if fam := aiProviderFamilyForToken(tok); fam != "" {
+				providerFamily = fam
+				break
 			}
-			return uaClassInfo{
-				kind:             uaKindAICrawler,
-				aiProviderFamily: fam,
-			}
+		} else if strings.Contains(uaLow, tok) {
+			matchedAICrawler = true
+		}
+	}
+	if matchedAICrawler {
+		return uaClassInfo{
+			kind:             uaKindAICrawler,
+			aiProviderFamily: providerFamily,
 		}
 	}
 	// Check explicit security scanners before benign crawler tokens so spoofed scanner UAs
