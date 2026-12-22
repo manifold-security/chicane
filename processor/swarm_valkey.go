@@ -33,6 +33,7 @@ type swarmAlertMeta struct {
 	sessionHash   string
 	actorClass    ActorClass
 	routeTemplate string
+	suppressAlert bool
 }
 
 type swarmRedisWriteOp struct {
@@ -190,6 +191,20 @@ func (m *valkeySwarmMirror) workerTimeout() time.Duration {
 	return max(m.redis.asyncOpTimeout(), swarmWorkerBatchTimeout)
 }
 
+func mergeSwarmAlertMeta(prev swarmAlertMeta, hadPrev bool, next swarmAlertMeta) swarmAlertMeta {
+	if !hadPrev {
+		return next
+	}
+	// Preserve metadata from an alert-eligible request whenever one is present in a coalesced batch.
+	if !prev.suppressAlert && next.suppressAlert {
+		return prev
+	}
+	if prev.suppressAlert && !next.suppressAlert {
+		return next
+	}
+	return next
+}
+
 func (m *valkeySwarmMirror) DeferWrite(keys []string, sessionHash string, nowMs int64, meta swarmAlertMeta) {
 	if m == nil || len(keys) == 0 || sessionHash == "" {
 		return
@@ -220,12 +235,13 @@ func (m *valkeySwarmMirror) DeferWrite(keys []string, sessionHash string, nowMs 
 		if prev, exists := db.sessions[sessionHash]; exists {
 			if nowMs > prev {
 				db.sessions[sessionHash] = nowMs
-				db.meta = meta
+				db.meta = mergeSwarmAlertMeta(db.meta, len(db.sessions) > 0, meta)
 				added = true
 			}
 		} else if len(db.sessions) < maxSwarmSessionsPerBucket {
+			hadPrev := len(db.sessions) > 0
 			db.sessions[strings.Clone(sessionHash)] = nowMs
-			db.meta = meta
+			db.meta = mergeSwarmAlertMeta(db.meta, hadPrev, meta)
 			added = true
 		} else {
 			var oldestSess string
@@ -241,7 +257,7 @@ func (m *valkeySwarmMirror) DeferWrite(keys []string, sessionHash string, nowMs 
 			if !first && nowMs > oldestTS {
 				delete(db.sessions, oldestSess)
 				db.sessions[strings.Clone(sessionHash)] = nowMs
-				db.meta = meta
+				db.meta = mergeSwarmAlertMeta(db.meta, true, meta)
 				added = true
 			} else {
 				m.drops.Add(1)
@@ -532,7 +548,8 @@ func (m *valkeySwarmMirror) flushWriteBatch(first swarmRedisWriteOp) {
 			}
 			if prev, exists := sm[op.sessionHash]; !exists || op.nowMs > prev {
 				sm[op.sessionHash] = op.nowMs
-				metaByKey[k] = op.meta
+				prevMeta, hadMeta := metaByKey[k]
+				metaByKey[k] = mergeSwarmAlertMeta(prevMeta, hadMeta, op.meta)
 			}
 		}
 	}

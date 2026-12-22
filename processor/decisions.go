@@ -156,10 +156,11 @@ func (ds *DecisionStore) redisKey(scope DecisionScope, value string) string {
 	return ds.keyPrefix + "dec:" + string(scope) + ":" + value
 }
 
-// Publish stores a decision locally and mirrors it asynchronously to Valkey/Redis with bounded TTL.
-func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
+// Publish stores a decision locally and mirrors it asynchronously to Valkey/Redis with bounded TTL,
+// returning whether the local publish succeeded and whether the async Valkey mirror enqueue dropped.
+func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) (published bool, mirrorDropped bool) {
 	if ds == nil {
-		return false
+		return false, false
 	}
 	dec.Value = strings.TrimSpace(dec.Value)
 	dec.Source = sanitizeLogValue(cmp.Or(strings.TrimSpace(dec.Source), "extproc"), maxDecisionSourceLen)
@@ -177,7 +178,7 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
 	} else {
 		remainingSec := dec.ExpiresAt - now.Unix()
 		if remainingSec < int64(minDecisionTTL.Seconds()) {
-			return false
+			return false, false
 		}
 		ttl = time.Duration(remainingSec) * time.Second
 		if ttl > maxDecisionTTL {
@@ -186,32 +187,36 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) bool {
 		}
 	}
 	if err := dec.Validate(now); err != nil {
-		return false
+		return false, false
 	}
 
-	mirrorDropped := false
+	var payloadStr string
+	var ttlSec int
 	if ds.redis.Enabled() {
 		if payload, err := json.Marshal(dec); err == nil {
-			ttlSec := max(int(ttl.Seconds()), int(minDecisionTTL.Seconds()))
-			if !ds.redis.TrySetEXAsync(ds.redisKey(dec.Scope, dec.Value), string(payload), ttlSec) {
-				ds.caches.droppedWrites.Add(1)
-				mirrorDropped = true
-			}
+			payloadStr = string(payload)
+			ttlSec = max(int(ttl.Seconds()), int(minDecisionTTL.Seconds()))
 		}
 	}
 
 	ck := decisionCacheKey(dec.Scope, dec.Value)
+	ds.caches.mu.Lock()
+	if payloadStr != "" {
+		if !ds.redis.TrySetEXAsync(ds.redisKey(dec.Scope, dec.Value), payloadStr, ttlSec) {
+			ds.caches.droppedWrites.Add(1)
+			mirrorDropped = true
+		}
+	}
 	entry := cachedDecision{
 		decision:      dec,
 		refreshAfter:  now.Add(ds.cacheSyncTT).UnixMilli(),
 		localWriteAt:  now.UnixNano(),
 		mirrorDropped: mirrorDropped,
 	}
-	ds.caches.mu.Lock()
 	ds.caches.posCache.Add(ck, entry)
 	ds.caches.negCache.Remove(ck)
 	ds.caches.mu.Unlock()
-	return true
+	return true, mirrorDropped
 }
 
 // Lookup checks candidate (scope, value) keys in strict priority order. Higher-priority uncached

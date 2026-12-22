@@ -375,12 +375,17 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	if rc.EntityRoute != nil {
 		routeTemplate = rc.EntityRoute.routeTemplate
 	}
+	// Keep collecting breadth for policy/entity-graph evaluation, but suppress noisy alert
+	// emissions for uncorroborated verified official AI provider egress (e.g. ChatGPT-User /
+	// Claude SAIL shared egress) unless it matched a known swarm IOC, spoofed a UA, or hit decoys.
+	suppressAlert := rc.IPIntelVerifiedAIProvider && !rc.IPIntelKnownSwarm && !rc.IPIntelSpoofedAIUA && !rc.CanaryTripped && !rc.ReconConfirmed
 	meta := swarmAlertMeta{
 		mode:          rc.Mode,
 		method:        rc.Method,
 		sessionHash:   rc.SessionHash,
 		actorClass:    rc.Actor.Class,
 		routeTemplate: routeTemplate,
+		suppressAlert: suppressAlert,
 	}
 
 	if s.swarm.mirror != nil {
@@ -535,7 +540,7 @@ func (s *Server) handleSwarmAlertResult(alert swarmAlertOp, emit bool) {
 // cross-replica Valkey mirror is active, dispatches the SET NX dedup check to the background
 // worker so request stages never wait on alert RPCs.
 func (s *Server) maybeEmitSwarmAlert(key, scope string, count int, nowMs int64, meta swarmAlertMeta) {
-	if s.swarm == nil || !s.swarm.tryClaimAlert(key, nowMs) {
+	if s.swarm == nil || meta.suppressAlert || !s.swarm.tryClaimAlert(key, nowMs) {
 		return
 	}
 	if s.swarm.mirror != nil {

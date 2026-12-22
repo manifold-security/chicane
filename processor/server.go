@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"maps"
 	"net/http"
@@ -387,7 +388,9 @@ type Options struct {
 	StripScannerHeader          bool                 // strips x-chicane-scanner-token across all policies when any sibling policy configures scanner allowlist tokens
 	IntelWebhookURL             string               // optional HTTPS (or loopback HTTP) webhook receiving confirmed high-confidence attacker intel records
 	IntelWebhookSecret          string               // HMAC-SHA256 secret signing X-Chicane-Signature on intel webhook deliveries (required when IntelWebhookURL is set)
+	IPClassifiers               []IPClassifier       // optional hot-path read-only IP intelligence classifiers evaluated in registration order
 	sharedIntelWebhook          *intelWebhookPusher  // internal router-shared webhook pusher
+	routerOwnedIPClassifiers    bool                 // true when Router owns closing any io.Closer IPClassifiers
 }
 
 // Stats tracks live Envoy ext_proc defense & actor attribution counters for JSON stats snapshots.
@@ -443,6 +446,10 @@ type Stats struct {
 	ActorClassicScript         atomic.Int64
 	ActorAIAgent               atomic.Int64
 	ActorUnknown               atomic.Int64
+	IPIntelMatches             atomic.Int64
+	IPIntelKnownSwarm          atomic.Int64
+	IPIntelVerifiedAIProvider  atomic.Int64
+	IPIntelSpoofedAIUA         atomic.Int64
 }
 
 type routeKey struct {
@@ -578,6 +585,8 @@ type Server struct {
 	hasHTMLBreadcrumbs          bool
 	cachedPersonaDomain         string
 	legacyHexCanaries           bool
+	ipClassifiers               []IPClassifier
+	routerOwnedIPClassifiers    bool
 }
 
 // NewServer constructs a policy-driven Envoy ext_proc gRPC server with composable default stages.
@@ -707,6 +716,8 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		formRoutes:                  map[string]struct{}{},
 		protectedWrites:             map[routeKey]protectedWriteConfig{},
 		entityRoutes:                map[routeKey]*entityRouteConfig{},
+		ipClassifiers:               slices.Clone(cfg.IPClassifiers),
+		routerOwnedIPClassifiers:    cfg.routerOwnedIPClassifiers,
 	}
 	if cfg.PolicyNamespace {
 		s.redisPrefix = "p:" + pol.Name + ":"
@@ -980,10 +991,18 @@ func (s *Server) Close() error {
 	if s.attackerIntel != nil {
 		s.attackerIntel.Close()
 	}
-	if err := s.redis.Close(); err != nil {
-		return fmt.Errorf("close server: %w", err)
+	var closeErr error
+	if !s.routerOwnedIPClassifiers {
+		for _, cls := range s.ipClassifiers {
+			if closer, ok := cls.(io.Closer); ok {
+				closeErr = errors.Join(closeErr, closer.Close())
+			}
+		}
 	}
-	return nil
+	if err := s.redis.Close(); err != nil {
+		return errors.Join(closeErr, fmt.Errorf("close server: %w", err))
+	}
+	return closeErr
 }
 
 // MetricsHandler returns the Prometheus /metrics HTTP handler backed by client_golang.
@@ -1594,7 +1613,8 @@ func (s *Server) attestedSwarmJA4(rc *RequestContext) string {
 
 // PublishDecision inserts a canonical ActiveDecision into the local LRU and mirrors it to Valkey.
 func (s *Server) PublishDecision(dec ActiveDecision) bool {
-	return s.decisions.Publish(dec, time.Now())
+	ok, _ := s.decisions.Publish(dec, time.Now())
+	return ok
 }
 
 func (s *Server) StatsSnapshot() map[string]any {
@@ -1686,6 +1706,10 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"swarm_mirror_drops":        s.swarm.DroppedMirrorWrites(),
 		"settlement_pending":        pending,
 		"settlement_voided":         voided,
+		"ip_intel_matches":          s.stats.IPIntelMatches.Load(),
+		"ip_intel_known_swarm":      s.stats.IPIntelKnownSwarm.Load(),
+		"ip_intel_verified_ai":      s.stats.IPIntelVerifiedAIProvider.Load(),
+		"ip_intel_spoofed_ai_ua":    s.stats.IPIntelSpoofedAIUA.Load(),
 		"actor_breakdown": map[string]int64{
 			"human":          s.stats.ActorHuman.Load(),
 			"classic_script": s.stats.ActorClassicScript.Load(),

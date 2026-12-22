@@ -189,40 +189,46 @@ type EntityGraphConfig struct {
 // EntityEvent stores HMAC-pseudonymized entity identifiers extracted from a single HTTP request.
 // Raw PII values are never persisted on RequestContext, in memory, or in logs.
 type EntityEvent struct {
-	priorAccount           map[string]int64
-	Action                 string
-	RouteTemplate          string // configured policy route path/template (never raw request path with PII segments)
-	IsProtected            bool
-	AccountConfigured      bool
-	TimestampMs            int64
-	Account                string
-	Session                string
-	Destination            string
-	DestinationExclusive   bool
-	Credential             string
-	CredentialExclusive    bool
-	Resource               string
-	ResourceExclusive      bool
-	TransactionID          string
-	TransactionIDExtracted bool
-	SLSAVerified           bool
-	SLSAPresent            bool
-	CITrusted              bool
-	CIPresent              bool
-	ProvenanceTrusted      bool
-	EntityMultiParty       bool
-	ReconTainted           bool
-	CanaryIPTainted        bool
-	SwarmSessions          int64
-	SwarmElevated          bool
-	SchemaRepair           bool
-	StagedUnconfirmed      bool
-	MissingAccount         bool
-	ExtractionError        string
-	InflightID             uint64
-	InflightMirrorKeys     []string
-	InflightMember         string
-	GraphIndexed           bool
+	priorAccount              map[string]int64
+	Action                    string
+	RouteTemplate             string // configured policy route path/template (never raw request path with PII segments)
+	IsProtected               bool
+	AccountConfigured         bool
+	TimestampMs               int64
+	Account                   string
+	Session                   string
+	Destination               string
+	DestinationExclusive      bool
+	Credential                string
+	CredentialExclusive       bool
+	Resource                  string
+	ResourceExclusive         bool
+	TransactionID             string
+	TransactionIDExtracted    bool
+	SLSAVerified              bool
+	SLSAPresent               bool
+	CITrusted                 bool
+	CIPresent                 bool
+	ProvenanceTrusted         bool
+	EntityMultiParty          bool
+	ReconTainted              bool
+	CanaryIPTainted           bool
+	SwarmSessions             int64
+	SwarmElevated             bool
+	IPIntelKnownSwarm         bool
+	IPIntelVerifiedAIProvider bool
+	IPIntelCategory           string
+	IPIntelGroup              string
+	IPIntelNonSwarmCategory   string
+	IPIntelNonSwarmGroup      string
+	SchemaRepair              bool
+	StagedUnconfirmed         bool
+	MissingAccount            bool
+	ExtractionError           string
+	InflightID                uint64
+	InflightMirrorKeys        []string
+	InflightMember            string
+	GraphIndexed              bool
 }
 
 // cedarPolicySet wraps a compiled Cedar policy file.
@@ -2252,16 +2258,26 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 		resKey = "res:" + ev.Resource
 	}
 
-	// Mask shared-network signals (canaryIPTainted, swarmElevated, swarmSessions) in Cedar context
-	// for public_accountless policies, since those policies have no account/destination/credential
-	// entities to corroborate NAT-shared egress signals (audit telemetry still retains ev.*).
+	// Mask shared-network signals (canaryIPTainted, swarmElevated, swarmSessions, ipIntelKnownSwarm)
+	// in Cedar context for public_accountless policies, since those policies have no
+	// account/destination/credential entities to corroborate NAT-shared egress signals
+	// (audit telemetry still retains ev.*). When masking a known_swarm match, also clear
+	// ipIntelCategory and ipIntelGroup so rules cannot read the masked swarm signal indirectly.
 	ctxCanaryIP := ev.CanaryIPTainted
 	ctxSwarmSessions := ev.SwarmSessions
 	ctxSwarmElevated := ev.SwarmElevated
+	ctxIPIntelKnownSwarm := ev.IPIntelKnownSwarm
+	ctxIPIntelCategory := ev.IPIntelCategory
+	ctxIPIntelGroup := ev.IPIntelGroup
 	if g.publicAccountless {
 		ctxCanaryIP = false
 		ctxSwarmSessions = 0
 		ctxSwarmElevated = false
+		if ctxIPIntelKnownSwarm || ctxIPIntelCategory == string(IPIntelCategoryKnownSwarm) {
+			ctxIPIntelKnownSwarm = false
+			ctxIPIntelCategory = ev.IPIntelNonSwarmCategory
+			ctxIPIntelGroup = ev.IPIntelNonSwarmGroup
+		}
 	}
 
 	if ev.InflightID != 0 {
@@ -2333,20 +2349,24 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 		ev.EntityMultiParty = isEntityMultiParty(dstRec, crdRec, resRec)
 		ev.priorAccount = latestActions(accRecs, atMs)
 		ctxRecord = cedar.NewRecord(cedar.RecordMap{
-			"mutation":         cedar.String(ev.Action),
-			"atMs":             cedar.Long(atMs),
-			"prior":            cedar.NewRecord(priorRecordMap(ev.priorAccount)),
-			"slsaVerified":     cedar.Boolean(ev.SLSAVerified),
-			"ciTrusted":        cedar.Boolean(ev.CITrusted),
-			"reconTainted":     cedar.Boolean(ev.ReconTainted),
-			"canaryIPTainted":  cedar.Boolean(ctxCanaryIP),
-			"swarmSessions":    cedar.Long(ctxSwarmSessions),
-			"swarmElevated":    cedar.Boolean(ctxSwarmElevated),
-			"schemaRepair":     cedar.Boolean(ev.SchemaRepair),
-			"extractionFailed": cedar.Boolean(ev.ExtractionError != ""),
-			"destination":      dstRec,
-			"credential":       crdRec,
-			"resource":         resRec,
+			"mutation":                  cedar.String(ev.Action),
+			"atMs":                      cedar.Long(atMs),
+			"prior":                     cedar.NewRecord(priorRecordMap(ev.priorAccount)),
+			"slsaVerified":              cedar.Boolean(ev.SLSAVerified),
+			"ciTrusted":                 cedar.Boolean(ev.CITrusted),
+			"reconTainted":              cedar.Boolean(ev.ReconTainted),
+			"canaryIPTainted":           cedar.Boolean(ctxCanaryIP),
+			"swarmSessions":             cedar.Long(ctxSwarmSessions),
+			"swarmElevated":             cedar.Boolean(ctxSwarmElevated),
+			"ipIntelKnownSwarm":         cedar.Boolean(ctxIPIntelKnownSwarm),
+			"ipIntelVerifiedAIProvider": cedar.Boolean(ev.IPIntelVerifiedAIProvider),
+			"ipIntelCategory":           cedar.String(ctxIPIntelCategory),
+			"ipIntelGroup":              cedar.String(ctxIPIntelGroup),
+			"schemaRepair":              cedar.Boolean(ev.SchemaRepair),
+			"extractionFailed":          cedar.Boolean(ev.ExtractionError != ""),
+			"destination":               dstRec,
+			"credential":                crdRec,
+			"resource":                  resRec,
 		})
 		for _, k := range keys {
 			entry := inflightEntry
@@ -2453,20 +2473,24 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 		ev.EntityMultiParty = isEntityMultiParty(dstRec, crdRec, resRec)
 		ev.priorAccount = latestActions(accRecs, atMs)
 		ctxRecord = cedar.NewRecord(cedar.RecordMap{
-			"mutation":         cedar.String(ev.Action),
-			"atMs":             cedar.Long(atMs),
-			"prior":            cedar.NewRecord(priorRecordMap(ev.priorAccount)),
-			"slsaVerified":     cedar.Boolean(ev.SLSAVerified),
-			"ciTrusted":        cedar.Boolean(ev.CITrusted),
-			"reconTainted":     cedar.Boolean(ev.ReconTainted),
-			"canaryIPTainted":  cedar.Boolean(ctxCanaryIP),
-			"swarmSessions":    cedar.Long(ctxSwarmSessions),
-			"swarmElevated":    cedar.Boolean(ctxSwarmElevated),
-			"schemaRepair":     cedar.Boolean(ev.SchemaRepair),
-			"extractionFailed": cedar.Boolean(ev.ExtractionError != ""),
-			"destination":      dstRec,
-			"credential":       crdRec,
-			"resource":         resRec,
+			"mutation":                  cedar.String(ev.Action),
+			"atMs":                      cedar.Long(atMs),
+			"prior":                     cedar.NewRecord(priorRecordMap(ev.priorAccount)),
+			"slsaVerified":              cedar.Boolean(ev.SLSAVerified),
+			"ciTrusted":                 cedar.Boolean(ev.CITrusted),
+			"reconTainted":              cedar.Boolean(ev.ReconTainted),
+			"canaryIPTainted":           cedar.Boolean(ctxCanaryIP),
+			"swarmSessions":             cedar.Long(ctxSwarmSessions),
+			"swarmElevated":             cedar.Boolean(ctxSwarmElevated),
+			"ipIntelKnownSwarm":         cedar.Boolean(ctxIPIntelKnownSwarm),
+			"ipIntelVerifiedAIProvider": cedar.Boolean(ev.IPIntelVerifiedAIProvider),
+			"ipIntelCategory":           cedar.String(ctxIPIntelCategory),
+			"ipIntelGroup":              cedar.String(ctxIPIntelGroup),
+			"schemaRepair":              cedar.Boolean(ev.SchemaRepair),
+			"extractionFailed":          cedar.Boolean(ev.ExtractionError != ""),
+			"destination":               dstRec,
+			"credential":                crdRec,
+			"resource":                  resRec,
 		})
 	}
 

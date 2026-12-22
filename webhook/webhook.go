@@ -471,16 +471,25 @@ func ValidateEndpointURL(rawURL string, disallowQuery, requireHTTPSForRemote boo
 // SanitizeSnapshot strips control characters, angle brackets, and oversized fields from a ClusterSnapshot.
 func SanitizeSnapshot(snap processor.ClusterSnapshot) processor.ClusterSnapshot {
 	clean := processor.ClusterSnapshot{
-		ClusterKey:         SanitizePromptString(snap.ClusterKey, 64),
-		SessionCount:       snap.SessionCount,
-		UserAgent:          SanitizePromptString(snap.UserAgent, maxPromptUALen),
-		ActorClass:         SanitizePromptString(snap.ActorClass, 32),
-		StaticRatio:        snap.StaticRatio,
-		SwarmSessions:      snap.SwarmSessions,
-		SwarmScope:         SanitizePromptString(snap.SwarmScope, 16),
-		SessionCookieBound: snap.SessionCookieBound,
-		ReconTainted:       snap.ReconTainted,
-		CanaryIPTainted:    snap.CanaryIPTainted,
+		ClusterKey:                SanitizePromptString(snap.ClusterKey, 64),
+		SessionCount:              snap.SessionCount,
+		UserAgent:                 SanitizePromptString(snap.UserAgent, maxPromptUALen),
+		ActorClass:                SanitizePromptString(snap.ActorClass, 32),
+		StaticRatio:               snap.StaticRatio,
+		SwarmSessions:             snap.SwarmSessions,
+		SwarmScope:                SanitizePromptString(snap.SwarmScope, 16),
+		SessionCookieBound:        snap.SessionCookieBound,
+		ReconTainted:              snap.ReconTainted,
+		CanaryIPTainted:           snap.CanaryIPTainted,
+		IPIntelCategory:           SanitizePromptString(snap.IPIntelCategory, 32),
+		IPIntelGroup:              SanitizePromptString(snap.IPIntelGroup, 128),
+		IPIntelProvider:           SanitizePromptString(snap.IPIntelProvider, 128),
+		IPIntelKnownSwarm:         snap.IPIntelKnownSwarm,
+		IPIntelVerifiedAIProvider: snap.IPIntelVerifiedAIProvider,
+		IPIntelSpoofedAIUA:        snap.IPIntelSpoofedAIUA,
+		HeaderIdentityConflict:    snap.HeaderIdentityConflict,
+		FetchMetadataConflict:     snap.FetchMetadataConflict,
+		HeadlessClientHints:       snap.HeadlessClientHints,
 	}
 	clean.Trajectory.Score = snap.Trajectory.Score
 	clean.Trajectory.FormOnly = snap.Trajectory.FormOnly
