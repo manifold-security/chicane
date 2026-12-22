@@ -164,7 +164,8 @@ rules:
 
 **Available CEL variables:**
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)
-- `headers` (`map<string, string>`, lowercase keys)
+- `decoded_query` (`string`): the query string percent-decoded once with `+` as space, so `?id=acct%2Dadmin` reads `id=acct-admin`. Match parameter values here. `raw_path` keeps the bytes as sent, and a rule on it misses any encoded spelling the origin accepts
+- `headers` (`map<string, string>`, lowercase keys). When a header arrives on several lines with different values, the rules run against three readings of it: the last line, the first line, and all lines joined by `, `, because origins differ on which they act on. The request gets the most restrictive result: a `shadow`, `labyrinth` or `decoy` match on any reading wins over `observe`, and an `allow` holds only if every reading ends in `allow`. An `actor_type` label never relaxes the client's class on the strength of one line: an `observe` rule that sets `human`, or `unknown` for a client not classed human, matches only if every reading ends in such a rule or in `allow`. A tightening label set by the last line's match always applies, also when its rule's `allow` is withheld; the rule is then recorded as an `observe` match. The extra readings spend what the last-line pass leaves of the per-request cost budget; if it runs out, the last-line result stands, minus any `allow` or relaxing label. `user_agent`, `content_type` and `sec_fetch_site` follow the same readings
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped` (`bool`)
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)

@@ -99,6 +99,7 @@ type HTTPRequestOptions struct {
 	DuplicateOriginVerify       bool
 	DuplicateHeaders            map[string]struct{}
 	ConnectionHeaders           map[string]struct{}
+	RepeatedHeaderLines         map[string][]string
 	CloudFrontJA4               string
 	SyntheticAuthHeaderValues   []string
 	SyntheticAuthHeaderOverflow bool
@@ -191,6 +192,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		DuplicateOriginVerify:       opts.DuplicateOriginVerify,
 		DuplicateHeaders:            opts.DuplicateHeaders,
 		ConnectionHeaders:           opts.ConnectionHeaders,
+		RepeatedHeaderLines:         opts.RepeatedHeaderLines,
 		CloudFrontJA4:               opts.CloudFrontJA4,
 		ClientIP:                    opts.ClientIP,
 		ClientIPResolved:            opts.ClientIPResolved,
@@ -501,4 +503,39 @@ func httpImmediateFromEnvoy(resp *extprocv3.ProcessingResponse) *HTTPImmediate {
 		Headers:    hdrs,
 		Body:       imm.GetBody(),
 	}
+}
+
+// fieldLineSeparator combines several lines of one header into one value (RFC 9110 §5.3).
+const fieldLineSeparator = ", "
+
+// isMergedByAdapter reports headers whose lines the adapters already merge into Headers,
+// each with its own separator, so rules need no other reading of them.
+func isMergedByAdapter(lowerKey string) bool {
+	return lowerKey == "cookie" || lowerKey == "x-forwarded-for" || lowerKey == "accept"
+}
+
+// RepeatedHeaderLinesFromHTTP returns every line of each header sent more than once, keyed by
+// lowercase name, or nil when there is none.
+// e.g. "X-Role: admin" + "X-Role: member" → {"x-role": ["admin", "member"]}.
+// Headers keeps only the last line, yet an origin may act on the first, so CEL rules test both.
+// Allocates nothing when no header is repeated.
+func RepeatedHeaderLinesFromHTTP(hdrs http.Header) map[string][]string {
+	var repeated map[string][]string
+	for k, vals := range hdrs {
+		if len(vals) < 2 {
+			continue
+		}
+
+		lk := strings.ToLower(k)
+		if isMergedByAdapter(lk) {
+			continue
+		}
+
+		if repeated == nil {
+			repeated = map[string][]string{}
+		}
+		repeated[lk] = vals
+	}
+
+	return repeated
 }

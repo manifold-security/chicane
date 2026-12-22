@@ -129,6 +129,11 @@ func (s *Server) handleRequestHeaders(
 	reqHdrs *extprocv3.HttpHeaders,
 ) (bool, error) {
 	rc.Headers, rc.DuplicateUserAgent, rc.DuplicateOriginVerify, rc.SyntheticAuthHeaderValues, rc.SyntheticAuthHeaderOverflow, rc.DuplicateHeaders, rc.ConnectionHeaders = headerMapWithShadowMeta(reqHdrs.GetHeaders(), s.originVerifyHeader, s.shadowTrackedHeaders, s.shadowTrackedMaxLen)
+	// More lines than names means some header was repeated; only then pay for the second pass.
+	if len(reqHdrs.GetHeaders().GetHeaders()) > len(rc.Headers) {
+		rc.RepeatedHeaderLines = repeatedHeaderLines(reqHdrs.GetHeaders())
+	}
+
 	s.consumeOriginVerifyHeader(rc)
 	rc.EndOfStream = reqHdrs.GetEndOfStream()
 	rc.RawMethod = cmp.Or(rc.Headers[":method"], http.MethodGet)
@@ -1023,4 +1028,32 @@ func (s *Server) classifyRoute(rc *RequestContext) {
 		}
 		return
 	}
+}
+
+// repeatedHeaderLines is RepeatedHeaderLinesFromHTTP for an Envoy header list.
+func repeatedHeaderLines(hm *corev3.HeaderMap) map[string][]string {
+	lines := map[string][]string{}
+	for _, h := range hm.GetHeaders() {
+		k := strings.ToLower(h.GetKey())
+		if isMergedByAdapter(k) {
+			continue
+		}
+
+		val := h.GetValue()
+		if val == "" && len(h.GetRawValue()) > 0 {
+			val = string(h.GetRawValue())
+		}
+		lines[k] = append(lines[k], val)
+	}
+
+	for k, vals := range lines {
+		if len(vals) < 2 {
+			delete(lines, k)
+		}
+	}
+	if len(lines) == 0 {
+		return nil
+	}
+
+	return lines
 }

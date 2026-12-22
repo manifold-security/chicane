@@ -57,6 +57,7 @@ type RequestContext struct {
 	DuplicateOriginVerify       bool                // true when the request supplied multiple origin-verify headers
 	DuplicateHeaders            map[string]struct{} // lowercase tracked shadow required_headers supplied more than once
 	ConnectionHeaders           map[string]struct{} // lowercase tracked shadow headers nominated as hop-by-hop via Connection
+	RepeatedHeaderLines         map[string][]string // lowercase header -> every line in arrival order, for headers sent more than once (read by CEL rules)
 	OriginVerified              bool                // true when cloudfront_origin_verify_header matched in constant time (header deleted from Headers)
 	CloudFrontJA4               string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
 	ClientIP                    string              // canonical client IP when resolved at the adapter boundary

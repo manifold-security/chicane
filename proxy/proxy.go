@@ -406,6 +406,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		DuplicateOriginVerify:       dupOriginVerify,
 		DuplicateHeaders:            dupShadowHdrs,
 		ConnectionHeaders:           connShadowHdrs,
+		RepeatedHeaderLines:         repeatedHeaderLines(r, h.trustedProxy),
 		CloudFrontJA4:               candidateCFJA4,
 		SyntheticAuthHeaderValues:   synthJWTCands,
 		SyntheticAuthHeaderOverflow: synthJWTOverflow,
@@ -594,6 +595,34 @@ func resolveVerifiedProxyClientIP(r *http.Request, trustedProxy bool, trustedXFF
 	return ip
 }
 
+// isProxyMetadataHeader reports headers only a trusted fronting proxy may set (client address, scheme, TLS fingerprint).
+func isProxyMetadataHeader(lowerKey string) bool {
+	switch lowerKey {
+	case "x-forwarded-for", "x-forwarded-proto", "x-envoy-external-address", "x-ja4", "x-tls-ja4", "cloudfront-viewer-ja4-fingerprint":
+		return true
+	}
+
+	return false
+}
+
+// repeatedHeaderLines returns the repeated headers whose every line rules may read.
+// Without a trusted fronting proxy, proxy metadata is derived from the connection,
+// so the client's own copies stay hidden however many times they are sent.
+func repeatedHeaderLines(r *http.Request, trustedProxy bool) map[string][]string {
+	repeated := processor.RepeatedHeaderLinesFromHTTP(r.Header)
+	if trustedProxy {
+		return repeated
+	}
+
+	for name := range repeated {
+		if isProxyMetadataHeader(name) {
+			delete(repeated, name)
+		}
+	}
+
+	return repeated
+}
+
 func normalizeRequestHeaders(r *http.Request, trustedProxy bool) map[string]string {
 	return normalizeRequestHeadersCore(r, trustedProxy, false)
 }
@@ -605,7 +634,7 @@ func normalizeRequestHeadersCore(r *http.Request, trustedProxy, forwardAuth bool
 			continue
 		}
 		lk := strings.ToLower(k)
-		if !trustedProxy && (lk == "x-forwarded-for" || lk == "x-forwarded-proto" || lk == "x-envoy-external-address" || lk == "x-ja4" || lk == "x-tls-ja4" || lk == "cloudfront-viewer-ja4-fingerprint") {
+		if !trustedProxy && isProxyMetadataHeader(lk) {
 			continue
 		}
 		switch {
