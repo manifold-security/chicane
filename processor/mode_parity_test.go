@@ -277,7 +277,9 @@ func TestModeParityWatermarkAndCognitiveProbe(t *testing.T) {
 			assert.Equal(t, false, rec["defense.is_decoy"])
 			assert.NotEmpty(t, rec["defense.rule_id"])
 			assert.Equal(t, "/api/transfer", rec["route"])
-			assert.Equal(t, float64(http.StatusForbidden), rec["status"])
+			status, ok := rec["status"].(float64)
+			require.True(t, ok)
+			assert.Equal(t, http.StatusForbidden, int(status))
 		}
 		assert.Equal(t, 3, foundBlock)
 	})
@@ -385,7 +387,9 @@ func TestModeParityCedarEntityGraphHold(t *testing.T) {
 				assert.Equal(t, "block", rec["defense.mode"])
 				assert.Equal(t, false, rec["defense.is_decoy"])
 				assert.Equal(t, "/api/payout", rec["route"])
-				assert.Equal(t, float64(http.StatusForbidden), rec["status"])
+				status, ok := rec["status"].(float64)
+				require.True(t, ok)
+				assert.Equal(t, http.StatusForbidden, int(status))
 				assert.Contains(t, rec["defense.rule_id"], "same payout destination")
 			}
 		}

@@ -288,9 +288,10 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	if enforceRecon {
-		if rc.Mode == ModeShadow {
+		switch rc.Mode {
+		case ModeShadow:
 			s.srv.markShadowed(rc.SessionHash)
-		} else if rc.Mode == ModeDecoyAlert {
+		case ModeDecoyAlert:
 			s.srv.publishCanaryIPTaint(rc, "labyrinth_hit:"+prof.decoyID)
 		}
 	}
