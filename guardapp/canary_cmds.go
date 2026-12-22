@@ -186,8 +186,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 		return err
 	}
 	if format == "js" {
-		jsContent := cmp.Or(pack.Files["fallback-telemetry.js"], processor.BuildJSBundleLure(pack))
-		_, err = io.WriteString(eff.Stdout, jsContent)
+		_, err = io.WriteString(eff.Stdout, pack.Files["fallback-telemetry.js"])
 		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)

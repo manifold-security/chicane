@@ -155,4 +155,15 @@ func TestNormalizeASNAndSessionHeaderValidation(t *testing.T) {
 	require.Error(t, err)
 	_, err = ParsePolicyBytes([]byte("name: blank-asn\nsession:\n  cookie_name: sid\n  asn_header: \"\"\ndecoys:\n  - id: env\n    type: text_template\n    paths: [/.env]\n    body: \"K=1\\n\"\n"))
 	require.Error(t, err)
+
+	// Collision with enabled cdn_form_proof.attestation_header must be rejected.
+	polAttestConflict := &PolicySubset{
+		Name:   "attest-conflict",
+		Decoys: []DecoySpec{{ID: "env", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}},
+	}
+	polAttestConflict.Session.CookieName = "sid"
+	polAttestConflict.Session.ASNHeader = "X-Edge-Attest"
+	polAttestConflict.Session.CDNFormProof.Enabled = true
+	polAttestConflict.Session.CDNFormProof.AttestationHeader = "x-edge-attest"
+	require.Error(t, polAttestConflict.Validate())
 }

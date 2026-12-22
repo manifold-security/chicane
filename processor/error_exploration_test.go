@@ -55,7 +55,7 @@ func TestErrorDrivenExplorationMutatedRetriesAndMultiRoute(t *testing.T) {
 			"user-agent": "Mozilla/5.0",
 		}, true)
 		reqAt := baseTime.Add(time.Duration(offsetsSec[i]*1000) * time.Millisecond)
-		rc.HeaderReceivedAt = reqAt
+		rc.RequestArrivedAt = reqAt
 		sh := rc.Shard
 		sh.mu.Lock()
 		n := len(rc.Telemetry.Timestamps)
@@ -131,7 +131,7 @@ func TestErrorDrivenExplorationMutatedRetriesAndMultiRoute(t *testing.T) {
 			"cookie":     "sid=concurrent-outage-sess",
 			"user-agent": "Mozilla/5.0",
 		}, true)
-		rc.HeaderReceivedAt = batchStart
+		rc.RequestArrivedAt = batchStart
 		srv.recordErrorExplorationOnResponse(rc, http.StatusInternalServerError, batchStart.Add(time.Duration(i+1)*50*time.Millisecond))
 		assert.False(t, rc.ErrorExplorationFlagged)
 		assert.Equal(t, 0, rc.ErrorExplorationRetries)
@@ -155,4 +155,10 @@ func TestErrorDrivenExplorationMutatedRetriesAndMultiRoute(t *testing.T) {
 	assert.Equal(t, 0, retriesAfterExpiry)
 	assert.Equal(t, 0, routesAfterExpiry)
 	assert.False(t, flaggedAfterExpiry)
+
+	// 8. Query/body length-prefixing preserves boundary even with literal '|' characters, and
+	//    RequestArrivedAt is populated on ordinary ingress without entity_graph enabled.
+	assert.NotEqual(t, hashExplorationInput("/api?a|b", nil), hashExplorationInput("/api?a", []byte("b")))
+	rcArrival, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/check", map[string]string{"cookie": "sid=arrival-check"}, true)
+	assert.False(t, rcArrival.RequestArrivedAt.IsZero())
 }

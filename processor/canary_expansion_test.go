@@ -81,7 +81,7 @@ func TestJSBundleLureGenerationAndVerification(t *testing.T) {
 	assert.NotContains(t, jsSnippet, "honeypot")
 	assert.NotContains(t, jsSnippet, "canary")
 
-	// Standalone JS lure honors explicit --base-url when supplied.
+	// Standalone JS lure honors explicit --base-url when supplied, and omits endpoints when omitted.
 	standalonePack, err := GenerateStandaloneLurePack(StandaloneLureOptions{
 		BaseURL:   "https://edge.example.test/app",
 		PlantID:   "web-01",
@@ -89,6 +89,13 @@ func TestJSBundleLureGenerationAndVerification(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, standalonePack.Files["fallback-telemetry.js"], "https://edge.example.test/app/api/internal/auth/token")
+
+	standaloneNoBase, err := GenerateStandaloneLurePack(StandaloneLureOptions{
+		PlantID:   "web-01",
+		IncludeJS: true,
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, standaloneNoBase.Files["fallback-telemetry.js"], "/api/internal/auth/token")
 
 	// Token embedded inside the JS snippet verifies cryptographically back to PlantID.
 	pid, _, verified := extractVerifiedLureToken(pol.Session.HashSalt, pol.Name, jsSnippet)
@@ -128,8 +135,10 @@ func TestDecoyVHostRobotsDisallowPathsAndScaffoldOptIn(t *testing.T) {
 	_, err = ParsePolicyBytes([]byte("name: bin-robots\nhosts: [stg.example.test]\nsession:\n  cookie_name: sid\ndecoy_vhost:\n  enabled: true\n  robots_disallow_paths: [!!binary L2FkbWlu]\n"))
 	require.Error(t, err)
 
-	// intent_probe claiming /robots.txt must fail even when robots_disallow_all is false if robots_disallow_paths is set.
+	// Any decoy (not just intent_probe) claiming /robots.txt must fail when decoy_vhost serves robots.txt.
 	_, err = ParsePolicyBytes([]byte("name: robots-conflict\nhosts: [stg.example.test]\nsession:\n  cookie_name: sid\ndecoy_vhost:\n  enabled: true\n  robots_disallow_all: false\n  robots_disallow_paths: [/internal/admin]\ndecoys:\n  - id: probe\n    type: intent_probe\n    paths: [/robots.txt]\n"))
+	require.Error(t, err)
+	_, err = ParsePolicyBytes([]byte("name: robots-text-conflict\nhosts: [stg.example.test]\nsession:\n  cookie_name: sid\ndecoy_vhost:\n  enabled: true\n  robots_disallow_all: false\n  robots_disallow_paths: [/internal/admin]\ndecoys:\n  - id: txt\n    type: text_template\n    paths: [/robots.txt]\n    body: \"ok\\n\"\n"))
 	require.Error(t, err)
 }
 

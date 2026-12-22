@@ -357,6 +357,13 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	if rc.Actor.AdvisoryOnly {
 		actorClass = ActorUnknown
 	}
+	// Advisory-only identity/ASN breadth counts stay off enforcement-capable evaluator snapshots
+	// so busy shared ISPs or multi-egress API keys never influence shadow/voiding verdicts.
+	var advIdentityCount, advASNCount int
+	if advisoryOnly {
+		advIdentityCount = rc.IdentityBreadthCount
+		advASNCount = rc.ASNBreadthCount
+	}
 	enqueued := false
 	s.mu.Lock()
 	if !s.closed {
@@ -377,8 +384,8 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				SwarmSessions:             rc.SwarmSessionCount,
 				SwarmScope:                rc.SwarmScope,
 				ClientASN:                 rc.ClientASN,
-				IdentityBreadthCount:      rc.IdentityBreadthCount,
-				ASNBreadthCount:           rc.ASNBreadthCount,
+				IdentityBreadthCount:      advIdentityCount,
+				ASNBreadthCount:           advASNCount,
 				SessionCookieBound:        rc.SessionCookieBound,
 				ReconTainted:              rc.HasSessionConfirmedReconTaint(),
 				CanaryIPTainted:           rc.HasEnforcedCanaryIPTaint(),
@@ -640,6 +647,8 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 			if s.srv.logger != nil {
 				event := "async_evaluator_observe"
 				switch {
+				case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "err_explore:"):
+					event = "async_evaluator_error_exploration_advisory"
 				case item.advisoryOnly && snap.Trajectory.Score > 0:
 					event = "async_evaluator_trajectory_advisory"
 				case item.advisoryOnly:

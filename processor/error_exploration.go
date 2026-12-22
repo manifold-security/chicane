@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/binary"
 	"hash/fnv"
 	"log/slog"
 	"net/http"
@@ -20,8 +21,9 @@ const (
 type errorExploreSlot struct {
 	routeKey   uint64
 	inputHash  uint64
-	ts         float64
-	causalNext bool // true only when this request began after an earlier qualifying error on the same routeKey
+	createdAt  float64 // immutable creation timestamp used for 60s expiry (duplicate retries never extend old mutations)
+	lastErrAt  float64 // latest completion timestamp used for causal-retry comparison
+	causalNext bool    // true only when this request began after an earlier qualifying error on the same routeKey
 }
 
 func isExplorationErrorStatus(statusCode int) bool {
@@ -57,36 +59,45 @@ func hashExplorationRoute(method, routeKey string) uint64 {
 	return h.Sum64()
 }
 
-// hashExplorationInput hashes query parameters (available on all routes) and inspected request
-// bodies (available on body-buffered protected/tracked routes). Unbuffered headers-only routes
-// omit body content rather than approximating it via Content-Length.
+// hashExplorationInput hashes length-prefixed query parameters (available on all routes) and
+// inspected request bodies (available on body-buffered protected/tracked routes). Length-prefixing
+// preserves the query/body boundary even when either field contains delimiter characters.
 func hashExplorationInput(rawPath string, rawBody []byte) uint64 {
 	h := fnv.New64a()
-	if _, query, hasQ := strings.Cut(rawPath, "?"); hasQ && query != "" {
+	query := ""
+	if _, q, hasQ := strings.Cut(rawPath, "?"); hasQ {
+		query = q
 		if len(query) > errorExploreMaxBodyDigestLen {
 			query = query[:errorExploreMaxBodyDigestLen]
 		}
+	}
+	var lenBuf [8]byte
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(query)))
+	_, _ = h.Write(lenBuf[:])
+	if query != "" {
 		_, _ = h.Write([]byte(query))
 	}
-	_, _ = h.Write([]byte{'|'})
-	if len(rawBody) > 0 {
-		body := rawBody
-		if len(body) > errorExploreMaxBodyDigestLen {
-			body = body[:errorExploreMaxBodyDigestLen]
-		}
+	body := rawBody
+	if len(body) > errorExploreMaxBodyDigestLen {
+		body = body[:errorExploreMaxBodyDigestLen]
+	}
+	binary.LittleEndian.PutUint64(lenBuf[:], uint64(len(body)))
+	_, _ = h.Write(lenBuf[:])
+	if len(body) > 0 {
 		_, _ = h.Write(body)
 	}
 	return h.Sum64()
 }
 
-// pruneErrorExploration evicts error slots older than errorExploreWindowSec and recomputes live
-// counts and ErrorExplorationFlagged so expired error bursts never persist across clean traffic.
+// pruneErrorExploration evicts error slots whose creation timestamp is older than
+// errorExploreWindowSec and recomputes live counts and ErrorExplorationFlagged so expired error
+// bursts never persist across clean traffic or identical duplicate retries.
 // Caller must hold the owning session shard lock.
 func (st *SessionTelemetry) pruneErrorExploration(nowSec float64) (mutatedRetries, distinctRoutes int) {
 	cutoff := nowSec - errorExploreWindowSec
 	writeIdx := 0
 	for i := range st.errorExploreCount {
-		if st.errorExploreSlots[i].ts >= cutoff {
+		if st.errorExploreSlots[i].createdAt >= cutoff {
 			st.errorExploreSlots[writeIdx] = st.errorExploreSlots[i]
 			writeIdx++
 		}
@@ -128,19 +139,20 @@ func (st *SessionTelemetry) recordErrorExploration(reqStartSec, respSec float64,
 
 	// Check whether an identical (route, input) probe already exists in window, and whether an
 	// earlier error on the same route completed strictly before this request started (causal retry).
+	// When reqStartSec <= 0 (arrival timestamp unavailable), skip causal retry counting.
 	found := false
 	causalNext := false
 	for i := range st.errorExploreCount {
 		slot := &st.errorExploreSlots[i]
 		if slot.routeKey == routeKey {
 			if slot.inputHash == inputHash {
-				if respSec > slot.ts {
-					slot.ts = respSec
+				if respSec > slot.lastErrAt {
+					slot.lastErrAt = respSec
 				}
 				found = true
 				break
 			}
-			if reqStartSec > slot.ts {
+			if reqStartSec > 0 && reqStartSec > slot.lastErrAt {
 				causalNext = true
 			}
 		}
@@ -149,7 +161,8 @@ func (st *SessionTelemetry) recordErrorExploration(reqStartSec, respSec float64,
 		entry := errorExploreSlot{
 			routeKey:   routeKey,
 			inputHash:  inputHash,
-			ts:         respSec,
+			createdAt:  respSec,
+			lastErrAt:  respSec,
 			causalNext: causalNext,
 		}
 		if st.errorExploreCount < errorExploreMaxSlots {
@@ -158,7 +171,7 @@ func (st *SessionTelemetry) recordErrorExploration(reqStartSec, respSec float64,
 		} else {
 			oldestIdx := 0
 			for i := 1; i < st.errorExploreCount; i++ {
-				if st.errorExploreSlots[i].ts < st.errorExploreSlots[oldestIdx].ts {
+				if st.errorExploreSlots[i].createdAt < st.errorExploreSlots[oldestIdx].createdAt {
 					oldestIdx = i
 				}
 			}
@@ -197,9 +210,9 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 	routeKey := hashExplorationRoute(rc.Method, canonicalExplorationRoute(rc))
 	inputHash := hashExplorationInput(rc.RawPath, rc.RawBody)
 	respSec := float64(now.UnixNano()) / 1e9
-	reqStartSec := respSec
-	if !rc.HeaderReceivedAt.IsZero() {
-		reqStartSec = float64(rc.HeaderReceivedAt.UnixNano()) / 1e9
+	var reqStartSec float64
+	if !rc.RequestArrivedAt.IsZero() {
+		reqStartSec = float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 	}
 
 	sh.mu.Lock()

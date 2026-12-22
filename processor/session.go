@@ -118,7 +118,11 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	// without forwarded address metadata), keep telemetry ephemeral so unrelated clients
 	// sharing a User-Agent never collide on shared session state or shadow markers.
 	if rc.SessionHash == "" {
-		nowSec := float64(time.Now().UnixNano()) / 1e9
+		now := time.Now()
+		if rc.RequestArrivedAt.IsZero() {
+			rc.RequestArrivedAt = now
+		}
+		nowSec := float64(now.UnixNano()) / 1e9
 		tel := &SessionTelemetry{}
 		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
 		if disclosedModel != "" {
@@ -145,7 +149,11 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	sh.mu.Lock()
 	// Capture the cadence timestamp under the shard lock (after any cache-miss UA classification)
 	// so concurrent requests sharing a session always append monotonically ordered timestamps.
-	nowNano := time.Now().UnixNano()
+	now := time.Now()
+	if rc.RequestArrivedAt.IsZero() {
+		rc.RequestArrivedAt = now
+	}
+	nowNano := now.UnixNano()
 	nowSec := float64(nowNano) / 1e9
 	expNano := nowNano + sessionTTL.Nanoseconds()
 	var tel *SessionTelemetry

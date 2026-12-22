@@ -150,6 +150,7 @@ type RequestContext struct {
 	ASNBreadthCount             int
 	ASNBreadthElevated          bool
 	HeaderReceivedAt            time.Time
+	RequestArrivedAt            time.Time
 	Matched4xxAt                time.Time
 	SchemaRepair                bool
 	SchemaRepairCandidate       bool

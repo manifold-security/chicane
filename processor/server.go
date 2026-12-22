@@ -515,6 +515,7 @@ type Server struct {
 	canaryIPTaint            *canaryIPTaintStore
 	canaryIPMirrorEnabled    bool
 	swarm                    *swarmTracker
+	advisorySwarm            *swarmTracker
 	attackWave               *attackWaveTracker
 	nearMissGateMu           sync.Mutex
 	nearMissGates            *ttlCache[string, nearMissGateState]
@@ -691,6 +692,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		attackerIntel:               newAttackerIntelStore(intelHook),
 		ownedIntelWebhook:           ownedIntelHook,
 		swarm:                       newSwarmTracker(),
+		advisorySwarm:               newSwarmTracker(),
 		attackWave:                  newAttackWaveTracker(),
 		nearMissGates:               mustNewTTLCache[string, nearMissGateState](maxTrackedNearMissGates, nearMissGateTTL),
 		deceptionDelaySem:           make(chan struct{}, maxConcurrentDeceptionDelays),

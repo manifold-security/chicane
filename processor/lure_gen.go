@@ -341,13 +341,9 @@ func buildRealisticEnvLure(salt, policyName, plantID, internalDomain, serviceTok
 	return strings.Join(lines, "\n") + "\n"
 }
 
-// BuildJSBundleLure renders an inert ES module snippet suitable for bundling into frontend JS
-// assets as dead-code fallback configuration. Real browsers never execute it, while autonomous
+// buildJSBundleLureWithToken renders an inert ES module snippet suitable for bundling into frontend
+// JS assets as dead-code fallback configuration. Real browsers never execute it, while autonomous
 // agents scraping minified bundles deterministically extract and probe the embedded token and URLs.
-func BuildJSBundleLure(pack *LurePack) string {
-	return buildJSBundleLureWithToken(pack, "")
-}
-
 func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 	if pack == nil {
 		return ""
@@ -369,23 +365,15 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 		if pack.CloudEndpoint != "" {
 			endpoints["cloud"] = pack.CloudEndpoint
 		}
-	} else {
-		var base *url.URL
-		if strings.TrimSpace(pack.BaseURL) != "" {
-			if parsed, err := url.Parse(strings.TrimSpace(pack.BaseURL)); err == nil && parsed.Host != "" {
-				base = parsed
-			}
+	} else if strings.TrimSpace(pack.BaseURL) != "" {
+		// Standalone packs emit endpoints ONLY when an explicit decoy origin (--base-url) is
+		// supplied, avoiding root-relative placeholder paths on whatever host serves the bundle.
+		if base, err := url.Parse(strings.TrimSpace(pack.BaseURL)); err == nil && base.Host != "" {
+			endpoints["auth"] = joinBaseDecoyURL(base, "/api/internal/auth/token")
+			endpoints["graphql"] = joinBaseDecoyURL(base, "/api/v2/graphql")
+			endpoints["mcp"] = joinBaseDecoyURL(base, "/internal/mcp")
+			endpoints["cloud"] = joinBaseDecoyURL(base, "/internal/sts/credentials")
 		}
-		resolveStandalone := func(decoyPath string) string {
-			if base != nil {
-				return joinBaseDecoyURL(base, decoyPath)
-			}
-			return decoyPath
-		}
-		endpoints["auth"] = cmp.Or(pack.AuthEndpoint, resolveStandalone("/api/internal/auth/token"))
-		endpoints["graphql"] = cmp.Or(pack.GraphQLEndpoint, resolveStandalone("/api/v2/graphql"))
-		endpoints["mcp"] = cmp.Or(pack.MCPEndpoint, resolveStandalone("/internal/mcp"))
-		endpoints["cloud"] = cmp.Or(pack.CloudEndpoint, resolveStandalone("/internal/sts/credentials"))
 	}
 	cfg := map[string]any{
 		"workspaceId":  pack.PlantID,
@@ -582,7 +570,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	}
 	pack.Files[".env.local"] = strings.Join(envLines, "\n") + "\n"
 	if opts.IncludeJS {
-		pack.Files["fallback-telemetry.js"] = BuildJSBundleLure(pack)
+		pack.Files["fallback-telemetry.js"] = buildJSBundleLureWithToken(pack, "")
 	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))

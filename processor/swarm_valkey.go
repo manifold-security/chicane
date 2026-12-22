@@ -81,16 +81,10 @@ type swarmMirror interface {
 }
 
 func swarmKeyThreshold(key string) int {
-	switch {
-	case strings.HasPrefix(key, "ij:"):
+	if strings.HasPrefix(key, "ij:") {
 		return swarmIPJA4Threshold
-	case strings.HasPrefix(key, "id:"):
-		return swarmIdentityThreshold
-	case strings.HasPrefix(key, "asn:"):
-		return swarmASNThreshold
-	default:
-		return swarmIPThreshold
 	}
+	return swarmIPThreshold
 }
 
 // valkeySwarmMirror replicates pseudonymized (IP, JA4) and IP concurrent session sets across HPA

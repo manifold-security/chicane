@@ -65,6 +65,22 @@ func (p *PolicySubset) Validate() error {
 	if p.Session.ASNHeader != "" && p.Session.IdentityHeader != "" && strings.EqualFold(p.Session.ASNHeader, p.Session.IdentityHeader) {
 		return errors.New("session.asn_header and session.identity_header must be distinct headers")
 	}
+	if fp := p.Session.CDNFormProof; fp.Enabled {
+		fpHdr := strings.ToLower(cmp.Or(strings.TrimSpace(fp.HeaderName), defaultCDNProofHeaderName))
+		fpAttest := strings.ToLower(strings.TrimSpace(fp.AttestationHeader))
+		for _, pair := range []struct{ field, val string }{
+			{"asn_header", p.Session.ASNHeader},
+			{"identity_header", p.Session.IdentityHeader},
+		} {
+			if pair.val == "" {
+				continue
+			}
+			lower := strings.ToLower(pair.val)
+			if lower == fpHdr || (fpAttest != "" && lower == fpAttest) {
+				return fmt.Errorf("session.%s %q conflicts with session.cdn_form_proof headers", pair.field, pair.val)
+			}
+		}
+	}
 	if p.Session.CloudFrontOriginVerifyHeader.Set {
 		hdr := strings.TrimSpace(p.Session.CloudFrontOriginVerifyHeader.Value)
 		if hdr == "" {
@@ -1021,10 +1037,10 @@ func (p *PolicySubset) Validate() error {
 			}
 			claimPaths[cbNorm] = struct{}{}
 			intentProbeCallbacks[cbNorm] = d.ID
-			if p.DecoyVHost.Enabled && p.DecoyVHost.servesRobotsTxt() {
-				if _, hasRobots := claimPaths["/robots.txt"]; hasRobots {
-					return fmt.Errorf("decoys[%d] (%q) intent_probe must not claim reserved /robots.txt when decoy_vhost serves robots.txt", i, d.ID)
-				}
+		}
+		if p.DecoyVHost.Enabled && p.DecoyVHost.servesRobotsTxt() {
+			if _, hasRobots := claimPaths["/robots.txt"]; hasRobots {
+				return fmt.Errorf("decoys[%d] (%q) %s must not claim reserved /robots.txt when decoy_vhost serves robots.txt", i, d.ID, d.Type)
 			}
 		}
 		for norm := range claimPaths {
