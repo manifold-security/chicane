@@ -431,7 +431,10 @@ func validateResponseBreadcrumbs(
 				}
 			}
 		}
-		if len(b.StatusCodes) > 0 {
+		if b.StatusCodes != nil {
+			if len(b.StatusCodes) == 0 {
+				return fmt.Errorf("response_breadcrumbs[%d] (%q) status_codes must contain 1..4 status codes when specified (omit to default to [200])", i, b.ID)
+			}
 			if len(b.StatusCodes) > 4 {
 				return fmt.Errorf("response_breadcrumbs[%d] (%q) status_codes count %d exceeds maximum of 4", i, b.ID, len(b.StatusCodes))
 			}
@@ -498,8 +501,8 @@ func validateResponseBreadcrumbsYAMLValue(raw any) error {
 		}
 		if rawSC, hasSC := m["status_codes"]; hasSC {
 			seq, isSeq := rawSC.([]any)
-			if !isSeq {
-				return fmt.Errorf("response_breadcrumbs[%d].status_codes must be a list of integers", i)
+			if !isSeq || len(seq) == 0 {
+				return fmt.Errorf("response_breadcrumbs[%d].status_codes must be a non-empty list of integers", i)
 			}
 			for j, el := range seq {
 				switch el.(type) {
@@ -565,6 +568,9 @@ func validateResponseBreadcrumbsRawJSON(top map[string]json.RawMessage, scope st
 				var scElems []json.RawMessage
 				if decErr := json.Unmarshal(fv, &scElems); decErr != nil {
 					return fmt.Errorf("decode %s.status_codes: %w", entryScope, decErr)
+				}
+				if len(scElems) == 0 {
+					return fmt.Errorf("%s.status_codes must contain at least one status code", entryScope)
 				}
 				for j, el := range scElems {
 					var sc int

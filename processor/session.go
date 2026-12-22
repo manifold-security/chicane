@@ -178,6 +178,11 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		tel.AttackWaveTainted = false
 		tel.AttackWaveExpiresAt = time.Time{}
 	}
+	// Expire stale 60s error-exploration slots before copying fields and classifying so clients
+	// resuming clean traffic do not remain flagged on old errors.
+	if tel.errorExploreCount > 0 || tel.ErrorExplorationFlagged {
+		_, _ = tel.pruneErrorExploration(nowSec)
+	}
 	// Slide the 30-minute idle TTL in-place under the single shard lock (zero inner mutex or 2nd clock call).
 	sh.sessions.Add(rc.SessionHash, ttlEntry[*SessionTelemetry]{val: tel, expiresAtNano: expNano})
 	rc.Telemetry = tel

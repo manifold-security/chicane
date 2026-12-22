@@ -50,11 +50,12 @@ func TestSwarmBreadthIdentityAndASNDimensions(t *testing.T) {
 	}
 	require.NotNil(t, lastIDRC)
 	assert.Equal(t, "AS13335", lastIDRC.ClientASN)
-	assert.True(t, lastIDRC.SwarmElevated)
-	assert.Equal(t, "identity", lastIDRC.SwarmScope)
-	assert.Equal(t, swarmIdentityThreshold, lastIDRC.SwarmSessionCount)
+	assert.True(t, lastIDRC.IdentityBreadthElevated)
+	assert.Equal(t, swarmIdentityThreshold, lastIDRC.IdentityBreadthCount)
+	assert.False(t, lastIDRC.SwarmElevated, "advisory identity breadth must not flip Cedar SwarmElevated")
 
-	// 2. Rotating across 24 distinct IPs & identities inside one ASN triggers ASN swarm breadth.
+	// 2. Rotating across 24 distinct IPs & identities inside one ASN triggers advisory ASN breadth
+	//    without flipping Cedar SwarmElevated (preventing shared-ISP false holds).
 	var lastASNRC *RequestContext
 	for i := range swarmASNThreshold {
 		ip := fmt.Sprintf("203.0.113.%d", i+1)
@@ -72,9 +73,9 @@ func TestSwarmBreadthIdentityAndASNDimensions(t *testing.T) {
 	}
 	require.NotNil(t, lastASNRC)
 	assert.Equal(t, "AS64512", lastASNRC.ClientASN)
-	assert.True(t, lastASNRC.SwarmElevated)
-	assert.Equal(t, "asn", lastASNRC.SwarmScope)
-	assert.Equal(t, swarmASNThreshold, lastASNRC.SwarmSessionCount)
+	assert.True(t, lastASNRC.ASNBreadthElevated)
+	assert.Equal(t, swarmASNThreshold, lastASNRC.ASNBreadthCount)
+	assert.False(t, lastASNRC.SwarmElevated, "raw ASN breadth must never flip Cedar SwarmElevated")
 
 	// 3. Attacker intel records capture attested ASN and export it in JSON + STIX labels.
 	rcHit, _ := srv.EvaluateHTTPHeadersWithOptions(
@@ -140,4 +141,18 @@ func TestNormalizeASNAndSessionHeaderValidation(t *testing.T) {
 
 	pol.Session.IdentityHeader = "cookie"
 	require.Error(t, pol.Validate())
+
+	// Whitespace-only header values and YAML non-string scalars must fail validation.
+	polWS := &PolicySubset{
+		Name:   "ws-hdr",
+		Decoys: []DecoySpec{{ID: "env", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}},
+	}
+	polWS.Session.CookieName = "sid"
+	polWS.Session.ASNHeader = "   "
+	require.Error(t, polWS.Validate())
+
+	_, err := ParsePolicyBytes([]byte("name: bin-asn\nsession:\n  cookie_name: sid\n  asn_header: !!binary eC1hc24=\ndecoys:\n  - id: env\n    type: text_template\n    paths: [/.env]\n    body: \"K=1\\n\"\n"))
+	require.Error(t, err)
+	_, err = ParsePolicyBytes([]byte("name: blank-asn\nsession:\n  cookie_name: sid\n  asn_header: \"\"\ndecoys:\n  - id: env\n    type: text_template\n    paths: [/.env]\n    body: \"K=1\\n\"\n"))
+	require.Error(t, err)
 }

@@ -41,11 +41,11 @@ func (p *PolicySubset) Validate() error {
 		return errors.New("session.trust_cloudfront_ja4 and session.trust_ingress_ja4 are mutually exclusive")
 	}
 	validateSessionEdgeHeader := func(field, raw string) error {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		if raw == "" {
 			return nil
 		}
-		if trimmed != raw || len(trimmed) > 64 || !isSafeToken(trimmed) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || trimmed != raw || len(trimmed) > 64 || !isSafeToken(trimmed) {
 			return fmt.Errorf("session.%s %q must be a safe HTTP header token up to 64 chars", field, raw)
 		}
 		switch strings.ToLower(trimmed) {
@@ -1021,9 +1021,9 @@ func (p *PolicySubset) Validate() error {
 			}
 			claimPaths[cbNorm] = struct{}{}
 			intentProbeCallbacks[cbNorm] = d.ID
-			if p.DecoyVHost.Enabled && p.DecoyVHost.robotsDisallowAll() {
+			if p.DecoyVHost.Enabled && p.DecoyVHost.servesRobotsTxt() {
 				if _, hasRobots := claimPaths["/robots.txt"]; hasRobots {
-					return fmt.Errorf("decoys[%d] (%q) intent_probe must not claim reserved /robots.txt when decoy_vhost.robots_disallow_all is enabled", i, d.ID)
+					return fmt.Errorf("decoys[%d] (%q) intent_probe must not claim reserved /robots.txt when decoy_vhost serves robots.txt", i, d.ID)
 				}
 			}
 		}

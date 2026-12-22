@@ -105,8 +105,16 @@ func (c *genLuresCmd) Run(opts *Options) error {
 		return fmt.Errorf("--format %q must be json, env, or js", c.Format)
 	}
 	outDir := strings.TrimSpace(c.OutDir)
-	if outDir != "" && (format == "env" || format == "js") {
-		return fmt.Errorf("--format %s cannot be combined with --out-dir (omit --out-dir to print lure to stdout, or pass --include-js with --out-dir)", format)
+	if c.IncludeJS && format == "env" {
+		return errors.New("--include-js cannot be combined with --format env (use --format js, --format json, or --out-dir)")
+	}
+	if outDir != "" {
+		switch format {
+		case "env":
+			return errors.New("--format env cannot be combined with --out-dir (omit --out-dir to print dotenv lure to stdout)")
+		case "js":
+			return errors.New("--format js cannot be combined with --out-dir (omit --out-dir to print JS lure to stdout, or replace --format js with --include-js)")
+		}
 	}
 
 	includeJS := c.IncludeJS || format == "js"

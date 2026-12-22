@@ -145,6 +145,10 @@ type RequestContext struct {
 	SwarmElevated               bool
 	SwarmLocalElevated          bool
 	SwarmRemoteElevatedUntilMs  int64
+	IdentityBreadthCount        int
+	IdentityBreadthElevated     bool
+	ASNBreadthCount             int
+	ASNBreadthElevated          bool
 	HeaderReceivedAt            time.Time
 	Matched4xxAt                time.Time
 	SchemaRepair                bool
@@ -300,6 +304,8 @@ type ClusterSnapshot struct {
 	SwarmSessions             int        `json:"swarm_sessions,omitempty"`
 	SwarmScope                string     `json:"swarm_scope,omitempty"`
 	ClientASN                 string     `json:"client_asn,omitempty"`
+	IdentityBreadthCount      int        `json:"identity_breadth_count,omitempty"`
+	ASNBreadthCount           int        `json:"asn_breadth_count,omitempty"`
 	SessionCookieBound        bool       `json:"session_cookie_bound,omitempty"`
 	ReconTainted              bool       `json:"recon_tainted,omitempty"`
 	CanaryIPTainted           bool       `json:"canary_ip_tainted,omitempty"`

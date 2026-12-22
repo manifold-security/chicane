@@ -357,6 +357,33 @@ func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
 				return nil, err
 			}
 		}
+		if rawSess, hasSess := m["session"]; hasSess {
+			if sessMap, isMap := rawSess.(map[string]any); isMap {
+				for _, hdrKey := range []string{"asn_header", "identity_header"} {
+					if hv, exists := sessMap[hdrKey]; exists {
+						hs, isStr := hv.(string)
+						if !isStr || strings.TrimSpace(hs) == "" {
+							return nil, fmt.Errorf("site policy session.%s must be a non-empty string", hdrKey)
+						}
+					}
+				}
+			}
+		}
+		if rawVH, hasVH := m["decoy_vhost"]; hasVH {
+			if vhMap, isMap := rawVH.(map[string]any); isMap {
+				if rawRP, hasRP := vhMap["robots_disallow_paths"]; hasRP {
+					seq, isSeq := rawRP.([]any)
+					if !isSeq {
+						return nil, errors.New("site policy decoy_vhost.robots_disallow_paths must be a list of strings")
+					}
+					for i, el := range seq {
+						if _, isStr := el.(string); !isStr {
+							return nil, fmt.Errorf("site policy decoy_vhost.robots_disallow_paths[%d] must be a string", i)
+						}
+					}
+				}
+			}
+		}
 	}
 	return json.Marshal(val)
 }
@@ -612,7 +639,11 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 			for _, hdrField := range []string{"asn_header", "identity_header"} {
 				if rawHdr, hasHdr := sessObj[hdrField]; hasHdr {
 					if string(bytes.TrimSpace(rawHdr)) == "null" {
-						return fmt.Errorf("site policy session.%s must be a string, not null", hdrField)
+						return fmt.Errorf("site policy session.%s must be a non-empty string, not null", hdrField)
+					}
+					var hdrVal string
+					if decErr := json.Unmarshal(rawHdr, &hdrVal); decErr != nil || strings.TrimSpace(hdrVal) == "" {
+						return fmt.Errorf("site policy session.%s must be a non-empty string", hdrField)
 					}
 				}
 			}

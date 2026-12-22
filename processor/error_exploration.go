@@ -18,9 +18,10 @@ const (
 )
 
 type errorExploreSlot struct {
-	routeKey  uint64
-	inputHash uint64
-	ts        float64
+	routeKey   uint64
+	inputHash  uint64
+	ts         float64
+	causalNext bool // true only when this request began after an earlier qualifying error on the same routeKey
 }
 
 func isExplorationErrorStatus(statusCode int) bool {
@@ -37,15 +38,29 @@ func isExplorationErrorStatus(statusCode int) bool {
 	}
 }
 
-func hashExplorationRoute(method, normPath string) uint64 {
+func canonicalExplorationRoute(rc *RequestContext) string {
+	switch {
+	case rc.ProtectedRoute != "":
+		return rc.ProtectedRoute
+	case rc.EntityRoute != nil && rc.EntityRoute.routeTemplate != "":
+		return rc.EntityRoute.routeTemplate
+	default:
+		return rc.Path
+	}
+}
+
+func hashExplorationRoute(method, routeKey string) uint64 {
 	h := fnv.New64a()
 	_, _ = h.Write([]byte(method))
 	_, _ = h.Write([]byte{' '})
-	_, _ = h.Write([]byte(normPath))
+	_, _ = h.Write([]byte(routeKey))
 	return h.Sum64()
 }
 
-func hashExplorationInput(rawPath string, rawBody []byte, contentLength string) uint64 {
+// hashExplorationInput hashes query parameters (available on all routes) and inspected request
+// bodies (available on body-buffered protected/tracked routes). Unbuffered headers-only routes
+// omit body content rather than approximating it via Content-Length.
+func hashExplorationInput(rawPath string, rawBody []byte) uint64 {
 	h := fnv.New64a()
 	if _, query, hasQ := strings.Cut(rawPath, "?"); hasQ && query != "" {
 		if len(query) > errorExploreMaxBodyDigestLen {
@@ -60,20 +75,15 @@ func hashExplorationInput(rawPath string, rawBody []byte, contentLength string) 
 			body = body[:errorExploreMaxBodyDigestLen]
 		}
 		_, _ = h.Write(body)
-	} else if cl := strings.TrimSpace(contentLength); cl != "" {
-		_, _ = h.Write([]byte(cl))
 	}
 	return h.Sum64()
 }
 
-// recordErrorExploration tracks non-404 application error probes (400/401/403/405/422/500)
-// inside a fixed-size per-session ring buffer (zero map allocations) to detect autonomous agents
-// reasoning over error responses and mutating query/body inputs across retries.
+// pruneErrorExploration evicts error slots older than errorExploreWindowSec and recomputes live
+// counts and ErrorExplorationFlagged so expired error bursts never persist across clean traffic.
 // Caller must hold the owning session shard lock.
-func (st *SessionTelemetry) recordErrorExploration(nowSec float64, routeKey, inputHash uint64) (triggered, alertDue bool, mutatedRetries, distinctRoutes int) {
+func (st *SessionTelemetry) pruneErrorExploration(nowSec float64) (mutatedRetries, distinctRoutes int) {
 	cutoff := nowSec - errorExploreWindowSec
-
-	// Compact expired entries in place.
 	writeIdx := 0
 	for i := range st.errorExploreCount {
 		if st.errorExploreSlots[i].ts >= cutoff {
@@ -83,25 +93,67 @@ func (st *SessionTelemetry) recordErrorExploration(nowSec float64, routeKey, inp
 	}
 	st.errorExploreCount = writeIdx
 
-	// Update existing identical (route, input) probe in place so blind identical retries
-	// do not inflate mutated-retry counts.
-	found := false
+	var seenRoutes [errorExploreMaxSlots]uint64
+	distinctRoutes = 0
+	mutatedRetries = 0
 	for i := range st.errorExploreCount {
-		if st.errorExploreSlots[i].routeKey == routeKey && st.errorExploreSlots[i].inputHash == inputHash {
-			if nowSec > st.errorExploreSlots[i].ts {
-				st.errorExploreSlots[i].ts = nowSec
+		slot := st.errorExploreSlots[i]
+		if slot.causalNext {
+			mutatedRetries++
+		}
+		dup := false
+		for j := range distinctRoutes {
+			if seenRoutes[j] == slot.routeKey {
+				dup = true
+				break
 			}
-			found = true
-			break
+		}
+		if !dup {
+			seenRoutes[distinctRoutes] = slot.routeKey
+			distinctRoutes++
+		}
+	}
+	st.ErrorExplorationRetries = mutatedRetries
+	st.ErrorExplorationRoutes = distinctRoutes
+	st.ErrorExplorationFlagged = mutatedRetries >= errorExploreMutationThresh || distinctRoutes >= errorExploreRouteThresh
+	return mutatedRetries, distinctRoutes
+}
+
+// recordErrorExploration tracks non-404 application error probes (400/401/403/405/422/500)
+// inside a fixed-size per-session ring buffer (zero map allocations) to detect autonomous agents
+// reasoning over error responses and mutating inputs across causal retries.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordErrorExploration(reqStartSec, respSec float64, routeKey, inputHash uint64) (triggered, alertDue bool, mutatedRetries, distinctRoutes int) {
+	_, _ = st.pruneErrorExploration(respSec)
+
+	// Check whether an identical (route, input) probe already exists in window, and whether an
+	// earlier error on the same route completed strictly before this request started (causal retry).
+	found := false
+	causalNext := false
+	for i := range st.errorExploreCount {
+		slot := &st.errorExploreSlots[i]
+		if slot.routeKey == routeKey {
+			if slot.inputHash == inputHash {
+				if respSec > slot.ts {
+					slot.ts = respSec
+				}
+				found = true
+				break
+			}
+			if reqStartSec > slot.ts {
+				causalNext = true
+			}
 		}
 	}
 	if !found {
+		entry := errorExploreSlot{
+			routeKey:   routeKey,
+			inputHash:  inputHash,
+			ts:         respSec,
+			causalNext: causalNext,
+		}
 		if st.errorExploreCount < errorExploreMaxSlots {
-			st.errorExploreSlots[st.errorExploreCount] = errorExploreSlot{
-				routeKey:  routeKey,
-				inputHash: inputHash,
-				ts:        nowSec,
-			}
+			st.errorExploreSlots[st.errorExploreCount] = entry
 			st.errorExploreCount++
 		} else {
 			oldestIdx := 0
@@ -110,40 +162,15 @@ func (st *SessionTelemetry) recordErrorExploration(nowSec float64, routeKey, inp
 					oldestIdx = i
 				}
 			}
-			st.errorExploreSlots[oldestIdx] = errorExploreSlot{
-				routeKey:  routeKey,
-				inputHash: inputHash,
-				ts:        nowSec,
-			}
+			st.errorExploreSlots[oldestIdx] = entry
 		}
 	}
 
-	// Count distinct routes and distinct mutated retries (O(errorExploreMaxSlots^2) <= 64 ops, zero allocs).
-	var seenRoutes [errorExploreMaxSlots]uint64
-	distinctRoutes = 0
-	for i := range st.errorExploreCount {
-		rk := st.errorExploreSlots[i].routeKey
-		dup := false
-		for j := range distinctRoutes {
-			if seenRoutes[j] == rk {
-				dup = true
-				break
-			}
-		}
-		if !dup {
-			seenRoutes[distinctRoutes] = rk
-			distinctRoutes++
-		}
-	}
-	mutatedRetries = max(st.errorExploreCount-distinctRoutes, 0)
-	st.ErrorExplorationRetries = mutatedRetries
-	st.ErrorExplorationRoutes = distinctRoutes
-
-	if mutatedRetries >= errorExploreMutationThresh || distinctRoutes >= errorExploreRouteThresh {
-		st.ErrorExplorationFlagged = true
+	mutatedRetries, distinctRoutes = st.pruneErrorExploration(respSec)
+	if st.ErrorExplorationFlagged {
 		triggered = true
-		if nowSec >= st.errorExploreNextAlertSec {
-			st.errorExploreNextAlertSec = nowSec + errorExploreAlertCooldownSec
+		if respSec >= st.errorExploreNextAlertSec {
+			st.errorExploreNextAlertSec = respSec + errorExploreAlertCooldownSec
 			alertDue = true
 		}
 	}
@@ -151,7 +178,7 @@ func (st *SessionTelemetry) recordErrorExploration(nowSec float64, routeKey, inp
 }
 
 func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode int, now time.Time) {
-	if s == nil || rc == nil || rc.Telemetry == nil || rc.SessionHash == "" {
+	if s == nil || rc == nil || rc.Telemetry == nil || rc.SessionHash == "" || !rc.SessionCookieBound {
 		return
 	}
 	if !isExplorationErrorStatus(statusCode) {
@@ -163,22 +190,24 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 	if rc.Method == http.MethodOptions || rc.Method == http.MethodHead {
 		return
 	}
-	// Require cookie-bound session or explicit client IP telemetry with zero browser signals so
-	// human users or shared corporate NATs never trip error-driven exploration alerts.
 	sh := rc.Shard
 	if sh == nil {
 		sh = s.shardFor(rc.SessionHash)
 	}
-	routeKey := hashExplorationRoute(rc.Method, rc.Path)
-	inputHash := hashExplorationInput(rc.RawPath, rc.RawBody, rc.Headers["content-length"])
-	nowSec := float64(now.UnixNano()) / 1e9
+	routeKey := hashExplorationRoute(rc.Method, canonicalExplorationRoute(rc))
+	inputHash := hashExplorationInput(rc.RawPath, rc.RawBody)
+	respSec := float64(now.UnixNano()) / 1e9
+	reqStartSec := respSec
+	if !rc.HeaderReceivedAt.IsZero() {
+		reqStartSec = float64(rc.HeaderReceivedAt.UnixNano()) / 1e9
+	}
 
 	sh.mu.Lock()
 	if rc.Telemetry.StaticCount > 0 || rc.Telemetry.FormRendered || rc.Telemetry.SecFetchCount > 0 {
 		sh.mu.Unlock()
 		return
 	}
-	triggered, alertDue, retries, routes := rc.Telemetry.recordErrorExploration(nowSec, routeKey, inputHash)
+	triggered, alertDue, retries, routes := rc.Telemetry.recordErrorExploration(reqStartSec, respSec, routeKey, inputHash)
 	rc.ErrorExplorationFlagged = rc.Telemetry.ErrorExplorationFlagged
 	rc.ErrorExplorationRetries = retries
 	rc.ErrorExplorationRoutes = routes
@@ -193,6 +222,9 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 
 	if alertDue {
 		s.incErrorExplorationAlert()
+		if s.asyncStage != nil {
+			s.asyncStage.enqueueErrorExplorationFollowUp(rc)
+		}
 		if s.logger != nil {
 			attrs := []any{
 				slog.String("event", "error_driven_exploration"),

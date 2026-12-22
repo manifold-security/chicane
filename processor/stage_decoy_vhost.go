@@ -65,6 +65,10 @@ func (c DecoyVHostConfig) robotsDisallowAll() bool {
 	return *c.RobotsDisallowAll
 }
 
+func (c DecoyVHostConfig) servesRobotsTxt() bool {
+	return c.robotsDisallowAll() || len(c.RobotsDisallowPaths) > 0
+}
+
 func (c DecoyVHostConfig) effectiveSiteName() string {
 	if name := strings.TrimSpace(c.SiteName); name != "" {
 		return name
@@ -126,7 +130,7 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 
 	// Serve /robots.txt without tainting so polite search/compliance crawlers never trigger
 	// cross-policy taint propagation.
-	if (cfg.robotsDisallowAll() || len(cfg.RobotsDisallowPaths) > 0) && rc.Path == "/robots.txt" && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
+	if cfg.servesRobotsTxt() && rc.Path == "/robots.txt" && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
 		var body []byte
 		if wireMethod == http.MethodGet {
 			body = cfg.renderRobotsTxt()

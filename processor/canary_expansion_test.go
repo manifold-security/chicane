@@ -75,8 +75,20 @@ func TestJSBundleLureGenerationAndVerification(t *testing.T) {
 	assert.Contains(t, jsSnippet, "__INTERNAL_DIAGNOSTICS_FALLBACK__")
 	assert.Contains(t, jsSnippet, pack.CanaryToken)
 	assert.Contains(t, jsSnippet, "https://app.example.test/api/internal/auth/token")
+	assert.Contains(t, jsSnippet, "https://app.example.test/internal/mcp")
+	assert.NotContains(t, jsSnippet, "/api/v2/graphql", "monitored JS lure must omit unconfigured trap endpoints")
+	assert.NotContains(t, jsSnippet, "/internal/sts/credentials", "monitored JS lure must omit unconfigured trap endpoints")
 	assert.NotContains(t, jsSnippet, "honeypot")
 	assert.NotContains(t, jsSnippet, "canary")
+
+	// Standalone JS lure honors explicit --base-url when supplied.
+	standalonePack, err := GenerateStandaloneLurePack(StandaloneLureOptions{
+		BaseURL:   "https://edge.example.test/app",
+		PlantID:   "web-01",
+		IncludeJS: true,
+	})
+	require.NoError(t, err)
+	assert.Contains(t, standalonePack.Files["fallback-telemetry.js"], "https://edge.example.test/app/api/internal/auth/token")
 
 	// Token embedded inside the JS snippet verifies cryptographically back to PlantID.
 	pid, _, verified := extractVerifiedLureToken(pol.Session.HashSalt, pol.Name, jsSnippet)
@@ -111,6 +123,14 @@ func TestDecoyVHostRobotsDisallowPathsAndScaffoldOptIn(t *testing.T) {
 	assert.Contains(t, body, "Disallow: /api/internal/auth/token\n")
 	assert.Contains(t, body, "Disallow: /internal/sts/credentials\n")
 	assert.Contains(t, body, "Disallow: /\n")
+
+	// Explicit YAML !!binary scalar in robots_disallow_paths must be rejected before JSON marshal.
+	_, err = ParsePolicyBytes([]byte("name: bin-robots\nhosts: [stg.example.test]\nsession:\n  cookie_name: sid\ndecoy_vhost:\n  enabled: true\n  robots_disallow_paths: [!!binary L2FkbWlu]\n"))
+	require.Error(t, err)
+
+	// intent_probe claiming /robots.txt must fail even when robots_disallow_all is false if robots_disallow_paths is set.
+	_, err = ParsePolicyBytes([]byte("name: robots-conflict\nhosts: [stg.example.test]\nsession:\n  cookie_name: sid\ndecoy_vhost:\n  enabled: true\n  robots_disallow_all: false\n  robots_disallow_paths: [/internal/admin]\ndecoys:\n  - id: probe\n    type: intent_probe\n    paths: [/robots.txt]\n"))
+	require.Error(t, err)
 }
 
 func TestErrorStatusResponseBreadcrumbsHeaderOnly(t *testing.T) {
@@ -172,4 +192,22 @@ func TestErrorStatusResponseBreadcrumbsHeaderOnly(t *testing.T) {
 	}
 	polBad.Session.CookieName = "sid"
 	require.Error(t, polBad.Validate())
+
+	// Explicit empty status_codes: [] must be rejected (only omission selects default [200]).
+	polEmptySC := &PolicySubset{
+		Name: "err-breadcrumb-empty-sc",
+		Decoys: []DecoySpec{{
+			ID: "build-manifest", Type: "json_template", Paths: []string{"/internal/build-manifest"},
+			JSON: map[string]any{"token": "bld_{{canary_token}}"},
+		}},
+		ResponseBreadcrumbs: []ResponseBreadcrumbSpec{{
+			ID:          "empty-sc",
+			Paths:       []string{"/api"},
+			TargetPath:  "/internal/build-manifest",
+			StatusCodes: []int{},
+			Headers:     map[string]string{"X-Diag": "{{target_path}}"},
+		}},
+	}
+	polEmptySC.Session.CookieName = "sid"
+	require.Error(t, polEmptySC.Validate())
 }

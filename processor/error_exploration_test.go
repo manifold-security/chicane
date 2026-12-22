@@ -54,14 +54,16 @@ func TestErrorDrivenExplorationMutatedRetriesAndMultiRoute(t *testing.T) {
 			"cookie":     "sid=agent-mutate-sess",
 			"user-agent": "Mozilla/5.0",
 		}, true)
+		reqAt := baseTime.Add(time.Duration(offsetsSec[i]*1000) * time.Millisecond)
+		rc.HeaderReceivedAt = reqAt
 		sh := rc.Shard
 		sh.mu.Lock()
 		n := len(rc.Telemetry.Timestamps)
 		if n > 0 {
-			rc.Telemetry.Timestamps[n-1] = float64(baseTime.Unix()) + offsetsSec[i]
+			rc.Telemetry.Timestamps[n-1] = float64(reqAt.UnixNano()) / 1e9
 		}
 		sh.mu.Unlock()
-		srv.recordErrorExplorationOnResponse(rc, http.StatusUnprocessableEntity, baseTime.Add(time.Duration(offsetsSec[i]*1000)*time.Millisecond))
+		srv.recordErrorExplorationOnResponse(rc, http.StatusUnprocessableEntity, reqAt.Add(20*time.Millisecond))
 		lastRC = rc
 	}
 	require.NotNil(t, lastRC)
@@ -121,4 +123,36 @@ func TestErrorDrivenExplorationMutatedRetriesAndMultiRoute(t *testing.T) {
 	}
 	// Still only 2 alerts total (agent-mutate-sess + multi-route-agent), zero from human or dup-retry.
 	assert.Equal(t, int64(2), srv.StatsSnapshot()["error_exploration_alerts"])
+
+	// 5. Concurrent requests that all started BEFORE the first error completed must NOT count as causal retries.
+	batchStart := baseTime.Add(10 * time.Second)
+	for i, rawPath := range queries {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, rawPath, map[string]string{
+			"cookie":     "sid=concurrent-outage-sess",
+			"user-agent": "Mozilla/5.0",
+		}, true)
+		rc.HeaderReceivedAt = batchStart
+		srv.recordErrorExplorationOnResponse(rc, http.StatusInternalServerError, batchStart.Add(time.Duration(i+1)*50*time.Millisecond))
+		assert.False(t, rc.ErrorExplorationFlagged)
+		assert.Equal(t, 0, rc.ErrorExplorationRetries)
+	}
+
+	// 6. Cookieless requests (shared NAT IP+UA fallback) must never trigger error exploration.
+	for i, path := range routes {
+		rc, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, path, map[string]string{
+			"user-agent": "Mozilla/5.0",
+		}, true, HTTPRequestOptions{ClientIP: "198.51.100.44", ClientIPResolved: true})
+		srv.recordErrorExplorationOnResponse(rc, http.StatusForbidden, baseTime.Add(time.Duration(i)*time.Second))
+		assert.False(t, rc.ErrorExplorationFlagged)
+	}
+
+	// 7. Expired error slots (>60s old) clear ErrorExplorationFlagged on prune.
+	sh := lastRC.Shard
+	sh.mu.Lock()
+	retriesAfterExpiry, routesAfterExpiry := lastRC.Telemetry.pruneErrorExploration(float64(baseTime.Add(120*time.Second).UnixNano()) / 1e9)
+	flaggedAfterExpiry := lastRC.Telemetry.ErrorExplorationFlagged
+	sh.mu.Unlock()
+	assert.Equal(t, 0, retriesAfterExpiry)
+	assert.Equal(t, 0, routesAfterExpiry)
+	assert.False(t, flaggedAfterExpiry)
 }

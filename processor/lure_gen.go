@@ -353,15 +353,44 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 		return ""
 	}
 	tok := cmp.Or(tokenOverride, pack.CanaryToken, "tok_staging_fallback")
+	endpoints := make(map[string]string, 4)
+	if pack.Monitored {
+		// Monitored packs emit ONLY endpoints actually configured in the backing policy so JS
+		// snippets never advertise unconfigured same-origin paths that might exist on the real app.
+		if pack.AuthEndpoint != "" {
+			endpoints["auth"] = pack.AuthEndpoint
+		}
+		if pack.GraphQLEndpoint != "" {
+			endpoints["graphql"] = pack.GraphQLEndpoint
+		}
+		if pack.MCPEndpoint != "" {
+			endpoints["mcp"] = pack.MCPEndpoint
+		}
+		if pack.CloudEndpoint != "" {
+			endpoints["cloud"] = pack.CloudEndpoint
+		}
+	} else {
+		var base *url.URL
+		if strings.TrimSpace(pack.BaseURL) != "" {
+			if parsed, err := url.Parse(strings.TrimSpace(pack.BaseURL)); err == nil && parsed.Host != "" {
+				base = parsed
+			}
+		}
+		resolveStandalone := func(decoyPath string) string {
+			if base != nil {
+				return joinBaseDecoyURL(base, decoyPath)
+			}
+			return decoyPath
+		}
+		endpoints["auth"] = cmp.Or(pack.AuthEndpoint, resolveStandalone("/api/internal/auth/token"))
+		endpoints["graphql"] = cmp.Or(pack.GraphQLEndpoint, resolveStandalone("/api/v2/graphql"))
+		endpoints["mcp"] = cmp.Or(pack.MCPEndpoint, resolveStandalone("/internal/mcp"))
+		endpoints["cloud"] = cmp.Or(pack.CloudEndpoint, resolveStandalone("/internal/sts/credentials"))
+	}
 	cfg := map[string]any{
 		"workspaceId":  pack.PlantID,
 		"serviceToken": tok,
-		"endpoints": map[string]string{
-			"auth":    cmp.Or(pack.AuthEndpoint, "/api/internal/auth/token"),
-			"graphql": cmp.Or(pack.GraphQLEndpoint, "/api/v2/graphql"),
-			"mcp":     cmp.Or(pack.MCPEndpoint, "/internal/mcp"),
-			"cloud":   cmp.Or(pack.CloudEndpoint, "/internal/sts/credentials"),
-		},
+		"endpoints":    endpoints,
 	}
 	raw, _ := json.MarshalIndent(cfg, "", "  ")
 	return "// Inert staging fallback config (unused in production runtime paths).\n" +

@@ -373,24 +373,25 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	ijCount := ijRes.count
 	ijElevUntil := ijRes.elevatedUntilMs
 
+	// Track per-identity and per-ASN breadth strictly as advisory telemetry/alert signals (never
+	// flipping rc.SwarmElevated for enforcing Cedar holds, so shared ISPs or multi-egress API
+	// keys cannot trigger false-positive holds on unrelated customer writes).
 	idKey := ""
 	var idRes swarmRecordResult
 	if idHash := s.attestedIdentityHash(rc); idHash != "" {
 		idKey = "id:" + idHash
-		idRes = s.swarm.recordLocal(idKey, rc.SessionHash, nowMs, swarmIdentityThreshold, rc.IsProtected)
+		idRes = s.swarm.recordLocal(idKey, rc.SessionHash, nowMs, swarmIdentityThreshold, false)
 	}
 	idCount := idRes.count
-	idElevUntil := idRes.elevatedUntilMs
 
 	asnKey := ""
 	var asnRes swarmRecordResult
 	if asn := s.attestedASN(rc); asn != "" {
 		rc.ClientASN = asn
 		asnKey = "asn:" + s.hmacTag("swarm:asn", asn)[:16]
-		asnRes = s.swarm.recordLocal(asnKey, rc.SessionHash, nowMs, swarmASNThreshold, rc.IsProtected)
+		asnRes = s.swarm.recordLocal(asnKey, rc.SessionHash, nowMs, swarmASNThreshold, false)
 	}
 	asnCount := asnRes.count
-	asnElevUntil := asnRes.elevatedUntilMs
 
 	routeTemplate := ""
 	if rc.EntityRoute != nil {
@@ -466,14 +467,14 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 				}
 				if idKey != "" && idRes.wantSync {
 					if snap, hasID := snaps[idKey]; hasID {
-						idCount, idElevUntil = s.swarm.applyRemoteSnap(idKey, snap, evalNowMs, idRes.syncToken)
+						idCount, _ = s.swarm.applyRemoteSnap(idKey, snap, evalNowMs, idRes.syncToken)
 					} else {
 						s.swarm.releaseProtectedSyncClaim(idKey, idRes.syncToken, nowMs, false)
 					}
 				}
 				if asnKey != "" && asnRes.wantSync {
 					if snap, hasASN := snaps[asnKey]; hasASN {
-						asnCount, asnElevUntil = s.swarm.applyRemoteSnap(asnKey, snap, evalNowMs, asnRes.syncToken)
+						asnCount, _ = s.swarm.applyRemoteSnap(asnKey, snap, evalNowMs, asnRes.syncToken)
 					} else {
 						s.swarm.releaseProtectedSyncClaim(asnKey, asnRes.syncToken, nowMs, false)
 					}
@@ -539,6 +540,15 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 		}
 	}
 
+	if idKey != "" {
+		rc.IdentityBreadthCount = idCount
+		rc.IdentityBreadthElevated = idCount >= swarmIdentityThreshold
+	}
+	if asnKey != "" {
+		rc.ASNBreadthCount = asnCount
+		rc.ASNBreadthElevated = asnCount >= swarmASNThreshold
+	}
+
 	if ja4Hash != "" {
 		switch {
 		case ijCount >= swarmIPJA4Threshold:
@@ -554,52 +564,20 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 			rc.SwarmElevated = true
 			rc.SwarmLocalElevated = ipRes.localCount >= swarmIPThreshold
 			rc.SwarmRemoteElevatedUntilMs = ipElevUntil
-		case idKey != "" && idCount >= swarmIdentityThreshold:
-			rc.SwarmSessionCount = idCount
-			rc.SwarmScope = "identity"
-			rc.SwarmBucketKey = idKey
-			rc.SwarmElevated = true
-			rc.SwarmLocalElevated = idRes.localCount >= swarmIdentityThreshold
-			rc.SwarmRemoteElevatedUntilMs = idElevUntil
-		case asnKey != "" && asnCount >= swarmASNThreshold:
-			rc.SwarmSessionCount = asnCount
-			rc.SwarmScope = "asn"
-			rc.SwarmBucketKey = asnKey
-			rc.SwarmElevated = true
-			rc.SwarmLocalElevated = asnRes.localCount >= swarmASNThreshold
-			rc.SwarmRemoteElevatedUntilMs = asnElevUntil
 		default:
-			// Below all thresholds: expose same-JA4 breadth so heterogeneous browsers behind a
+			// Below both thresholds: expose same-JA4 breadth so heterogeneous browsers behind a
 			// shared corporate NAT do not inflate per-session Cedar/async swarm counts.
 			rc.SwarmSessionCount = ijCount
 			rc.SwarmScope = "ip_ja4"
 			rc.SwarmBucketKey = ipHash + "|" + ja4Hash
 		}
 	} else {
-		switch {
-		case ipCount >= swarmIPThreshold:
-			rc.SwarmSessionCount = ipCount
-			rc.SwarmScope = "ip"
+		rc.SwarmSessionCount = ipCount
+		rc.SwarmScope = "ip"
+		if ipCount >= swarmIPThreshold {
 			rc.SwarmElevated = true
 			rc.SwarmLocalElevated = ipRes.localCount >= swarmIPThreshold
 			rc.SwarmRemoteElevatedUntilMs = ipElevUntil
-		case idKey != "" && idCount >= swarmIdentityThreshold:
-			rc.SwarmSessionCount = idCount
-			rc.SwarmScope = "identity"
-			rc.SwarmBucketKey = idKey
-			rc.SwarmElevated = true
-			rc.SwarmLocalElevated = idRes.localCount >= swarmIdentityThreshold
-			rc.SwarmRemoteElevatedUntilMs = idElevUntil
-		case asnKey != "" && asnCount >= swarmASNThreshold:
-			rc.SwarmSessionCount = asnCount
-			rc.SwarmScope = "asn"
-			rc.SwarmBucketKey = asnKey
-			rc.SwarmElevated = true
-			rc.SwarmLocalElevated = asnRes.localCount >= swarmASNThreshold
-			rc.SwarmRemoteElevatedUntilMs = asnElevUntil
-		default:
-			rc.SwarmSessionCount = ipCount
-			rc.SwarmScope = "ip"
 		}
 	}
 
