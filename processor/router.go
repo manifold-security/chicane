@@ -30,17 +30,18 @@ import (
 // normalized :authority / host header, falling back to the primary (first) policy.
 type Router struct {
 	extprocv3.UnimplementedExternalProcessorServer
-	defaultSrv         *Server
-	byHost             map[string]*Server
-	hostPolicy         map[string]string
-	servers            []*Server
-	registry           *prometheus.Registry
-	hostFallbackMetric prometheus.Counter
-	hostFallbacks      atomic.Int64
-	fallbackLogLimiter *rate.Limiter
-	sharedIntelWebhook *intelWebhookPusher
-	ipClassifiers      []IPClassifier
-	logger             *slog.Logger
+	defaultSrv             *Server
+	byHost                 map[string]*Server
+	hostPolicy             map[string]string
+	servers                []*Server
+	registry               *prometheus.Registry
+	hostFallbackMetric     prometheus.Counter
+	hostFallbacks          atomic.Int64
+	fallbackLogLimiter     *rate.Limiter
+	sharedIntelWebhook     *intelWebhookPusher
+	ipClassifiers          []IPClassifier
+	registeredIPCollectors []prometheus.Collector
+	logger                 *slog.Logger
 }
 
 // ValidatePolicySet checks that a set of policies has no duplicate policy names
@@ -269,18 +270,22 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		})
 		reg.MustRegister(hostFallbackMetric)
 	}
+	// Register router-owned IPClassifier Prometheus collectors once, strictly after all built-in
+	// router metrics (including extproc_host_fallback_total) are registered.
+	registeredCols := registerIPClassifierCollectors(reg, opts.IPClassifiers, logger)
 
 	return &Router{
-		defaultSrv:         servers[0],
-		byHost:             byHost,
-		hostPolicy:         hostPolicy,
-		servers:            servers,
-		registry:           reg,
-		hostFallbackMetric: hostFallbackMetric,
-		fallbackLogLimiter: rate.NewLimiter(rate.Every(10*time.Second), 3),
-		sharedIntelWebhook: sharedIntelHook,
-		ipClassifiers:      slices.Clone(opts.IPClassifiers),
-		logger:             logger,
+		defaultSrv:             servers[0],
+		byHost:                 byHost,
+		hostPolicy:             hostPolicy,
+		servers:                servers,
+		registry:               reg,
+		hostFallbackMetric:     hostFallbackMetric,
+		fallbackLogLimiter:     rate.NewLimiter(rate.Every(10*time.Second), 3),
+		sharedIntelWebhook:     sharedIntelHook,
+		ipClassifiers:          slices.Clone(opts.IPClassifiers),
+		registeredIPCollectors: registeredCols,
+		logger:                 logger,
 	}, nil
 }
 
@@ -520,6 +525,12 @@ func (r *Router) Close() error {
 		if err := srv.Close(); err != nil {
 			errs = append(errs, err)
 		}
+	}
+	if r.registry != nil {
+		for _, col := range r.registeredIPCollectors {
+			r.registry.Unregister(col)
+		}
+		r.registeredIPCollectors = nil
 	}
 	for _, cls := range r.ipClassifiers {
 		if closer, ok := cls.(io.Closer); ok {

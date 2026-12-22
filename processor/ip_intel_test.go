@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -933,6 +934,73 @@ permit(principal == Service::"guard", action == Action::"hold", resource) when {
 	decPubPure := srvPubPure.EvaluateHTTPBody(rcPubPure, []byte(`{"x":1}`), false)
 	assert.Equal(t, HTTPActionContinue, decPubPure.Action)
 	assert.False(t, rcPubPure.EntityHold)
+}
+
+type collectorIPClassifier struct {
+	IPClassifier
+	gauge prometheus.Gauge
+}
+
+func (c *collectorIPClassifier) Describe(ch chan<- *prometheus.Desc) { c.gauge.Describe(ch) }
+func (c *collectorIPClassifier) Collect(ch chan<- prometheus.Metric) { c.gauge.Collect(ch) }
+
+type uncheckedCollectorIPClassifier struct {
+	IPClassifier
+	gauge prometheus.Gauge
+}
+
+func (c *uncheckedCollectorIPClassifier) Describe(chan<- *prometheus.Desc) {}
+func (c *uncheckedCollectorIPClassifier) Collect(ch chan<- prometheus.Metric) {
+	c.gauge.Collect(ch)
+}
+
+func TestIPClassifierPrometheusCollectorRegistration(t *testing.T) {
+	t.Parallel()
+
+	g := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "extproc_test_classifier_ready",
+		Help: "Test gauge exposed by a custom IPClassifier implementing prometheus.Collector.",
+	})
+	g.Set(1)
+	cls := &collectorIPClassifier{
+		IPClassifier: IPClassifierFunc{ClassifierName: "metrics-cls"},
+		gauge:        g,
+	}
+
+	gu := prometheus.NewGauge(prometheus.GaugeOpts{
+		Name: "extproc_test_unchecked_classifier_ready",
+		Help: "Unchecked collector gauge verifying single registration in multi-policy routers.",
+	})
+	gu.Set(2)
+	uncheckedCls := &uncheckedCollectorIPClassifier{
+		IPClassifier: IPClassifierFunc{ClassifierName: "unchecked-cls"},
+		gauge:        gu,
+	}
+
+	// Multi-policy Router registers shared collectors (including unchecked collectors) exactly once
+	// after built-in metrics and serves HTTP 200 on /metrics.
+	polA := newIPIntelTestPolicy("metrics-a")
+	polA.Hosts = []string{"a.example.test"}
+	polB := newIPIntelTestPolicy("metrics-b")
+	polB.Hosts = []string{"b.example.test"}
+	router, err := NewRouter([]*PolicySubset{polA, polB}, nil, Options{
+		Mode:          ModeObserve,
+		IPClassifiers: []IPClassifier{cls, uncheckedCls},
+	})
+	require.NoError(t, err)
+	defer func() { _ = router.Close() }()
+
+	out := router.PrometheusMetrics()
+	assert.Contains(t, out, "extproc_test_classifier_ready 1")
+	assert.Contains(t, out, "extproc_test_unchecked_classifier_ready 2")
+
+	// Standalone NewServer also exposes the collector on its MetricsHandler.
+	srv := NewServer(newIPIntelTestPolicy("metrics-single"), nil, Options{
+		Mode:          ModeObserve,
+		IPClassifiers: []IPClassifier{cls},
+	})
+	defer func() { _ = srv.Close() }()
+	assert.Contains(t, srv.PrometheusMetrics(), "extproc_test_classifier_ready 1")
 }
 
 func BenchmarkPrefixIPClassifierRadixTrie3000CIDRs(b *testing.B) {

@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/netip"
 	"os"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -587,6 +588,7 @@ type Server struct {
 	legacyHexCanaries           bool
 	ipClassifiers               []IPClassifier
 	routerOwnedIPClassifiers    bool
+	registeredIPCollectors      []prometheus.Collector
 }
 
 // NewServer constructs a policy-driven Envoy ext_proc gRPC server with composable default stages.
@@ -827,6 +829,9 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 			return float64(s.attackerIntel.CorruptReadCount())
 		},
 	)
+	if !cfg.routerOwnedIPClassifiers {
+		s.registeredIPCollectors = registerIPClassifierCollectors(s.metrics.registry, s.ipClassifiers, logger)
+	}
 	s.attackerIntel.onWebhookOutcome = s.incIntelWebhookOutcome
 	s.indexPolicy()
 	s.initDecoyHitCounters()
@@ -993,6 +998,12 @@ func (s *Server) Close() error {
 	}
 	var closeErr error
 	if !s.routerOwnedIPClassifiers {
+		if s.metrics != nil && s.metrics.registry != nil {
+			for _, col := range s.registeredIPCollectors {
+				s.metrics.registry.Unregister(col)
+			}
+			s.registeredIPCollectors = nil
+		}
 		for _, cls := range s.ipClassifiers {
 			if closer, ok := cls.(io.Closer); ok {
 				closeErr = errors.Join(closeErr, closer.Close())
@@ -1003,6 +1014,41 @@ func (s *Server) Close() error {
 		return errors.Join(closeErr, fmt.Errorf("close server: %w", err))
 	}
 	return closeErr
+}
+
+// registerIPClassifierCollectors registers any IPClassifier that also implements
+// prometheus.Collector onto reg once per distinct collector instance, warning on descriptor
+// collisions or other registration failures without panicking, and returns the registered
+// collectors so the owner can unregister them before closing classifiers.
+func registerIPClassifierCollectors(reg prometheus.Registerer, classifiers []IPClassifier, logger *slog.Logger) []prometheus.Collector {
+	if reg == nil || len(classifiers) == 0 {
+		return nil
+	}
+	seen := make(map[any]struct{}, len(classifiers))
+	var registered []prometheus.Collector
+	for _, cls := range classifiers {
+		if cls == nil {
+			continue
+		}
+		col, ok := cls.(prometheus.Collector)
+		if !ok {
+			continue
+		}
+		if reflect.ValueOf(col).Comparable() {
+			if _, dup := seen[col]; dup {
+				continue
+			}
+			seen[col] = struct{}{}
+		}
+		if err := reg.Register(col); err != nil {
+			if logger != nil {
+				logger.Warn("failed to register IPClassifier prometheus.Collector", "classifier", cls.Name(), "err", err)
+			}
+			continue
+		}
+		registered = append(registered, col)
+	}
+	return registered
 }
 
 // MetricsHandler returns the Prometheus /metrics HTTP handler backed by client_golang.
