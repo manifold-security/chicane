@@ -48,7 +48,8 @@ type ForwardAuthOptions struct {
 //     fallback aliases on incoming client requests before sending the subrequest:
 //     X-Forwarded-Method, X-Original-Method, X-Forwarded-Uri, X-Original-URI, X-Original-Url,
 //     X-Forwarded-Host, X-Original-Host, X-Forwarded-Proto, X-Forwarded-For, X-Real-IP,
-//     X-Envoy-External-Address, X-JA4, X-TLS-JA4, CloudFront-Viewer-JA4-Fingerprint.
+//     X-Envoy-External-Address, X-JA4, X-TLS-JA4, CloudFront-Viewer-JA4-Fingerprint,
+//     CloudFront-Viewer-ASN.
 type ForwardAuthHandler struct {
 	router         *processor.Router
 	logger         *slog.Logger

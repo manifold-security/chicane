@@ -20,6 +20,9 @@
 		header_up -X-JA4
 		header_up -X-TLS-JA4
 		header_up -CloudFront-Viewer-JA4-Fingerprint
+		header_up -CloudFront-Viewer-ASN
 	}
-	reverse_proxy demo-upstream:3000
+	reverse_proxy demo-upstream:3000 {
+		header_up -CloudFront-Viewer-ASN
+	}
 }

@@ -401,7 +401,7 @@ func TestForwardAuthDeployExamples(t *testing.T) {
 	t.Parallel()
 	aliases := []string{
 		"X-Original-Host", "X-Original-Method", "X-Original-URI", "X-Original-Url",
-		"X-Real-IP", "X-Envoy-External-Address", "X-JA4", "X-TLS-JA4", "CloudFront-Viewer-JA4-Fingerprint",
+		"X-Real-IP", "X-Envoy-External-Address", "X-JA4", "X-TLS-JA4", "CloudFront-Viewer-JA4-Fingerprint", "CloudFront-Viewer-ASN",
 	}
 	for _, tc := range []struct {
 		name, composePath, cfgPath, readmePath string

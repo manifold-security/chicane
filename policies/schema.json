@@ -132,7 +132,7 @@
           "minLength": 1,
           "maxLength": 64,
           "pattern": "^[A-Za-z0-9_-]+$",
-          "description": "Opt-in ingress-attested header carrying the client Autonomous System Number (e.g. cf-ipasn or x-client-asn) for ASN-level swarm breadth tracking and attacker intel enrichment. Enable only when your CDN or reverse proxy strips and overwrites this header."
+          "description": "Opt-in ingress-attested header carrying the client Autonomous System Number (e.g. cloudfront-viewer-asn, cf-ipasn, or x-client-asn) for ASN-level swarm breadth tracking and attacker intel enrichment. Enable only when your CDN or reverse proxy strips and overwrites this header; cloudfront-* headers require passing session.cloudfront_origin_verify_header when configured."
         },
         "identity_header": {
           "type": "string",
@@ -189,7 +189,7 @@
         "cloudfront_origin_verify_header": {
           "type": "string",
           "pattern": "^[A-Za-z0-9_-]{1,64}$",
-          "description": "Optional distribution-scoped CloudFront custom origin header (e.g. x-origin-verify) verified in constant time against EXTPROC_ORIGIN_VERIFY_SECRET (and optional EXTPROC_ORIGIN_VERIFY_SECRET_PREVIOUS) before trusting CloudFront-Viewer-JA4-Fingerprint, and stripped before forwarding upstream."
+          "description": "Optional distribution-scoped CloudFront custom origin header (e.g. x-origin-verify) verified in constant time against EXTPROC_ORIGIN_VERIFY_SECRET (and optional EXTPROC_ORIGIN_VERIFY_SECRET_PREVIOUS) before trusting CloudFront-Viewer-JA4-Fingerprint or a cloudfront-* session.asn_header, and stripped before forwarding upstream."
         },
         "monitor_paths": {
           "type": "array",

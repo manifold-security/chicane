@@ -348,7 +348,7 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 			}
 			if logger != nil {
 				logger.Warn(
-					"EXTPROC_ORIGIN_VERIFY_SECRET unset; CloudFront JA4 trust disabled (failing closed)",
+					"EXTPROC_ORIGIN_VERIFY_SECRET unset; CloudFront JA4/ASN trust disabled (failing closed)",
 					"policy", p.Name,
 					"header", hdr,
 				)
@@ -1698,11 +1698,22 @@ func normalizeASN(raw string) string {
 
 // attestedASN returns the canonical client ASN ONLY when the policy explicitly opts into
 // session.asn_header (meaning the CDN or reverse proxy strips and overwrites that header).
+// When session.asn_header is a CloudFront viewer header (`cloudfront-*`) and
+// session.cloudfront_origin_verify_header is configured, attestation fails closed unless
+// constant-time origin verification succeeded (`rc.OriginVerified`).
 func (s *Server) attestedASN(rc *RequestContext) string {
 	if s == nil || rc == nil || s.pol.Session.ASNHeader == "" {
 		return ""
 	}
 	hdr := strings.ToLower(strings.TrimSpace(s.pol.Session.ASNHeader))
+	if strings.HasPrefix(hdr, "cloudfront-") {
+		if s.originVerifyHeader != "" && !rc.OriginVerified {
+			return ""
+		}
+		if hdr == "cloudfront-viewer-asn" && rc.OriginVerified {
+			return normalizeASN(cmp.Or(strings.TrimSpace(rc.Headers[hdr]), strings.TrimSpace(rc.CloudFrontASN)))
+		}
+	}
 	return normalizeASN(rc.Headers[hdr])
 }
 
