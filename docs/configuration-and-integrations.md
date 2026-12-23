@@ -168,7 +168,7 @@ rules:
 **Available CEL variables:**
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)
 - `decoded_query` (`string`): the query string percent-decoded once with `+` as space, so `?id=acct%2Dadmin` reads `id=acct-admin`. Match parameter values here. `raw_path` keeps the bytes as sent, and a rule on it misses any encoded spelling the origin accepts
-- `headers` (`map<string, string>`, lowercase keys). When a header arrives on several lines with different values, the rules run against three readings of it: the last line, the first line, and all lines joined by `, `, because origins differ on which they act on. The request gets the most restrictive result: a `shadow`, `labyrinth` or `decoy` match on any reading wins over `observe`, and an `allow` holds only if every reading ends in `allow`. An `actor_type` label never relaxes the client's class on the strength of one line: an `observe` rule that sets `human`, or `unknown` for a client not classed human, matches only if every reading ends in such a rule or in `allow`. A tightening label set by the last line's match always applies, also when its rule's `allow` is withheld; the rule is then recorded as an `observe` match. The extra readings spend what the last-line pass leaves of the per-request cost budget; if it runs out, the last-line result stands, minus any `allow` or relaxing label. `user_agent`, `content_type` and `sec_fetch_site` follow the same readings
+- `headers` (`map<string, string>`, lowercase keys). For a header sent on several lines see [Repeated headers](#repeated-headers)
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped` (`bool`)
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
@@ -179,10 +179,19 @@ rules:
 - `inCIDR(ip, cidr)`: IPv4, IPv6, and IPv4-mapped IPv6 (`::ffff:192.0.2.0/120`) safe CIDR match
 - `header(headers, name)`: case-insensitive header lookup (works on both `headers` and CEL map literals)
 
+### Repeated headers
+
+When a header arrives on several lines with different values, the rules run against three readings of it, because origins differ on which they act on: the last line, the first line, and all lines joined by `, `. `user_agent`, `content_type` and `sec_fetch_site` follow the same readings. The request gets the most restrictive result:
+
+- A `shadow`, `labyrinth` or `decoy` match on any reading wins over `observe`.
+- An `allow` holds only if every reading ends in `allow`. If no other rule matches, a withheld `allow` that sets a tightening label is recorded as an `observe` match; one without such a label gives way to the first `observe` rule that the last line matches.
+- An `actor_type` label never relaxes the client's class on the strength of one line: an `observe` rule that sets `human`, or `unknown` for a client not classed human, matches only if every reading ends in such a rule or in `allow`. A tightening label set by the last line's match applies whichever rule wins.
+- All readings share the per-request cost budget. The rules that act run on every reading before any `observe` rule does, each time starting with the last line. If the budget runs out, what matched until then stands, minus any `allow` or relaxing label.
+
 ### Safety invariants and trap behaviors
 
 - Non-protected static assets matching `routing.static_prefixes` take the `<5 us` fast path before CEL evaluation.
-- The first matching rule wins, in declaration order. `observe` rules run after all others, wherever they are listed, so a match on one never keeps another rule from acting, `allow` included: put an exception to an `allow` in its own `when`. An `observe` rule neither records nor labels a request that another rule matches. All rules share the per-request cost cap, so costly rules, `observe` included, can leave too little for the rest.
+- The first matching rule wins, in declaration order. `observe` rules run after all others, wherever they are listed, so a match on one never keeps another rule from acting, `allow` included: put an exception to an `allow` in its own `when`. On a request without repeated headers, an `observe` rule neither records nor labels what another rule matches; for the others see [Repeated headers](#repeated-headers). All rules share the per-request cost cap, so costly rules, `observe` included, can leave too little for the rest.
 - `allow` rules short-circuit subsequent CEL rules while preserving high-confidence canary paths, `near_miss_gate`, `synthetic_auth_trap`, and `synthetic_graphql_trap` paths, registered labyrinth hops, active Valkey Decision Bus entries, pending KYA body checks, protected-write enforcement, CDN proof minting, and already-shadowed sessions on `stateful_shadow_crud` routes. Key `allow` predicates on non-spoofable signals (`inCIDR(client_ip, ...)`) rather than `user_agent`.
 - `decoy` rules render the referenced `text_template` or `json_template` decoy (supporting `200`, `400`, `404`, and `422` status codes with `{{canary_token}}` and `{{persona_*}}` expansion) on non-protected routes in `shadow` mode, while deferring to direct canary, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, labyrinth, and shadow-CRUD stages on their own paths.
 - `shadow` rules require at least one `protected_writes` route or `stateful_shadow_crud` decoy and stay request-scoped.
