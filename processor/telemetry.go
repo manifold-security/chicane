@@ -345,6 +345,53 @@ func (s *Server) incIPIntelSpoofedAIUA() {
 	s.metrics.ipIntelSpoofedAIUA.Inc()
 }
 
+func (s *Server) incBehavioralSignal(signal string) {
+	if s == nil || s.metrics == nil || signal == "" {
+		return
+	}
+	s.metrics.behavioralSignals.WithLabelValues(signal).Inc()
+}
+
+func (s *Server) incSeveralSignsAlert() {
+	if s == nil {
+		return
+	}
+	s.stats.SeveralSignsAlerts.Add(1)
+	if s.metrics != nil {
+		s.metrics.severalSignsAlerts.Inc()
+	}
+}
+
+func (s *Server) incJA4CampaignEscalation() {
+	if s == nil {
+		return
+	}
+	s.stats.JA4CampaignEscalations.Add(1)
+	if s.metrics != nil {
+		s.metrics.ja4CampaignEscalations.Inc()
+	}
+}
+
+func (s *Server) incJA4CampaignRegularExemption() {
+	if s == nil {
+		return
+	}
+	s.stats.JA4CampaignRegularExemptions.Add(1)
+	if s.metrics != nil {
+		s.metrics.ja4CampaignRegularExemptions.Inc()
+	}
+}
+
+func (s *Server) incJA4CampaignSkipped(reason string) {
+	if s == nil {
+		return
+	}
+	s.stats.JA4CampaignSkipped.Add(1)
+	if s.metrics != nil {
+		s.metrics.ja4CampaignSkipped.WithLabelValues(reason).Inc()
+	}
+}
+
 const benignCrawlerLogSampleEvery uint64 = 20
 
 func (s *Server) logElevatedActor(rc *RequestContext) {

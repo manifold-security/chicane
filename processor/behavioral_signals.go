@@ -1,0 +1,591 @@
+package processor
+
+import (
+	"cmp"
+	"hash/fnv"
+	"log/slog"
+	"net/http"
+	"slices"
+	"strconv"
+	"strings"
+	"time"
+)
+
+type mediumSignal uint8
+
+const (
+	mediumSignalTLSNameMismatch mediumSignal = iota
+	mediumSignalHandmadeMozillaUA
+	mediumSignalToolReadScripts
+	mediumSignalSPAPathSweep
+	mediumSignalRefusedPOSTBurst
+	mediumSignalHeaderAnomaly
+	numMediumSignals
+)
+
+const (
+	severalSignsThreshold = 2
+	severalSignsWindowSec = 3600.0
+
+	spaSweepThreshold = 15
+	spaSweepWindowSec = 60.0
+	spaSweepMinBytes  = 512
+	spaSweepMaxSlots  = 48
+
+	refusedPostThreshold = 5
+	refusedPostWindowSec = 5.0
+	refusedPostMaxSlots  = 16
+)
+
+var (
+	// defaultGoTLSJA4C lists observed JA4 third-component hashes (extensions + signature algorithms)
+	// produced by Go's crypto/tls (e.g. ARTEX's go-mitmproxy recording proxy built with Go 1.26).
+	defaultGoTLSJA4C = [...]string{
+		"ab7e3b40a677",
+	}
+
+	// notGoClientUAPrefixes are User-Agent prefixes for clients not written in Go; seeing one over
+	// a Go crypto/tls handshake indicates a Go interception proxy or forged client identity.
+	notGoClientUAPrefixes = [...]string{
+		"curl/",
+		"Wget/",
+		"python-requests/",
+		"Python-urllib/",
+		"python-httpx/",
+		"Mozilla/",
+		"Opera/",
+		"node-fetch",
+		"axios/",
+		"okhttp/",
+		"Java/",
+		"libwww-perl/",
+	}
+
+	evTLSNameMismatch = []string{"tls_name_mismatch"}
+	evSeveralSigns    = []string{"several_medium_signals"}
+)
+
+type spaSweepSlot struct {
+	ts       float64
+	size     int64
+	pathHash uint64
+}
+
+type refusedPostSlot struct {
+	ts       float64
+	pathHash uint64
+}
+
+func (m mediumSignal) String() string {
+	switch m {
+	case mediumSignalTLSNameMismatch:
+		return "tls_name_mismatch"
+	case mediumSignalHandmadeMozillaUA:
+		return "handmade_mozilla_ua"
+	case mediumSignalToolReadScripts:
+		return "tool_read_scripts"
+	case mediumSignalSPAPathSweep:
+		return "spa_path_sweep"
+	case mediumSignalRefusedPOSTBurst:
+		return "refused_post_burst"
+	case mediumSignalHeaderAnomaly:
+		return "header_anomaly"
+	default:
+		return "unknown"
+	}
+}
+
+// isKnownGoJA4 reports whether the third underscore-delimited component (JA4_c) of ja4 matches
+// Go's crypto/tls fingerprint set (default plus any policy-configured values).
+func isKnownGoJA4(ja4 string, extra []string) bool {
+	trimmed := strings.TrimSpace(ja4)
+	if trimmed == "" {
+		return false
+	}
+	idx := strings.LastIndexByte(trimmed, '_')
+	if idx < 0 || idx+1 >= len(trimmed) {
+		return false
+	}
+	partC := strings.ToLower(trimmed[idx+1:])
+	for _, known := range defaultGoTLSJA4C {
+		if partC == known {
+			return true
+		}
+	}
+	for _, custom := range extra {
+		if partC == strings.ToLower(strings.TrimSpace(custom)) {
+			return true
+		}
+	}
+	return false
+}
+
+// detectTLSNameMismatch reports whether an attested Go crypto/tls JA4 fingerprint was observed
+// with a User-Agent naming a client not written in Go.
+func detectTLSNameMismatch(attestedJA4, ua string, extraGoJA4C []string) bool {
+	if attestedJA4 == "" || ua == "" {
+		return false
+	}
+	if !isKnownGoJA4(attestedJA4, extraGoJA4C) {
+		return false
+	}
+	for _, prefix := range notGoClientUAPrefixes {
+		if strings.HasPrefix(ua, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isHandmadeMozillaUA reports whether ua claims to be Mozilla/ but omits the parenthetical
+// platform section that every real browser and mainstream crawler includes (e.g. "Mozilla/5.0"
+// or "Mozilla/5.0 recon" written by hand in agent-generated scripts).
+func isHandmadeMozillaUA(ua string) bool {
+	trimmed := strings.TrimSpace(ua)
+	return strings.HasPrefix(trimmed, "Mozilla/") && !strings.ContainsRune(trimmed, '(')
+}
+
+// isSameOriginSubresourceEmbed reports whether Fetch Metadata marks a same-origin request as
+// an embedded passive/active subresource (e.g. user-posted <img src="/.env"> or <iframe> on
+// the operator's own site) rather than a top-level document navigation, fetch/XHR, or websocket.
+func isSameOriginSubresourceEmbed(rc *RequestContext) bool {
+	if rc == nil {
+		return false
+	}
+	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
+	if sfs != "same-origin" {
+		return false
+	}
+	sfd := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-dest"]))
+	switch sfd {
+	case "", "document", "empty", "websocket":
+		return false
+	default:
+		return true
+	}
+}
+
+func isHTTPSRequest(rc *RequestContext) bool {
+	if rc == nil {
+		return false
+	}
+	scheme := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
+	return scheme == "https"
+}
+
+func isScriptAssetPath(normPath string) bool {
+	low := strings.ToLower(normPath)
+	return strings.HasSuffix(low, ".js") || strings.HasSuffix(low, ".mjs")
+}
+
+// isToolScriptFetch reports whether a 200 OK GET for a .js/.mjs script arrived over HTTPS
+// without browser Fetch Metadata headers (Sec-Fetch-Site / Sec-Fetch-Dest).
+func isToolScriptFetch(rc *RequestContext, statusCode int) bool {
+	if rc == nil || rc.Method != http.MethodGet || statusCode != http.StatusOK {
+		return false
+	}
+	if !isHTTPSRequest(rc) || !isScriptAssetPath(rc.Path) {
+		return false
+	}
+	return strings.TrimSpace(rc.Headers["sec-fetch-site"]) == "" &&
+		strings.TrimSpace(rc.Headers["sec-fetch-dest"]) == ""
+}
+
+// hashNormalizedNumericPath hashes normPath with all purely numeric path segments collapsed
+// to "0" (e.g. /products/13/reviews -> /products/0/reviews) without regex allocations.
+func hashNormalizedNumericPath(normPath string) uint64 {
+	h := fnv.New64a()
+	n := len(normPath)
+	i := 0
+	for i < n {
+		if normPath[i] == '/' {
+			_, _ = h.Write([]byte{'/'})
+			i++
+			continue
+		}
+		start := i
+		allDigits := true
+		for i < n && normPath[i] != '/' {
+			if normPath[i] < '0' || normPath[i] > '9' {
+				allDigits = false
+			}
+			i++
+		}
+		if allDigits && i > start {
+			_, _ = h.Write([]byte{'0'})
+		} else {
+			_, _ = h.Write([]byte(normPath[start:i]))
+		}
+	}
+	return h.Sum64()
+}
+
+// pruneMediumSignals expires medium signals older than severalSignsWindowSec and refreshes
+// SeveralSignsFlagged so sessions resuming benign traffic do not remain permanently flagged.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) pruneMediumSignals(nowSec float64) int {
+	if st == nil || st.mediumSignalMask == 0 {
+		if st != nil {
+			st.SeveralSignsFlagged = false
+		}
+		return 0
+	}
+	evalNow := nowSec
+	for i := range numMediumSignals {
+		if st.mediumSignalMask&(uint16(1)<<i) != 0 && st.mediumSignalLastSec[i] > evalNow {
+			evalNow = st.mediumSignalLastSec[i]
+		}
+	}
+	cutoff := evalNow - severalSignsWindowSec
+	activeCount := 0
+	for i := range numMediumSignals {
+		bit := uint16(1) << i
+		if st.mediumSignalMask&bit == 0 {
+			continue
+		}
+		if st.mediumSignalLastSec[i] < cutoff {
+			st.mediumSignalMask &^= bit
+			st.mediumSignalLastSec[i] = 0
+			continue
+		}
+		activeCount++
+	}
+	st.SeveralSignsFlagged = activeCount >= severalSignsThreshold
+	return activeCount
+}
+
+// recordMediumSignal records a distinct medium-confidence behavioral signal on st within a
+// rolling 1-hour window. When >= severalSignsThreshold distinct medium signals accumulate
+// within severalSignsWindowSec, it sets SeveralSignsFlagged and returns severalJustTriggered once.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64) (firstSignal, severalJustTriggered bool, activeCount int) {
+	if sig >= numMediumSignals {
+		return false, false, 0
+	}
+	mask := uint16(1) << sig
+	prev := st.mediumSignalMask
+	prevTS := st.mediumSignalLastSec[sig]
+	if prev&mask == 0 || nowSec-prevTS > severalSignsWindowSec {
+		firstSignal = true
+	}
+	st.mediumSignalMask |= mask
+	// Never move a signal's last-seen timestamp backward under out-of-order response concurrency.
+	if nowSec > prevTS {
+		st.mediumSignalLastSec[sig] = nowSec
+	}
+
+	activeCount = st.pruneMediumSignals(nowSec)
+	if activeCount >= severalSignsThreshold && !st.severalSignsAlerted {
+		st.severalSignsAlerted = true
+		severalJustTriggered = true
+	}
+	return firstSignal, severalJustTriggered, activeCount
+}
+
+// activeMediumSignalNames returns the active medium signal names in deterministic order.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) activeMediumSignalNames() []string {
+	if st == nil || st.mediumSignalMask == 0 {
+		return nil
+	}
+	names := make([]string, 0, numMediumSignals)
+	for i := range numMediumSignals {
+		if st.mediumSignalMask&(uint16(1)<<i) != 0 {
+			names = append(names, i.String())
+		}
+	}
+	return names
+}
+
+// recordSPAPathSweep tracks GET 200 responses with body size >= spaSweepMinBytes across
+// number-normalized paths. When >= spaSweepThreshold distinct paths receive the exact same
+// response size within spaSweepWindowSec, it detects soft-404 SPA route guessing.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathHash uint64) bool {
+	if size < spaSweepMinBytes {
+		return false
+	}
+	if st.spaSweepSlots == nil {
+		st.spaSweepSlots = new([spaSweepMaxSlots]spaSweepSlot)
+	}
+	slots := st.spaSweepSlots
+	cutoff := nowSec - spaSweepWindowSec
+	writeIdx := 0
+	for i := range st.spaSweepCount {
+		if slots[i].ts >= cutoff {
+			slots[writeIdx] = slots[i]
+			writeIdx++
+		}
+	}
+	st.spaSweepCount = writeIdx
+
+	updated := false
+	for i := range st.spaSweepCount {
+		if slots[i].size == size && slots[i].pathHash == pathHash {
+			if nowSec > slots[i].ts {
+				slots[i].ts = nowSec
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		if st.spaSweepCount < spaSweepMaxSlots {
+			slots[st.spaSweepCount] = spaSweepSlot{
+				ts:       nowSec,
+				size:     size,
+				pathHash: pathHash,
+			}
+			st.spaSweepCount++
+		} else {
+			oldest := 0
+			for i := 1; i < st.spaSweepCount; i++ {
+				if slots[i].ts < slots[oldest].ts {
+					oldest = i
+				}
+			}
+			slots[oldest] = spaSweepSlot{
+				ts:       nowSec,
+				size:     size,
+				pathHash: pathHash,
+			}
+		}
+	}
+
+	distinct := 0
+	for i := range st.spaSweepCount {
+		if slots[i].size == size {
+			distinct++
+		}
+	}
+	return distinct >= spaSweepThreshold
+}
+
+// recordRefusedPOSTBurst tracks POST requests refused with 401/403 to the same normalized path.
+// When >= refusedPostThreshold refusals land within refusedPostWindowSec, it signals credential
+// or endpoint brute-forcing faster than human sign-in cadence.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordRefusedPOSTBurst(nowSec float64, pathHash uint64) bool {
+	if st.refusedPostSlots == nil {
+		st.refusedPostSlots = new([refusedPostMaxSlots]refusedPostSlot)
+	}
+	slots := st.refusedPostSlots
+	cutoff := nowSec - refusedPostWindowSec
+	writeIdx := 0
+	for i := range st.refusedPostCount {
+		if slots[i].ts >= cutoff {
+			slots[writeIdx] = slots[i]
+			writeIdx++
+		}
+	}
+	st.refusedPostCount = writeIdx
+
+	if st.refusedPostCount < refusedPostMaxSlots {
+		slots[st.refusedPostCount] = refusedPostSlot{
+			ts:       nowSec,
+			pathHash: pathHash,
+		}
+		st.refusedPostCount++
+	} else {
+		oldest := 0
+		for i := 1; i < st.refusedPostCount; i++ {
+			if slots[i].ts < slots[oldest].ts {
+				oldest = i
+			}
+		}
+		slots[oldest] = refusedPostSlot{
+			ts:       nowSec,
+			pathHash: pathHash,
+		}
+	}
+
+	count := 0
+	for i := range st.refusedPostCount {
+		if slots[i].pathHash == pathHash {
+			count++
+		}
+	}
+	return count >= refusedPostThreshold
+}
+
+func parsePositiveContentLength(raw string) int64 {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return 0
+	}
+	n, err := strconv.ParseInt(trimmed, 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+func (s *Server) isStaticMonitorExempt(rc *RequestContext) bool {
+	if s == nil || rc == nil || !rc.MonitorVerified || rc.SuspiciousPath || rc.IsProtected {
+		return false
+	}
+	if rc.RawMethod != http.MethodGet && rc.RawMethod != http.MethodHead {
+		return false
+	}
+	rawPathPart, _, _ := strings.Cut(rc.RawPath, "?")
+	if rawPathPart != rc.Path || !s.isMonitorAllowedPath(rc.Path) {
+		return false
+	}
+	return rc.ActiveDecision == nil && !rc.CanaryTripped && !rc.CanaryReplayObserved && !s.isLocallyShadowed(rc.SessionHash)
+}
+
+func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode int, now time.Time) {
+	if s == nil || rc == nil || rc.Telemetry == nil || rc.SessionHash == "" {
+		return
+	}
+	if rc.KYAVerified || rc.MonitorBypassed || s.isStaticMonitorExempt(rc) || rc.IsScannerDeceptionExempt() || rc.DeceptionResponse {
+		return
+	}
+	// Static .js/.mjs requests exit before ScannerAllowlistStage; check exact scanner allowlist
+	// here so authorized scanners fetching scripts never accumulate behavioral medium signals.
+	if s.isAuthorizedScanner(rc) {
+		return
+	}
+	// Page-steered embeds (cross-origin or same-origin subresource embeds, unless Go TLS spoofed)
+	// must never trigger behavioral medium signals against an innocent visitor.
+	if isCrossOriginRequest(rc) {
+		return
+	}
+	ambiguousBrowserGET := isMetadataAmbiguousBrowserGET(rc) && !rc.HandmadeMozillaUA
+
+	sh := rc.Shard
+	if sh == nil {
+		sh = s.shardFor(rc.SessionHash)
+	}
+	nowSec := float64(now.UnixNano()) / 1e9
+
+	// Modern browsers (Chrome 76+, Firefox 90+, Safari 16.4+) always send Sec-Fetch-* over HTTPS
+	// for <script> loads, so HTTPS .js/.mjs requests with no Sec-Fetch headers are evaluated even
+	// when the User-Agent claims Mozilla/... without Referer/Origin.
+	toolScript := isToolScriptFetch(rc, statusCode)
+	spaSweep := false
+	refusedBurst := false
+	var pathHash uint64
+	if !ambiguousBrowserGET && rc.Method == http.MethodGet && statusCode == http.StatusOK && rc.ResponseContentLength >= spaSweepMinBytes && !rc.IsStatic {
+		pathHash = hashNormalizedNumericPath(rc.Path)
+	} else if rc.Method == http.MethodPost && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+		pathHash = hashNormalizedNumericPath(rc.Path)
+	}
+
+	if !toolScript && pathHash == 0 {
+		return
+	}
+
+	var (
+		triggeredSignals []string
+		severalJustFired bool
+		activeNames      []string
+	)
+	sh.mu.Lock()
+	// Sample response timestamp under the shard lock for monotonic ordering against ingress sightings.
+	if lockNow := float64(time.Now().UnixNano()) / 1e9; lockNow > nowSec {
+		nowSec = lockNow
+	}
+	if toolScript {
+		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalToolReadScripts, nowSec); first {
+			triggeredSignals = append(triggeredSignals, mediumSignalToolReadScripts.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	if !ambiguousBrowserGET && rc.Method == http.MethodGet && statusCode == http.StatusOK && rc.ResponseContentLength >= spaSweepMinBytes && !rc.IsStatic {
+		if rc.Telemetry.recordSPAPathSweep(nowSec, rc.ResponseContentLength, pathHash) {
+			spaSweep = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalSPAPathSweep, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalSPAPathSweep.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	if rc.Method == http.MethodPost && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+		if rc.Telemetry.recordRefusedPOSTBurst(nowSec, pathHash) {
+			refusedBurst = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalRefusedPOSTBurst, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalRefusedPOSTBurst.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	prevSeveral := rc.SeveralSignsFlagged
+	rc.SeveralSignsFlagged = rc.Telemetry.SeveralSignsFlagged
+	if severalJustFired {
+		activeNames = rc.Telemetry.activeMediumSignalNames()
+	}
+	if rc.SeveralSignsFlagged && !prevSeveral {
+		// Preserve explicit actor overrides and higher-confidence request-scoped attribution
+		// (e.g. cookieless OpenHack ai_agent or IP-intel spoofing evidence): several_signs only
+		// elevates unclassified or browser-assumed verdicts to classic_script.
+		hasExplicitOverride := s.matchedCELRuleSetsActor(rc.MatchedCELRuleID) ||
+			(rc.ActiveDecision != nil && rc.ActiveDecision.ActorType != "")
+		if !hasExplicitOverride && (rc.Actor.Class == ActorUnknown || rc.Actor.Class == ActorHuman) {
+			rc.Actor = ActorVerdict{
+				Class:      ActorClassicScript,
+				Confidence: 0.86,
+				Evidence:   evSeveralSigns,
+			}
+		}
+	}
+	sh.mu.Unlock()
+
+	for _, sigName := range triggeredSignals {
+		s.incBehavioralSignal(sigName)
+	}
+	if spaSweep || refusedBurst || toolScript {
+		if severalJustFired {
+			s.incSeveralSignsAlert()
+			s.logTelemetry(
+				rc,
+				"several_signs_detected",
+				slog.String("defense.medium_signals", strings.Join(activeNames, ",")),
+			)
+		}
+	}
+}
+
+func (s *Server) matchedCELRuleSetsActor(ruleID string) bool {
+	if s == nil || s.pol == nil || ruleID == "" {
+		return false
+	}
+	return slices.ContainsFunc(s.pol.Rules, func(r CELRuleSpec) bool {
+		return r.ID == ruleID && r.ActorType != ""
+	})
+}
+
+func validateGoTLSJA4CList(list []string) error {
+	if len(list) > 32 {
+		return errInvalidGoJA4C("session.go_tls_ja4_c exceeds maximum of 32 entries")
+	}
+	seen := make(map[string]struct{}, len(list))
+	for _, raw := range list {
+		norm := strings.ToLower(strings.TrimSpace(raw))
+		if len(norm) != 12 {
+			return errInvalidGoJA4C("session.go_tls_ja4_c entries must be 12 lowercase hex characters")
+		}
+		for i := range len(norm) {
+			if !isHexByte(norm[i]) {
+				return errInvalidGoJA4C("session.go_tls_ja4_c entries must be 12 lowercase hex characters")
+			}
+		}
+		if _, dup := seen[norm]; dup {
+			return errInvalidGoJA4C("session.go_tls_ja4_c contains duplicate entry " + norm)
+		}
+		seen[norm] = struct{}{}
+	}
+	return nil
+}
+
+type invalidGoJA4CError string
+
+func (e invalidGoJA4CError) Error() string { return string(e) }
+
+func errInvalidGoJA4C(msg string) error { return invalidGoJA4CError(msg) }

@@ -141,6 +141,41 @@
           "pattern": "^[A-Za-z0-9_-]+$",
           "description": "Opt-in ingress-attested header carrying an authenticated account or API key identifier (e.g. x-authenticated-user or x-api-key-id) for per-identity swarm breadth tracking across rotating proxy IPs. Enable only when your auth proxy overwrites this header."
         },
+        "ipv6_slash64_bucketing": {
+          "type": "boolean",
+          "default": false,
+          "description": "Opt-in flag to collapse IPv6 client addresses to their canonical /64 prefix for session, swarm, attack-wave, and IP decision bucketing so attackers rotating within a single /64 are tracked as one actor."
+        },
+        "go_tls_ja4_c": {
+          "type": "array",
+          "maxItems": 32,
+          "uniqueItems": true,
+          "description": "Optional additional 12-hex JA4_c (third segment) hashes representing Go crypto/tls handshakes for TLS-vs-User-Agent mismatch and spoofed Fetch Metadata detection.",
+          "items": {
+            "type": "string",
+            "pattern": "^[0-9a-fA-F]{12}$"
+          }
+        },
+        "ja4_campaign": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Optional rotating-proxy TLS fingerprint escalation with regulars baseline safety exemption.",
+          "properties": {
+            "enabled": { "type": "boolean", "default": false },
+            "action": {
+              "type": "string",
+              "enum": ["shadow", "labyrinth"],
+              "default": "shadow"
+            },
+            "min_distinct_ips": { "type": "integer", "minimum": 1, "maximum": 64, "default": 3 },
+            "window_seconds": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 60 },
+            "regular_min_seconds": { "type": "integer", "minimum": 1, "maximum": 86400, "default": 1800 },
+            "max_regulars": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 100 },
+            "ttl_seconds": { "type": "integer", "minimum": 10, "maximum": 86400, "default": 3600 },
+            "max_per_hour": { "type": "integer", "minimum": 1, "maximum": 64, "default": 4 },
+            "cascade_second_tool": { "type": "boolean", "default": true }
+          }
+        },
         "emit_schema_contract_header": {
           "type": "boolean",
           "default": true,

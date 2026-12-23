@@ -10,105 +10,110 @@ import (
 )
 
 type promMetrics struct {
-	registry                  *prometheus.Registry
-	requestsTotal             prometheus.Counter
-	actorClassTotal           *prometheus.CounterVec
-	kyaVerifiedTotal          prometheus.Counter
-	monitorVerifiedTotal      prometheus.Counter
-	scannerAllowlistBypasses  prometheus.Counter
-	breadcrumbsInjected       *prometheus.CounterVec
-	breadcrumbsHeader         prometheus.Counter
-	breadcrumbsHTML           prometheus.Counter
-	canaryIntercepts          prometheus.Counter
-	canaryTokenReplays        prometheus.Counter
-	swarmBreadthAlerts        prometheus.Counter
-	attackWaveAlerts          prometheus.Counter
-	errorExplorationAlerts    prometheus.Counter
-	labyrinth404Decoys        prometheus.Counter
-	nearMissGateSteps         prometheus.Counter
-	syntheticAuthTokensMinted prometheus.Counter
-	syntheticGraphQLQueries   prometheus.Counter
-	syntheticMCPCalls         prometheus.Counter
-	syntheticCloudCalls       prometheus.Counter
-	intentProbeBaits          prometheus.Counter
-	intentProbeDisclosures    prometheus.Counter
-	decoyVHostHits            prometheus.Counter
-	crossPolicyTaints         *prometheus.CounterVec
-	attackerIntelSightings    *prometheus.CounterVec
-	attackerIntelMedium       prometheus.Counter
-	attackerIntelHigh         prometheus.Counter
-	attackerIntelEntries      prometheus.GaugeFunc
-	intelMirrorDrops          prometheus.CounterFunc
-	intelValkeyCorruptReads   prometheus.CounterFunc
-	intelWebhookDeliveries    *prometheus.CounterVec
-	intelWebhookSent          prometheus.Counter
-	intelWebhookDropped       prometheus.Counter
-	intelWebhookDeduped       prometheus.Counter
-	intelWebhookContended     prometheus.Counter
-	canaryArmed               *prometheus.GaugeVec
-	deceptionDelayShed        prometheus.Counter
-	shibbolethDisclosed       prometheus.Counter
-	watermarkCollisions       prometheus.Counter
-	oversizedBodies           prometheus.Counter
-	patientZeroVoided         prometheus.Counter
-	cognitiveProbes           prometheus.Counter
-	cognitiveConfirmed        prometheus.Counter
-	asyncConfirmations        prometheus.Counter
-	asyncEvaluationsTotal     *prometheus.CounterVec
-	asyncEvalEnforced         prometheus.Counter
-	asyncEvalAdvisory         prometheus.Counter
-	asyncEvalBenign           prometheus.Counter
-	asyncEvalAcknowledged     prometheus.Counter
-	asyncEvalError            prometheus.Counter
-	asyncEvalRetries          prometheus.Counter
-	asyncEvalFallbacks        prometheus.Counter
-	asyncEvalDuration         prometheus.Histogram
-	asyncRateLimited          prometheus.Counter
-	asyncCircuitOpen          prometheus.Counter
-	tokenWasterHops           prometheus.Counter
-	estimatedTokensBurn       prometheus.Counter
-	shadowResponses           prometheus.Counter
-	shadowWrites              prometheus.Counter
-	cdnFormProofsMinted       prometheus.Counter
-	cdnFormProofsChecked      *prometheus.CounterVec
-	cdnFormProofsVerified     *prometheus.CounterVec
-	decisionsEnforced         prometheus.Counter
-	originVerifyFailures      prometheus.Counter
-	originVerifyConfigured    prometheus.GaugeFunc
-	activeDecisionsGauge      prometheus.GaugeFunc
-	decisionMirrorDrops       prometheus.CounterFunc
-	celRuleMatches            *prometheus.CounterVec
-	celMatchAllow             prometheus.Counter
-	celMatchObserve           prometheus.Counter
-	celMatchShadow            prometheus.Counter
-	celMatchLabyrinth         prometheus.Counter
-	celMatchDecoy             prometheus.Counter
-	entityGraphHolds          prometheus.Counter
-	entityGraphEvalErrors     prometheus.Counter
-	entityGraphMissingAccount prometheus.Counter
-	entityGraphNodes          prometheus.GaugeFunc
-	entityGraphRecords        prometheus.GaugeFunc
-	entityGraphEvictions      prometheus.CounterFunc
-	entityGraphMirrorDrops    prometheus.CounterFunc
-	swarmMirrorDrops          prometheus.CounterFunc
-	attackWaveMirrorDrops     prometheus.CounterFunc
-	redisErrorsCounter        prometheus.CounterFunc
-	redisDroppedWrites        [numRedisDropKinds]prometheus.CounterFunc
-	requestDuration           *prometheus.HistogramVec
-	durHeaders                prometheus.Observer
-	durBody                   prometheus.Observer
-	durResponse               prometheus.Observer
-	actorHuman                prometheus.Counter
-	actorClassicScript        prometheus.Counter
-	actorAIAgent              prometheus.Counter
-	actorUnknown              prometheus.Counter
-	ipIntelMatches            *prometheus.CounterVec
-	ipIntelKnownSwarm         prometheus.Counter
-	ipIntelAIProvider         prometheus.Counter
-	ipIntelProxy              prometheus.Counter
-	ipIntelCustom             prometheus.Counter
-	ipIntelSpoofedAIUA        prometheus.Counter
-	trackedSessionsGauge      prometheus.GaugeFunc
+	registry                     *prometheus.Registry
+	requestsTotal                prometheus.Counter
+	actorClassTotal              *prometheus.CounterVec
+	kyaVerifiedTotal             prometheus.Counter
+	monitorVerifiedTotal         prometheus.Counter
+	scannerAllowlistBypasses     prometheus.Counter
+	breadcrumbsInjected          *prometheus.CounterVec
+	breadcrumbsHeader            prometheus.Counter
+	breadcrumbsHTML              prometheus.Counter
+	canaryIntercepts             prometheus.Counter
+	canaryTokenReplays           prometheus.Counter
+	swarmBreadthAlerts           prometheus.Counter
+	attackWaveAlerts             prometheus.Counter
+	errorExplorationAlerts       prometheus.Counter
+	labyrinth404Decoys           prometheus.Counter
+	nearMissGateSteps            prometheus.Counter
+	syntheticAuthTokensMinted    prometheus.Counter
+	syntheticGraphQLQueries      prometheus.Counter
+	syntheticMCPCalls            prometheus.Counter
+	syntheticCloudCalls          prometheus.Counter
+	intentProbeBaits             prometheus.Counter
+	intentProbeDisclosures       prometheus.Counter
+	decoyVHostHits               prometheus.Counter
+	crossPolicyTaints            *prometheus.CounterVec
+	attackerIntelSightings       *prometheus.CounterVec
+	attackerIntelMedium          prometheus.Counter
+	attackerIntelHigh            prometheus.Counter
+	attackerIntelEntries         prometheus.GaugeFunc
+	intelMirrorDrops             prometheus.CounterFunc
+	intelValkeyCorruptReads      prometheus.CounterFunc
+	intelWebhookDeliveries       *prometheus.CounterVec
+	intelWebhookSent             prometheus.Counter
+	intelWebhookDropped          prometheus.Counter
+	intelWebhookDeduped          prometheus.Counter
+	intelWebhookContended        prometheus.Counter
+	canaryArmed                  *prometheus.GaugeVec
+	deceptionDelayShed           prometheus.Counter
+	shibbolethDisclosed          prometheus.Counter
+	watermarkCollisions          prometheus.Counter
+	oversizedBodies              prometheus.Counter
+	patientZeroVoided            prometheus.Counter
+	cognitiveProbes              prometheus.Counter
+	cognitiveConfirmed           prometheus.Counter
+	asyncConfirmations           prometheus.Counter
+	asyncEvaluationsTotal        *prometheus.CounterVec
+	asyncEvalEnforced            prometheus.Counter
+	asyncEvalAdvisory            prometheus.Counter
+	asyncEvalBenign              prometheus.Counter
+	asyncEvalAcknowledged        prometheus.Counter
+	asyncEvalError               prometheus.Counter
+	asyncEvalRetries             prometheus.Counter
+	asyncEvalFallbacks           prometheus.Counter
+	asyncEvalDuration            prometheus.Histogram
+	asyncRateLimited             prometheus.Counter
+	asyncCircuitOpen             prometheus.Counter
+	tokenWasterHops              prometheus.Counter
+	estimatedTokensBurn          prometheus.Counter
+	shadowResponses              prometheus.Counter
+	shadowWrites                 prometheus.Counter
+	cdnFormProofsMinted          prometheus.Counter
+	cdnFormProofsChecked         *prometheus.CounterVec
+	cdnFormProofsVerified        *prometheus.CounterVec
+	decisionsEnforced            prometheus.Counter
+	originVerifyFailures         prometheus.Counter
+	originVerifyConfigured       prometheus.GaugeFunc
+	activeDecisionsGauge         prometheus.GaugeFunc
+	decisionMirrorDrops          prometheus.CounterFunc
+	celRuleMatches               *prometheus.CounterVec
+	celMatchAllow                prometheus.Counter
+	celMatchObserve              prometheus.Counter
+	celMatchShadow               prometheus.Counter
+	celMatchLabyrinth            prometheus.Counter
+	celMatchDecoy                prometheus.Counter
+	entityGraphHolds             prometheus.Counter
+	entityGraphEvalErrors        prometheus.Counter
+	entityGraphMissingAccount    prometheus.Counter
+	entityGraphNodes             prometheus.GaugeFunc
+	entityGraphRecords           prometheus.GaugeFunc
+	entityGraphEvictions         prometheus.CounterFunc
+	entityGraphMirrorDrops       prometheus.CounterFunc
+	swarmMirrorDrops             prometheus.CounterFunc
+	attackWaveMirrorDrops        prometheus.CounterFunc
+	redisErrorsCounter           prometheus.CounterFunc
+	redisDroppedWrites           [numRedisDropKinds]prometheus.CounterFunc
+	requestDuration              *prometheus.HistogramVec
+	durHeaders                   prometheus.Observer
+	durBody                      prometheus.Observer
+	durResponse                  prometheus.Observer
+	actorHuman                   prometheus.Counter
+	actorClassicScript           prometheus.Counter
+	actorAIAgent                 prometheus.Counter
+	actorUnknown                 prometheus.Counter
+	ipIntelMatches               *prometheus.CounterVec
+	ipIntelKnownSwarm            prometheus.Counter
+	ipIntelAIProvider            prometheus.Counter
+	ipIntelProxy                 prometheus.Counter
+	ipIntelCustom                prometheus.Counter
+	ipIntelSpoofedAIUA           prometheus.Counter
+	behavioralSignals            *prometheus.CounterVec
+	severalSignsAlerts           prometheus.Counter
+	ja4CampaignEscalations       prometheus.Counter
+	ja4CampaignRegularExemptions prometheus.Counter
+	ja4CampaignSkipped           *prometheus.CounterVec
+	trackedSessionsGauge         prometheus.GaugeFunc
 }
 
 func newPromMetrics(
@@ -166,6 +171,31 @@ func newPromMetrics(
 			Help:        "Requests declaring an AI crawler User-Agent from an IP outside verified AI provider ranges.",
 			ConstLabels: perPolicyLabels,
 		}),
+		behavioralSignals: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "extproc_behavioral_signals_total",
+			Help:        "Distinct medium-confidence behavioral anomaly signals first observed per session.",
+			ConstLabels: perPolicyLabels,
+		}, []string{"signal"}),
+		severalSignsAlerts: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_several_signs_alerts_total",
+			Help:        "Total sessions accumulating two or more distinct medium-confidence behavioral signals within one hour.",
+			ConstLabels: perPolicyLabels,
+		}),
+		ja4CampaignEscalations: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_ja4_campaign_escalations_total",
+			Help:        "Total rotating-proxy JA4 campaign decisions auto-published after passing warmup, commonality, and cap bounds.",
+			ConstLabels: perPolicyLabels,
+		}),
+		ja4CampaignRegularExemptions: prometheus.NewCounter(prometheus.CounterOpts{
+			Name:        "extproc_ja4_campaign_regular_exemptions_total",
+			Help:        "Total requests from pre-existing regular IPs exempted from an active JA4 campaign decision.",
+			ConstLabels: perPolicyLabels,
+		}),
+		ja4CampaignSkipped: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "extproc_ja4_campaign_skipped_total",
+			Help:        "Total JA4 campaign escalations skipped by safety bounds (warmup_incomplete, too_common, hourly_cap).",
+			ConstLabels: perPolicyLabels,
+		}, []string{"reason"}),
 		kyaVerifiedTotal: prometheus.NewCounter(prometheus.CounterOpts{
 			Name:        "extproc_kya_verified_total",
 			Help:        "Total requests verified via cryptographic KYA signatures.",
@@ -538,6 +568,11 @@ func newPromMetrics(
 		m.actorClassTotal,
 		m.ipIntelMatches,
 		m.ipIntelSpoofedAIUA,
+		m.behavioralSignals,
+		m.severalSignsAlerts,
+		m.ja4CampaignEscalations,
+		m.ja4CampaignRegularExemptions,
+		m.ja4CampaignSkipped,
 		m.kyaVerifiedTotal,
 		m.monitorVerifiedTotal,
 		m.scannerAllowlistBypasses,

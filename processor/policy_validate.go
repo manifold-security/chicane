@@ -81,6 +81,19 @@ func (p *PolicySubset) Validate() error {
 			}
 		}
 	}
+	if err := validateGoTLSJA4CList(p.Session.GoTLSJA4C); err != nil {
+		return err
+	}
+	if err := validateJA4CampaignConfig(p.Session.JA4Campaign); err != nil {
+		return err
+	}
+	if p.Session.JA4Campaign.Enabled {
+		hasAttestedJA4 := p.Session.TrustIngressJA4 ||
+			(p.Session.TrustCloudFrontJA4 && strings.TrimSpace(p.Session.CloudFrontOriginVerifyHeader.Value) != "")
+		if !hasAttestedJA4 {
+			return errors.New("session.ja4_campaign.enabled requires session.trust_ingress_ja4 or session.trust_cloudfront_ja4 with session.cloudfront_origin_verify_header")
+		}
+	}
 	if p.Session.CloudFrontOriginVerifyHeader.Set {
 		hdr := strings.TrimSpace(p.Session.CloudFrontOriginVerifyHeader.Value)
 		if hdr == "" {

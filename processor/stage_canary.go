@@ -806,6 +806,7 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 						s.onCrossPolicyTaint(ip, cleanReason)
 					}
 				}
+				s.recordJA4CampaignTaint(rc, now)
 				return
 			}
 			if localFresh {
@@ -843,6 +844,9 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 		if s.onCrossPolicyTaint != nil {
 			s.onCrossPolicyTaint(ip, cleanReason)
 		}
+	}
+	if incomingEnforced {
+		s.recordJA4CampaignTaint(rc, now)
 	}
 
 	if needMirror {
@@ -1037,7 +1041,7 @@ func isCrossOriginRequest(rc *RequestContext) bool {
 	}
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	if sfs == "same-origin" {
-		return false
+		return isSameOriginSubresourceEmbed(rc)
 	}
 	// If Origin was present, isCrossOriginBody already verified it matches the target origin.
 	if strings.TrimSpace(rc.Headers["origin"]) != "" {
@@ -1107,7 +1111,7 @@ func isCrossOriginBody(rc *RequestContext) bool {
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	switch sfs {
 	case "same-origin":
-		return false
+		return isSameOriginSubresourceEmbed(rc)
 	case "", "none":
 		// Fall through to Origin verification when browser fetch metadata is absent.
 	default:

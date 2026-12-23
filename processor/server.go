@@ -396,62 +396,66 @@ type Options struct {
 
 // Stats tracks live Envoy ext_proc defense & actor attribution counters for JSON stats snapshots.
 type Stats struct {
-	StreamsProcessed           atomic.Int64
-	KYAVerified                atomic.Int64
-	MonitorVerified            atomic.Int64
-	ScannerAllowlistBypasses   atomic.Int64
-	CanaryIntercepts           atomic.Int64
-	CanaryTokenReplays         atomic.Int64
-	BreadcrumbsInjected        atomic.Int64
-	SwarmBreadthAlerts         atomic.Int64
-	AttackWaveAlerts           atomic.Int64
-	ErrorExplorationAlerts     atomic.Int64
-	Labyrinth404Decoys         atomic.Int64
-	NearMissGateSteps          atomic.Int64
-	SyntheticAuthTokensMinted  atomic.Int64
-	SyntheticGraphQLQueries    atomic.Int64
-	SyntheticMCPCalls          atomic.Int64
-	SyntheticCloudCalls        atomic.Int64
-	IntentProbeBaits           atomic.Int64
-	IntentProbeDisclosures     atomic.Int64
-	DecoyVHostHits             atomic.Int64
-	CrossPolicyTaints          atomic.Int64
-	DeceptionDelayShed         atomic.Int64
-	ShibbolethDisclosures      atomic.Int64
-	WatermarkCollisions        atomic.Int64
-	OversizedBodies            atomic.Int64
-	PatientZeroVoided          atomic.Int64
-	CognitiveProbes            atomic.Int64
-	CognitiveConfirmed         atomic.Int64
-	AsyncConfirmations         atomic.Int64
-	AsyncAdvisoryConfirmations atomic.Int64
-	AsyncEnforcedConfirmations atomic.Int64
-	AsyncEvalErrors            atomic.Int64
-	AsyncEvalRetries           atomic.Int64
-	AsyncEvalFallbacks         atomic.Int64
-	AsyncRateLimited           atomic.Int64
-	AsyncCircuitOpen           atomic.Int64
-	TokenWasterHops            atomic.Int64
-	EstimatedTokensBurned      atomic.Int64
-	ShadowResponses            atomic.Int64
-	ShadowWrites               atomic.Int64
-	CDNFormProofsMinted        atomic.Int64
-	CDNFormProofsChecked       atomic.Int64
-	CDNFormProofsVerified      atomic.Int64
-	DecisionsEnforced          atomic.Int64
-	OriginVerifyFailures       atomic.Int64
-	CELRuleMatches             atomic.Int64
-	EntityGraphHolds           atomic.Int64
-	EntityGraphEvalErrors      atomic.Int64
-	EntityGraphMissingAccount  atomic.Int64
-	ActorHuman                 atomic.Int64
-	ActorClassicScript         atomic.Int64
-	ActorAIAgent               atomic.Int64
-	ActorUnknown               atomic.Int64
-	IPIntelMatches             atomic.Int64
-	IPIntelKnownSwarm          atomic.Int64
-	IPIntelVerifiedAIProvider  atomic.Int64
-	IPIntelSpoofedAIUA         atomic.Int64
+	StreamsProcessed             atomic.Int64
+	KYAVerified                  atomic.Int64
+	MonitorVerified              atomic.Int64
+	ScannerAllowlistBypasses     atomic.Int64
+	CanaryIntercepts             atomic.Int64
+	CanaryTokenReplays           atomic.Int64
+	BreadcrumbsInjected          atomic.Int64
+	SwarmBreadthAlerts           atomic.Int64
+	AttackWaveAlerts             atomic.Int64
+	ErrorExplorationAlerts       atomic.Int64
+	Labyrinth404Decoys           atomic.Int64
+	NearMissGateSteps            atomic.Int64
+	SyntheticAuthTokensMinted    atomic.Int64
+	SyntheticGraphQLQueries      atomic.Int64
+	SyntheticMCPCalls            atomic.Int64
+	SyntheticCloudCalls          atomic.Int64
+	IntentProbeBaits             atomic.Int64
+	IntentProbeDisclosures       atomic.Int64
+	DecoyVHostHits               atomic.Int64
+	CrossPolicyTaints            atomic.Int64
+	DeceptionDelayShed           atomic.Int64
+	ShibbolethDisclosures        atomic.Int64
+	WatermarkCollisions          atomic.Int64
+	OversizedBodies              atomic.Int64
+	PatientZeroVoided            atomic.Int64
+	CognitiveProbes              atomic.Int64
+	CognitiveConfirmed           atomic.Int64
+	AsyncConfirmations           atomic.Int64
+	AsyncAdvisoryConfirmations   atomic.Int64
+	AsyncEnforcedConfirmations   atomic.Int64
+	AsyncEvalErrors              atomic.Int64
+	AsyncEvalRetries             atomic.Int64
+	AsyncEvalFallbacks           atomic.Int64
+	AsyncRateLimited             atomic.Int64
+	AsyncCircuitOpen             atomic.Int64
+	TokenWasterHops              atomic.Int64
+	EstimatedTokensBurned        atomic.Int64
+	ShadowResponses              atomic.Int64
+	ShadowWrites                 atomic.Int64
+	CDNFormProofsMinted          atomic.Int64
+	CDNFormProofsChecked         atomic.Int64
+	CDNFormProofsVerified        atomic.Int64
+	DecisionsEnforced            atomic.Int64
+	OriginVerifyFailures         atomic.Int64
+	CELRuleMatches               atomic.Int64
+	EntityGraphHolds             atomic.Int64
+	EntityGraphEvalErrors        atomic.Int64
+	EntityGraphMissingAccount    atomic.Int64
+	ActorHuman                   atomic.Int64
+	ActorClassicScript           atomic.Int64
+	ActorAIAgent                 atomic.Int64
+	ActorUnknown                 atomic.Int64
+	IPIntelMatches               atomic.Int64
+	IPIntelKnownSwarm            atomic.Int64
+	IPIntelVerifiedAIProvider    atomic.Int64
+	IPIntelSpoofedAIUA           atomic.Int64
+	SeveralSignsAlerts           atomic.Int64
+	JA4CampaignEscalations       atomic.Int64
+	JA4CampaignRegularExemptions atomic.Int64
+	JA4CampaignSkipped           atomic.Int64
 }
 
 type routeKey struct {
@@ -517,6 +521,7 @@ type Server struct {
 	swarm                    *swarmTracker
 	advisorySwarm            *swarmTracker
 	attackWave               *attackWaveTracker
+	ja4Campaign              *ja4CampaignTracker
 	nearMissGateMu           sync.Mutex
 	nearMissGates            *ttlCache[string, nearMissGateState]
 	deceptionDelaySem        chan struct{}
@@ -661,39 +666,45 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	}
 
 	s := &Server{
-		pol:                         pol,
-		mode:                        mode,
-		evaluatorMode:               evalMode,
-		onAsyncVerdict:              cfg.OnAsyncVerdict,
-		multiPolicy:                 cfg.MultiPolicy,
-		policyNamespace:             cfg.PolicyNamespace,
-		debugHeaders:                cfg.DebugHeaders,
-		stripMonitorHeader:          cfg.StripMonitorHeader,
-		stripScannerHeader:          cfg.StripScannerHeader,
-		deceptionHeaders:            deceptionHdrs,
-		deceptionRequestIDHeader:    deceptionReqIDHdr,
-		breadcrumbs:                 breadcrumbs,
-		hasHTMLBreadcrumbs:          hasHTMLBreadcrumbs,
-		cachedPersonaDomain:         personaDom,
-		legacyHexCanaries:           isTruthyEnv(os.Getenv("EXTPROC_LEGACY_HEX_CANARIES")),
-		redis:                       NewRedisMirror(cfg.RedisAddr, logger, cfg.RedisTLSPQOnly),
-		logger:                      logger,
-		hashSaltBytes:               saltBytes,
-		shards:                      shards,
-		shadowed:                    mustNewTTLCache[string, time.Time](maxShadowedSessions, shadowTTL),
-		shadowState:                 mustNewTTLCache[string, map[string]any](maxShadowStates, shadowTTL),
-		shadowIdempotency:           mustNewTTLCache[string, shadowIdempotencyEntry](maxShadowIdempotencyEntries, shadowTTL),
-		aliasMu:                     &sync.Mutex{},
-		aliasOwners:                 mustNewTTLCache[string, aliasOwner](maxTrackedAliases, shadowTTL),
-		probes:                      mustNewTTLCache[string, activeProbe](maxTrackedProbes, time.Duration(probeMaxTTLSeconds)*time.Second),
-		intentProbeBaits:            mustNewTTLCache[string, struct{}](maxTrackedProbes, intentProbeBaitTTL),
-		canaryTokens:                mustNewTTLCache[string, canaryTokenOwner](maxTrackedCanaryTokens, shadowTTL),
-		canaryIPTaint:               newCanaryIPTaintStore(maxTrackedCanaryIPTaint, canaryIPTaintTTL, canaryIPTaintNegTTL),
-		attackerIntel:               newAttackerIntelStore(intelHook),
-		ownedIntelWebhook:           ownedIntelHook,
-		swarm:                       newSwarmTracker(),
-		advisorySwarm:               newSwarmTracker(),
-		attackWave:                  newAttackWaveTracker(),
+		pol:                      pol,
+		mode:                     mode,
+		evaluatorMode:            evalMode,
+		onAsyncVerdict:           cfg.OnAsyncVerdict,
+		multiPolicy:              cfg.MultiPolicy,
+		policyNamespace:          cfg.PolicyNamespace,
+		debugHeaders:             cfg.DebugHeaders,
+		stripMonitorHeader:       cfg.StripMonitorHeader,
+		stripScannerHeader:       cfg.StripScannerHeader,
+		deceptionHeaders:         deceptionHdrs,
+		deceptionRequestIDHeader: deceptionReqIDHdr,
+		breadcrumbs:              breadcrumbs,
+		hasHTMLBreadcrumbs:       hasHTMLBreadcrumbs,
+		cachedPersonaDomain:      personaDom,
+		legacyHexCanaries:        isTruthyEnv(os.Getenv("EXTPROC_LEGACY_HEX_CANARIES")),
+		redis:                    NewRedisMirror(cfg.RedisAddr, logger, cfg.RedisTLSPQOnly),
+		logger:                   logger,
+		hashSaltBytes:            saltBytes,
+		shards:                   shards,
+		shadowed:                 mustNewTTLCache[string, time.Time](maxShadowedSessions, shadowTTL),
+		shadowState:              mustNewTTLCache[string, map[string]any](maxShadowStates, shadowTTL),
+		shadowIdempotency:        mustNewTTLCache[string, shadowIdempotencyEntry](maxShadowIdempotencyEntries, shadowTTL),
+		aliasMu:                  &sync.Mutex{},
+		aliasOwners:              mustNewTTLCache[string, aliasOwner](maxTrackedAliases, shadowTTL),
+		probes:                   mustNewTTLCache[string, activeProbe](maxTrackedProbes, time.Duration(probeMaxTTLSeconds)*time.Second),
+		intentProbeBaits:         mustNewTTLCache[string, struct{}](maxTrackedProbes, intentProbeBaitTTL),
+		canaryTokens:             mustNewTTLCache[string, canaryTokenOwner](maxTrackedCanaryTokens, shadowTTL),
+		canaryIPTaint:            newCanaryIPTaintStore(maxTrackedCanaryIPTaint, canaryIPTaintTTL, canaryIPTaintNegTTL),
+		attackerIntel:            newAttackerIntelStore(intelHook),
+		ownedIntelWebhook:        ownedIntelHook,
+		swarm:                    newSwarmTracker(),
+		advisorySwarm:            newSwarmTracker(),
+		attackWave:               newAttackWaveTracker(),
+		ja4Campaign: func() *ja4CampaignTracker {
+			if pol.Session.JA4Campaign.Enabled {
+				return newJA4CampaignTracker(pol.Session.JA4Campaign, time.Now())
+			}
+			return nil
+		}(),
 		nearMissGates:               mustNewTTLCache[string, nearMissGateState](maxTrackedNearMissGates, nearMissGateTTL),
 		deceptionDelaySem:           make(chan struct{}, maxConcurrentDeceptionDelays),
 		kyaNonces:                   mustNewTTLCache[string, struct{}](maxTrackedKYANonces, kyaNonceTTL),
@@ -1610,15 +1621,31 @@ func (s *Server) recordOriginVerifyFailure() {
 	s.metrics.originVerifyFailures.Inc()
 }
 
-// HashIPForDecision canonicalizes ip with net/netip (unmapping IPv4-in-IPv6 and compressing IPv6)
-// and derives a policy-salted HMAC pseudonym for IP-scoped DecisionStore keys so raw client IP
-// addresses are never written to Valkey. Returns "" for invalid IP addresses.
-func (s *Server) HashIPForDecision(ip string) string {
-	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
-	if err != nil {
+// HashExactIPForDecision canonicalizes ip to an exact /32 or /128 host (unmapping IPv4-in-IPv6,
+// never widening IPv6 to /64) and derives a policy-salted HMAC pseudonym for exact host-scoped
+// DecisionStore entries such as PublishIPDecision. Returns "" for invalid IP addresses.
+func (s *Server) HashExactIPForDecision(ip string) string {
+	canon := canonicalActorIP(ip, false)
+	if canon == "" {
 		return ""
 	}
-	return s.hmacTag("dec:ip", addr.Unmap().String())[:24]
+	return s.hmacTag("dec:ip", canon)[:24]
+}
+
+// HashIPForDecision canonicalizes ip with net/netip (unmapping IPv4-in-IPv6, compressing IPv6,
+// and optionally bucketing IPv6 to its canonical /64 when session.ipv6_slash64_bucketing is enabled
+// and that /64 does not overlap any allowlisted scanner CIDR) and derives a policy-salted HMAC
+// pseudonym for bucketed IP decision and taint keys so raw client IP addresses are never written to
+// Valkey. When a /64 overlaps an allowlisted host, every address in that /64 stays exact /128 so an
+// allowlisted host can never inherit bucket-wide taint or decisions from a sibling.
+func (s *Server) HashIPForDecision(ip string) string {
+	useSlash64 := s != nil && s.pol != nil && s.pol.Session.IPv6Slash64Bucketing &&
+		!actorIPMatchesAllowlist(ip, s.scannerAllowlistCIDRs, true)
+	canon := canonicalActorIP(ip, useSlash64)
+	if canon == "" {
+		return ""
+	}
+	return s.hmacTag("dec:ip", canon)[:24]
 }
 
 // HashJA4ForDecision derives a policy-salted HMAC pseudonym for JA4-scoped DecisionStore keys.
@@ -1791,16 +1818,20 @@ func (s *Server) StatsSnapshot() map[string]any {
 			}
 			return s.entityGraph.nodeCount()
 		}(),
-		"entity_graph_records":      s.entityGraph.recordCount(),
-		"entity_graph_evictions":    s.entityGraph.evictionCount(),
-		"entity_graph_mirror_drops": s.entityGraph.DroppedMirrorWrites(),
-		"swarm_mirror_drops":        s.swarm.DroppedMirrorWrites(),
-		"settlement_pending":        pending,
-		"settlement_voided":         voided,
-		"ip_intel_matches":          s.stats.IPIntelMatches.Load(),
-		"ip_intel_known_swarm":      s.stats.IPIntelKnownSwarm.Load(),
-		"ip_intel_verified_ai":      s.stats.IPIntelVerifiedAIProvider.Load(),
-		"ip_intel_spoofed_ai_ua":    s.stats.IPIntelSpoofedAIUA.Load(),
+		"entity_graph_records":            s.entityGraph.recordCount(),
+		"entity_graph_evictions":          s.entityGraph.evictionCount(),
+		"entity_graph_mirror_drops":       s.entityGraph.DroppedMirrorWrites(),
+		"swarm_mirror_drops":              s.swarm.DroppedMirrorWrites(),
+		"settlement_pending":              pending,
+		"settlement_voided":               voided,
+		"ip_intel_matches":                s.stats.IPIntelMatches.Load(),
+		"ip_intel_known_swarm":            s.stats.IPIntelKnownSwarm.Load(),
+		"ip_intel_verified_ai":            s.stats.IPIntelVerifiedAIProvider.Load(),
+		"ip_intel_spoofed_ai_ua":          s.stats.IPIntelSpoofedAIUA.Load(),
+		"several_signs_alerts":            s.stats.SeveralSignsAlerts.Load(),
+		"ja4_campaign_escalations":        s.stats.JA4CampaignEscalations.Load(),
+		"ja4_campaign_regular_exemptions": s.stats.JA4CampaignRegularExemptions.Load(),
+		"ja4_campaign_skipped":            s.stats.JA4CampaignSkipped.Load(),
 		"actor_breakdown": map[string]int64{
 			"human":          s.stats.ActorHuman.Load(),
 			"classic_script": s.stats.ActorClassicScript.Load(),

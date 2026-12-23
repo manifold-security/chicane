@@ -165,15 +165,7 @@ func (s *ScannerAllowlistStage) evaluateMatch(rc *RequestContext) (bool, string)
 	cidrMatched := false
 	if len(s.srv.scannerAllowlistCIDRs) > 0 {
 		if rawIP := authoritativeScannerClientIP(rc); rawIP != "" {
-			if addr, err := netip.ParseAddr(rawIP); err == nil {
-				addr = addr.Unmap()
-				for _, pfx := range s.srv.scannerAllowlistCIDRs {
-					if pfx.Contains(addr) {
-						cidrMatched = true
-						break
-					}
-				}
-			}
+			cidrMatched = exactIPMatchesAllowlist(rawIP, s.srv.scannerAllowlistCIDRs)
 		}
 	}
 

@@ -112,6 +112,7 @@ type RequestContext struct {
 	HasHTMLBreadcrumbs          bool
 	HTMLBreadcrumbsSupported    bool
 	ResponseStatusCode          int
+	ResponseContentLength       int64
 	ResponseContentType         string
 	ResponseCacheControl        []string
 	ResponseSurrogateControl    []string
@@ -164,6 +165,11 @@ type RequestContext struct {
 	HeaderIdentityConflict      bool
 	FetchMetadataConflict       bool
 	HeadlessClientHints         bool
+	AttestedGoJA4               bool
+	TLSNameMismatch             bool
+	HandmadeMozillaUA           bool
+	SeveralSignsFlagged         bool
+	DeclaredAssessment          bool
 	IPIntelMatches              []IPIntelMatch
 	IPIntelCategory             IPIntelCategory
 	IPIntelGroup                string

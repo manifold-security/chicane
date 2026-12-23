@@ -80,6 +80,16 @@ var (
 		"artex-enrich/", "artex-probe/", "norma/",
 	}
 
+	// Unambiguous bundled-skill User-Agent marks from autonomous offensive frameworks:
+	//   - spa-api-recon (ARTEX api-recon skill: "Mozilla/5.0 (spa-api-recon)" and "... spider")
+	offensiveAgentUASubstrings = [...]string{
+		"spa-api-recon",
+	}
+
+	// Announced authorized-assessment User-Agent prefix (ARTEX task_user_agents.go) logged as an
+	// advisory note rather than silently treated as hostile or automatically bypassed.
+	announcedAssessmentUAPrefix = "artex-assessment/"
+
 	// Targeted security scanners supplemented alongside crawlerdetect (checked before benign
 	// crawler sampling so spoofed scanner UAs like "nuclei Googlebot/2.1" always log at 100% INFO).
 	extraScannerUATokens = [...]string{
@@ -119,9 +129,10 @@ var (
 )
 
 type uaClassInfo struct {
-	kind             uaKind
-	aiProviderFamily string
-	quietElevatedLog bool
+	kind               uaKind
+	aiProviderFamily   string
+	quietElevatedLog   bool
+	declaredAssessment bool
 }
 
 func mustNewUAClassCache(size int) *lru.Cache[string, uaClassInfo] {
@@ -194,6 +205,14 @@ type SessionTelemetry struct {
 	ErrorExplorationFlagged    bool
 	ErrorExplorationRetries    int
 	ErrorExplorationRoutes     int
+	mediumSignalMask           uint16
+	mediumSignalLastSec        [numMediumSignals]float64
+	SeveralSignsFlagged        bool
+	severalSignsAlerted        bool
+	spaSweepSlots              *[spaSweepMaxSlots]spaSweepSlot
+	spaSweepCount              int
+	refusedPostSlots           *[refusedPostMaxSlots]refusedPostSlot
+	refusedPostCount           int
 	uaCategory                 uaKind
 	DisclosedModel             string
 	DisclosedHarness           string
@@ -264,22 +283,28 @@ func (st *SessionTelemetry) recordSamplePath(entry string) {
 	}
 }
 
-// headerAnomalies captures deterministic L7 header consistency contradictions that indicate
-// spoofed or headless automation without relying on external threat feeds.
+// headerAnomalies captures deterministic L7 header consistency contradictions and correlated
+// medium-confidence behavioral anomalies without relying on external threat feeds.
 type headerAnomalies struct {
 	identityConflict bool
 	fetchConflict    bool
 	headlessCH       bool
+	tlsNameMismatch  bool
+	severalSigns     bool
 }
 
 func (a headerAnomalies) any() bool {
-	return a.identityConflict || a.fetchConflict || a.headlessCH
+	return a.identityConflict || a.fetchConflict || a.headlessCH || a.tlsNameMismatch || a.severalSigns
 }
 
 func (a headerAnomalies) evidence() []string {
 	switch {
 	case a.headlessCH:
 		return evHeadlessClientHints
+	case a.tlsNameMismatch:
+		return evTLSNameMismatch
+	case a.severalSigns:
+		return evSeveralSigns
 	case a.identityConflict:
 		return evHeaderIdentityConflict
 	case a.fetchConflict:
@@ -480,6 +505,16 @@ func classifyUAInfo(ua string) uaClassInfo {
 
 func classifyUAUncached(trimmed string) uaClassInfo {
 	uaLow := strings.ToLower(trimmed)
+	info := classifyUACore(trimmed, uaLow)
+	// Keep assessment announcements strictly advisory without suppressing any scanner, crawler,
+	// or AI-provider classification that also appears in the User-Agent string.
+	if strings.HasPrefix(uaLow, announcedAssessmentUAPrefix) {
+		info.declaredAssessment = true
+	}
+	return info
+}
+
+func classifyUACore(trimmed, uaLow string) uaClassInfo {
 	for _, pref := range offensiveAgentUAPrefixes {
 		if strings.HasPrefix(uaLow, pref) {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
@@ -487,6 +522,11 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 	}
 	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
 	nonURLLow := strings.ToLower(nonURL)
+	for _, mark := range offensiveAgentUASubstrings {
+		if containsProductToken(nonURLLow, mark) {
+			return uaClassInfo{kind: uaKindOffensiveAgent}
+		}
+	}
 	matchedAICrawler := false
 	providerFamily := ""
 	for _, tok := range aiCrawlerUATokens {
@@ -605,7 +645,10 @@ func shouldSampleBenignElevatedLog(rc *RequestContext) bool {
 		!rc.IPIntelSpoofedAIUA &&
 		!rc.HeaderIdentityConflict &&
 		!rc.FetchMetadataConflict &&
-		!rc.HeadlessClientHints
+		!rc.HeadlessClientHints &&
+		!rc.TLSNameMismatch &&
+		!rc.SeveralSignsFlagged &&
+		!rc.DeclaredAssessment
 }
 
 // Classify evaluates active capability proofs first, then falls back to passive cadence & browser invariants.
