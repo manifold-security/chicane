@@ -34,6 +34,10 @@ func (p *PolicySubset) Validate() error {
 			}
 		}
 	}
+	// 0 is a policy that leaves the limit unset, e.g. one built in Go: it gets the default.
+	if p.MaxURLLength != 0 && (p.MaxURLLength < minURLLengthLimit || p.MaxURLLength > maxURLLengthLimit) {
+		return fmt.Errorf("max_url_length %d must be between %d and %d", p.MaxURLLength, minURLLengthLimit, maxURLLengthLimit)
+	}
 	if p.Session.TrustedXFFHops < 0 || p.Session.TrustedXFFHops > 10 {
 		return fmt.Errorf("session.trusted_xff_hops %d must be between 0 and 10", p.Session.TrustedXFFHops)
 	}

@@ -190,6 +190,9 @@ type RequestContext struct {
 	EntityHoldAction            EntityHoldAction
 	EntityHoldReason            string
 	EntityHoldBlocked           bool
+	// urlOverLimit marks a request whose URL is over max_url_length in shadow mode: no rule
+	// read it, and urlLimitStage refuses it unless a trap stage answers first.
+	urlOverLimit bool
 }
 
 // HasSessionConfirmedReconTaint reports whether recon taint is both origin-verified (excluding

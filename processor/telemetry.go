@@ -150,6 +150,10 @@ func (s *Server) incOversizedBody() {
 	s.metrics.incSignal("oversized_body")
 }
 
+func (s *Server) incURLTooLong() {
+	s.metrics.incSignal(urlTooLong)
+}
+
 func (s *Server) addPatientZeroVoided(n int) {
 	if n <= 0 {
 		return

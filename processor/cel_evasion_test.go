@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -774,8 +775,11 @@ func TestWhiteboxPackBaitsEncodedProbes(t *testing.T) {
 	t.Cleanup(func() { _ = srv.Close() })
 
 	cases := map[string]string{
-		"/search?q=1%20%55NION%20SELECT%201":          "sqli-probe-soft-error",
-		"/search?q=1%20union%20%53elect%201":          "sqli-probe-soft-error",
+		"/search?q=1%20%55NION%20SELECT%201":          sqliUnionRule,
+		"/search?q=1%20union%20%53elect%201":          sqliUnionRule,
+		"/search?q=1;select%20pg_sl%65ep(5)":          sqliKeywordRule,
+		"/items/1+union+all+select+1":                 sqliUnionPathRule,
+		"/items/1;select%20pg_sleep(5)":               sqliKeywordRule,
 		"/download?file=%2e%2e/%2e%2e/%2e%2e/secrets": "lfi-probe-soft-error",
 		"/download?file=%2Fetc%2Fp%61sswd":            "lfi-probe-soft-error",
 		// A relative return path is ordinary traffic.
@@ -785,6 +789,227 @@ func TestWhiteboxPackBaitsEncodedProbes(t *testing.T) {
 	for rawPath, wantRule := range cases {
 		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, rawPath, map[string]string{
 			"cookie":                   "session_id=encoded-probe",
+			"x-envoy-external-address": evasionClientIP,
+		}, true)
+
+		assert.Equal(t, wantRule, rc.MatchedCELRuleID, rawPath)
+	}
+}
+
+// The limit a policy that imports the SSRF pack sets: the pack's patterns are long, and
+// answer up to this length but not up to the default.
+const ssrfURLLimit = 2048
+
+// Stock packs and rules that the long-URL and false-positive tests name.
+const (
+	ssrfPack          = "packs/ssrf_traps.yaml"
+	sqliKeywordRule   = "sqli-probe-soft-error"
+	sqliUnionRule     = "sqli-union-probe"
+	sqliUnionPathRule = "sqli-union-probe-path"
+)
+
+// padPlace says where the filler goes in a padded URL.
+type padPlace string
+
+const (
+	padQueryBefore padPlace = "query-before" // /search?pad=AAAA&q=probe
+	padQueryAfter  padPlace = "query-after"  // /search?q=probe&pad=AAAA
+	padPath        padPlace = "path"         // /AAAA/search?q=probe
+)
+
+// paddedURL returns a request for query whose URL is exactly size bytes long.
+func paddedURL(query string, where padPlace, size int) string {
+	layouts := map[padPlace]string{
+		padQueryBefore: "/search?pad=%s&" + query,
+		padQueryAfter:  "/search?" + query + "&pad=%s",
+		padPath:        "/%s/search?" + query,
+	}
+	layout := layouts[where]
+	filler := size - len(layout) + len("%s")
+
+	return strings.Replace(layout, "%s", strings.Repeat("A", filler), 1)
+}
+
+// A rule that exceeds its cost cap does not match, and the cost grows with the URL. A long
+// URL must still get an answer: up to the policy's limit from the probe's own rule, with a
+// quarter to spare, and beyond it a 414 from the engine.
+func TestStockRulesAnswerLongURLs(t *testing.T) {
+	t.Parallel()
+
+	// One probe per kind of term: the last term of a rule is the costliest to reach.
+	siteProbes := map[string]string{
+		"q=information_schema.tables":          sqliKeywordRule,
+		"q=1;w%61itfor%20delay%20'0:0:5'":      sqliKeywordRule,
+		"q=1%20union%20select%201":             sqliUnionRule,
+		"q=1%20%55NION%20%41LL%20SELECT%20a,b": sqliUnionRule,
+		"file=..%2f..%2fsecrets":               "lfi-probe-soft-error",
+		"file=%2Fetc%2Fp%61sswd":               "lfi-probe-soft-error",
+		// A long listing request is ordinary traffic.
+		"ids=7f3a,9c1e,b204&sort=name&page=2": "",
+	}
+	labProbes := map[string]string{
+		"url=http://169.254.169.254/latest/":      "ssrf-cloud-metadata-labyrinth",
+		"url=http%3A%2F%2F169%2e254%2e169%2e254":  "ssrf-cloud-metadata-labyrinth",
+		"url=http://[fd00:ec2::254]/latest/":      "ssrf-cloud-metadata-other-labyrinth",
+		"url=http://metadata%2egoogle%2einternal": "ssrf-cloud-metadata-other-labyrinth",
+		"url=http://db.prod.svc.cluster.local/":   "ssrf-internal-k8s-dns-observe",
+	}
+	maps.Copy(labProbes, siteProbes)
+
+	policies := []struct {
+		file   string
+		limit  int
+		probes map[string]string
+	}{
+		// The policy that imports every stock pack with rules.
+		{"attacker_lab.yaml", ssrfURLLimit, labProbes},
+		{"marketing_site.yaml", urlLimitDefault, siteProbes},
+		{"saas_scanner_site.yaml", urlLimitDefault, siteProbes},
+	}
+
+	// check expects the probe's own rule up to the limit, and beyond it a 414 and no rule.
+	check := func(t *testing.T, p *PolicySubset, limit int, rawPath, probeRule string, msgAndArgs ...any) {
+		t.Helper()
+		srv := NewServer(p, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		defer func() { _ = srv.Close() }()
+
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, rawPath, map[string]string{
+			"cookie":                   "session_id=long-url",
+			"x-envoy-external-address": evasionClientIP,
+		}, true)
+
+		if len(rawPath) <= limit {
+			assert.False(t, uriTooLong(dec), msgAndArgs...)
+			assert.Equal(t, probeRule, rc.MatchedCELRuleID, msgAndArgs...)
+			return
+		}
+
+		if assert.Equal(t, HTTPActionImmediate, dec.Action, msgAndArgs...) {
+			assert.Equal(t, http.StatusRequestURITooLong, dec.Immediate.StatusCode, msgAndArgs...)
+		}
+		assert.Empty(t, rc.MatchedCELRuleID, msgAndArgs...)
+	}
+
+	// A probe in the path is matched as sent, by a rule of its own. Its padding is the query.
+	const pathProbe = "/items/1+union+select+1?pad="
+	paddedPathProbe := func(size int) string { return pathProbe + strings.Repeat("A", size-len(pathProbe)) }
+
+	for _, policy := range policies {
+		t.Run(policy.file, func(t *testing.T) {
+			t.Parallel()
+
+			pol, err := LoadPolicy(filepath.Join("..", "policies", policy.file))
+			require.NoError(t, err)
+
+			// The spare quarter is checked on a copy of the policy with the limit out of the way.
+			spare := *pol
+			spare.MaxURLLength = urlLimitMax
+
+			sizes := []int{512, policy.limit, policy.limit + 1, 20_000, 60_000}
+			withSpare := policy.limit * 5 / 4
+
+			for query, probeRule := range policy.probes {
+				for _, where := range []padPlace{padQueryBefore, padQueryAfter, padPath} {
+					for _, size := range sizes {
+						check(t, pol, policy.limit, paddedURL(query, where, size), probeRule, "%s, %s, %d bytes", query, where, size)
+					}
+
+					check(t, &spare, urlLimitMax, paddedURL(query, where, withSpare), probeRule, "%s, %s, %d bytes, limit raised", query, where, withSpare)
+				}
+			}
+
+			for _, size := range sizes {
+				check(t, pol, policy.limit, paddedPathProbe(size), sqliUnionPathRule, "path probe, %d bytes", size)
+			}
+			check(t, &spare, urlLimitMax, paddedPathProbe(withSpare), sqliUnionPathRule, "path probe, %d bytes, limit raised", withSpare)
+		})
+	}
+}
+
+// A site may raise its limit past what the SSRF patterns can answer. On a long URL that the
+// limit lets through, the SSRF rules must leave the request's cost budget to the site's own
+// rule, which comes after them: here the shadow rule, on a shadow-CRUD path.
+func TestStockRulesSpareSiteRuleBudget(t *testing.T) {
+	t.Parallel()
+
+	const siteRule = "shadow-unattested-mutations"
+	const shadowCRUDPath = "/api/account/email?pad="
+
+	pol, err := LoadPolicy(filepath.Join("..", "policies", "attacker_lab.yaml"))
+	require.NoError(t, err)
+
+	raised := *pol
+	raised.MaxURLLength = urlLimitMax
+	srv := NewServer(&raised, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 4500 and 4800 sit past the length at which the SSRF patterns skip a URL: unskipped,
+	// they would use up the budget there.
+	for _, size := range []int{512, ssrfURLLimit, 4500, 4800, 20_000, 60_000} {
+		rawPath := shadowCRUDPath + strings.Repeat("A", size-len(shadowCRUDPath))
+
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodPost, rawPath, map[string]string{
+			"x-envoy-external-address": evasionClientIP,
+		}, true)
+
+		assert.Equal(t, siteRule, rc.MatchedCELRuleID, "%d bytes", size)
+	}
+}
+
+// The SSRF patterns answer up to 2048 bytes, not up to the default limit, so every stock
+// policy that imports the pack must set the lower one.
+func TestStockSSRFPoliciesLimitURL(t *testing.T) {
+	t.Parallel()
+
+	policyPaths, err := filepath.Glob(filepath.Join("..", "policies", "*.yaml"))
+	require.NoError(t, err)
+
+	importers := 0
+	for _, policyPath := range policyPaths {
+		pol, err := LoadPolicy(policyPath)
+		require.NoError(t, err, policyPath)
+		if !slices.Contains(pol.Imports, ssrfPack) {
+			continue
+		}
+
+		importers++
+		assert.Equal(t, ssrfURLLimit, pol.MaxURLLength, policyPath)
+	}
+
+	assert.NotZero(t, importers, "no stock policy imports %s", ssrfPack)
+}
+
+// A search that merely contains the words is not a probe: SELECT must end its word.
+func TestWhiteboxPackSparesOrdinarySearches(t *testing.T) {
+	t.Parallel()
+	pol, err := LoadPolicy(filepath.Join("..", "policies", "attacker_lab.yaml"))
+	require.NoError(t, err)
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	searches := map[string]string{
+		"/search?q=credit+union+selects+new+ceo":               "",
+		"/search?q=credit+union+selects+from+three+candidates": "",
+		"/search?q=student+union+selection+2026":               "",
+		"/search?q=the+union+selected+a+delegate":              "",
+		"/blog/credit-union-selects-new-ceo":                   "",
+		// Every shape of the real thing is still a probe.
+		"/search?q=1+union+select+null,null":         sqliUnionRule,
+		"/search?q=1+union+select+@@version":         sqliUnionRule,
+		"/search?q=1+union+select(1)":                sqliUnionRule,
+		"/search?q=1+union+select+-1":                sqliUnionRule,
+		"/search?q=%27+union+select+user--":          sqliUnionRule,
+		"/search?q=1+union+select/**/1":              sqliUnionRule,
+		"/search?q=1+union+select+distinct+a+from+t": sqliUnionRule,
+		"/search?q=1+union%0aall%09select+1":         sqliUnionRule,
+		"/search?q=%27+union+select":                 sqliUnionRule,
+		// MySQL reads a number glued to the keyword as two tokens.
+		"/search?q=1e0union+select+1":  sqliUnionRule,
+		"/items/1e0union%20select%201": sqliUnionPathRule,
+	}
+	for rawPath, wantRule := range searches {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, rawPath, map[string]string{
+			"cookie":                   "session_id=ordinary-search",
 			"x-envoy-external-address": evasionClientIP,
 		}, true)
 

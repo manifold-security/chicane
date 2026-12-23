@@ -21,6 +21,9 @@ imports:
   - packs/ssrf_traps.yaml
   - packs/whitebox_labyrinth.yaml
 
+# packs/ssrf_traps.yaml needs a limit below the default 8192: its patterns are long.
+max_url_length: 2048
+
 # Opt-in bounded pacing (15-40ms) applied exclusively to synthetic deception responses in
 # standalone HTTP proxy mode (0ms overhead on benign controls, KYA callers, and OPTIONS).
 deception_timing:

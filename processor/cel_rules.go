@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -24,6 +25,17 @@ const (
 	maxPerRequestCELCost = 50_000
 	celHeaderMaxName     = 128
 )
+
+// Bounds of a site policy's max_url_length: the request path plus query, in bytes as forwarded
+// to the origin. The default is about what common web servers accept for a request line.
+const (
+	minURLLengthLimit     = 512
+	maxURLLengthLimit     = 65536
+	defaultURLLengthLimit = 8192
+)
+
+// urlTooLong names the telemetry event and the signal counted for a URL over the limit.
+const urlTooLong = "url_too_long"
 
 // CEL variables this stage looks up by name; the rest are declared once in getCELEnv.
 const (
@@ -278,6 +290,7 @@ type CELRuleStage struct {
 	rules            []compiledCELRule
 	usesFormRendered bool
 	usesDecodedQuery bool
+	maxURLLen        int
 }
 
 func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbolethStage, rules []compiledCELRule) *CELRuleStage {
@@ -296,6 +309,7 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 		rules:            rules,
 		usesFormRendered: usesForm,
 		usesDecodedQuery: usesDecodedQuery,
+		maxURLLen:        cmp.Or(srv.pol.MaxURLLength, defaultURLLengthLimit),
 	}
 }
 
@@ -677,8 +691,44 @@ func (s *CELRuleStage) matchesAllow(rc *RequestContext) bool {
 	return ok && r.spec.Action == CELActionAllow && s.allowPermitted(rc)
 }
 
+// overURLLimit counts and logs a URL over the policy's max_url_length, e.g. 8193 bytes against
+// the default 8192, and reports whether the rules must leave the request unread. A rule that
+// exceeds its cost cap does not match, and that cost grows with the URL, so past the limit
+// the rules could no longer answer.
+func (s *CELRuleStage) overURLLimit(rc *RequestContext) bool {
+	urlLen := len(rc.RawPath)
+	if urlLen <= s.maxURLLen {
+		return false
+	}
+
+	// Counted and logged in every mode, so observe mode shows what shadow mode would keep
+	// from the rules. The line adds the two lengths, not the URL.
+	s.srv.incURLTooLong()
+	s.srv.logTelemetry(
+		rc,
+		urlTooLong,
+		slog.Int("http.url_length", urlLen),
+		slog.Int("defense.max_url_length", s.maxURLLen),
+	)
+
+	// Only shadow mode alters a response, and an allowlisted scanner always sees the origin:
+	// for both the rules run as before.
+	if rc.Mode != ModeShadow || rc.ScannerAllowlisted {
+		return false
+	}
+
+	// The stages after this one still answer the traps they own; urlLimitStage refuses the rest.
+	rc.urlOverLimit = true
+
+	return true
+}
+
 func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if s == nil || len(s.rules) == 0 {
+		return Decision{Kind: DecisionContinue}
+	}
+	// Checked first: in shadow mode no rule reads a URL over the limit.
+	if s.overURLLimit(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.hydrateFormRenderedIfNeeded(rc)

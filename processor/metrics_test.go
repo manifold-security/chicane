@@ -54,6 +54,7 @@ func TestConsolidatedPrometheusMetricsSchema(t *testing.T) {
 			`extproc_signals_total{policy="saas-scanner-example",signal="handmade_mozilla_ua"} 0`,
 			`extproc_signals_total{policy="saas-scanner-example",signal="several_signs"} 0`,
 			`extproc_signals_total{policy="saas-scanner-example",signal="swarm_breadth"} 0`,
+			`extproc_signals_total{policy="saas-scanner-example",signal="url_too_long"} 0`,
 			`extproc_deceptions_total{kind="canary_intercept",policy="saas-scanner-example"} 0`,
 			`extproc_deceptions_total{kind="synthetic_mcp",policy="saas-scanner-example"} 0`,
 			`extproc_actions_total{outcome="escalated",policy="saas-scanner-example",source="ja4_campaign"} 0`,
