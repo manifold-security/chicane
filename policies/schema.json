@@ -455,6 +455,13 @@
         }
       }
     },
+    "max_url_length": {
+      "type": "integer",
+      "minimum": 512,
+      "maximum": 65536,
+      "default": 8192,
+      "description": "Longest request path plus query, in bytes as forwarded to the origin, that the rules read. A longer URL is logged and counted in every mode. In shadow mode no rule reads it: the engine's own traps, canary token replay, watermark aliases and the 422 probe still answer, and any other request gets 414 before it reaches the origin. Set 2048 when importing packs/ssrf_traps.yaml."
+    },
     "rules": {
       "type": "array",
       "maxItems": 128,

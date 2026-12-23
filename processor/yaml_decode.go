@@ -38,6 +38,7 @@ var (
 		"deception_timing":     {},
 		"deception_headers":    {},
 		"decoy_vhost":          {},
+		"max_url_length":       {},
 	}
 	allowedPackTopKeys = map[string]struct{}{
 		"$schema":              {},
@@ -635,6 +636,13 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 			var emVal string
 			if err := json.Unmarshal(rawEM, &emVal); err != nil || strings.TrimSpace(emVal) == "" {
 				return errors.New("site policy evaluator_model must be a non-empty string when specified")
+			}
+		}
+		// Only an omitted key means the default: a written 0 or null would silently become it.
+		if rawLimit, hasLimit := top["max_url_length"]; hasLimit {
+			var limit int
+			if err := json.Unmarshal(rawLimit, &limit); err != nil || limit == 0 {
+				return fmt.Errorf("site policy max_url_length must be an integer between %d and %d when specified", minURLLengthLimit, maxURLLengthLimit)
 			}
 		}
 		if rawSession, ok := top["session"]; ok && string(bytes.TrimSpace(rawSession)) != "null" {

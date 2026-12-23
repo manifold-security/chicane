@@ -499,6 +499,7 @@ type Server struct {
 	scannerAllowlistStage *ScannerAllowlistStage
 	canaryReplayStage     *CanaryReplayStage
 	shadowStage           *ShadowRouterStage
+	urlLimitStage         *urlLimitStage
 	wasterStage           *TokenWasterStage
 	asyncStage            *AsyncDecisionStage
 	decisions             *DecisionStore
@@ -942,6 +943,14 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		}
 		s.headerStages = append(s.headerStages, s.asyncStage)
 	}
+
+	// The rule stage flags a URL over the limit; the refusal comes last, so that a trap still
+	// answers what it owns and the evaluator still sees the request.
+	s.urlLimitStage = &urlLimitStage{srv: s}
+	if s.celStage != nil {
+		s.headerStages = append(s.headerStages, s.urlLimitStage)
+	}
+
 	s.bodyStages = []BodyStage{
 		kyaStage,
 		canaryReplayStage,
@@ -954,6 +963,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		decoyVHostStage,
 		wmStage,
 		&CognitiveProbeStage{srv: s},
+		s.urlLimitStage,
 	}
 	if s.entityGraphStage != nil {
 		s.bodyStages = append(s.bodyStages, s.entityGraphStage)

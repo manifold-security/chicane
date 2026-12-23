@@ -396,7 +396,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			}
 			rc.IsProtected = false
 			rc.EntityRoute = nil
-			return Decision{Kind: DecisionContinue}
+
+			// The read goes on to the origin, unless no rule read its URL.
+			return s.urlLimitStage.OnRequestBody(rc)
 		}
 	}
 

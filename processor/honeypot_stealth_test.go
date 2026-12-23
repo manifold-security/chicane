@@ -1070,7 +1070,7 @@ routing:
 		}, true)
 		must.Equal(HTTPActionImmediate, dec.Action, "SSRF probe must funnel into labyrinth: %s", rawPath)
 		is.Equal(http.StatusOK, dec.Immediate.StatusCode)
-		is.Equal("ssrf-cloud-metadata-labyrinth", rc.MatchedCELRuleID)
+		is.True(strings.HasPrefix(rc.MatchedCELRuleID, "ssrf-cloud-metadata-"), "%s: %s", rawPath, rc.MatchedCELRuleID)
 		is.Equal(ActorAIAgent, rc.Actor.Class)
 		is.Contains(string(dec.Immediate.Body), `"next_url"`)
 	}

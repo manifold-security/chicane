@@ -279,6 +279,9 @@ type PolicySubset struct {
 	DeceptionTiming         DeceptionTimingConfig    `json:"deception_timing"`
 	DeceptionHeaders        DeceptionHeadersConfig   `json:"deception_headers"`
 	DecoyVHost              DecoyVHostConfig         `json:"decoy_vhost"`
+	// MaxURLLength caps the request path plus query, in bytes as forwarded to the origin,
+	// before any rule runs. 0 means defaultURLLengthLimit.
+	MaxURLLength int `json:"max_url_length,omitempty"`
 }
 
 // policyPackFile models a composable YAML pack referenced via `imports:`.

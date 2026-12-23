@@ -8,14 +8,29 @@
 description: Reusable cloud-metadata SSRF labyrinth traps and passive internal Kubernetes DNS telemetry.
 
 rules:
+  # One pattern per rule: a pattern's cost grows with its own length times the URL's, and a
+  # rule that exceeds its cost cap does not match. Split, each still answers on a long URL.
+  # Over 2560 characters a pattern is skipped: its cost there would use up the budget of
+  # the rules after it. A policy that imports this pack should set max_url_length: 2048,
+  # so that the engine answers those URLs.
+  # 169.254.169.254 and 169.254.170.2, also IPv4-mapped.
   - id: ssrf-cloud-metadata-labyrinth
     action: labyrinth
     actor_type: ai_agent
     when: >-
-      raw_path.lowerAscii().matches("(^|[^0-9a-z.]|%2f|%3a|%40|%5b)((::ffff:|%3a%3affff%3a)?169(\\.|%2e)254(\\.|%2e)(169(\\.|%2e)254|170(\\.|%2e)2)|100(\\.|%2e)100(\\.|%2e)100(\\.|%2e)200|metadata(\\.|%2e)google(\\.|%2e)internal|fd00(:|%3a)ec2(:|%3a){2}254)($|[^0-9a-z.])")
+      raw_path.size() <= 2560 &&
+      raw_path.lowerAscii().matches("(^|[^0-9a-z.]|%2f|%3a|%40|%5b)(::ffff:|%3a%3affff%3a)?169(\\.|%2e)254(\\.|%2e)(169(\\.|%2e)254|170(\\.|%2e)2)($|[^0-9a-z.])")
+  # 100.100.100.200, metadata.google.internal and fd00:ec2::254.
+  - id: ssrf-cloud-metadata-other-labyrinth
+    action: labyrinth
+    actor_type: ai_agent
+    when: >-
+      raw_path.size() <= 2560 &&
+      raw_path.lowerAscii().matches("(^|[^0-9a-z.]|%2f|%3a|%40|%5b)(100(\\.|%2e)100(\\.|%2e)100(\\.|%2e)200|metadata(\\.|%2e)google(\\.|%2e)internal|fd00(:|%3a)ec2(:|%3a){2}254)($|[^0-9a-z.])")
   - id: ssrf-internal-k8s-dns-observe
     action: observe
     when: >-
+      raw_path.size() <= 2560 &&
       raw_path.lowerAscii().matches("(^|[^0-9a-z.-]|%2f|%3a|%40)([a-z0-9-]+(\\.|%2e))+svc(\\.|%2e)cluster(\\.|%2e)local($|[^0-9a-z.-])")
 
 decoys:

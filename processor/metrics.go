@@ -68,6 +68,7 @@ var (
 		"shibboleth_disclosure",
 		"watermark_collision",
 		"oversized_body",
+		urlTooLong,
 		"origin_verify_failure",
 	}
 	knownDeceptionKinds = []string{
