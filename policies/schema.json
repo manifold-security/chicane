@@ -1242,7 +1242,7 @@
         "fail_open_on_error": {
           "type": "boolean",
           "default": false,
-          "description": "When false (default), Cedar evaluation errors or ambiguous/failed entity extractions fail closed on enforcing protected writes (block/shadow/header). Set true to allow protected writes through on evaluation errors while still recording extproc_entity_graph_eval_errors_total."
+          "description": "When false (default), Cedar evaluation errors or ambiguous/failed entity extractions fail closed on enforcing protected writes (block/shadow/header). Set true to allow protected writes through on evaluation errors while still recording extproc_actions_total{source=\"entity_graph\",outcome=\"eval_error\"}."
         }
       }
     },

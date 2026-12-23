@@ -97,9 +97,9 @@ func TestAsyncEvaluatorAdvisoryVsEnforceModeAndVerdictHook(t *testing.T) {
 		assert.Equal(t, int64(0), stats["async_enforced_confirmations"])
 
 		metricsText := srv.PrometheusMetrics()
-		assert.Contains(t, metricsText, `extproc_async_evaluations_total{outcome="advisory"} 1`)
-		assert.Contains(t, metricsText, `extproc_async_evaluations_total{outcome="enforced"} 0`)
-		assert.Contains(t, metricsText, "extproc_async_eval_duration_seconds_count 1")
+		assert.Contains(t, metricsText, `extproc_async_eval_events_total{event="advisory",policy="`+pol.Name+`"} 1`)
+		assert.Contains(t, metricsText, `extproc_async_eval_events_total{event="enforced",policy="`+pol.Name+`"} 0`)
+		assert.Contains(t, metricsText, `extproc_async_eval_duration_seconds_count{policy="`+pol.Name+`"} 1`)
 		assert.Contains(t, logBuf.String(), `"event":"async_evaluator_observe"`)
 	})
 
@@ -191,7 +191,7 @@ func TestSessionSamplePathsSlidingRingBounds(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return srv.StatsSnapshot()["async_eval_errors"].(int64) == 1
 	}, 2*time.Second, 10*time.Millisecond)
-	assert.Contains(t, srv.PrometheusMetrics(), `extproc_async_evaluations_total{outcome="error"} 1`)
+	assert.Contains(t, srv.PrometheusMetrics(), `extproc_async_eval_events_total{event="error",policy="`+pol.Name+`"} 1`)
 
 	// Unscored 202/204 webhook acknowledgements must fail closed in enforce mode WITHOUT tripping
 	// the circuit breaker (>=5 consecutive responses stay StateClosed), while recording
@@ -254,7 +254,7 @@ func TestSessionSamplePathsSlidingRingBounds(t *testing.T) {
 	wg.Wait()
 	assert.Equal(t, 0, raceSrv.asyncStage.PendingCount())
 	assert.Equal(t, int64(0), raceSrv.StatsSnapshot()["async_eval_errors"], "context.Canceled on Close must not count as an eval error")
-	assert.Contains(t, raceSrv.PrometheusMetrics(), "extproc_async_eval_duration_seconds_count 0")
+	assert.Contains(t, raceSrv.PrometheusMetrics(), `extproc_async_eval_duration_seconds_count{policy="`+pol.Name+`"} 0`)
 
 	// Downstream context.Canceled while the stage itself is still running MUST record an eval error and latency.
 	downstreamCancelSrv := NewServer(pol, nil, Options{
@@ -274,7 +274,7 @@ func TestSessionSamplePathsSlidingRingBounds(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return downstreamCancelSrv.StatsSnapshot()["async_eval_errors"].(int64) == 1
 	}, 2*time.Second, 10*time.Millisecond)
-	assert.Contains(t, downstreamCancelSrv.PrometheusMetrics(), "extproc_async_eval_duration_seconds_count 1")
+	assert.Contains(t, downstreamCancelSrv.PrometheusMetrics(), `extproc_async_eval_duration_seconds_count{policy="`+pol.Name+`"} 1`)
 
 	advAckSrv := NewServer(pol, nil, Options{
 		Mode:               ModeShadow,
@@ -293,7 +293,7 @@ func TestSessionSamplePathsSlidingRingBounds(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return assert.ObjectsAreEqual(
 			true,
-			containsSubstr(advAckSrv.PrometheusMetrics(), `extproc_async_evaluations_total{outcome="acknowledged"} 1`),
+			containsSubstr(advAckSrv.PrometheusMetrics(), `extproc_async_eval_events_total{event="acknowledged",policy="`+pol.Name+`"} 1`),
 		)
 	}, 2*time.Second, 10*time.Millisecond)
 
@@ -330,8 +330,8 @@ func TestSessionSamplePathsSlidingRingBounds(t *testing.T) {
 		return snap["async_eval_retries"].(int64) == 3 && snap["async_eval_fallbacks"].(int64) == 2
 	}, 2*time.Second, 10*time.Millisecond)
 	promText := retryFallbackSrv.PrometheusMetrics()
-	assert.Contains(t, promText, "extproc_async_eval_retries_total 3")
-	assert.Contains(t, promText, "extproc_async_eval_fallbacks_total 2")
+	assert.Contains(t, promText, `extproc_async_eval_events_total{event="retry",policy="`+pol.Name+`"} 3`)
+	assert.Contains(t, promText, `extproc_async_eval_events_total{event="fallback",policy="`+pol.Name+`"} 2`)
 
 	var parsedPol PolicySubset
 	require.NoError(t, parsePolicyYAML([]byte("name: test\nevaluator_model: accounts/fireworks/routers/glm-5p3-flash-flex\nsession:\n  cookie_name: sid\ndecoys:\n  - id: d1\n    type: text_template\n    paths: [/.env]\n    body: x\n"), &parsedPol, false))

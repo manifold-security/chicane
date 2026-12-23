@@ -275,7 +275,7 @@ func TestDecisionBusStageEnforcementAndAsyncPublish(t *testing.T) {
 			dec, ok := srv.decisions.Lookup([]DecisionKey{{Scope: ScopeSession, Value: sessHash}}, time.Now())
 			return ok && dec.Action == ActionShadow && dec.Source == "async_evaluator:stub-eval"
 		}, 2*time.Second, 20*time.Millisecond)
-		assert.Contains(t, srv.PrometheusMetrics(), "extproc_decision_mirror_drops_total")
+		assert.Contains(t, srv.PrometheusMetrics(), `extproc_storage_events_total{kind="decision",policy="`+pol.Name+`",subsystem="mirror_drop"}`)
 
 		// A session with only unverified first-hit navigation headers (0.72 advisory human)
 		// must NOT be exempted from async evaluation when it continues issuing dynamic requests.
@@ -626,7 +626,7 @@ func TestCloudFrontOriginVerifyAuthenticationAndStripping(t *testing.T) {
 		assert.Contains(t, dec.RemoveHeaders, "x-origin-verify")
 		assert.Equal(t, false, srv.StatsSnapshot()["origin_verify_configured"])
 		assert.Equal(t, int64(1), srv.StatsSnapshot()["origin_verify_failures"])
-		assert.Contains(t, srv.PrometheusMetrics(), "extproc_origin_verify_configured 0")
+		assert.Contains(t, srv.PrometheusMetrics(), `extproc_origin_verify_configured{policy="`+pol.Name+`"} 0`)
 	})
 
 	t.Run("primary and previous secrets verify JA4; invalid, missing, and duplicate headers fail closed", func(t *testing.T) {
@@ -716,8 +716,8 @@ func TestCloudFrontOriginVerifyAuthenticationAndStripping(t *testing.T) {
 
 		assert.Equal(t, true, srv.StatsSnapshot()["origin_verify_configured"])
 		assert.Equal(t, int64(3), srv.StatsSnapshot()["origin_verify_failures"])
-		assert.Contains(t, srv.PrometheusMetrics(), "extproc_origin_verify_configured 1")
-		assert.Contains(t, srv.PrometheusMetrics(), "extproc_origin_verify_failures_total 3")
+		assert.Contains(t, srv.PrometheusMetrics(), `extproc_origin_verify_configured{policy="`+pol.Name+`"} 1`)
+		assert.Contains(t, srv.PrometheusMetrics(), `extproc_signals_total{policy="`+pol.Name+`",signal="origin_verify_failure"} 3`)
 	})
 
 	t.Run("gRPC Process stream enforces origin-verify, rejects duplicate headers, and strips upstream", func(t *testing.T) {
@@ -967,7 +967,7 @@ func TestPrdShadowModeFormPathAndNATIsolation(t *testing.T) {
 		assert.Equal(t, "no-store", bodyTripped.Immediate.Headers["cache-control"])
 		assert.Contains(t, string(bodyTripped.Immediate.Body), `"SUB-`)
 		assert.Equal(t, int64(1), srv.StatsSnapshot()["shadow_writes"])
-		assert.Contains(t, srv.PrometheusMetrics(), "extproc_shadow_writes_total 1")
+		assert.Contains(t, srv.PrometheusMetrics(), `extproc_deceptions_total{kind="shadow_write",policy="`+pol.Name+`"} 1`)
 
 		// 5. CORS OPTIONS preflight from the tripped session on a shadow-CRUD path must pass through
 		//    and never fire the shadow_writes lead-loss counter.

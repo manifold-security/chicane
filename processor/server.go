@@ -789,60 +789,54 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	s.hmacPool = sync.Pool{
 		New: func() any { return hmac.New(sha256.New, s.hashSaltBytes) },
 	}
-	s.metrics = newPromMetrics(
-		pol.Name,
-		mode,
-		cfg.MetricsRegistry,
-		func() float64 { return float64(s.trackedSessionCount()) },
-		s.redis,
-		func() float64 { return float64(s.decisions.Count()) },
-		func() float64 { return float64(s.decisions.DroppedWrites()) },
-		func() float64 {
-			if s.entityGraph == nil {
-				return 0
-			}
-			return float64(s.entityGraph.nodeCount())
-		},
-		func() float64 {
-			if s.entityGraph == nil {
-				return 0
-			}
-			return float64(s.entityGraph.recordCount())
-		},
-		func() float64 {
-			if s.entityGraph == nil {
-				return 0
-			}
-			return float64(s.entityGraph.evictionCount())
-		},
-		func() float64 {
-			if s.entityGraph == nil {
-				return 0
-			}
-			return float64(s.entityGraph.DroppedMirrorWrites())
-		},
-		func() float64 {
-			return float64(s.swarm.DroppedMirrorWrites())
-		},
-		func() float64 {
-			return float64(s.attackWave.DroppedMirrorWrites())
-		},
-		func() float64 {
+	s.metrics = newPromMetrics(promMetricsConfig{
+		policyName: pol.Name,
+		mode:       mode,
+		sharedReg:  cfg.MetricsRegistry,
+		mirror:     s.redis,
+		originVerifyConfiguredFn: func() float64 {
 			if len(s.originVerifySecret) > 0 {
 				return 1
 			}
 			return 0
 		},
-		func() float64 {
-			return float64(s.attackerIntel.LocalEntryCount())
+		stateGauges: []stateGaugeSource{
+			{store: "tracked_sessions", fn: func() float64 { return float64(s.trackedSessionCount()) }},
+			{store: "active_decisions", fn: func() float64 { return float64(s.decisions.Count()) }},
+			{store: "attacker_intel", fn: func() float64 { return float64(s.attackerIntel.LocalEntryCount()) }},
+			{store: "entity_graph_nodes", fn: func() float64 {
+				if s.entityGraph == nil {
+					return 0
+				}
+				return float64(s.entityGraph.nodeCount())
+			}},
+			{store: "entity_graph_records", fn: func() float64 {
+				if s.entityGraph == nil {
+					return 0
+				}
+				return float64(s.entityGraph.recordCount())
+			}},
 		},
-		func() float64 {
-			return float64(s.attackerIntel.DroppedMirrorWrites())
+		storageCounters: []storageCounterSource{
+			{subsystem: "mirror_drop", kind: "decision", fn: func() float64 { return float64(s.decisions.DroppedWrites()) }},
+			{subsystem: "mirror_drop", kind: "entity_graph", fn: func() float64 {
+				if s.entityGraph == nil {
+					return 0
+				}
+				return float64(s.entityGraph.DroppedMirrorWrites())
+			}},
+			{subsystem: "mirror_drop", kind: "swarm", fn: func() float64 { return float64(s.swarm.DroppedMirrorWrites()) }},
+			{subsystem: "mirror_drop", kind: "attack_wave", fn: func() float64 { return float64(s.attackWave.DroppedMirrorWrites()) }},
+			{subsystem: "mirror_drop", kind: "intel", fn: func() float64 { return float64(s.attackerIntel.DroppedMirrorWrites()) }},
+			{subsystem: "entity_graph", kind: "eviction", fn: func() float64 {
+				if s.entityGraph == nil {
+					return 0
+				}
+				return float64(s.entityGraph.evictionCount())
+			}},
+			{subsystem: "intel", kind: "corrupt_read", fn: func() float64 { return float64(s.attackerIntel.CorruptReadCount()) }},
 		},
-		func() float64 {
-			return float64(s.attackerIntel.CorruptReadCount())
-		},
-	)
+	})
 	if !cfg.routerOwnedIPClassifiers {
 		s.registeredIPCollectors = registerIPClassifierCollectors(s.metrics.registry, s.ipClassifiers, logger)
 	}
@@ -1421,16 +1415,14 @@ func (s *Server) indexPolicy() {
 					pwCfg:         &pwCopy,
 				})
 				if s.pol.Session.CDNFormProof.Enabled {
-					s.metrics.cdnFormProofsChecked.WithLabelValues(method, norm).Add(0)
-					s.metrics.cdnFormProofsVerified.WithLabelValues(method, norm).Add(0)
+					s.metrics.initCDNFormProofRoute(method, norm)
 				}
 			}
 			continue
 		}
 		s.protectedWrites[key] = pwCfg
 		if s.pol.Session.CDNFormProof.Enabled {
-			s.metrics.cdnFormProofsChecked.WithLabelValues(method, norm).Add(0)
-			s.metrics.cdnFormProofsVerified.WithLabelValues(method, norm).Add(0)
+			s.metrics.initCDNFormProofRoute(method, norm)
 		}
 		if s.entityGraph != nil {
 			merged := mergeExtractSpecs(rawTrackedExtract[canon], pw.Extract)
@@ -1618,7 +1610,7 @@ func (s *Server) trustCloudFrontJA4ForRequest(rc *RequestContext) bool {
 
 func (s *Server) recordOriginVerifyFailure() {
 	s.stats.OriginVerifyFailures.Add(1)
-	s.metrics.originVerifyFailures.Inc()
+	s.metrics.incSignal("origin_verify_failure")
 }
 
 // HashExactIPForDecision canonicalizes ip to an exact /32 or /128 host (unmapping IPv4-in-IPv6,

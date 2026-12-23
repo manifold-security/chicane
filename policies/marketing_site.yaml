@@ -136,7 +136,7 @@ routing:
     # Only routes with live verified `/_chicane/proof` coverage in OpenTelemetry `prd` (`prod-cluster`:
     # `/api/forms/demo`, `/api/forms/contact`, `/api/forms/newsletter`, `/api/forms/watchDemo`,
     # `/api/forms/partner`, `/api/careers`) enforce `require_form_render: true`; remaining
-    # `postFormJson` routes stay `false` (monitoring `extproc_cdn_form_proofs_{checked,verified}_total`)
+    # `postFormJson` routes stay `false` (monitoring `extproc_cdn_form_proofs_total{stage="checked|verified"}`)
     # until exercised in `prd`.
     - { method: POST, path: /api/forms/demo,           action: form_demo,            require_form_render: true,  precursor_actions: [], precursor_window_seconds: 300, extract: { resource: { from: json, path: company, exclusivity: shared, normalize: lowercase } } }
     - { method: POST, path: /api/forms/contact,        action: form_contact,         require_form_render: true,  precursor_actions: [], precursor_window_seconds: 300, extract: { resource: { from: json, path: company, exclusivity: shared, normalize: lowercase } } }
@@ -154,7 +154,7 @@ routing:
 # Passive observe-only universal entity graph (Phase 3): correlates distinct ephemeral
 # sessions targeting the same shared resource (`company`, `url`) via
 # impact/shared_resource_sessions.cedar (hold_action: observe — logs holds & increments
-# extproc_entity_graph_holds_total without blocking or mutating live form submissions) and
+# extproc_actions_total{source="entity_graph",outcome="hold"} without blocking or mutating live form submissions) and
 # mirrors `res:<hmac>` ZSETs across HPA replicas via Valkey. Intentionally omits `email`,
 # `firstName`, `lastName`, `shippingAddress`, and low-cardinality applicant fields.
 entity_graph:

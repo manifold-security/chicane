@@ -129,8 +129,8 @@ func TestHostRouterMultiSiteGoLiveDispatch(t *testing.T) {
 		metricsText := router.PrometheusMetrics()
 		is.Contains(metricsText, `extproc_requests_total{mode="shadow",policy="saas-scanner-example"} 2`)
 		is.Contains(metricsText, `extproc_requests_total{mode="shadow",policy="marketing-site-example"} 1`)
-		is.Contains(metricsText, `extproc_canary_intercepts_total{policy="saas-scanner-example"} 2`)
-		is.Contains(metricsText, `extproc_canary_intercepts_total{policy="marketing-site-example"} 1`)
+		is.Contains(metricsText, `extproc_deceptions_total{kind="canary_intercept",policy="saas-scanner-example"} 2`)
+		is.Contains(metricsText, `extproc_deceptions_total{kind="canary_intercept",policy="marketing-site-example"} 1`)
 		is.Contains(metricsText, `extproc_host_fallback_total{default_policy="saas-scanner-example"} 1`)
 
 		rec := httptest.NewRecorder()

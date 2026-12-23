@@ -12,97 +12,96 @@ import (
 
 func (s *Server) incKYAVerified() {
 	s.stats.KYAVerified.Add(1)
-	s.metrics.kyaVerifiedTotal.Inc()
+	s.metrics.incBypass("kya")
 }
 
 func (s *Server) incMonitorVerified() {
 	s.stats.MonitorVerified.Add(1)
-	s.metrics.monitorVerifiedTotal.Inc()
+	s.metrics.incBypass("monitor")
 }
 
 func (s *Server) incScannerAllowlistBypass() {
 	s.stats.ScannerAllowlistBypasses.Add(1)
-	s.metrics.scannerAllowlistBypasses.Inc()
+	s.metrics.incBypass("scanner_allowlist")
 }
 
 func (s *Server) incBreadcrumbInjected(surface string) {
 	s.stats.BreadcrumbsInjected.Add(1)
-	switch surface {
-	case "html":
-		s.metrics.breadcrumbsHTML.Inc()
-	default:
-		s.metrics.breadcrumbsHeader.Inc()
+	if surface == "html" {
+		s.metrics.incDeception("breadcrumb_html")
+		return
 	}
+	s.metrics.incDeception("breadcrumb_header")
 }
 
 func (s *Server) incCanaryIntercept() {
 	s.stats.CanaryIntercepts.Add(1)
-	s.metrics.canaryIntercepts.Inc()
+	s.metrics.incDeception("canary_intercept")
 }
 
 func (s *Server) incCanaryTokenReplay() {
 	s.stats.CanaryTokenReplays.Add(1)
-	s.metrics.canaryTokenReplays.Inc()
+	s.metrics.incDeception("canary_replay")
 }
 
 func (s *Server) incSwarmBreadthAlert() {
 	s.stats.SwarmBreadthAlerts.Add(1)
-	s.metrics.swarmBreadthAlerts.Inc()
+	s.metrics.incSignal("swarm_breadth")
 }
 
 func (s *Server) incAttackWaveAlert() {
 	s.stats.AttackWaveAlerts.Add(1)
-	s.metrics.attackWaveAlerts.Inc()
+	s.metrics.incSignal("attack_wave")
 }
 
 func (s *Server) incErrorExplorationAlert() {
 	s.stats.ErrorExplorationAlerts.Add(1)
-	s.metrics.errorExplorationAlerts.Inc()
+	s.metrics.incSignal("error_exploration")
 }
 
 func (s *Server) incLabyrinth404Decoy() {
 	s.stats.Labyrinth404Decoys.Add(1)
-	s.metrics.labyrinth404Decoys.Inc()
+	s.metrics.incDeception("labyrinth_404")
 }
 
 func (s *Server) incNearMissGateStep() {
 	s.stats.NearMissGateSteps.Add(1)
-	s.metrics.nearMissGateSteps.Inc()
+	s.metrics.incDeception("near_miss_gate")
 }
 
 func (s *Server) incSyntheticAuthTokenMinted() {
 	s.stats.SyntheticAuthTokensMinted.Add(1)
-	s.metrics.syntheticAuthTokensMinted.Inc()
+	s.metrics.incDeception("synthetic_auth")
 }
 
 func (s *Server) incSyntheticGraphQLQuery() {
 	s.stats.SyntheticGraphQLQueries.Add(1)
-	s.metrics.syntheticGraphQLQueries.Inc()
+	s.metrics.incDeception("synthetic_graphql")
 }
 
 func (s *Server) incSyntheticMCPCall() {
 	s.stats.SyntheticMCPCalls.Add(1)
-	s.metrics.syntheticMCPCalls.Inc()
+	s.metrics.incDeception("synthetic_mcp")
 }
 
 func (s *Server) incSyntheticCloudCall() {
 	s.stats.SyntheticCloudCalls.Add(1)
-	s.metrics.syntheticCloudCalls.Inc()
+	s.metrics.incDeception("synthetic_cloud")
 }
 
 func (s *Server) incIntentProbeBait() {
 	s.stats.IntentProbeBaits.Add(1)
-	s.metrics.intentProbeBaits.Inc()
+	s.metrics.incDeception("intent_probe_bait")
 }
 
 func (s *Server) incIntentProbeDisclosure() {
 	s.stats.IntentProbeDisclosures.Add(1)
-	s.metrics.intentProbeDisclosures.Inc()
+	s.metrics.incDeception("intent_probe_disclosure")
 }
 
 func (s *Server) incDecoyVHostHit() {
 	s.stats.DecoyVHostHits.Add(1)
-	s.metrics.decoyVHostHits.Inc()
+	s.metrics.incDeception("decoy_vhost")
 }
 
 func (s *Server) incCrossPolicyTaint(sourcePolicy string) {
@@ -118,9 +117,9 @@ func (s *Server) incAttackerIntelSighting(confidence string) {
 		return
 	}
 	if confidence == intelConfidenceHigh {
-		s.metrics.attackerIntelHigh.Inc()
+		s.metrics.incSignal("attacker_intel_high")
 	} else {
-		s.metrics.attackerIntelMedium.Inc()
+		s.metrics.incSignal("attacker_intel_medium")
 	}
 }
 
@@ -128,36 +127,27 @@ func (s *Server) incIntelWebhookOutcome(result string) {
 	if s == nil || s.metrics == nil {
 		return
 	}
-	switch result {
-	case "sent":
-		s.metrics.intelWebhookSent.Inc()
-	case "deduped":
-		s.metrics.intelWebhookDeduped.Inc()
-	case "contended":
-		s.metrics.intelWebhookContended.Inc()
-	default:
-		s.metrics.intelWebhookDropped.Inc()
-	}
+	s.metrics.incIntelWebhook(result)
 }
 
 func (s *Server) incDeceptionDelayShed() {
 	s.stats.DeceptionDelayShed.Add(1)
-	s.metrics.deceptionDelayShed.Inc()
+	s.metrics.incDeception("delay_shed")
 }
 
 func (s *Server) incShibbolethDisclosure() {
 	s.stats.ShibbolethDisclosures.Add(1)
-	s.metrics.shibbolethDisclosed.Inc()
+	s.metrics.incSignal("shibboleth_disclosure")
 }
 
 func (s *Server) incWatermarkCollision() {
 	s.stats.WatermarkCollisions.Add(1)
-	s.metrics.watermarkCollisions.Inc()
+	s.metrics.incSignal("watermark_collision")
 }
 
 func (s *Server) incOversizedBody() {
 	s.stats.OversizedBodies.Add(1)
-	s.metrics.oversizedBodies.Inc()
+	s.metrics.incSignal("oversized_body")
 }
 
 func (s *Server) addPatientZeroVoided(n int) {
@@ -165,45 +155,45 @@ func (s *Server) addPatientZeroVoided(n int) {
 		return
 	}
 	s.stats.PatientZeroVoided.Add(int64(n))
-	s.metrics.patientZeroVoided.Add(float64(n))
+	s.metrics.addAction("patient_zero", "voided", float64(n))
 }
 
 func (s *Server) incCognitiveProbe() {
 	s.stats.CognitiveProbes.Add(1)
-	s.metrics.cognitiveProbes.Inc()
+	s.metrics.incDeception("cognitive_probe_issued")
 }
 
 func (s *Server) incCognitiveConfirmed() {
 	s.stats.CognitiveConfirmed.Add(1)
-	s.metrics.cognitiveConfirmed.Inc()
+	s.metrics.incDeception("cognitive_probe_confirmed")
 }
 
 func (s *Server) incAsyncConfirmation() {
 	s.stats.AsyncConfirmations.Add(1)
-	s.metrics.asyncConfirmations.Inc()
+	s.metrics.incAsyncEvalEvent("confirmation")
 }
 
 func (s *Server) incAsyncEvalEnforced() {
 	s.stats.AsyncEnforcedConfirmations.Add(1)
-	s.metrics.asyncEvalEnforced.Inc()
+	s.metrics.incAsyncEvalEvent("enforced")
 }
 
 func (s *Server) incAsyncEvalAdvisory() {
 	s.stats.AsyncAdvisoryConfirmations.Add(1)
-	s.metrics.asyncEvalAdvisory.Inc()
+	s.metrics.incAsyncEvalEvent("advisory")
 }
 
 func (s *Server) incAsyncEvalBenign() {
-	s.metrics.asyncEvalBenign.Inc()
+	s.metrics.incAsyncEvalEvent("benign")
 }
 
 func (s *Server) incAsyncEvalAcknowledged() {
-	s.metrics.asyncEvalAcknowledged.Inc()
+	s.metrics.incAsyncEvalEvent("acknowledged")
 }
 
 func (s *Server) incAsyncEvalError() {
 	s.stats.AsyncEvalErrors.Add(1)
-	s.metrics.asyncEvalError.Inc()
+	s.metrics.incAsyncEvalEvent("error")
 }
 
 func (s *Server) addAsyncEvalRetries(n int) {
@@ -211,12 +201,12 @@ func (s *Server) addAsyncEvalRetries(n int) {
 		return
 	}
 	s.stats.AsyncEvalRetries.Add(int64(n))
-	s.metrics.asyncEvalRetries.Add(float64(n))
+	s.metrics.addAsyncEvalEvent("retry", float64(n))
 }
 
 func (s *Server) incAsyncEvalFallback() {
 	s.stats.AsyncEvalFallbacks.Add(1)
-	s.metrics.asyncEvalFallbacks.Inc()
+	s.metrics.incAsyncEvalEvent("fallback")
 }
 
 func (s *Server) observeAsyncEvalDuration(seconds float64) {
@@ -225,17 +215,17 @@ func (s *Server) observeAsyncEvalDuration(seconds float64) {
 
 func (s *Server) incAsyncRateLimited() {
 	s.stats.AsyncRateLimited.Add(1)
-	s.metrics.asyncRateLimited.Inc()
+	s.metrics.incAsyncEvalEvent("rate_limited")
 }
 
 func (s *Server) incAsyncCircuitOpen() {
 	s.stats.AsyncCircuitOpen.Add(1)
-	s.metrics.asyncCircuitOpen.Inc()
+	s.metrics.incAsyncEvalEvent("circuit_open")
 }
 
 func (s *Server) addTokenWasterHop(estTokens int64) {
 	s.stats.TokenWasterHops.Add(1)
-	s.metrics.tokenWasterHops.Inc()
+	s.metrics.incDeception("token_waster")
 	if estTokens > 0 {
 		s.stats.EstimatedTokensBurned.Add(estTokens)
 		s.metrics.estimatedTokensBurn.Add(float64(estTokens))
@@ -244,65 +234,52 @@ func (s *Server) addTokenWasterHop(estTokens int64) {
 
 func (s *Server) incShadowResponse() {
 	s.stats.ShadowResponses.Add(1)
-	s.metrics.shadowResponses.Inc()
+	s.metrics.incDeception("shadow_response")
 }
 
 func (s *Server) incShadowWrite() {
 	s.stats.ShadowWrites.Add(1)
-	s.metrics.shadowWrites.Inc()
+	s.metrics.incDeception("shadow_write")
 }
 
 func (s *Server) incCDNFormProofMinted() {
 	s.stats.CDNFormProofsMinted.Add(1)
-	s.metrics.cdnFormProofsMinted.Inc()
+	s.metrics.cdnFormProofMinted.Inc()
 }
 
 func (s *Server) incCDNFormProofChecked(method, route string) {
 	s.stats.CDNFormProofsChecked.Add(1)
-	s.metrics.cdnFormProofsChecked.WithLabelValues(method, route).Inc()
-	// Materialize the matching verified series at 0 so verified/checked reports 0% instead of empty data.
-	s.metrics.cdnFormProofsVerified.WithLabelValues(method, route).Add(0)
+	s.metrics.incCDNFormProofChecked(method, route)
 }
 
 func (s *Server) incCDNFormProofVerified(method, route string) {
 	s.stats.CDNFormProofsVerified.Add(1)
-	s.metrics.cdnFormProofsVerified.WithLabelValues(method, route).Inc()
+	s.metrics.incCDNFormProofVerified(method, route)
 }
 
 func (s *Server) incDecisionEnforced() {
 	s.stats.DecisionsEnforced.Add(1)
-	s.metrics.decisionsEnforced.Inc()
+	s.metrics.incAction("decision_bus", "enforced")
 }
 
 func (s *Server) incCELRuleMatch(action CELRuleAction) {
 	s.stats.CELRuleMatches.Add(1)
-	switch action {
-	case CELActionAllow:
-		s.metrics.celMatchAllow.Inc()
-	case CELActionObserve:
-		s.metrics.celMatchObserve.Inc()
-	case CELActionShadow:
-		s.metrics.celMatchShadow.Inc()
-	case CELActionLabyrinth:
-		s.metrics.celMatchLabyrinth.Inc()
-	case CELActionDecoy:
-		s.metrics.celMatchDecoy.Inc()
-	}
+	s.metrics.incAction("cel", string(action))
 }
 
 func (s *Server) incEntityGraphHold() {
 	s.stats.EntityGraphHolds.Add(1)
-	s.metrics.entityGraphHolds.Inc()
+	s.metrics.incAction("entity_graph", "hold")
 }
 
 func (s *Server) incEntityGraphEvalError() {
 	s.stats.EntityGraphEvalErrors.Add(1)
-	s.metrics.entityGraphEvalErrors.Inc()
+	s.metrics.incAction("entity_graph", "eval_error")
 }
 
 func (s *Server) incEntityGraphMissingAccount() {
 	s.stats.EntityGraphMissingAccount.Add(1)
-	s.metrics.entityGraphMissingAccount.Inc()
+	s.metrics.incAction("entity_graph", "missing_account")
 }
 
 func (s *Server) recordActorClass(cls ActorClass) {
@@ -330,26 +307,26 @@ func (s *Server) incIPIntelMatch(cat IPIntelCategory, verifiedAI bool) {
 	switch cat {
 	case IPIntelCategoryKnownSwarm:
 		s.stats.IPIntelKnownSwarm.Add(1)
-		s.metrics.ipIntelKnownSwarm.Inc()
+		s.metrics.incSignal("ip_intel_known_swarm")
 	case IPIntelCategoryAIProviderEgress:
-		s.metrics.ipIntelAIProvider.Inc()
+		s.metrics.incSignal("ip_intel_ai_provider")
 	case IPIntelCategoryProxy:
-		s.metrics.ipIntelProxy.Inc()
+		s.metrics.incSignal("ip_intel_proxy")
 	default:
-		s.metrics.ipIntelCustom.Inc()
+		s.metrics.incSignal("ip_intel_custom")
 	}
 }
 
 func (s *Server) incIPIntelSpoofedAIUA() {
 	s.stats.IPIntelSpoofedAIUA.Add(1)
-	s.metrics.ipIntelSpoofedAIUA.Inc()
+	s.metrics.incSignal("ip_intel_spoofed_ai_ua")
 }
 
 func (s *Server) incBehavioralSignal(signal string) {
 	if s == nil || s.metrics == nil || signal == "" {
 		return
 	}
-	s.metrics.behavioralSignals.WithLabelValues(signal).Inc()
+	s.metrics.incSignal(signal)
 }
 
 func (s *Server) incSeveralSignsAlert() {
@@ -357,9 +334,7 @@ func (s *Server) incSeveralSignsAlert() {
 		return
 	}
 	s.stats.SeveralSignsAlerts.Add(1)
-	if s.metrics != nil {
-		s.metrics.severalSignsAlerts.Inc()
-	}
+	s.metrics.incSignal("several_signs")
 }
 
 func (s *Server) incJA4CampaignEscalation() {
@@ -367,9 +342,7 @@ func (s *Server) incJA4CampaignEscalation() {
 		return
 	}
 	s.stats.JA4CampaignEscalations.Add(1)
-	if s.metrics != nil {
-		s.metrics.ja4CampaignEscalations.Inc()
-	}
+	s.metrics.incAction("ja4_campaign", "escalated")
 }
 
 func (s *Server) incJA4CampaignRegularExemption() {
@@ -377,9 +350,7 @@ func (s *Server) incJA4CampaignRegularExemption() {
 		return
 	}
 	s.stats.JA4CampaignRegularExemptions.Add(1)
-	if s.metrics != nil {
-		s.metrics.ja4CampaignRegularExemptions.Inc()
-	}
+	s.metrics.incAction("ja4_campaign", "regular_exempt")
 }
 
 func (s *Server) incJA4CampaignSkipped(reason string) {
@@ -387,9 +358,10 @@ func (s *Server) incJA4CampaignSkipped(reason string) {
 		return
 	}
 	s.stats.JA4CampaignSkipped.Add(1)
-	if s.metrics != nil {
-		s.metrics.ja4CampaignSkipped.WithLabelValues(reason).Inc()
+	if reason == "" {
+		reason = "unknown"
 	}
+	s.metrics.incAction("ja4_campaign", "skipped_"+reason)
 }
 
 const benignCrawlerLogSampleEvery uint64 = 20

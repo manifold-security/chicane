@@ -183,17 +183,17 @@ decoys:
 
 	// Verify Prometheus metrics expose sightings, entries, mirror drops, corrupt reads, and webhook outcomes.
 	must.Eventually(func() bool {
-		return strings.Contains(router.PrometheusMetrics(), `extproc_intel_webhook_deliveries_total{policy="intel-export-test",result="sent"} 1`)
+		return strings.Contains(router.PrometheusMetrics(), `extproc_storage_events_total{kind="sent",policy="intel-export-test",subsystem="intel_webhook"} 1`)
 	}, 2*time.Second, 10*time.Millisecond)
 	scrape := router.PrometheusMetrics()
-	is.Contains(scrape, `extproc_attacker_intel_sightings_total{confidence="medium",policy="intel-export-test"} 1`)
-	is.Contains(scrape, `extproc_attacker_intel_sightings_total{confidence="high",policy="intel-export-test"} 1`)
-	is.Contains(scrape, `extproc_attacker_intel_entries{policy="intel-export-test"} 2`)
-	is.Contains(scrape, `extproc_intel_mirror_drops_total{policy="intel-export-test"} 0`)
-	is.Contains(scrape, `extproc_intel_valkey_corrupt_reads_total{policy="intel-export-test"} 0`)
-	is.Contains(scrape, `extproc_intel_webhook_deliveries_total{policy="intel-export-test",result="dropped"} 0`)
-	is.Contains(scrape, `extproc_intel_webhook_deliveries_total{policy="intel-export-test",result="deduped"} 0`)
-	is.Contains(scrape, `extproc_intel_webhook_deliveries_total{policy="intel-export-test",result="contended"} 0`)
+	is.Contains(scrape, `extproc_signals_total{policy="intel-export-test",signal="attacker_intel_medium"} 1`)
+	is.Contains(scrape, `extproc_signals_total{policy="intel-export-test",signal="attacker_intel_high"} 1`)
+	is.Contains(scrape, `extproc_state_entries{policy="intel-export-test",store="attacker_intel"} 2`)
+	is.Contains(scrape, `extproc_storage_events_total{kind="intel",policy="intel-export-test",subsystem="mirror_drop"} 0`)
+	is.Contains(scrape, `extproc_storage_events_total{kind="corrupt_read",policy="intel-export-test",subsystem="intel"} 0`)
+	is.Contains(scrape, `extproc_storage_events_total{kind="dropped",policy="intel-export-test",subsystem="intel_webhook"} 0`)
+	is.Contains(scrape, `extproc_storage_events_total{kind="deduped",policy="intel-export-test",subsystem="intel_webhook"} 0`)
+	is.Contains(scrape, `extproc_storage_events_total{kind="contended",policy="intel-export-test",subsystem="intel_webhook"} 0`)
 
 	// ModeObserve must never record attacker intel or trigger webhooks.
 	obsRouter, err := NewRouter([]*PolicySubset{pol}, slog.New(slog.DiscardHandler), Options{Mode: ModeObserve})

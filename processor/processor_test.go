@@ -215,8 +215,8 @@ func TestEnvoyExtProcProductionShadowAndAttribution(t *testing.T) {
 		is.Equal(1, snap["settlement_voided"])
 
 		metrics := srv.PrometheusMetrics()
-		is.Contains(metrics, "extproc_watermark_collisions_total 1")
-		is.Contains(metrics, `extproc_actor_class_total{class="ai_agent"}`)
+		is.Contains(metrics, `extproc_signals_total{policy="`+srv.pol.Name+`",signal="watermark_collision"} 1`)
+		is.Contains(metrics, `extproc_actor_class_total{class="ai_agent",policy="`+srv.pol.Name+`"}`)
 	})
 }
 
@@ -343,7 +343,7 @@ func TestEnvoyExtProcTokenWasterDeadEndLabyrinth(t *testing.T) {
 	snap := srv.StatsSnapshot()
 	is.Equal(int64(3), snap["token_waster_hops"])
 	is.Positive(snap["estimated_tokens_burned"])
-	is.Contains(srv.PrometheusMetrics(), "extproc_token_waster_hops_total 3")
+	is.Contains(srv.PrometheusMetrics(), `extproc_deceptions_total{kind="token_waster",policy="`+srv.pol.Name+`"} 3`)
 }
 
 func TestEnvoyExtProcDynamicModeOverrideOnlyOnProtectedWrites(t *testing.T) {
@@ -967,8 +967,8 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 
 		body := rec.Body.String()
 		for _, want := range []string{
-			`extproc_request_duration_seconds_bucket{phase="request_headers"`,
-			"extproc_tracked_sessions 1",
+			`extproc_request_duration_seconds_bucket{phase="request_headers",policy="` + srv.pol.Name + `"`,
+			`extproc_state_entries{policy="` + srv.pol.Name + `",store="tracked_sessions"} 1`,
 			"extproc_requests_total",
 		} {
 			is.Contains(body, want)
@@ -1525,12 +1525,12 @@ func TestSecurityHardeningRegressions(t *testing.T) {
 		is.Contains(scrape, `extproc_redis_operation_duration_seconds_count{operation="set"} 1`)
 		is.Contains(scrape, `extproc_redis_operation_duration_seconds_count{operation="swarm_alert"} 1`)
 		is.Contains(scrape, `extproc_redis_operation_duration_seconds_count{operation="entity_write"} 2`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="get"} 1`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="set"} 0`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="swarm_alert"} 0`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="entity_write"} 1`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="startup_ping"} 0`)
-		is.Contains(scrape, "extproc_redis_pool_timeouts_total 0")
+		is.Contains(scrape, `extproc_storage_events_total{kind="get",subsystem="redis_timeout"} 1`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="set",subsystem="redis_timeout"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="swarm_alert",subsystem="redis_timeout"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="entity_write",subsystem="redis_timeout"} 1`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="startup_ping",subsystem="redis_timeout"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="timeout",subsystem="redis_pool"} 0`)
 		is.NotContains(scrape, "slow")
 	})
 
