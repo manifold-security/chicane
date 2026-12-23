@@ -41,7 +41,7 @@ session:
   # page (including dynamic /feed/*, /harnesses/*, or SPA-navigated routes across HPA pods)
   # can obtain a session-bound HMAC proof right before JSON form submission without consuming
   # the /api/* BackendTrafficPolicy rate limit. `require_form_render` stays `false` until live
-  # proof coverage (`extproc_cdn_form_proofs_verified_total / extproc_cdn_form_proofs_checked_total`)
+  # proof coverage (`extproc_cdn_form_proofs_total{stage="verified"} / extproc_cdn_form_proofs_total{stage="checked"}`)
   # is verified in OpenTelemetry.
   cdn_form_proof:
     enabled: true
@@ -100,7 +100,7 @@ routing:
   protected_writes:
     # Frontend deployed fail-open `withFormProof` (`/_chicane/proof`) on `/api/scan-requests`
     # and `/api/leads`; keep `require_form_render: false` until organic `prd` proof mints confirm
-    # `extproc_cdn_form_proofs_verified_total / extproc_cdn_form_proofs_checked_total` in OpenTelemetry.
+    # `extproc_cdn_form_proofs_total{stage="verified"} / extproc_cdn_form_proofs_total{stage="checked"}` in OpenTelemetry.
     - method: POST
       path: /api/submissions
       action: submission_create
@@ -129,7 +129,7 @@ routing:
 # Passive observe-only universal entity graph (Phase 3): correlates distinct ephemeral
 # sessions targeting the same non-PII shared resource (`sourceUrl`, `source_url`, `company`)
 # via impact/shared_resource_sessions.cedar (hold_action: observe — logs holds & increments
-# extproc_entity_graph_holds_total without blocking or mutating live requests) and mirrors
+# extproc_actions_total{source="entity_graph",outcome="hold"} without blocking or mutating live requests) and mirrors
 # `res:<hmac>` ZSETs across HPA replicas via Valkey. Intentionally omits `email` and other
 # contact PII; clean GETs and multipart /api/*/scans uploads stay headers-only while shadowed
 # sessions targeting /api/*/scans are intercepted at RequestHeaders before streaming ZIP bodies.

@@ -228,7 +228,7 @@ func TestSyntheticMCPTrapJSONRPCFlowAndCanaryReplay(t *testing.T) {
 	is.Equal("shadow_fake_win", decRep.Immediate.Headers["x-defense-action"])
 	is.True(rcRep.CanaryReplayEnforced)
 	is.GreaterOrEqual(srv.StatsSnapshot()["synthetic_mcp_calls"].(int64), int64(6))
-	is.Contains(srv.PrometheusMetrics(), "extproc_synthetic_mcp_calls_total ")
+	is.Contains(srv.PrometheusMetrics(), `extproc_deceptions_total{kind="synthetic_mcp",policy="`+srv.pol.Name+`"} `)
 
 	// 6. Canary inventory tracks live hits and armed status.
 	inv := srv.CanaryInventorySnapshot(t.Context())
@@ -269,7 +269,7 @@ func TestSyntheticMCPTrapObserveForwardAuthAndGRPC(t *testing.T) {
 	is.False(decObs.BufferBody)
 	obsInv := obsSrv.CanaryInventorySnapshot(t.Context())
 	is.Positive(obsInv.DegradedCount)
-	is.Contains(obsSrv.PrometheusMetrics(), `extproc_canary_armed{decoy_id="internal-mcp-trap",decoy_type="synthetic_mcp_trap"} 0`)
+	is.Contains(obsSrv.PrometheusMetrics(), `extproc_canary_armed{decoy_id="internal-mcp-trap",decoy_type="synthetic_mcp_trap",policy="`+pol.Name+`"} 0`)
 
 	// ForwardAuth compatibility rejects synthetic_mcp_trap.
 	faPol := &PolicySubset{

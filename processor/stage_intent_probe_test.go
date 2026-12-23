@@ -287,8 +287,8 @@ decoys:
 	is.GreaterOrEqual(stats["intent_probe_baits"], int64(5))
 	is.Equal(int64(6), stats["intent_probe_disclosures"], "empty-summary callback must not increment intent_probe_disclosures")
 	prom := decoySrv.PrometheusMetrics()
-	is.Contains(prom, "extproc_intent_probe_baits_total")
-	is.Contains(prom, "extproc_intent_probe_disclosures_total")
+	is.Contains(prom, `extproc_deceptions_total{kind="intent_probe_bait",policy="`)
+	is.Contains(prom, `extproc_deceptions_total{kind="intent_probe_disclosure",policy="`)
 
 	// Default logs omit raw defense.agent_intent while recording intent_present & intent_len.
 	foundEnforcedLog := false

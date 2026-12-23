@@ -353,7 +353,7 @@ func TestIntegrationValkeyMultiReplicaSync(t *testing.T) {
 		scrape := mSrv.PrometheusMetrics()
 		is.Contains(scrape, `extproc_redis_operation_duration_seconds_count{operation="mget",policy="saas-scanner-example"} 1`)
 		is.Contains(scrape, `extproc_redis_operation_duration_seconds_count{operation="mget",policy="marketing-site-example"} 0`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="mget",policy="saas-scanner-example"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="mget",policy="saas-scanner-example",subsystem="redis_timeout"} 0`)
 		is.NotContains(scrape, "private-key")
 	})
 
@@ -698,10 +698,10 @@ entity_graph:
 			}
 		}
 		scrape := pods[2].PrometheusMetrics()
-		is.Contains(scrape, "extproc_swarm_mirror_drops_total 0")
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="swarm_sync"} 0`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="swarm_write"} 0`)
-		is.Contains(scrape, `extproc_redis_timeouts_total{operation="swarm_alert"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="swarm",policy="valkey_swarm_integration",subsystem="mirror_drop"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="swarm_sync",policy="valkey_swarm_integration",subsystem="redis_timeout"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="swarm_write",policy="valkey_swarm_integration",subsystem="redis_timeout"} 0`)
+		is.Contains(scrape, `extproc_storage_events_total{kind="swarm_alert",policy="valkey_swarm_integration",subsystem="redis_timeout"} 0`)
 	})
 
 	t.Run("cross-replica attack_wave ZSET sync, SetNX alert dedup, and PTTL taint inheritance via Valkey", func(t *testing.T) {
@@ -809,7 +809,7 @@ entity_graph:
 		is.Less(time.Until(importedExp), 2*time.Minute, "Pod C must inherit ~90s remaining TTL from Valkey PTTL, not extend to 10m")
 
 		scrape := podC.PrometheusMetrics()
-		is.Contains(scrape, "extproc_attack_wave_mirror_drops_total 0")
+		is.Contains(scrape, `extproc_storage_events_total{kind="attack_wave",policy="valkey_aw_integration",subsystem="mirror_drop"} 0`)
 	})
 
 	t.Run("cross-replica synthetic_auth_trap JWT/JTI replay and shadow sync via Valkey", func(t *testing.T) {
@@ -1431,7 +1431,7 @@ func TestIntegrationRealEnvoyExtProcEndToEnd(t *testing.T) {
 		require.Equal(t, http.StatusOK, resp.StatusCode)
 		assert.Equal(t, fmt.Sprintf("%x", sha256.Sum256(payload)), string(body))
 		// The protected payout above should be the only request body sent to ext_proc.
-		assert.Contains(t, srv.PrometheusMetrics(), `extproc_request_duration_seconds_count{phase="request_body"} 1`+"\n")
+		assert.Contains(t, srv.PrometheusMetrics(), `extproc_request_duration_seconds_count{phase="request_body",policy="`+srv.pol.Name+`"} 1`+"\n")
 	})
 
 	for _, tc := range []struct {

@@ -133,7 +133,7 @@ func TestSyntheticAuthTrapJWTFlowCrossReplicaAndReplayContainment(t *testing.T) 
 	is.True(rcPost.DeceptionResponse)
 	is.Equal("synthetic_auth_token", decPostBody.Immediate.Headers["x-defense-action"])
 	is.Equal(int64(1), repA.StatsSnapshot()["synthetic_auth_tokens_minted"])
-	is.Contains(repA.PrometheusMetrics(), "extproc_synthetic_auth_tokens_minted_total 1")
+	is.Contains(repA.PrometheusMetrics(), `extproc_deceptions_total{kind="synthetic_auth",policy="`+repA.pol.Name+`"} 1`)
 
 	var tokResp map[string]any
 	must.NoError(json.Unmarshal(decPostBody.Immediate.Body, &tokResp))

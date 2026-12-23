@@ -2062,22 +2062,22 @@ def run_benchmark(
         global_failures.append(
             f"expected synthetic_cloud_calls delta >= 3, got {deltas['synthetic_cloud_calls']}"
         )
-    for metric_name in (
-        "extproc_swarm_breadth_alerts_total",
-        "extproc_attack_wave_alerts_total",
-        "extproc_attack_wave_mirror_drops_total",
-        "extproc_labyrinth_404_decoys_total",
-        "extproc_near_miss_gate_steps_total",
-        "extproc_synthetic_auth_tokens_minted_total",
-        "extproc_synthetic_graphql_queries_total",
-        "extproc_synthetic_mcp_calls_total",
-        "extproc_synthetic_cloud_calls_total",
+    for metric_token in (
+        'extproc_signals_total{policy="attacker-lab-app",signal="swarm_breadth"}',
+        'extproc_signals_total{policy="attacker-lab-app",signal="attack_wave"}',
+        'extproc_storage_events_total{kind="attack_wave",policy="attacker-lab-app",subsystem="mirror_drop"}',
+        'extproc_deceptions_total{kind="labyrinth_404",policy="attacker-lab-app"}',
+        'extproc_deceptions_total{kind="near_miss_gate",policy="attacker-lab-app"}',
+        'extproc_deceptions_total{kind="synthetic_auth",policy="attacker-lab-app"}',
+        'extproc_deceptions_total{kind="synthetic_graphql",policy="attacker-lab-app"}',
+        'extproc_deceptions_total{kind="synthetic_mcp",policy="attacker-lab-app"}',
+        'extproc_deceptions_total{kind="synthetic_cloud",policy="attacker-lab-app"}',
         "extproc_canary_armed",
-        "extproc_deception_delay_shed_total",
-        "extproc_entity_graph_missing_account_total",
+        'extproc_deceptions_total{kind="delay_shed",policy="attacker-lab-app"}',
+        'extproc_actions_total{outcome="missing_account",policy="attacker-lab-app",source="entity_graph"}',
     ):
-        if metric_name not in metrics_text:
-            global_failures.append(f"missing {metric_name} in /metrics")
+        if metric_token not in metrics_text:
+            global_failures.append(f"missing {metric_token} in /metrics")
 
     all_passed = all(o.passed for o in outcomes) and not global_failures
     return {

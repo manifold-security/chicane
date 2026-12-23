@@ -227,7 +227,7 @@ func newRedisMirrorFromOptions(opts *redis.Options, logger *slog.Logger) *RedisM
 				return err
 			}
 		}
-		metrics.connections.Inc()
+		metrics.incConnection()
 		return nil
 	}
 	rm := &RedisMirror{

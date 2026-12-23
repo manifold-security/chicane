@@ -496,7 +496,7 @@ func TestCDNFormProofAttestationSessionBindingAndValidation(t *testing.T) {
 	must.NotEmpty(wwwMintBody.Proof)
 
 	// Protected write carrying the proof satisfies require_form_render and increments
-	// extproc_cdn_form_proofs_verified_total; direct POST without proof receives 422 probe.
+	// extproc_cdn_form_proofs_total{stage="verified"}; direct POST without proof receives 422 probe.
 	rcWww, hdrWww := wwwSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/forms/newsletter", map[string]string{
 		":authority":           "www.example.com",
 		"cookie":               "hubspotutk=prospect-1",
@@ -510,9 +510,9 @@ func TestCDNFormProofAttestationSessionBindingAndValidation(t *testing.T) {
 	is.True(rcWww.FormRendered)
 	is.Equal(int64(1), wwwSrv.StatsSnapshot()["cdn_form_proofs_checked"])
 	is.Equal(int64(1), wwwSrv.StatsSnapshot()["cdn_form_proofs_verified"])
-	is.Contains(wwwSrv.PrometheusMetrics(), "extproc_cdn_form_proofs_minted_total 1")
-	is.Contains(wwwSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_checked_total{method="POST",route="/api/forms/newsletter"} 1`)
-	is.Contains(wwwSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_verified_total{method="POST",route="/api/forms/newsletter"} 1`)
+	is.Contains(wwwSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_total{method="",policy="marketing-site-example",route="",stage="minted"} 1`)
+	is.Contains(wwwSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_total{method="POST",policy="marketing-site-example",route="/api/forms/newsletter",stage="checked"} 1`)
+	is.Contains(wwwSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_total{method="POST",policy="marketing-site-example",route="/api/forms/newsletter",stage="verified"} 1`)
 
 	for _, wwwGraduatedPath := range []string{"/api/forms/partner", "/api/forms/reportDownload", "/api/careers"} {
 		rcDirectWww, _ := wwwSrv.EvaluateHTTPHeaders(http.MethodPost, wwwGraduatedPath, map[string]string{
@@ -570,8 +570,8 @@ func TestCDNFormProofAttestationSessionBindingAndValidation(t *testing.T) {
 		"content-type": "application/json",
 	}, true)
 	tplMetrics := tplSrv.PrometheusMetrics()
-	is.Contains(tplMetrics, `extproc_cdn_form_proofs_checked_total{method="POST",route="/api/items/{id}"} 1`)
-	is.Contains(tplMetrics, `extproc_cdn_form_proofs_verified_total{method="POST",route="/api/items/{id}"} 0`)
+	is.Contains(tplMetrics, `extproc_cdn_form_proofs_total{method="POST",policy="tpl-no-eg",route="/api/items/{id}",stage="checked"} 1`)
+	is.Contains(tplMetrics, `extproc_cdn_form_proofs_total{method="POST",policy="tpl-no-eg",route="/api/items/{id}",stage="verified"} 0`)
 	is.NotContains(tplMetrics, "/api/items/987654")
 
 	// Production saas_scanner_site.yaml + prd entityHoldAction=shadow: cookie-less browser sessions
@@ -615,7 +615,7 @@ func TestCDNFormProofAttestationSessionBindingAndValidation(t *testing.T) {
 	bodyMan := manifestSrv.EvaluateHTTPBody(rcMan, []byte(`{"source_url":"https://github.com/acme/mcp-srv","email":"dev@acme.example"}`), false)
 	is.Equal(HTTPActionContinue, bodyMan.Action)
 	is.True(rcMan.FormRendered)
-	is.Contains(manifestSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_verified_total{method="POST",route="/api/scan-requests"} 1`)
+	is.Contains(manifestSrv.PrometheusMetrics(), `extproc_cdn_form_proofs_total{method="POST",policy="saas-scanner-example",route="/api/scan-requests",stage="verified"} 1`)
 	loggedStr := manifestLog.String()
 	is.Contains(loggedStr, `"defense.action":"cdn_form_proof_minted"`)
 	is.Contains(loggedStr, `"defense.action":"cdn_form_proof_verified"`)
@@ -1050,7 +1050,7 @@ func TestZeroAuthHardeningScanShadowMonitorTokenAndTier2Modes(t *testing.T) {
 	is.Equal(DimHigh, monDims.AuthorizationConfidence)
 	is.NotContains(rcMonGet.Headers, MonitorTokenHeader)
 	is.Contains(decMonGet.RemoveHeaders, MonitorTokenHeader)
-	is.Contains(router.PrometheusMetrics(), `extproc_monitor_verified_total{policy="saas-scanner-example"} 1`)
+	is.Contains(router.PrometheusMetrics(), `extproc_bypasses_total{kind="monitor",policy="saas-scanner-example"} 1`)
 
 	// Unlisted GET route (/api/skills) is NOT bypassed by monitor token (and still strips header).
 	_, rcMonUnlisted, decMonUnlisted := router.EvaluateHTTPHeaders("scanner.example.com", http.MethodGet, "/api/skills", map[string]string{

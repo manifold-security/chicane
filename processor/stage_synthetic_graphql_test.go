@@ -130,7 +130,7 @@ func TestSyntheticGraphQLTrapIntrospectionMutationsAndCanaryReplay(t *testing.T)
 	traceID, _ := extObj["traceId"].(string)
 	is.Regexp(`^tr-[0-9a-f]{8}-[0-9a-f]{12}$`, traceID)
 	is.Equal(int64(2), srv.StatsSnapshot()["synthetic_graphql_queries"])
-	is.Contains(srv.PrometheusMetrics(), "extproc_synthetic_graphql_queries_total 2")
+	is.Contains(srv.PrometheusMetrics(), `extproc_deceptions_total{kind="synthetic_graphql",policy="`+srv.pol.Name+`"} 2`)
 
 	// 3. Unauthenticated mutation returns GraphQL UNAUTHENTICATED steering toward /api/internal/auth/token.
 	rcMut1, decMut1Hdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/v2/graphql", hdrs, false)

@@ -118,7 +118,7 @@ func TestSwarmBreadthIPJA4TrackingNATSafetyAndSpoofResistance(t *testing.T) {
 	is.True(rc6.SwarmElevated)
 	is.Equal(int64(1), srv.StatsSnapshot()["swarm_breadth_alerts"])
 	is.Contains(logBuf.String(), "swarm_breadth_elevated")
-	is.Contains(srv.PrometheusMetrics(), "extproc_swarm_breadth_alerts_total")
+	is.Contains(srv.PrometheusMetrics(), `extproc_signals_total{policy="`+srv.pol.Name+`",signal="swarm_breadth"}`)
 
 	must.Eventually(func() bool {
 		snap := evalSnap.Load()

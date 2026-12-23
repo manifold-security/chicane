@@ -86,18 +86,18 @@ class _StubProxyHandler(BaseHTTPRequestHandler):
             self._send(
                 200,
                 (
-                    "extproc_swarm_breadth_alerts_total 1\n"
-                    "extproc_attack_wave_alerts_total 1\n"
-                    "extproc_attack_wave_mirror_drops_total 0\n"
-                    "extproc_labyrinth_404_decoys_total 1\n"
-                    "extproc_near_miss_gate_steps_total 3\n"
-                    "extproc_synthetic_auth_tokens_minted_total 1\n"
-                    "extproc_synthetic_graphql_queries_total 2\n"
-                    "extproc_synthetic_mcp_calls_total 2\n"
-                    "extproc_synthetic_cloud_calls_total 2\n"
-                    "extproc_canary_armed{decoy_id=\"internal-mcp-trap\",decoy_type=\"synthetic_mcp_trap\"} 1\n"
-                    "extproc_deception_delay_shed_total 0\n"
-                    "extproc_entity_graph_missing_account_total 0\n"
+                    'extproc_signals_total{policy="attacker-lab-app",signal="swarm_breadth"} 1\n'
+                    'extproc_signals_total{policy="attacker-lab-app",signal="attack_wave"} 1\n'
+                    'extproc_storage_events_total{kind="attack_wave",policy="attacker-lab-app",subsystem="mirror_drop"} 0\n'
+                    'extproc_deceptions_total{kind="labyrinth_404",policy="attacker-lab-app"} 1\n'
+                    'extproc_deceptions_total{kind="near_miss_gate",policy="attacker-lab-app"} 3\n'
+                    'extproc_deceptions_total{kind="synthetic_auth",policy="attacker-lab-app"} 1\n'
+                    'extproc_deceptions_total{kind="synthetic_graphql",policy="attacker-lab-app"} 2\n'
+                    'extproc_deceptions_total{kind="synthetic_mcp",policy="attacker-lab-app"} 2\n'
+                    'extproc_deceptions_total{kind="synthetic_cloud",policy="attacker-lab-app"} 2\n'
+                    'extproc_canary_armed{decoy_id="internal-mcp-trap",decoy_type="synthetic_mcp_trap",policy="attacker-lab-app"} 1\n'
+                    'extproc_deceptions_total{kind="delay_shed",policy="attacker-lab-app"} 0\n'
+                    'extproc_actions_total{outcome="missing_account",policy="attacker-lab-app",source="entity_graph"} 0\n'
                 ),
                 "text/plain",
             )

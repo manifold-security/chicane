@@ -2658,7 +2658,7 @@ func TestEntityGraphTupleCollapseSaturationAndCommittedHeaderStripping(t *testin
 	}, []byte(`{"slsa":false,"ci":false}`), http.StatusCreated)
 	is.False(rcBodyUnatt.EntityHold, "forged JSON-body provenance must not establish an attested baseline")
 
-	// 6. StatsSnapshot and Prometheus MetricsHandler expose redis_dropped_writes / extproc_redis_dropped_writes_total{kind=...}.
+	// 6. StatsSnapshot and Prometheus MetricsHandler expose redis_dropped_writes / extproc_storage_events_total{subsystem="redis_drop",kind=...}.
 	untrustedSrv.redis = &RedisMirror{
 		writeCh: make(chan redisWriteOp),
 		done:    make(chan struct{}),
@@ -2667,8 +2667,8 @@ func TestEntityGraphTupleCollapseSaturationAndCommittedHeaderStripping(t *testin
 	is.False(untrustedSrv.redis.SetMaxUnixAsync("srepclr:test", 123, 35), "nil client returns false without drop")
 	metricsRec := httptest.NewRecorder()
 	srv.MetricsHandler().ServeHTTP(metricsRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	is.Contains(metricsRec.Body.String(), `extproc_redis_dropped_writes_total{kind="schema_repair"} 0`)
-	is.Contains(metricsRec.Body.String(), `extproc_redis_dropped_writes_total{kind="watermark"} 0`)
+	is.Contains(metricsRec.Body.String(), `extproc_storage_events_total{kind="schema_repair",policy="`+srv.pol.Name+`",subsystem="redis_drop"} 0`)
+	is.Contains(metricsRec.Body.String(), `extproc_storage_events_total{kind="watermark",policy="`+srv.pol.Name+`",subsystem="redis_drop"} 0`)
 	is.Equal(int64(0), srv.StatsSnapshot()["redis_dropped_writes"])
 
 	satSrvPol := newEntityGraphTestPolicy(t, EntityHoldObserve, "registry_publish_hardened.cedar")
@@ -2685,25 +2685,11 @@ func TestEntityGraphTupleCollapseSaturationAndCommittedHeaderStripping(t *testin
 	}
 	t.Cleanup(func() { _ = satMirror.client.Close() })
 	satSrv.redis = satMirror
-	satSrv.metrics = newPromMetrics(
-		satSrvPol.Name,
-		ModeObserve,
-		nil,
-		func() float64 { return 0 },
-		satMirror,
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-		func() float64 { return 0 },
-	)
+	satSrv.metrics = newPromMetrics(promMetricsConfig{
+		policyName: satSrvPol.Name,
+		mode:       ModeObserve,
+		mirror:     satMirror,
+	})
 	is.False(satMirror.SetMaxUnixAsync("p:site:v2:srepclr:sess1", 100, 35))
 	is.False(satMirror.SetMaxPrefixPayloadAsync("p:site:v2:srep4xx:sess1", 101, "101|/api/pub", 31))
 	is.False(satMirror.TrySetEXAsync("p:site:v2:wm:alias1", "sess1|f", 60))
@@ -2716,13 +2702,13 @@ func TestEntityGraphTupleCollapseSaturationAndCommittedHeaderStripping(t *testin
 	satRec := httptest.NewRecorder()
 	satSrv.MetricsHandler().ServeHTTP(satRec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
 	satBody := satRec.Body.String()
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="schema_repair"} 2`)
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="watermark"} 1`)
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="decision"} 1`)
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="canary"} 1`)
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="shadow"} 1`)
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="form"} 1`)
-	is.Contains(satBody, `extproc_redis_dropped_writes_total{kind="other"} 1`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="schema_repair",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 2`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="watermark",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 1`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="decision",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 1`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="canary",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 1`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="shadow",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 1`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="form",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 1`)
+	is.Contains(satBody, `extproc_storage_events_total{kind="other",policy="`+satSrvPol.Name+`",subsystem="redis_drop"} 1`)
 
 	// 7. Rule 5 (credential.burstResources >= 4 within 60s on an aged >24h PAT):
 	//    Replicates across pods via stubSharedValkeyMirror (including concurrent in-flight leases),

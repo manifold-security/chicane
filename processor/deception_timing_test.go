@@ -93,7 +93,7 @@ decoys:
 	srv.WaitDeceptionDelay(t.Context(), 200*time.Millisecond)
 	is.Less(time.Since(t1), 25*time.Millisecond, "saturated semaphore must shed delay immediately")
 	is.Equal(int64(1), srv.StatsSnapshot()["deception_delay_shed"])
-	is.Contains(srv.PrometheusMetrics(), "extproc_deception_delay_shed_total 1")
+	is.Contains(srv.PrometheusMetrics(), `extproc_deceptions_total{kind="delay_shed",policy="`+pol.Name+`"} 1`)
 	for range maxConcurrentDeceptionDelays {
 		<-srv.deceptionDelaySem
 	}
