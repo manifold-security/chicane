@@ -64,6 +64,14 @@ func (c *auditCoverageCmd) Run(opts *Options) error {
 		}
 		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s (%d decoys)\n", mark, ph.Phase, len(ph.DecoyIDs))
 	}
+	_, _ = fmt.Fprintln(eff.Stdout, "Agent-Loop Trap Classes (informational):")
+	for _, tc := range rep.TrapClasses {
+		mark := "MISSING"
+		if tc.Covered {
+			mark = "COVERED"
+		}
+		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s (%d decoys)\n", mark, tc.Class, len(tc.DecoyIDs))
+	}
 	if len(rep.ProtectedWriteGaps) > 0 {
 		_, _ = fmt.Fprintln(eff.Stdout, "Protected Write Gaps:")
 		for _, g := range rep.ProtectedWriteGaps {

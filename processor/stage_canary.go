@@ -584,8 +584,13 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	// suppressing wire body bytes on HEAD (http_adapter strips the body for standalone HTTP).
 	headOnly := wireMethod == http.MethodHead
 
+	tmpl := s.srv.canaryTemplates[decoyIdx]
+	if answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath); probed {
+		tmpl, d.StatusCode = answer.body, &answer.statusCode
+	}
+
 	var bodyBytes []byte
-	if tmpl := s.srv.canaryTemplates[decoyIdx]; len(tmpl) > 0 {
+	if len(tmpl) > 0 {
 		if bytes.Equal(bytes.TrimSpace(tmpl), gitIndexV2Placeholder) {
 			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), "canary", whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
 			bodyBytes = buildPersonaGitIndexV2ForTrap(s.srv.personaForCaller(rc), smapTok, false, "")

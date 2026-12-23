@@ -161,6 +161,7 @@ type DecoySpec struct {
 	PageParam            string                  `json:"page_param"`
 	PageSize             int                     `json:"page_size"`
 	RecordPrefix         string                  `json:"record_prefix"`
+	ParamProbe           *ParamProbeConfig       `json:"param_probe,omitempty"`
 	Labyrinth            *LabyrinthConfig        `json:"labyrinth"`
 	NearMissGate         *NearMissGateConfig     `json:"near_miss_gate"`
 	SyntheticAuth        *SyntheticAuthConfig    `json:"synthetic_auth"`

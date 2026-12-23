@@ -11,6 +11,9 @@ import (
 	"strings"
 )
 
+// captureProbeValues are tried in order until one is not benign, so captures include a probe answer.
+var captureProbeValues = []string{`'"{{7*7}}`, "1"}
+
 // DecoyTranscriptExchange represents a single HTTP request/response pair observed on the wire
 // against a rendered policy deception surface.
 type DecoyTranscriptExchange struct {
@@ -156,6 +159,19 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 		case "text_template", "json_template":
 			if _, err := mustRun(d.ID, d.Type, http.MethodGet, d.Paths[0], nil, ""); err != nil {
 				return nil, err
+			}
+			if d.ParamProbe == nil {
+				continue
+			}
+			for _, value := range captureProbeValues {
+				probePath := d.Paths[0] + "?" + d.ParamProbe.Param + "=" + url.QueryEscape(value)
+				if _, probed := srv.answerParamProbe(srv.decoyIndexByID[d.ID], probePath); !probed {
+					continue
+				}
+				if _, err := mustRun(d.ID+":param_probe", d.Type, http.MethodGet, probePath, nil, ""); err != nil {
+					return nil, err
+				}
+				break
 			}
 
 		case "synthetic_mcp_trap":

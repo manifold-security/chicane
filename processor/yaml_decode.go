@@ -309,6 +309,7 @@ var (
 		"page_param":             {},
 		"page_size":              {},
 		"record_prefix":          {},
+		"param_probe":            {},
 		"labyrinth":              {},
 		"near_miss_gate":         {},
 		"synthetic_auth":         {},
@@ -1027,6 +1028,12 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				if trimmed == "null" || trimmed == `""` {
 					return fmt.Errorf("%s decoys[%d].response_format must be \"json\" or \"graphql\", not null or empty", scope, i)
 				}
+			}
+			if k == "param_probe" {
+				if err := validateParamProbeKeys(rawVal, fmt.Sprintf("%s decoys[%d].param_probe", scope, i)); err != nil {
+					return err
+				}
+				continue
 			}
 			if k == "near_miss_gate" {
 				if string(bytes.TrimSpace(rawVal)) == "null" {

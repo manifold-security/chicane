@@ -735,6 +735,9 @@ func (p *PolicySubset) Validate() error {
 				return fmt.Errorf("decoys[%d] (%q) read_only cannot be combined with status_code %d", i, d.ID, *d.StatusCode)
 			}
 		}
+		if err := d.validateParamProbe(); err != nil {
+			return fmt.Errorf("decoys[%d] (%q) %w", i, d.ID, err)
+		}
 		if d.AllowGetReadback != nil && d.Type != "stateful_shadow_crud" {
 			return fmt.Errorf("decoys[%d] (%q) allow_get_readback is only valid for type stateful_shadow_crud", i, d.ID)
 		}

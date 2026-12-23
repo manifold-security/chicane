@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 
@@ -74,6 +75,17 @@ func TestGenerateLogCanariesAndWebpackChunkRoundTrip(t *testing.T) {
 	assert.Contains(t, bundle.ScriptBody, "window.__routes=Object.freeze(")
 	assert.Contains(t, bundle.ScriptBody, "window.__chunks=c;")
 	assert.Contains(t, bundle.WebpackChunkBody, "self.webpackChunk")
+
+	// Every canary route appears in each extractor shape, and no shape names a path without a trap.
+	for _, route := range bundle.Routes {
+		assert.Contains(t, bundle.ScriptBody, `{path:"`+route+`"`)
+		assert.Contains(t, bundle.ScriptBody, `link:"`+route+`"}`)
+	}
+	assert.Contains(t, bundle.ScriptBody, `d=["`+bundle.WebpackChunkPaths[0]+`"];`)
+	assert.Equal(t, 2, strings.Count(bundle.ScriptBody, "window."), "only __routes and __chunks may be global")
+	for _, m := range regexp.MustCompile(`(?:path|link):"([^"]+)"`).FindAllStringSubmatch(bundle.ScriptBody, -1) {
+		assert.Contains(t, bundle.Routes, m[1])
+	}
 
 	// --leave-out /admin and log-only real routes must never appear in public JS.
 	for _, p := range append(append([]string{}, bundle.Routes...), bundle.NamedRealPaths...) {
