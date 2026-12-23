@@ -226,4 +226,45 @@ func TestGenerateLogCanariesCollisionAndValidationEdgeCases(t *testing.T) {
 		assert.NotContains(t, alt.WebpackChunkPaths, avoided)
 		assert.NotEqual(t, avoided, alt.ScriptPath)
 	})
+
+	t.Run("rejects suspicious leave-out, reserves 204/405, excludes 403+200 staff routes from JS, and supports versioned APIs", func(t *testing.T) {
+		t.Parallel()
+		_, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:    secret,
+			RealPaths: []string{"/api/v2/orders"},
+			LeaveOut:  []string{"/internal/./"},
+		})
+		require.ErrorContains(t, err, "leave-out")
+
+		tmp := t.TempDir()
+		logPath := filepath.Join(tmp, "mixed.jsonl")
+		var lines strings.Builder
+		for range 4 {
+			lines.WriteString(`{"uri":"/api/v2/orders","status":200,"bytes_out":1400}` + "\n")
+			// Staff route returning both 403 and 200 must stay reserved AND out of public JS examples.
+			lines.WriteString(`{"uri":"/api/v2/staff","status":200,"bytes_out":900}` + "\n")
+		}
+		lines.WriteString(`{"uri":"/api/v2/staff","status":403,"bytes_out":40}` + "\n")
+		lines.WriteString(`{"uri":"/api/v2/webhooks","status":405,"bytes_out":20}` + "\n")
+		// Five distinct 204 No Content endpoints must NOT be discarded as SPA catch-all filler.
+		for _, p := range []string{"/api/v2/backups", "/api/v2/exports", "/api/v2/tokens", "/api/v2/secrets", "/api/v2/keys"} {
+			lines.WriteString(`{"uri":"` + p + `","status":204,"bytes_out":0}` + "\n")
+		}
+		require.NoError(t, os.WriteFile(logPath, []byte(lines.String()), 0o600))
+
+		b, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:     secret,
+			AccessLogs: []string{logPath},
+			Count:      3,
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, b.NamedRealPaths, "/api/v2/staff")
+		assert.NotContains(t, b.ScriptBody, "/api/v2/staff")
+		for _, r := range b.Routes {
+			assert.True(t, strings.HasPrefix(r, "/api/v2/"), "versioned parent preserved: %s", r)
+			assert.NotEqual(t, "/api/v2/webhooks", r)
+			assert.NotEqual(t, "/api/v2/backups", r)
+			assert.NotEqual(t, "/api/v2/exports", r)
+		}
+	})
 }

@@ -1036,11 +1036,6 @@ func (s *Server) canaryCandidateEnforceable(rc *RequestContext, source canarySou
 // GETs lacking origin metadata stay observation-only (independent of cookies, since IP taint is
 // shared across requests from the same client IP).
 func isCrossOriginRequest(rc *RequestContext) bool {
-	if rc != nil && rc.AttestedGoJA4 {
-		// An attested Go crypto/tls handshake cannot come from a browser being steered by a page;
-		// reject spoofed Sec-Fetch-Site/Sec-Fetch-Dest bypass attempts.
-		return false
-	}
 	if isCrossOriginBody(rc) {
 		return true
 	}
@@ -1091,10 +1086,6 @@ func isCrossOriginRequest(rc *RequestContext) bool {
 // arriving with SameSite=Lax cookies). Such requests stay strictly observation-only so third-party
 // embeds and external links cannot shadow a victim's browser session or confirm Cedar recon taint.
 func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
-	if rc != nil && rc.AttestedGoJA4 {
-		// An attested Go crypto/tls handshake is never an ambiguous browser GET.
-		return false
-	}
 	// Browsers always attach Origin on POST/PUT/PATCH/DELETE requests (even on plain HTTP with
 	// referrerpolicy="no-referrer"), so a metadata-free non-GET/HEAD request is a non-browser client.
 	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {
@@ -1117,9 +1108,6 @@ func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
 // (defense.canary_enforced=false) and passive IP taint, while header and same-session replays
 // remain unconditionally session-enforced.
 func isCrossOriginBody(rc *RequestContext) bool {
-	if rc != nil && rc.AttestedGoJA4 {
-		return false
-	}
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	switch sfs {
 	case "same-origin":

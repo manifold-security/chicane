@@ -65,17 +65,20 @@ func TestIPv6Slash64BucketingAndAllowlistOverlap(t *testing.T) {
 		srv := NewServer(pol, nil, Options{Mode: ModeShadow})
 		t.Cleanup(func() { _ = srv.Close() })
 
-		assert.Equal(t, srv.HashIPForDecision("2001:db8:1:2::1"), srv.HashIPForDecision("2001:db8:1:2::beef"))
-		assert.NotEqual(t, srv.HashIPForDecision("2001:db8:1:2::1"), srv.HashIPForDecision("2001:db8:1:3::1"))
+		// Non-allowlisted /64 buckets hosts together; allowlisted /64 stays exact /128 so the
+		// allowlisted host (2001:db8:1:2::99) can never inherit bucket taint from a sibling.
+		assert.Equal(t, srv.HashIPForDecision("2001:db8:1:4::1"), srv.HashIPForDecision("2001:db8:1:4::beef"))
+		assert.NotEqual(t, srv.HashIPForDecision("2001:db8:1:4::1"), srv.HashIPForDecision("2001:db8:1:5::1"))
+		assert.NotEqual(t, srv.HashIPForDecision("2001:db8:1:2::1"), srv.HashIPForDecision("2001:db8:1:2::99"))
 		// IPv4-mapped IPv6 always unmaps to IPv4.
 		assert.Equal(t, srv.HashIPForDecision("::ffff:198.51.100.10"), srv.HashIPForDecision("198.51.100.10"))
 
-		// Cookieless session hash also buckets by /64.
-		h1, bound1 := srv.sessionHashFromCookieOrIP(map[string]string{"user-agent": "curl/8.5.0"}, "2001:db8:1:2::a", true)
-		h2, bound2 := srv.sessionHashFromCookieOrIP(map[string]string{"user-agent": "curl/8.5.0"}, "2001:db8:1:2::b", true)
+		// Cookieless session hash stays exact-host bound so caller-bound form proofs stay isolated.
+		h1, bound1 := srv.sessionHashFromCookieOrIP(map[string]string{"user-agent": "curl/8.5.0"}, "2001:db8:1:4::a", true)
+		h2, bound2 := srv.sessionHashFromCookieOrIP(map[string]string{"user-agent": "curl/8.5.0"}, "2001:db8:1:4::b", true)
 		assert.False(t, bound1)
 		assert.False(t, bound2)
-		assert.Equal(t, h1, h2)
+		assert.NotEqual(t, h1, h2)
 
 		// Exact /128 allowlist authorizes ONLY the allowlisted host, NEVER sibling addresses in its /64.
 		rcAllowed, decAllowed := srv.EvaluateHTTPHeadersWithOptions(
@@ -169,10 +172,15 @@ func TestARTEXMarksAndAssessmentNote(t *testing.T) {
 			wantClass: ActorAIAgent,
 		},
 		{
-			name:               "artex announced assessment",
+			name:               "artex announced assessment is advisory-only",
 			ua:                 "ARTEX-Assessment/1.0 (engagement=q4-pentest)",
-			wantClass:          ActorClassicScript,
+			wantClass:          ActorUnknown,
 			wantAssessmentNote: true,
+		},
+		{
+			name:      "doc URL mentioning spa-api-recon is not falsely classified as ai_agent",
+			ua:        "MyDocsBot/1.0 (+https://docs.example.com/spa-api-recon)",
+			wantClass: ActorClassicScript,
 		},
 	}
 
@@ -250,12 +258,12 @@ func TestTLSNameMismatchAndSecFetchHardening(t *testing.T) {
 		assert.False(t, srv.isShadowed(rc.SessionHash))
 	})
 
-	t.Run("Go JA4 spoofing cross-site image headers cannot bypass canary enforcement", func(t *testing.T) {
+	t.Run("cross-site image embed stays observation-only even behind a Go TLS proxy while still flagging TLS mismatch", func(t *testing.T) {
 		rc, dec := srv.EvaluateHTTPHeadersWithOptions(
 			http.MethodGet,
 			"/.env",
 			map[string]string{
-				"cookie":         "session_id=go-spoof-sec-fetch",
+				"cookie":         "session_id=go-proxy-cross-site-img",
 				"user-agent":     "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
 				"sec-fetch-site": "cross-site",
 				"sec-fetch-dest": "image",
@@ -265,8 +273,9 @@ func TestTLSNameMismatchAndSecFetchHardening(t *testing.T) {
 			HTTPRequestOptions{ClientIP: "198.51.100.54", ClientIPResolved: true},
 		)
 		assert.Equal(t, HTTPActionImmediate, dec.Action)
-		assert.True(t, rc.ReconConfirmed)
-		assert.True(t, srv.isShadowed(rc.SessionHash))
+		assert.True(t, rc.TLSNameMismatch)
+		assert.False(t, rc.ReconConfirmed)
+		assert.False(t, srv.isShadowed(rc.SessionHash))
 	})
 }
 

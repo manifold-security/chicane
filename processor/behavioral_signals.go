@@ -5,6 +5,7 @@ import (
 	"hash/fnv"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -234,9 +235,18 @@ func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64)
 		firstSignal = true
 	}
 	st.mediumSignalMask |= mask
-	st.mediumSignalLastSec[sig] = nowSec
+	// Never move a signal's last-seen timestamp backward under out-of-order response concurrency.
+	if nowSec > prevTS {
+		st.mediumSignalLastSec[sig] = nowSec
+	}
 
-	cutoff := nowSec - severalSignsWindowSec
+	evalNow := nowSec
+	for i := range numMediumSignals {
+		if st.mediumSignalMask&(uint16(1)<<i) != 0 && st.mediumSignalLastSec[i] > evalNow {
+			evalNow = st.mediumSignalLastSec[i]
+		}
+	}
+	cutoff := evalNow - severalSignsWindowSec
 	for i := range numMediumSignals {
 		bit := uint16(1) << i
 		if st.mediumSignalMask&bit == 0 {
@@ -442,6 +452,10 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		activeNames      []string
 	)
 	sh.mu.Lock()
+	// Sample response timestamp under the shard lock for monotonic ordering against ingress sightings.
+	if lockNow := float64(time.Now().UnixNano()) / 1e9; lockNow > nowSec {
+		nowSec = lockNow
+	}
 	if toolScript {
 		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalToolReadScripts, nowSec); first {
 			triggeredSignals = append(triggeredSignals, mediumSignalToolReadScripts.String())
@@ -475,8 +489,9 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	rc.SeveralSignsFlagged = rc.Telemetry.SeveralSignsFlagged
 	if severalJustFired {
 		activeNames = rc.Telemetry.activeMediumSignalNames()
-		// Preserve explicit request-level actor overrides from CEL rules or DecisionBus.
-		hasExplicitOverride := rc.MatchedCELRuleID != "" || (rc.ActiveDecision != nil && rc.ActiveDecision.ActorType != "")
+		// Preserve explicit actor overrides only when a CEL rule or DecisionBus actually assigned ActorType.
+		hasExplicitOverride := s.matchedCELRuleSetsActor(rc.MatchedCELRuleID) ||
+			(rc.ActiveDecision != nil && rc.ActiveDecision.ActorType != "")
 		if !hasExplicitOverride {
 			rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
 				identityConflict: rc.HeaderIdentityConflict,
@@ -502,6 +517,15 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 			)
 		}
 	}
+}
+
+func (s *Server) matchedCELRuleSetsActor(ruleID string) bool {
+	if s == nil || s.pol == nil || ruleID == "" {
+		return false
+	}
+	return slices.ContainsFunc(s.pol.Rules, func(r CELRuleSpec) bool {
+		return r.ID == ruleID && r.ActorType != ""
+	})
 }
 
 func validateGoTLSJA4CList(list []string) error {

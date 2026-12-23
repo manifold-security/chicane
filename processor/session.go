@@ -531,8 +531,10 @@ func (s *Server) sessionHashFromCookieOrIP(hdrs map[string]string, resolvedIP st
 	if ip == "" {
 		return "", false
 	}
-	if bucketIP := canonicalActorIP(ip, s.pol.Session.IPv6Slash64Bucketing); bucketIP != "" {
-		ip = bucketIP
+	// Keep cookieless SessionHash exact-host bound (never /64-widened) so caller-bound
+	// form-render proofs and cognitive probe states cannot be shared across sibling IPv6 hosts.
+	if exactIP := canonicalActorIP(ip, false); exactIP != "" {
+		ip = exactIP
 	}
 	ua := hdrs["user-agent"]
 	// Domain-separated, length-prefixed IP+UA key prevents cross-domain cookie forgery.

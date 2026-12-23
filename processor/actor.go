@@ -509,19 +509,22 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
 	}
+	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
+	nonURLLow := strings.ToLower(nonURL)
 	for _, mark := range offensiveAgentUASubstrings {
-		if strings.Contains(uaLow, mark) {
+		if containsProductToken(nonURLLow, mark) {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
 	}
-	if strings.HasPrefix(uaLow, announcedAssessmentUAPrefix) {
+	// Keep assessment announcements strictly advisory: log DeclaredAssessment without
+	// self-escalating the UA class or contributing to enforcing JA4 cascades.
+	declaredAssessment := strings.HasPrefix(uaLow, announcedAssessmentUAPrefix)
+	if declaredAssessment {
 		return uaClassInfo{
-			kind:               uaKindCrawlerOrScript,
+			kind:               uaKindNone,
 			declaredAssessment: true,
 		}
 	}
-	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
-	nonURLLow := strings.ToLower(nonURL)
 	matchedAICrawler := false
 	providerFamily := ""
 	for _, tok := range aiCrawlerUATokens {

@@ -882,7 +882,7 @@ func (s *SyntheticMCPTrapStage) mcpSessionCandidateSeeds(rc *RequestContext) []s
 		add(rc.SessionHash)
 	}
 	if ip := s.srv.clientIPForContext(rc); ip != "" {
-		add(s.srv.HashIPForDecision(ip))
+		add(s.srv.HashExactIPForDecision(ip))
 	}
 	if len(seeds) == 0 && rc.SessionHash != "" {
 		add(rc.SessionHash)

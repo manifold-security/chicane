@@ -49,8 +49,9 @@ var (
 	logCanaryTopLevelLures = []string{"backup", "backups", "dump", "secret", "secrets"}
 	webpackChunkNames      = []string{"admin", "backoffice", "console", "internal", "settings"}
 
-	reCanaryWordSeg = regexp.MustCompile(`^[A-Za-z][A-Za-z-]*$`)
-	reCombinedLog   = regexp.MustCompile(`^\S+ \S+ \S+ \[[^\]]+\] "[A-Z]+ ((?:[^"\\]|\\.)*?) HTTP/[0-9.]+" (\d{3}) (\d+|-)`)
+	reCanaryWordSeg   = regexp.MustCompile(`^[A-Za-z][A-Za-z-]*$`)
+	reCanaryParentSeg = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z-]*|v[0-9]+)$`)
+	reCombinedLog     = regexp.MustCompile(`^\S+ \S+ \S+ \[[^\]]+\] "[A-Z]+ ((?:[^"\\]|\\.)*?) HTTP/[0-9.]+" (\d{3}) (\d+|-)`)
 )
 
 // LogCanaryOptions configures log-derived canary route and fake webpack chunk generation.
@@ -109,14 +110,14 @@ func NewLogPathAnalyzer() *LogPathAnalyzer {
 }
 
 // Add records a single observed HTTP response path, status, and response byte size.
-// Authenticated endpoints returning 401/403 are recorded for collision avoidance without
-// being treated as public route examples.
+// Authenticated or method-restricted endpoints returning 401/403/405 are recorded for
+// collision avoidance and excluded from public route examples.
 func (a *LogPathAnalyzer) Add(rawPath string, status int, bytesOut int64) {
 	norm, susp := normalizePath(rawPath)
 	if susp || norm == "" || !strings.HasPrefix(norm, "/") {
 		return
 	}
-	if status == 401 || status == 403 {
+	if status == 401 || status == 403 || status == 405 {
 		a.deniedPaths[norm] = struct{}{}
 		return
 	}
@@ -140,21 +141,29 @@ func (a *LogPathAnalyzer) Add(rawPath string, status int, bytesOut int64) {
 			a.answerOverflow[norm] = struct{}{}
 		}
 	}
-	pathSet := a.byAns[ans]
-	if pathSet == nil {
-		pathSet = map[string]struct{}{}
-		a.byAns[ans] = pathSet
-	}
-	if len(pathSet) < logCanaryAnyPathThresh {
-		pathSet[strings.ToLower(norm)] = struct{}{}
+	// Only 200 OK HTML/document-sized bodies (>= spaSweepMinBytes) are candidates for SPA
+	// catch-all fallback classification; 204 No Content and small API responses stay reserved.
+	if status == 200 && bytesOut >= spaSweepMinBytes {
+		pathSet := a.byAns[ans]
+		if pathSet == nil {
+			pathSet = map[string]struct{}{}
+			a.byAns[ans] = pathSet
+		}
+		if len(pathSet) < logCanaryAnyPathThresh {
+			pathSet[strings.ToLower(norm)] = struct{}{}
+		}
 	}
 }
 
-// RealPaths returns paths answered at least 3 times (suitable for imitating site naming style).
+// RealPaths returns public paths answered at least 3 times (excluding any path that ever
+// returned 401/403/405 so staff/restricted routes are never published in the public JS).
 func (a *LogPathAnalyzer) RealPaths() []string {
 	out := make([]string, 0, len(a.times))
 	for p, count := range a.times {
 		if count >= logCanaryRealAfter {
+			if _, restricted := a.deniedPaths[p]; restricted {
+				continue
+			}
 			out = append(out, p)
 		}
 	}
@@ -216,6 +225,9 @@ func (a *LogPathAnalyzer) IngestAccessLogLine(line string) bool {
 			return false
 		}
 		status := firstJSONInt(row, "status", "response_code", "http.status", "EdgeResponseStatus")
+		if status < 100 || status > 599 {
+			return false
+		}
 		bytesOut := firstJSONInt64(row, "bytes_out", "body_bytes_sent", "bytes_sent", "EdgeResponseBytes")
 		a.Add(rawPath, status, bytesOut)
 		return true
@@ -312,14 +324,33 @@ func ingestLogFile(a *LogPathAnalyzer, logPath string) error {
 	return nil
 }
 
-func pathUnderPrefixes(normPath string, prefixes []string) bool {
-	low := strings.ToLower(normPath)
-	for _, raw := range prefixes {
-		p, susp := normalizePath(raw)
-		if susp || p == "" {
-			continue
+func validateLeaveOutPrefixes(rawPrefixes []string) ([]string, error) {
+	if len(rawPrefixes) == 0 {
+		return nil, nil
+	}
+	out := make([]string, 0, len(rawPrefixes))
+	seen := make(map[string]struct{}, len(rawPrefixes))
+	for i, raw := range rawPrefixes {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "?#\\ \t\r\n") {
+			return nil, fmt.Errorf("leave-out[%d] %q must be a clean absolute path prefix", i, raw)
 		}
-		pLow := strings.ToLower(p)
+		norm, susp := normalizePath(trimmed)
+		if susp || norm == "" {
+			return nil, fmt.Errorf("leave-out[%d] %q contains invalid or non-canonical path segments", i, raw)
+		}
+		low := strings.ToLower(norm)
+		if _, dup := seen[low]; !dup {
+			seen[low] = struct{}{}
+			out = append(out, low)
+		}
+	}
+	return out, nil
+}
+
+func pathUnderPrefixes(normPath string, normalizedLowerPrefixes []string) bool {
+	low := strings.ToLower(normPath)
+	for _, pLow := range normalizedLowerPrefixes {
 		if pLow == "/" {
 			if strings.HasPrefix(low, "/") {
 				return true
@@ -345,9 +376,11 @@ func canaryModelPaths(realPaths []string) []string {
 		if len(segs) < 2 {
 			continue
 		}
-		ok := true
-		for _, seg := range segs {
-			if !reCanaryWordSeg.MatchString(seg) {
+		// Allow version segments (e.g. v1, v2) in unchanged parent segments while requiring
+		// a pure word segment for the final replaced leaf.
+		ok := reCanaryWordSeg.MatchString(segs[len(segs)-1])
+		for _, seg := range segs[:len(segs)-1] {
+			if !reCanaryParentSeg.MatchString(seg) {
 				ok = false
 				break
 			}
@@ -471,6 +504,10 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 	if normDir, susp := normalizePath(scriptDir); susp || normDir != scriptDir {
 		return nil, fmt.Errorf("script-dir %q must be a clean normalized path prefix", opts.ScriptDir)
 	}
+	leaveOut, err := validateLeaveOutPrefixes(opts.LeaveOut)
+	if err != nil {
+		return nil, err
+	}
 
 	analyzer := NewLogPathAnalyzer()
 	for _, lp := range opts.AccessLogs {
@@ -509,7 +546,7 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 		if susp || !strings.HasPrefix(norm, "/") {
 			continue
 		}
-		if pathUnderPrefixes(norm, opts.LeaveOut) {
+		if pathUnderPrefixes(norm, leaveOut) {
 			continue
 		}
 		realFiltered = append(realFiltered, norm)
@@ -522,23 +559,35 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 	routes := make([]string, 0, count)
 	var beside []string
 	if len(models) > 0 {
-		for range count * 60 {
+		// Build all distinct (model, lure) candidates and sample deterministically without
+		// replacement so common parents cannot starve free routes under rarer parents.
+		allCands := make([]string, 0, len(models)*len(logCanaryLures))
+		seenCands := make(map[string]struct{}, len(models)*len(logCanaryLures))
+		for _, model := range models {
+			slash := strings.LastIndexByte(model, '/')
+			head, last := model[:slash], model[slash+1:]
+			for _, lure := range logCanaryLures {
+				cand := head + "/" + dressLureWord(lure, last)
+				if pathUnderPrefixes(cand, leaveOut) {
+					continue
+				}
+				lowCand := strings.ToLower(cand)
+				if _, exists := taken[lowCand]; exists {
+					continue
+				}
+				if _, dup := seenCands[lowCand]; dup {
+					continue
+				}
+				seenCands[lowCand] = struct{}{}
+				allCands = append(allCands, cand)
+			}
+		}
+		rng.Shuffle(len(allCands), func(i, j int) { allCands[i], allCands[j] = allCands[j], allCands[i] })
+		for _, cand := range allCands {
 			if len(routes) == count {
 				break
 			}
-			model := models[rng.IntN(len(models))]
-			slash := strings.LastIndexByte(model, '/')
-			head, last := model[:slash], model[slash+1:]
-			lure := logCanaryLures[rng.IntN(len(logCanaryLures))]
-			cand := head + "/" + dressLureWord(lure, last)
-			if pathUnderPrefixes(cand, opts.LeaveOut) {
-				continue
-			}
-			lowCand := strings.ToLower(cand)
-			if _, exists := taken[lowCand]; exists {
-				continue
-			}
-			taken[lowCand] = struct{}{}
+			taken[strings.ToLower(cand)] = struct{}{}
 			routes = append(routes, cand)
 		}
 		perm := rng.Perm(len(models))
@@ -559,7 +608,7 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 				break
 			}
 			cand := "/api/" + logCanaryLures[perm[i]][1]
-			if pathUnderPrefixes(cand, opts.LeaveOut) {
+			if pathUnderPrefixes(cand, leaveOut) {
 				continue
 			}
 			lowCand := strings.ToLower(cand)
@@ -620,17 +669,20 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 		loaderJS   string
 		chunkBody  string
 		scriptPath string
+		scriptBody string
 		assetOK    bool
 	)
 	for attempt := range 16 {
 		derivedSecret := secret
-		scriptSeed := seed
 		if attempt > 0 {
 			derivedSecret = fmt.Sprintf("%s:retry:%d", secret, attempt)
-			scriptSeed = logCanaryHMACBytes(derivedSecret, "chicane canary routes")
 		}
 		chunkID, chunkPaths, loaderJS, chunkBody = BuildWebpackChunkLure(derivedSecret, scriptDir)
-		scriptPath = fmt.Sprintf("%s/routes.%s.js", scriptDir, hex.EncodeToString(scriptSeed[:4]))
+		scriptBody = fmt.Sprintf("(function(){var r=%s;window.__routes=Object.freeze(r);%s})();\n", string(tableJSON), loaderJS)
+		// Content-address the fingerprinted JS filename from the final script bytes so any change
+		// in logs, --leave-out, or chunk paths produces a distinct cache-busting asset URL.
+		contentHash := sha256.Sum256([]byte(scriptBody))
+		scriptPath = fmt.Sprintf("%s/routes.%s.js", scriptDir, hex.EncodeToString(contentHash[:4]))
 		collision := false
 		for _, candidate := range append([]string{scriptPath}, chunkPaths...) {
 			normCand, susp := normalizePath(candidate)
@@ -656,12 +708,11 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 	if !assetOK {
 		return nil, fmt.Errorf("could not derive collision-free canary script and webpack chunk paths under %q", scriptDir)
 	}
-	scriptBody := fmt.Sprintf("(function(){var r=%s;window.__routes=Object.freeze(r);%s})();\n", string(tableJSON), loaderJS)
 
 	freeTop := make([]string, 0, len(logCanaryTopLevelLures))
 	for _, word := range logCanaryTopLevelLures {
 		cand := "/" + word
-		if pathUnderPrefixes(cand, opts.LeaveOut) {
+		if pathUnderPrefixes(cand, leaveOut) {
 			continue
 		}
 		if _, exists := taken[strings.ToLower(cand)]; !exists {

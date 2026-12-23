@@ -1633,11 +1633,15 @@ func (s *Server) HashExactIPForDecision(ip string) string {
 }
 
 // HashIPForDecision canonicalizes ip with net/netip (unmapping IPv4-in-IPv6, compressing IPv6,
-// and optionally bucketing IPv6 to its canonical /64 when session.ipv6_slash64_bucketing is enabled)
-// and derives a policy-salted HMAC pseudonym for bucketed IP decision and taint keys so raw client IP
-// addresses are never written to Valkey. Returns "" for invalid IP addresses.
+// and optionally bucketing IPv6 to its canonical /64 when session.ipv6_slash64_bucketing is enabled
+// and that /64 does not overlap any allowlisted scanner CIDR) and derives a policy-salted HMAC
+// pseudonym for bucketed IP decision and taint keys so raw client IP addresses are never written to
+// Valkey. When a /64 overlaps an allowlisted host, every address in that /64 stays exact /128 so an
+// allowlisted host can never inherit bucket-wide taint or decisions from a sibling.
 func (s *Server) HashIPForDecision(ip string) string {
-	canon := canonicalActorIP(ip, s != nil && s.pol != nil && s.pol.Session.IPv6Slash64Bucketing)
+	useSlash64 := s != nil && s.pol != nil && s.pol.Session.IPv6Slash64Bucketing &&
+		!actorIPMatchesAllowlist(ip, s.scannerAllowlistCIDRs, true)
+	canon := canonicalActorIP(ip, useSlash64)
 	if canon == "" {
 		return ""
 	}
