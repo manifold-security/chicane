@@ -1038,3 +1038,76 @@ func TestProxyResponseBreadcrumbsGzipAndFollowUp(t *testing.T) {
 	is.Equal(int64(2), upstreamHits.Load(), "decoy target must never reach upstream")
 	is.Contains(string(followBody), `"/api/internal/catalog-dump"`)
 }
+
+// A rule that reads "x-debug-token" does not see "x_debug_token" or "x.debug.token", yet an
+// origin that maps header names to CGI variables may read all three as HTTP_X_DEBUG_TOKEN.
+// The proxy forwards a header or trailer only under a name of letters, digits and hyphens.
+func TestStandaloneProxyDropsFoldableHeaderNames(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	var seenNames, seenLateToken atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Trailer values arrive with the end of the body.
+		_, _ = io.Copy(io.Discard, r.Body)
+
+		names := make([]string, 0, len(r.Header)+len(r.Trailer))
+		for name := range r.Header {
+			names = append(names, strings.ToLower(name))
+		}
+		for name := range r.Trailer {
+			names = append(names, strings.ToLower(name))
+		}
+		seenNames.Store(strings.Join(names, " "))
+		seenLateToken.Store(r.Trailer.Get("X-Late-Token"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	router, err := processor.NewRouter([]*processor.PolicySubset{testPolicy(t)}, slog.New(slog.DiscardHandler), processor.Options{Mode: processor.ModeObserve})
+	must.NoError(err)
+	defer func() { _ = router.Close() }()
+
+	upURL, err := url.Parse(upstream.URL)
+	must.NoError(err)
+	h, err := NewHandler(router, upURL, slog.New(slog.DiscardHandler))
+	must.NoError(err)
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	// The proxy streams the first body and buffers the second, a protected write.
+	const streamedPath, bufferedPath = "/about", "/api/contact"
+
+	for _, path := range []string{streamedPath, bufferedPath} {
+		req, err := http.NewRequest(http.MethodPost, proxySrv.URL+path, io.NopCloser(strings.NewReader("{}")))
+		must.NoError(err)
+		req.Host = "app.example.test"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Debug-Token", "kept")
+		req.Header.Set("X-B3-Traceid", "kept")
+		req.Header["X_Debug_Token"] = []string{"dropped"}
+		req.Header["x_admin"] = []string{"dropped"}
+		req.Header["X.Debug.Token"] = []string{"dropped"}
+		req.Header["X~Odd"] = []string{"dropped"}
+		req.Trailer = http.Header{
+			"X_Late_Token": {"dropped"},
+			"X.Late.Token": {"dropped"},
+			"X-Late-Token": {"kept"},
+		}
+
+		resp, err := proxySrv.Client().Do(req)
+		must.NoError(err)
+		_ = resp.Body.Close()
+		is.Equal(http.StatusOK, resp.StatusCode, path)
+
+		names, _ := seenNames.Load().(string)
+		is.Contains(names, "x-debug-token", path)
+		is.Contains(names, "x-b3-traceid", "%s: a digit is part of a plain name", path)
+		is.NotRegexp("[^a-z0-9 -]", names, "%s: only letters, digits and hyphens may reach the origin", path)
+
+		// Trailer values reach the origin only with a buffered body.
+		if path == bufferedPath {
+			is.Equal("kept", seenLateToken.Load(), path)
+		}
+	}
+}

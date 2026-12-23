@@ -38,6 +38,10 @@ services:
     image: traefik:v3.6@sha256:31267173a15b4944e797a76ffd9c419707c8d8b32fe5b610f80cd0cfa05f372d
     command:
       - "--entrypoints.web.address=:8080"
+      # Chicane answers only the auth subrequest, so Traefik has to drop header names with "_",
+      # which an origin that maps header names to CGI variables reads as "-". From Traefik
+      # 3.7.12 use aliasHeadersStrategy=delete instead: it drops names with "." as well.
+      - "--entrypoints.web.http.underscoreHeadersStrategy=delete"
       - "--providers.file.filename=/etc/traefik/dynamic.yml"
       - "--providers.file.watch=false"
     volumes:
