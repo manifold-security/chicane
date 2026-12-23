@@ -325,6 +325,7 @@ func (h *ForwardAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		DuplicateOriginVerify:       dupOriginVerify,
 		DuplicateHeaders:            dupShadowHdrs,
 		ConnectionHeaders:           connShadowHdrs,
+		RepeatedHeaderLines:         processor.RepeatedHeaderLinesFromHTTP(r.Header),
 		SyntheticAuthHeaderValues:   synthJWTCands,
 		SyntheticAuthHeaderOverflow: synthJWTOverflow,
 	})

@@ -9,6 +9,7 @@ description: Deep Git object/reflog, JavaScript Source Map v3, and encrypted bac
 rules:
   # Serve stack-coherent soft-error bait (400/422 instead of 403 WAF tells) when an attacker
   # probes arbitrary non-protected routes with SQLi or path-traversal/LFI query payloads.
+  # decoded_query catches encoded spellings the raw string misses, e.g. "%55NION%20SELECT".
   - id: sqli-probe-soft-error
     action: decoy
     decoy_id: sqli-soft-error-bait
@@ -19,7 +20,11 @@ rules:
       raw_path.lowerAscii().contains("union%20all%20select") ||
       raw_path.lowerAscii().contains("information_schema") ||
       raw_path.lowerAscii().contains("pg_sleep(") ||
-      raw_path.lowerAscii().contains("waitfor%20delay")
+      raw_path.lowerAscii().contains("waitfor%20delay") ||
+      decoded_query.lowerAscii().contains("union select") ||
+      decoded_query.lowerAscii().contains("union all select") ||
+      decoded_query.lowerAscii().contains("pg_sleep(") ||
+      decoded_query.lowerAscii().contains("waitfor delay")
   - id: lfi-probe-soft-error
     action: decoy
     decoy_id: lfi-soft-error-bait
@@ -27,7 +32,9 @@ rules:
     when: >-
       raw_path.lowerAscii().contains("..%2f..%2f") ||
       raw_path.lowerAscii().contains("/etc/passwd") ||
-      raw_path.lowerAscii().contains("%2fetc%2fpasswd")
+      raw_path.lowerAscii().contains("%2fetc%2fpasswd") ||
+      decoded_query.contains("../../../") ||
+      decoded_query.lowerAscii().contains("/etc/passwd")
 
 decoys:
   - id: git-refs-trap

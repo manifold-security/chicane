@@ -68,6 +68,7 @@ var (
 		"action":     {},
 		"decoy_id":   {},
 		"actor_type": {},
+		"quarantine": {},
 		"when":       {},
 	}
 	allowedNearMissGateKeys = map[string]struct{}{

@@ -3,7 +3,9 @@ package processor
 import (
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/netip"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +23,15 @@ const (
 	maxCELCostLimit      = 10_000
 	maxPerRequestCELCost = 50_000
 	celHeaderMaxName     = 128
+)
+
+// CEL variables this stage looks up by name; the rest are declared once in getCELEnv.
+const (
+	celVarDecodedQuery = "decoded_query"
+	celVarHeaders      = "headers"
+	celVarUserAgent    = "user_agent"
+	celVarContentType  = "content_type"
+	celVarSecFetchSite = "sec_fetch_site"
 )
 
 // CELRuleAction defines the enforcement behavior when a declarative CEL rule matches a request.
@@ -44,13 +55,24 @@ type CELRuleSpec struct {
 	Action    CELRuleAction `json:"action"`
 	DecoyID   string        `json:"decoy_id,omitempty"`
 	ActorType ActorClass    `json:"actor_type,omitempty"`
-	When      string        `json:"when"`
+	// Quarantine keeps the client shadowed after the rule fires, so a retry the rule
+	// misses is still diverted.
+	Quarantine CELQuarantine `json:"quarantine,omitempty"`
+	When       string        `json:"when"`
 }
+
+// CELQuarantine names what a shadow rule keeps diverting after it fires.
+type CELQuarantine string
+
+// CELQuarantineSession keeps the matching session shadowed.
+const CELQuarantineSession CELQuarantine = "session"
 
 type compiledCELRule struct {
 	spec             CELRuleSpec
 	prg              cel.Program
 	usesFormRendered bool
+	usesHeaders      bool
+	usesDecodedQuery bool
 }
 
 var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
@@ -59,6 +81,7 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("method", cel.StringType),
 		cel.Variable("path", cel.StringType),
 		cel.Variable("raw_path", cel.StringType),
+		cel.Variable(celVarDecodedQuery, cel.StringType),
 		cel.Variable("host", cel.StringType),
 		cel.Variable("client_ip", cel.StringType),
 		cel.Variable("user_agent", cel.StringType),
@@ -191,6 +214,15 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			}
 		}
 
+		if spec.Quarantine != "" {
+			if spec.Action != CELActionShadow {
+				return nil, fmt.Errorf("rules[%d] (%q) quarantine is only valid when action is %q", i, id, CELActionShadow)
+			}
+			if spec.Quarantine != CELQuarantineSession {
+				return nil, fmt.Errorf("rules[%d] (%q) has unsupported quarantine %q (expected %q)", i, id, spec.Quarantine, CELQuarantineSession)
+			}
+		}
+
 		expr := strings.TrimSpace(spec.When)
 		if expr == "" {
 			return nil, fmt.Errorf("rules[%d] (%q) when expression is required", i, id)
@@ -210,17 +242,26 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
 		}
-		usesFormRendered := false
+		usesFormRendered, usesHeaders, usesDecodedQuery := false, false, false
 		for _, refInfo := range ast.NativeRep().ReferenceMap() {
-			if refInfo != nil && refInfo.Name == "form_rendered" {
+			if refInfo == nil {
+				continue
+			}
+			switch refInfo.Name {
+			case "form_rendered":
 				usesFormRendered = true
-				break
+			case celVarDecodedQuery:
+				usesDecodedQuery = true
+			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite:
+				usesHeaders = true
 			}
 		}
 		out = append(out, compiledCELRule{
 			spec:             spec,
 			prg:              prg,
 			usesFormRendered: usesFormRendered,
+			usesHeaders:      usesHeaders,
+			usesDecodedQuery: usesDecodedQuery,
 		})
 	}
 	return out, nil
@@ -236,18 +277,17 @@ type CELRuleStage struct {
 	canary           *CanaryShibbolethStage
 	rules            []compiledCELRule
 	usesFormRendered bool
+	usesDecodedQuery bool
 }
 
 func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbolethStage, rules []compiledCELRule) *CELRuleStage {
 	if len(rules) == 0 {
 		return nil
 	}
-	usesForm := false
+	usesForm, usesDecodedQuery := false, false
 	for _, r := range rules {
-		if r.usesFormRendered {
-			usesForm = true
-			break
-		}
+		usesForm = usesForm || r.usesFormRendered
+		usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
 	}
 	return &CELRuleStage{
 		srv:              srv,
@@ -255,6 +295,7 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 		canary:           canary,
 		rules:            rules,
 		usesFormRendered: usesForm,
+		usesDecodedQuery: usesDecodedQuery,
 	}
 }
 
@@ -271,10 +312,16 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 	if host == "" {
 		host = normalizeHost(rc.Headers["host"])
 	}
+	// Decoding allocates, so skip it unless a rule reads the result.
+	decoded := ""
+	if s.usesDecodedQuery {
+		decoded = decodedQuery(rc.RawPath)
+	}
 	return map[string]any{
 		"method":                        rc.Method,
 		"path":                          rc.Path,
 		"raw_path":                      rc.RawPath,
+		celVarDecodedQuery:              decoded,
 		"host":                          host,
 		"client_ip":                     clientIP,
 		"user_agent":                    rc.Headers["user-agent"],
@@ -295,6 +342,56 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"ip_intel_spoofed_ai_ua":        rc.IPIntelSpoofedAIUA,
 		"ip_intel_tags":                 nonNilStrings(rc.IPIntelTags),
 	}
+}
+
+// repeatedHeaderVars returns the variables for the other readings of a request whose headers
+// arrived on several lines: first line wins, then all lines joined ("a, b").
+// base already holds the adapters' reading, last line wins. Origins differ on which they act on.
+func repeatedHeaderVars(rc *RequestContext, base map[string]any) []map[string]any {
+	var first, joined map[string]string
+	for name, lines := range rc.RepeatedHeaderLines {
+		// The same value on every line reads the same whichever line an origin picks.
+		if !slices.ContainsFunc(lines, func(line string) bool { return line != lines[0] }) {
+			continue
+		}
+		// Only a header the adapter passed on as the client sent it has other readings.
+		// Withheld headers and values the adapter derived itself stay as they are.
+		if last, visible := rc.Headers[name]; !visible || last != lines[len(lines)-1] {
+			continue
+		}
+
+		if first == nil {
+			first, joined = maps.Clone(rc.Headers), maps.Clone(rc.Headers)
+		}
+		first[name] = lines[0]
+		joined[name] = strings.Join(lines, fieldLineSeparator)
+	}
+	if first == nil {
+		return nil
+	}
+
+	return []map[string]any{withHeaders(base, first), withHeaders(base, joined)}
+}
+
+// withHeaders copies vars, reading every header variable from headers.
+func withHeaders(vars map[string]any, headers map[string]string) map[string]any {
+	out := maps.Clone(vars)
+	out[celVarHeaders] = headers
+	out[celVarUserAgent] = headers["user-agent"]
+	out[celVarContentType] = headers["content-type"]
+	out[celVarSecFetchSite] = headers["sec-fetch-site"]
+
+	return out
+}
+
+// decodedQuery returns the query string percent-decoded once, as an origin reads it,
+// e.g. "/profile?id=acct%2Dadmin" → "id=acct-admin". Copies only when there is an escape.
+func decodedQuery(rawPath string) string {
+	_, query, _ := strings.Cut(rawPath, "?")
+	if !strings.ContainsAny(query, "%+") {
+		return query
+	}
+	return tolerantQueryUnescape(query)
 }
 
 func nonNilStrings(in []string) []string {
@@ -333,44 +430,185 @@ func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool
 		return compiledCELRule{}, false
 	}
 	vars := s.buildVars(rc)
+	current := rc.Actor.Class
 	var spentCost uint64
-	for _, r := range s.rules {
+
+	// The adapters' reading runs first and in full, exactly as it does for a request without
+	// repeated headers, so the other readings never cost a rule its turn in the budget.
+	best, exhausted := s.firstMatch(rc, vars, celNothingSettled, &spentCost)
+	if exhausted {
+		return compiledCELRule{}, false
+	}
+	baseIdx, noMatch := best, len(s.rules)
+
+	// Origins differ on which line of a repeated header they act on, so the request gets the
+	// most restrictive verdict among its readings: an allow or a vouching label holds only if
+	// every reading ends in one. An enforcing verdict cannot be tightened.
+	for _, reading := range repeatedHeaderVars(rc, vars) {
+		if s.verdict(best, current) == celVerdictEnforce {
+			break
+		}
+
+		idx, exhausted := s.firstMatch(rc, reading, baseIdx, &spentCost)
+		if exhausted {
+			// A lenient verdict that could not be confirmed on every reading does not stand.
+			if s.verdict(best, current) < celVerdictNone {
+				best = noMatch
+			}
+			break
+		}
+		if s.verdict(idx, current) > s.verdict(best, current) {
+			best = idx
+		}
+	}
+
+	if best == noMatch {
+		return s.withheld(baseIdx, current)
+	}
+	if best == baseIdx {
+		return s.rules[best], true
+	}
+	return s.relabeled(best, baseIdx, current), true
+}
+
+// vouches reports whether the rule's label would relax this client's class, which spares it
+// later scoring: human always does, unknown does unless the client is classed human.
+func (r compiledCELRule) vouches(current ActorClass) bool {
+	switch r.spec.ActorType {
+	case ActorHuman:
+		return true
+	case ActorUnknown:
+		return current != ActorHuman
+	}
+	return false
+}
+
+// relabeled returns the rule at idx, picked through another reading than the adapters', with
+// the label the adapters' reading entitles it to. A label that vouches for the client is
+// not granted, and the restrictive label (e.g. ai_agent) of the rule the adapters' reading
+// matched is kept.
+func (s *CELRuleStage) relabeled(idx, baseIdx int, current ActorClass) compiledCELRule {
+	picked := s.rules[idx]
+	if picked.vouches(current) {
+		picked.spec.ActorType = ""
+	}
+	if baseIdx >= len(s.rules) {
+		return picked
+	}
+
+	if base := s.rules[baseIdx]; base.spec.ActorType != "" && !base.vouches(current) {
+		picked.spec.ActorType = base.spec.ActorType
+	}
+	return picked
+}
+
+// withheld returns what is left of the rule the adapters' reading matched once another
+// reading has denied its allow: a restrictive label still applies, recorded as an observe
+// match. Otherwise nothing is left.
+func (s *CELRuleStage) withheld(baseIdx int, current ActorClass) (compiledCELRule, bool) {
+	if baseIdx >= len(s.rules) {
+		return compiledCELRule{}, false
+	}
+
+	base := s.rules[baseIdx]
+	if base.spec.ActorType == "" || base.vouches(current) {
+		return compiledCELRule{}, false
+	}
+	base.spec.Action = CELActionObserve
+	return base, true
+}
+
+// celVerdict ranks what the first matching rule does to a request, least restrictive first.
+type celVerdict int
+
+const (
+	celVerdictAllow   celVerdict = iota // exempt from the later stages
+	celVerdictVouch                     // recorded, with a label that relaxes the client's class
+	celVerdictNone                      // no rule matched
+	celVerdictObserve                   // recorded only
+	celVerdictEnforce                   // shadow, labyrinth or decoy
+)
+
+// verdict ranks the rule at idx for a client of class current; len(s.rules) stands for no match.
+func (s *CELRuleStage) verdict(idx int, current ActorClass) celVerdict {
+	if idx >= len(s.rules) {
+		return celVerdictNone
+	}
+
+	switch s.rules[idx].spec.Action {
+	case CELActionAllow:
+		return celVerdictAllow
+	case CELActionObserve:
+		if s.rules[idx].vouches(current) {
+			return celVerdictVouch
+		}
+		return celVerdictObserve
+	}
+	return celVerdictEnforce
+}
+
+// celNothingSettled is the baseIdx of the adapters' own reading: every rule is run.
+const celNothingSettled = -1
+
+// firstMatch returns the index of the first rule that matches vars, or len(s.rules).
+// For another reading of a repeated header, baseIdx is what the adapters' reading matched:
+// a rule that reads no header keeps its verdict from that pass and is not run again.
+func (s *CELRuleStage) firstMatch(rc *RequestContext, vars map[string]any, baseIdx int, spentCost *uint64) (idx int, exhausted bool) {
+	for i, r := range s.rules {
 		// Skip ineligible decoy rules before evaluating/matching so protected writes or dedicated
 		// decoy/gate routes still reach subsequent site rules (e.g. shadow-unattested-mutations).
 		if r.spec.Action == CELActionDecoy && !s.decoyEligible(rc) {
 			continue
 		}
-		// Reserve a full rule's worst-case cap before running so total per-request cost never exceeds maxPerRequestCELCost.
-		if spentCost+maxCELCostLimit > maxPerRequestCELCost {
-			s.srv.logger.Debug("cel per-request cost budget exhausted (failing open)", "spent_cost", spentCost, "rule_id", r.spec.ID)
-			break
-		}
-		out, details, err := r.prg.Eval(vars)
-		var ruleCost uint64
-		if details != nil && details.ActualCost() != nil {
-			ruleCost = *details.ActualCost()
-		}
-		if err != nil {
-			category := "eval_error"
-			if strings.Contains(err.Error(), "actual cost limit exceeded") {
-				category = "cost_limit_exceeded"
-				if ruleCost == 0 {
-					ruleCost = maxCELCostLimit
-				}
-			}
-			spentCost += ruleCost
-			// Never log raw CEL errors, which may echo sensitive request headers or query strings.
-			s.srv.logger.Debug("cel rule evaluation error (failing open)", "rule_id", r.spec.ID, "category", category)
+		if !r.usesHeaders && i < baseIdx {
 			continue
 		}
-		spentCost += ruleCost
-		matched, ok := out.Value().(bool)
-		if !ok || !matched {
-			continue
+		if !r.usesHeaders && i == baseIdx {
+			return i, false
 		}
-		return r, true
+
+		matched, exhausted := s.evalRule(r, vars, spentCost)
+		if exhausted {
+			return len(s.rules), true
+		}
+		if matched {
+			return i, false
+		}
 	}
-	return compiledCELRule{}, false
+
+	return len(s.rules), false
+}
+
+// evalRule runs one rule against one reading of the request and charges its cost to the
+// per-request budget. exhausted means the budget cannot cover another run: callers fail open.
+func (s *CELRuleStage) evalRule(r compiledCELRule, vars map[string]any, spentCost *uint64) (matched, exhausted bool) {
+	// Reserve a full rule's worst-case cap before running so total per-request cost never exceeds maxPerRequestCELCost.
+	if *spentCost+maxCELCostLimit > maxPerRequestCELCost {
+		s.srv.logger.Debug("cel per-request cost budget exhausted (failing open)", "spent_cost", *spentCost, "rule_id", r.spec.ID)
+		return false, true
+	}
+	out, details, err := r.prg.Eval(vars)
+	var ruleCost uint64
+	if details != nil && details.ActualCost() != nil {
+		ruleCost = *details.ActualCost()
+	}
+	if err != nil {
+		category := "eval_error"
+		if strings.Contains(err.Error(), "actual cost limit exceeded") {
+			category = "cost_limit_exceeded"
+			if ruleCost == 0 {
+				ruleCost = maxCELCostLimit
+			}
+		}
+		*spentCost += ruleCost
+		// Never log raw CEL errors, which may echo sensitive request headers or query strings.
+		s.srv.logger.Debug("cel rule evaluation error (failing open)", "rule_id", r.spec.ID, "category", category)
+		return false, false
+	}
+	*spentCost += ruleCost
+	matched, _ = out.Value().(bool)
+
+	return matched, false
 }
 
 func (s *CELRuleStage) hydrateFormRenderedIfNeeded(rc *RequestContext) {
@@ -533,7 +771,34 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			ImmediateResponse: s.canary.buildCanaryResponse(decoyIdx, rc),
 		}
 	case CELActionShadow:
+		s.quarantine(rc, r.spec)
 		return Decision{Kind: DecisionContinue}
 	}
 	return Decision{Kind: DecisionContinue}
+}
+
+// quarantine marks the session shadowed when a quarantining rule fires, as the detection
+// stages do. Without it only the matching request is diverted, and a retry with a variant
+// the rule misses reaches the origin.
+func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
+	// MatchedCELAction is cleared for allowlisted scanners; observe mode never enforces.
+	if spec.Quarantine != CELQuarantineSession || rc.Mode != ModeShadow || rc.MatchedCELAction != CELActionShadow {
+		return
+	}
+	// A signed partner write goes to the origin whatever the rule says.
+	if rc.KYABodySHA256 != "" {
+		return
+	}
+	// Without the cookie the session is keyed by IP and User-Agent, which unrelated clients
+	// can share: one of them tripping the rule must not shadow the others.
+	if !rc.SessionCookieBound {
+		return
+	}
+	// Another site can make a visitor's browser send the matching request with their cookie,
+	// so quarantine under the same proof of origin the canary decoys ask for.
+	if isCrossOriginRequest(rc) || isMetadataAmbiguousBrowserGET(rc) {
+		return
+	}
+
+	s.srv.markShadowed(rc.SessionHash)
 }

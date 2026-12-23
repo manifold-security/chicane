@@ -159,12 +159,16 @@ rules:
     action: allow          # allow | observe | shadow | labyrinth | decoy
     decoy_id: sqli-bait    # required when action: decoy (text_template or json_template ID)
     actor_type: human      # optional: human | classic_script | ai_agent | unknown
+    quarantine: session    # optional, action: shadow only
     when: 'inCIDR(client_ip, "10.0.0.0/8")'
 ```
 
+`quarantine: session` keeps the session shadowed after the rule fires. Without it only the matching request is diverted, and a retry that the rule misses reaches the origin. The mark is the one the decoy stages set: it lasts about 30 minutes past the session's last request, diverts protected routes and routes with a `stateful_shadow_crud` decoy, and is shared across replicas when Valkey is configured. A client without the session cookie is never quarantined: it is keyed by IP and User-Agent, which unrelated clients can share. Cross-site browser requests never quarantine, so another site cannot shadow a visitor by linking to a matching URL. A client that labels its own requests cross-site avoids the mark too; in both cases the matching request is still diverted. A same-site link, embed or redirect to a matching URL, such as a user-posted image or a post-login `next=` target, does quarantine whoever follows it, and clients that present the same cookie value share the mark. Keep `quarantine` to rules that no same-site URL can trigger.
+
 **Available CEL variables:**
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)
-- `headers` (`map<string, string>`, lowercase keys)
+- `decoded_query` (`string`): the query string percent-decoded once with `+` as space, so `?id=acct%2Dadmin` reads `id=acct-admin`. Match parameter values here. `raw_path` keeps the bytes as sent, and a rule on it misses any encoded spelling the origin accepts
+- `headers` (`map<string, string>`, lowercase keys). When a header arrives on several lines with different values, the rules run against three readings of it: the last line, the first line, and all lines joined by `, `, because origins differ on which they act on. The request gets the most restrictive result: a `shadow`, `labyrinth` or `decoy` match on any reading wins over `observe`, and an `allow` holds only if every reading ends in `allow`. An `actor_type` label never relaxes the client's class on the strength of one line: an `observe` rule that sets `human`, or `unknown` for a client not classed human, matches only if every reading ends in such a rule or in `allow`. A tightening label set by the last line's match always applies, also when its rule's `allow` is withheld; the rule is then recorded as an `observe` match. The extra readings spend what the last-line pass leaves of the per-request cost budget; if it runs out, the last-line result stands, minus any `allow` or relaxing label. `user_agent`, `content_type` and `sec_fetch_site` follow the same readings
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped` (`bool`)
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
