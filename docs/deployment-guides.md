@@ -23,7 +23,7 @@ Origins that map header names to CGI variables read several spellings as one hea
 
 | Deployment | Header names with `_` or `.` |
 |---|---|
-| `chicane proxy` | Dropped before forwarding, with every other name that is not letters, digits and `-`. Rules still see them under their own name, e.g. `"x_debug_token" in headers` |
+| `chicane proxy` | Dropped before forwarding, with every other name that is not letters, digits and `-`. Rules still see them under their own name, e.g. `"x_debug_token" in headers`. `LOG_LEVEL=debug` logs the dropped names |
 | Envoy (`deploy/envoy/envoy.yaml`) | Dropped before rules run, likewise: `headers_with_underscores_action: DROP_HEADER` for `_`, the `header_mutation` filter for the rest |
 | Envoy Gateway | A request with `_` in a header name is rejected by default (`ClientTrafficPolicy` `headers.withUnderscoresAction`). That setting does not cover `.` |
 | Istio and other Envoy-based gateways | Envoy forwards both unless the gateway configures it otherwise |
