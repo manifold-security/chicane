@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"hash"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"path"
@@ -107,11 +108,18 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		declaredOffensiveHarness = "openhack"
 	}
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
+	attestedJA4 := s.attestedSwarmJA4(rc)
+	rc.AttestedGoJA4 = isKnownGoJA4(attestedJA4, s.pol.Session.GoTLSJA4C)
+	rc.TLSNameMismatch = detectTLSNameMismatch(attestedJA4, ua, s.pol.Session.GoTLSJA4C)
+	rc.HandmadeMozillaUA = isHandmadeMozillaUA(ua)
+	rc.DeclaredAssessment = uaInfo.declaredAssessment
+	anomalies.tlsNameMismatch = rc.TLSNameMismatch
 	rc.HeaderIdentityConflict = anomalies.identityConflict
 	rc.FetchMetadataConflict = anomalies.fetchConflict
 	rc.HeadlessClientHints = anomalies.headlessCH
+	hasHeaderAnomaly := anomalies.identityConflict || anomalies.fetchConflict || anomalies.headlessCH
 	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
-	hasBrowserNav := !rc.IsStatic && !anomalies.any() && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
+	hasBrowserNav := !rc.IsStatic && !anomalies.any() && !rc.HandmadeMozillaUA && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string
 	if s.asyncStage != nil && !rc.IsStatic && !rc.DeferStaticCredit {
 		sampleEntry = s.canonicalSampleEntry(rc)
@@ -124,6 +132,17 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		nowSec := float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 		tel := &SessionTelemetry{}
 		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+		if rc.TLSNameMismatch {
+			_, _, _ = tel.recordMediumSignal(mediumSignalTLSNameMismatch, nowSec)
+		}
+		if rc.HandmadeMozillaUA {
+			_, _, _ = tel.recordMediumSignal(mediumSignalHandmadeMozillaUA, nowSec)
+		}
+		if hasHeaderAnomaly {
+			_, _, _ = tel.recordMediumSignal(mediumSignalHeaderAnomaly, nowSec)
+		}
+		rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
+		anomalies.severalSigns = tel.SeveralSignsFlagged
 		if disclosedModel != "" {
 			tel.DisclosedModel = disclosedModel
 			s.incShibbolethDisclosure()
@@ -142,6 +161,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
 		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
+		if rc.DeclaredAssessment {
+			s.logTelemetry(rc, "artex_assessment_announced")
+		}
 		return
 	}
 
@@ -158,6 +180,40 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		tel = &SessionTelemetry{}
 	}
 	tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+	var (
+		triggeredMedSignals []string
+		severalJustFired    bool
+		activeMedNames      []string
+	)
+	if rc.TLSNameMismatch {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalTLSNameMismatch, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalTLSNameMismatch.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	if rc.HandmadeMozillaUA {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalHandmadeMozillaUA, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalHandmadeMozillaUA.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	if hasHeaderAnomaly {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalHeaderAnomaly, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalHeaderAnomaly.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
+	anomalies.severalSigns = tel.SeveralSignsFlagged
+	if severalJustFired {
+		activeMedNames = tel.activeMediumSignalNames()
+	}
 	if sampleEntry != "" && rc.SessionCookieBound {
 		tel.recordSamplePath(sampleEntry)
 	}
@@ -220,6 +276,20 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	sh.mu.Unlock()
+	for _, sigName := range triggeredMedSignals {
+		s.incBehavioralSignal(sigName)
+	}
+	if severalJustFired {
+		s.incSeveralSignsAlert()
+		s.logTelemetry(
+			rc,
+			"several_signs_detected",
+			slog.String("defense.medium_signals", strings.Join(activeMedNames, ",")),
+		)
+	}
+	if rc.DeclaredAssessment {
+		s.logTelemetry(rc, "artex_assessment_announced")
+	}
 }
 
 func (s *Server) redisKey(suffix string) string {
@@ -460,6 +530,9 @@ func (s *Server) sessionHashFromCookieOrIP(hdrs map[string]string, resolvedIP st
 	}
 	if ip == "" {
 		return "", false
+	}
+	if bucketIP := canonicalActorIP(ip, s.pol.Session.IPv6Slash64Bucketing); bucketIP != "" {
+		ip = bucketIP
 	}
 	ua := hdrs["user-agent"]
 	// Domain-separated, length-prefixed IP+UA key prevents cross-domain cookie forgery.

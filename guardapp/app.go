@@ -121,6 +121,7 @@ type cli struct {
 	ValidatePolicy validatePolicyCmd `cmd:"" name:"validate-policy" help:"Validate declarative YAML policy files (from positional args or POLICY_PATH / EXTRA_POLICY_PATHS)."`
 	AuditCoverage  auditCoverageCmd  `cmd:"" name:"audit-coverage" help:"Audit kill-chain canary coverage and suggest collision-free decoys for a policy."`
 	GenLures       genLuresCmd       `cmd:"" name:"gen-lures" help:"Generate self-hosted developer-laptop/repo canary lure files (.mcp.json, .env.local)."`
+	GenCanaries    genCanariesCmd    `cmd:"" name:"gen-canaries" help:"Generate log-derived site-native canary routes, fake webpack lazy-chunk lures, and a Chicane YAML pack."`
 	CaptureDecoys  captureDecoysCmd  `cmd:"" name:"capture-decoys" help:"Capture wire-level HTTP decoy transcripts for a policy (for offline stealth audits and blind LLM discriminator runs)."`
 	ScaffoldDecoy  scaffoldDecoyCmd  `cmd:"" name:"scaffold-decoy" help:"Auto-scaffold a site-cloned zero-upstream decoy_vhost YAML policy with 100% kill-chain coverage."`
 	ExportIntel    exportIntelCmd    `cmd:"" name:"export-intel" help:"Fetch or convert confirmed attacker intel into Cloudflare WAF, AWS WAF, Envoy RBAC, CrowdSec, STIX, or CIDR lists."`

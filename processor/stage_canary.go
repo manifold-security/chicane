@@ -806,6 +806,7 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 						s.onCrossPolicyTaint(ip, cleanReason)
 					}
 				}
+				s.recordJA4CampaignTaint(rc, now)
 				return
 			}
 			if localFresh {
@@ -843,6 +844,9 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 		if s.onCrossPolicyTaint != nil {
 			s.onCrossPolicyTaint(ip, cleanReason)
 		}
+	}
+	if incomingEnforced {
+		s.recordJA4CampaignTaint(rc, now)
 	}
 
 	if needMirror {
@@ -1032,12 +1036,17 @@ func (s *Server) canaryCandidateEnforceable(rc *RequestContext, source canarySou
 // GETs lacking origin metadata stay observation-only (independent of cookies, since IP taint is
 // shared across requests from the same client IP).
 func isCrossOriginRequest(rc *RequestContext) bool {
+	if rc != nil && rc.AttestedGoJA4 {
+		// An attested Go crypto/tls handshake cannot come from a browser being steered by a page;
+		// reject spoofed Sec-Fetch-Site/Sec-Fetch-Dest bypass attempts.
+		return false
+	}
 	if isCrossOriginBody(rc) {
 		return true
 	}
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	if sfs == "same-origin" {
-		return false
+		return isSameOriginSubresourceEmbed(rc)
 	}
 	// If Origin was present, isCrossOriginBody already verified it matches the target origin.
 	if strings.TrimSpace(rc.Headers["origin"]) != "" {
@@ -1104,10 +1113,13 @@ func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
 // (defense.canary_enforced=false) and passive IP taint, while header and same-session replays
 // remain unconditionally session-enforced.
 func isCrossOriginBody(rc *RequestContext) bool {
+	if rc != nil && rc.AttestedGoJA4 {
+		return false
+	}
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	switch sfs {
 	case "same-origin":
-		return false
+		return isSameOriginSubresourceEmbed(rc)
 	case "", "none":
 		// Fall through to Origin verification when browser fetch metadata is absent.
 	default:

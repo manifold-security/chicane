@@ -472,13 +472,26 @@ func (s *Server) handleResponseHeaders(
 	staged, hasCommittedHdr := responseMutationStaged(respHdrs)
 	if rc != nil {
 		rc.UpstreamMutationStaged = staged
-		if len(s.breadcrumbs) > 0 && respHdrs != nil && respHdrs.GetHeaders() != nil {
-			rc.ResponseHeadersPresent = true
+		if respHdrs != nil && respHdrs.GetHeaders() != nil {
 			hdrs := respHdrs.GetHeaders().GetHeaders()
-			hdrSet := make(map[string]struct{}, len(hdrs))
+			var hdrSet map[string]struct{}
+			if len(s.breadcrumbs) > 0 {
+				rc.ResponseHeadersPresent = true
+				hdrSet = make(map[string]struct{}, len(hdrs))
+			}
 			for _, h := range hdrs {
 				low := strings.ToLower(h.GetKey())
 				if low == "" || low[0] == ':' {
+					continue
+				}
+				if low == "content-length" && rc.ResponseContentLength == 0 {
+					val := h.GetValue()
+					if val == "" && len(h.GetRawValue()) > 0 {
+						val = string(h.GetRawValue())
+					}
+					rc.ResponseContentLength = parsePositiveContentLength(val)
+				}
+				if hdrSet == nil {
 					continue
 				}
 				hdrSet[low] = struct{}{}
@@ -567,6 +580,8 @@ func (s *Server) evaluateResponseCore(
 	if s.entityGraphStage != nil {
 		s.entityGraphStage.OnResponseStatus(rc, statusCode)
 	}
+	s.recordMediumSignalsOnResponse(rc, statusCode, now)
+	s.recordJA4CampaignCleanResponse(rc, statusCode, now)
 	// Apply deferred StaticCount/DynamicCount credit for static-prefixed .map requests only once
 	// upstream confirms the status code (2xx or 304 Not Modified revalidation -> static; 4xx/5xx -> dynamic)
 	// so concurrent session requests never observe provisional human credit from a missing *.js.map probe.
@@ -656,6 +671,8 @@ func (s *Server) evaluateResponseCore(
 				identityConflict: rc.HeaderIdentityConflict,
 				fetchConflict:    rc.FetchMetadataConflict,
 				headlessCH:       rc.HeadlessClientHints,
+				tlsNameMismatch:  rc.TLSNameMismatch,
+				severalSigns:     rc.SeveralSignsFlagged,
 			})
 			sh.mu.Unlock()
 		} else {

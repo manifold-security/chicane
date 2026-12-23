@@ -401,19 +401,24 @@ func (s *Server) EvaluateHTTPResponseWithHeadersContext(
 	if rc == nil {
 		return nil, nil
 	}
-	if respHeaders != nil && len(s.breadcrumbs) > 0 {
-		rc.HTMLBreadcrumbsSupported = true
-		rc.ResponseHeadersPresent = true
-		rc.ResponseContentType = firstHeaderValueFold(respHeaders, "Content-Type")
-		rc.ResponseCacheControl = allHeaderValuesFold(respHeaders, "Cache-Control")
-		rc.ResponseSurrogateControl = allHeaderValuesFold(respHeaders, "Surrogate-Control")
-		hdrSet := make(map[string]struct{}, len(respHeaders))
-		for k, vals := range respHeaders {
-			if len(vals) > 0 {
-				hdrSet[strings.ToLower(k)] = struct{}{}
-			}
+	if respHeaders != nil {
+		if rc.ResponseContentLength == 0 {
+			rc.ResponseContentLength = parsePositiveContentLength(firstHeaderValueFold(respHeaders, "Content-Length"))
 		}
-		rc.UpstreamResponseHeaderSet = hdrSet
+		if len(s.breadcrumbs) > 0 {
+			rc.HTMLBreadcrumbsSupported = true
+			rc.ResponseHeadersPresent = true
+			rc.ResponseContentType = firstHeaderValueFold(respHeaders, "Content-Type")
+			rc.ResponseCacheControl = allHeaderValuesFold(respHeaders, "Cache-Control")
+			rc.ResponseSurrogateControl = allHeaderValuesFold(respHeaders, "Surrogate-Control")
+			hdrSet := make(map[string]struct{}, len(respHeaders))
+			for k, vals := range respHeaders {
+				if len(vals) > 0 {
+					hdrSet[strings.ToLower(k)] = struct{}{}
+				}
+			}
+			rc.UpstreamResponseHeaderSet = hdrSet
+		}
 	}
 	return s.EvaluateHTTPResponseContext(ctx, rc, statusCode)
 }

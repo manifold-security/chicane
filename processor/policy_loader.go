@@ -243,6 +243,9 @@ type PolicySubset struct {
 		TrustIngressJA4              bool               `json:"trust_ingress_ja4"`
 		ASNHeader                    string             `json:"asn_header,omitempty"`
 		IdentityHeader               string             `json:"identity_header,omitempty"`
+		IPv6Slash64Bucketing         bool               `json:"ipv6_slash64_bucketing,omitempty"`
+		GoTLSJA4C                    []string           `json:"go_tls_ja4_c,omitempty"`
+		JA4Campaign                  JA4CampaignConfig  `json:"ja4_campaign,omitzero"`
 		EmitSchemaContractHeader     *bool              `json:"emit_schema_contract_header,omitempty"`
 		EmitShibbolethHint           *bool              `json:"emit_shibboleth_hint,omitempty"`
 		CloudFrontOriginVerifyHeader OptionalString     `json:"cloudfront_origin_verify_header,omitzero"`

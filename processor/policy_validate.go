@@ -81,6 +81,12 @@ func (p *PolicySubset) Validate() error {
 			}
 		}
 	}
+	if err := validateGoTLSJA4CList(p.Session.GoTLSJA4C); err != nil {
+		return err
+	}
+	if err := validateJA4CampaignConfig(p.Session.JA4Campaign); err != nil {
+		return err
+	}
 	if p.Session.CloudFrontOriginVerifyHeader.Set {
 		hdr := strings.TrimSpace(p.Session.CloudFrontOriginVerifyHeader.Value)
 		if hdr == "" {

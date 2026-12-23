@@ -466,6 +466,7 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		swarmJA4Hash := ""
 		if swarmJA4 := s.srv.attestedSwarmJA4(rc); swarmJA4 != "" {
 			swarmJA4Hash = s.srv.HashJA4ForDecision(swarmJA4)
+			s.srv.checkJA4SecondToolCascade(rc, swarmJA4Hash, ipHash, now)
 		}
 		s.srv.recordSwarmBreadth(rc, ipHash, swarmJA4Hash, now)
 		reason, enforced, hit, needRemote := s.srv.lookupCanaryIPTaintLocal(ipHash, now)
@@ -487,6 +488,17 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	if !ok {
 		return Decision{Kind: DecisionContinue}
+	}
+	if dec.Scope == ScopeJA4 && dec.Source == ja4CampaignDecisionSource && s.srv.ja4Campaign != nil && ipHash != "" {
+		if s.srv.ja4Campaign.IsExemptRegular(dec.Value, ipHash, now) || s.srv.isAuthorizedScanner(rc) {
+			s.srv.incJA4CampaignRegularExemption()
+			s.srv.logTelemetry(
+				rc,
+				"ja4_campaign_regular_exempted",
+				slog.String("defense.ja4_hash", dec.Value),
+			)
+			return Decision{Kind: DecisionContinue}
+		}
 	}
 	rc.ActiveDecision = &dec
 	if dec.ActorType != "" && rc.Actor.Class != ActorAIAgent {
