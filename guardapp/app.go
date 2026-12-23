@@ -122,6 +122,7 @@ type cli struct {
 	AuditCoverage  auditCoverageCmd  `cmd:"" name:"audit-coverage" help:"Audit kill-chain canary coverage and suggest collision-free decoys for a policy."`
 	GenLures       genLuresCmd       `cmd:"" name:"gen-lures" help:"Generate self-hosted developer-laptop/repo canary lure files (.mcp.json, .env.local)."`
 	GenCanaries    genCanariesCmd    `cmd:"" name:"gen-canaries" help:"Generate log-derived site-native canary routes, fake webpack lazy-chunk lures, and a Chicane YAML pack."`
+	PlantLures     plantLuresCmd     `cmd:"" name:"plant-lures" help:"Reference a gen-canaries route script from the pages of a built static site (undo with --remove)."`
 	CaptureDecoys  captureDecoysCmd  `cmd:"" name:"capture-decoys" help:"Capture wire-level HTTP decoy transcripts for a policy (for offline stealth audits and blind LLM discriminator runs)."`
 	ScaffoldDecoy  scaffoldDecoyCmd  `cmd:"" name:"scaffold-decoy" help:"Auto-scaffold a site-cloned zero-upstream decoy_vhost YAML policy with 100% kill-chain coverage."`
 	ExportIntel    exportIntelCmd    `cmd:"" name:"export-intel" help:"Fetch or convert confirmed attacker intel into Cloudflare WAF, AWS WAF, Envoy RBAC, CrowdSec, STIX, or CIDR lists."`

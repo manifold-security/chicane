@@ -538,6 +538,7 @@ type Server struct {
 	canaryByPath                map[string]int
 	decoyIndexByID              map[string]int
 	canaryTemplates             map[int][]byte
+	paramProbes                 map[int]paramProbe
 	nearMissGateByPath          map[string]nearMissGateRuntime
 	syntheticAuthByPath         map[string]syntheticAuthRuntime
 	syntheticAuthReadByPath     map[string]syntheticAuthRuntime
@@ -714,6 +715,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		canaryByPath:                map[string]int{},
 		decoyIndexByID:              map[string]int{},
 		canaryTemplates:             map[int][]byte{},
+		paramProbes:                 map[int]paramProbe{},
 		nearMissGateByPath:          map[string]nearMissGateRuntime{},
 		syntheticAuthByPath:         map[string]syntheticAuthRuntime{},
 		syntheticAuthReadByPath:     map[string]syntheticAuthRuntime{},
@@ -1130,6 +1132,13 @@ func (s *Server) indexPolicy() {
 			} else {
 				s.logger.Error("marshal canary template failed", "decoy_id", d.ID, "err", err)
 				s.canaryTemplates[i] = []byte("{}")
+			}
+			if d.ParamProbe != nil {
+				if probe, err := compileParamProbe(d.ParamProbe); err == nil {
+					s.paramProbes[i] = probe
+				} else {
+					s.logger.Error("compile param_probe failed", "decoy_id", d.ID, "err", err)
+				}
 			}
 			for _, p := range d.Paths {
 				norm, _ := normalizePath(p)

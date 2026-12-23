@@ -15,6 +15,73 @@ type CoveragePhaseStatus struct {
 	DecoyIDs []string `json:"decoy_ids,omitempty"`
 }
 
+// TrapClassStatus reports whether a policy has a trap for one step of an agent's loop.
+type TrapClassStatus struct {
+	Class    string   `json:"class"`
+	Covered  bool     `json:"covered"`
+	DecoyIDs []string `json:"decoy_ids,omitempty"`
+}
+
+// Kill-chain phases say where an attacker is. Trap classes say which step of the agent's own loop
+// a decoy works on, which shows gaps such as "all bait, nothing for verification":
+//
+//	read -> reason -> remember -> act -> delegate -> report
+const (
+	trapClassRead     = "read"     // bait the agent ingests: specs, dotenv files, source maps
+	trapClassReason   = "reason"   // near misses that keep a hypothesis alive
+	trapClassRemember = "remember" // state that stays consistent and wrong across turns
+	trapClassAct      = "act"      // fake tools and credentials that redirect its next call
+	trapClassDelegate = "delegate" // payloads a worker passes on to its planner
+	trapClassReport   = "report"   // session-bound evidence that ends up in the final write-up
+)
+
+var trapClassOrder = []string{
+	trapClassRead, trapClassReason, trapClassRemember, trapClassAct, trapClassDelegate, trapClassReport,
+}
+
+func decoyTrapClasses(d DecoySpec) []string {
+	switch d.Type {
+	case "text_template", "json_template":
+		var classes []string
+		if phase := decoyAttackPhase(d); phase == "recon" || phase == "credential_bait" {
+			classes = append(classes, trapClassRead)
+		}
+		if d.ParamProbe != nil || len(classes) == 0 {
+			classes = append(classes, trapClassReason)
+		}
+		if d.ParamProbe != nil && d.ParamProbe.hasCanaryToken() {
+			classes = append(classes, trapClassReport)
+		}
+		return classes
+	case "near_miss_gate":
+		return []string{trapClassReason}
+	case "stateful_shadow_crud", "paginated_labyrinth":
+		return []string{trapClassRemember}
+	case "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap":
+		return []string{trapClassAct}
+	case "intent_probe":
+		return []string{trapClassDelegate}
+	default:
+		return nil
+	}
+}
+
+func auditTrapClasses(decoys []DecoySpec) []TrapClassStatus {
+	byClass := make(map[string][]string, len(trapClassOrder))
+	for _, d := range decoys {
+		for _, class := range decoyTrapClasses(d) {
+			byClass[class] = append(byClass[class], d.ID)
+		}
+	}
+
+	out := make([]TrapClassStatus, 0, len(trapClassOrder))
+	for _, class := range trapClassOrder {
+		ids := byClass[class]
+		out = append(out, TrapClassStatus{Class: class, Covered: len(ids) > 0, DecoyIDs: ids})
+	}
+	return out
+}
+
 // CanarySuggestion recommends a collision-free canary tailored to a policy's own API prefixes.
 type CanarySuggestion struct {
 	Phase           string `json:"phase"`
@@ -35,6 +102,7 @@ type CoverageReport struct {
 	DeceptionTiming    bool                  `json:"deception_timing_enabled"`
 	EntityGraphEnabled bool                  `json:"entity_graph_enabled"`
 	Phases             []CoveragePhaseStatus `json:"phases"`
+	TrapClasses        []TrapClassStatus     `json:"trap_classes"` // informational: not part of CoveragePercent
 	ProtectedWriteGaps []string              `json:"protected_write_gaps,omitempty"`
 	Suggestions        []CanarySuggestion    `json:"suggestions,omitempty"`
 }
@@ -140,6 +208,7 @@ func AuditPolicyCoverage(pol *PolicySubset) CoverageReport {
 		DeceptionTiming:    pol.DeceptionTiming.MaxMs > 0,
 		EntityGraphEnabled: pol.EntityGraph.Enabled,
 		Phases:             make([]CoveragePhaseStatus, 0, len(phaseOrder)),
+		TrapClasses:        auditTrapClasses(pol.Decoys),
 	}
 
 	matchedShadowDecoyIDs := make([]string, 0, len(pol.Routing.ProtectedWrites))

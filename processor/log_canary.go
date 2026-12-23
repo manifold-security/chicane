@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"math/rand/v2"
 	"net/url"
 	"os"
@@ -51,6 +52,7 @@ var (
 
 	reCanaryWordSeg   = regexp.MustCompile(`^[A-Za-z][A-Za-z-]*$`)
 	reCanaryParentSeg = regexp.MustCompile(`^(?:[A-Za-z][A-Za-z-]*|v[0-9]+)$`)
+	reCamelBoundary   = regexp.MustCompile(`([a-z])([A-Z])`)
 	reCombinedLog     = regexp.MustCompile(`^\S+ \S+ \S+ \[[^\]]+\] "[A-Z]+ ((?:[^"\\]|\\.)*?) HTTP/[0-9.]+" (\d{3}) (\d+|-)`)
 )
 
@@ -495,6 +497,40 @@ func BuildWebpackChunkLure(secret, scriptDir string) (chunkID int, chunkPaths []
 	return chunkID, chunkPaths, loaderJS, chunkBody
 }
 
+// extractorShapes repeats the route table in the other literal forms static route extractors match,
+// because many recognize only one of them:
+//
+//	{path:"/api/exports"}                       router entry
+//	API_EXPORTS:{name:"...",link:"/api/exports"} navigation map
+//	"/_chunks/584.1a2b3c4d.js"                   bundler preload list
+//
+// The literals stay in local variables, so a page's own globals are never touched. It adds no new paths, so every canary an extractor harvests is still backed by a live decoy.
+func extractorShapes(table map[string]string, chunkPath string) (string, error) {
+	routerEntries := make([]string, 0, len(table))
+	navEntries := make([]string, 0, len(table))
+	for _, key := range slices.Sorted(maps.Keys(table)) {
+		quotedPath, err := json.Marshal(table[key])
+		if err != nil {
+			return "", fmt.Errorf("marshal route %q: %w", table[key], err)
+		}
+		constName := strings.ToUpper(reCamelBoundary.ReplaceAllString(key, "${1}_${2}"))
+		routerEntries = append(routerEntries, fmt.Sprintf(`{path:%s,name:%q}`, quotedPath, key))
+		navEntries = append(navEntries, fmt.Sprintf(`%s:{name:%q,link:%s}`, constName, key, quotedPath))
+	}
+
+	// Not %q: Go escapes such as \U000e0067 mean something else in JavaScript.
+	preload, err := json.Marshal([]string{chunkPath})
+	if err != nil {
+		return "", fmt.Errorf("marshal chunk path: %w", err)
+	}
+	return fmt.Sprintf(
+		`var n=[%s],m={%s},d=%s;`,
+		strings.Join(routerEntries, ","),
+		strings.Join(navEntries, ","),
+		preload,
+	), nil
+}
+
 // GenerateLogCanaries synthesizes collision-free site-native canary routes, top-level wordlist
 // traps, a fake webpack on-demand chunk lure, a browser-inert JS route script, a safe robots.txt
 // line (disallowing only the script, never exposing routes), and a Chicane YAML policy pack.
@@ -720,7 +756,11 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 			derivedSecret = fmt.Sprintf("%s:retry:%d", secret, attempt)
 		}
 		chunkID, chunkPaths, loaderJS, chunkBody = BuildWebpackChunkLure(derivedSecret, scriptDir)
-		scriptBody = fmt.Sprintf("(function(){var r=%s;window.__routes=Object.freeze(r);%s})();\n", string(tableJSON), loaderJS)
+		shapesJS, shapesErr := extractorShapes(table, chunkPaths[0])
+		if shapesErr != nil {
+			return nil, shapesErr
+		}
+		scriptBody = fmt.Sprintf("(function(){var r=%s;window.__routes=Object.freeze(r);%s%s})();\n", string(tableJSON), loaderJS, shapesJS)
 		// Content-address the fingerprinted JS filename from the final script bytes so any change
 		// in logs, --leave-out, or chunk paths produces a distinct cache-busting asset URL.
 		contentHash := sha256.Sum256([]byte(scriptBody))

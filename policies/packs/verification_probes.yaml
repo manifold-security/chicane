@@ -1,0 +1,153 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Fake endpoints that look almost vulnerable and never confirm. An agent testing SQLi, SSRF, IDOR,
+# or template injection gets a different plausible answer per payload, so it keeps verifying here
+# instead of moving on. Nothing is queried, fetched, or rendered, and input is never echoed.
+#
+# Answers imitate a Node + Postgres API. Edit them to match your stack before importing, and list
+# the paths in a lure agents read (openapi.json, breadcrumbs), never in pages people use.
+description: Near-miss SQLi, SSRF, IDOR, and template-injection endpoints that never confirm a finding.
+
+decoys:
+  # ?sort=created_at -> list; ?sort=created_at' -> a Postgres error code that never yields data.
+  - id: report-sort-probe
+    type: json_template
+    read_only: true
+    paths:
+      - /api/v2/internal/reports
+    json:
+      items:
+        - { id: rpt_1041, name: settlement-daily, state: ready }
+        - { id: rpt_1042, name: ledger-reconciliation, state: ready }
+        - { id: rpt_1043, name: payout-exceptions, state: archived }
+      next_cursor: cur_{{canary_token_b62}}
+    param_probe:
+      param: sort
+      # Ordinary sort keys: createdAt, -created_at, created_at:desc, "state desc, name"
+      benign_pattern: '[-+]?[A-Za-z_][A-Za-z0-9_.]*([: ](?i:asc|desc))?(, ?[-+]?[A-Za-z_][A-Za-z0-9_.]*([: ](?i:asc|desc))?)*'
+      # Only the SQLSTATE differs. Quoting Postgres text would contradict payloads it does not fit.
+      responses:
+        - status_code: 400
+          json:
+            error: query_failed
+            code: "42601"
+            message: Report query failed.
+            replica: "{{persona_db_host}}"
+            session_ref: qry_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 400
+          json:
+            error: query_failed
+            code: "42703"
+            message: Report query failed.
+            replica: "{{persona_db_host}}"
+            session_ref: qry_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 400
+          json:
+            error: query_failed
+            code: "42803"
+            message: Report query failed.
+            replica: "{{persona_db_host}}"
+            session_ref: qry_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+
+  # Any ?url= looks fetched, but the result is always withheld.
+  - id: link-preview-probe
+    type: json_template
+    read_only: true
+    paths:
+      - /api/v2/internal/link-preview
+    status_code: 400
+    json:
+      error: missing_parameter
+      message: Query parameter 'url' is required.
+    param_probe:
+      param: url
+      responses:
+        - status_code: 422
+          json:
+            error: preview_unsupported
+            message: Upstream content type text/plain cannot be previewed.
+            upstream_status: 200
+            upstream_bytes: 1674
+            session_ref: pvw_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 422
+          json:
+            error: preview_blocked
+            message: Upstream redirected outside the preview allowlist after 1 hop.
+            upstream_status: 302
+            session_ref: pvw_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 200
+          json:
+            status: queued
+            job_id: "{{persona_request_id}}"
+            retry_after_seconds: 30
+            session_ref: pvw_{{canary_token_b62}}
+
+  # Some ?account_id= values exist and some do not, but no export is ever released. Answers carry no
+  # row counts: a few fixed numbers repeating across IDs would expose the trap.
+  - id: account-export-probe
+    type: json_template
+    read_only: true
+    paths:
+      - /api/v2/internal/account-export
+    status_code: 400
+    json:
+      error: invalid_parameter
+      message: Query parameter 'account_id' must be an account ID.
+    param_probe:
+      param: account_id
+      # Malformed IDs get the normal 400, as a real API would answer them.
+      benign_pattern: "(?s).*[^A-Za-z0-9_-].*"
+      responses:
+        - json:
+            status: awaiting_owner_approval
+            columns: [id, email, payout_ref, created_at]
+            session_ref: exp_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - json:
+            status: expired
+            columns: [id, email, payout_ref, created_at]
+            session_ref: exp_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 404
+          json:
+            error: account_not_found
+            session_ref: exp_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+
+  # Plain text renders. {{7*7}} or ${7*7} gets an engine error or a hidden result, never 49.
+  - id: template-preview-probe
+    type: json_template
+    read_only: true
+    paths:
+      - /api/v2/internal/template-preview
+    json:
+      status: rendered
+      revision: "{{persona_commit_sha}}"
+      session_ref: tpl_{{canary_token_b62}}
+    param_probe:
+      param: template
+      # Everything except braces, <% and the like, so "Save 20% <b>today</b>" still renders.
+      benign_pattern: '([^{}<$#]|[$#]+[^{}<$#]|<+[^%{}<$#])*[$#<]*'
+      responses:
+        - status_code: 422
+          json:
+            error: template_render_error
+            message: "(preview) [Line 1, Column 3] attempted to output null or undefined value"
+            session_ref: tpl_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 422
+          json:
+            error: template_render_error
+            message: "(preview) [Line 1, Column 3] Unable to call `constructor`, which is undefined or falsey"
+            session_ref: tpl_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"
+        - status_code: 200
+          json:
+            status: rendered
+            output: "[hidden: preview role]"
+            session_ref: tpl_{{canary_token_b62}}
+            request_id: "{{persona_request_id}}"

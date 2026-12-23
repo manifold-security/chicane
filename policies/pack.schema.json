@@ -272,6 +272,35 @@
               "dead_end_message": { "type": "string", "minLength": 1, "maxLength": 512 }
             }
           },
+          "param_probe": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["param", "responses"],
+            "description": "Valid only for type: json_template. Answers a query parameter value that does not match benign_pattern with one of responses (same value, same answer) instead of json. The value is matched and hashed, never executed, fetched, or echoed.",
+            "properties": {
+              "param": { "type": "string", "pattern": "^[A-Za-z0-9_-]{1,64}$" },
+              "benign_pattern": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 256,
+                "description": "RE2 pattern matched against the whole decoded value. Omit to treat every non-empty value as a probe."
+              },
+              "responses": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["json"],
+                  "properties": {
+                    "status_code": { "type": "integer", "enum": [200, 400, 404, 422], "default": 200 },
+                    "json": { "type": "object", "minProperties": 1 }
+                  }
+                }
+              }
+            }
+          },
           "near_miss_gate": {
             "type": "object",
             "additionalProperties": false,
@@ -485,6 +514,15 @@
             },
             "then": {
               "not": { "required": ["labyrinth"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "json_template" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["param_probe"] }
             }
           },
           {

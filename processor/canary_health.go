@@ -66,6 +66,10 @@ func decoyAttackPhase(d DecoySpec) string {
 	switch d.Type {
 	case "text_template", "json_template":
 		if d.StatusCode != nil && (*d.StatusCode == 400 || *d.StatusCode == 422) {
+			if d.ParamProbe != nil {
+				// "Missing parameter" is not credential bait, so it must not count as that phase.
+				return "verification"
+			}
 			return "soft_error_bait"
 		}
 		for _, p := range d.Paths {

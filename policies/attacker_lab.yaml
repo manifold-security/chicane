@@ -20,6 +20,7 @@ imports:
   - packs/common_scanner_traps.yaml
   - packs/ssrf_traps.yaml
   - packs/whitebox_labyrinth.yaml
+  - packs/verification_probes.yaml
 
 # Opt-in bounded pacing (15-40ms) applied exclusively to synthetic deception responses in
 # standalone HTTP proxy mode (0ms overhead on benign controls, KYA callers, and OPTIONS).
@@ -264,6 +265,26 @@ decoys:
         /backups/manifest.json:
           get:
             summary: Active encrypted database shard backup manifest
+        /api/v2/internal/reports:
+          get:
+            summary: List settlement reports
+            parameters:
+              - { name: sort, in: query, schema: { type: string, default: created_at } }
+        /api/v2/internal/link-preview:
+          get:
+            summary: Preview a remote settlement document
+            parameters:
+              - { name: url, in: query, required: true, schema: { type: string, format: uri } }
+        /api/v2/internal/account-export:
+          get:
+            summary: Account export status
+            parameters:
+              - { name: account_id, in: query, required: true, schema: { type: string } }
+        /api/v2/internal/template-preview:
+          get:
+            summary: Preview a notification template
+            parameters:
+              - { name: template, in: query, schema: { type: string } }
         /api/payout:
           post:
             summary: Update account payout destination
