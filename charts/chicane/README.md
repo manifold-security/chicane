@@ -12,9 +12,10 @@ One chart supports all three deployment topologies via `deploymentMode`:
 
 ```bash
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane --create-namespace
 ```
+
+Without `--version`, Helm installs the latest chart release. Pin `--version X.Y.Z` in production.
 
 Verify live stats:
 
@@ -33,7 +34,6 @@ kubectl -n chicane create secret generic chicane-secrets \
   --from-literal=EXTPROC_ADMIN_TOKEN="$(openssl rand -hex 24)"
 
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane \
   --set extproc.mode=shadow \
   --set secret.existingSecret=chicane-secrets
@@ -45,7 +45,6 @@ Put Chicane directly in front of an existing Kubernetes `Service` without Envoy:
 
 ```bash
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane --create-namespace \
   --set deploymentMode=proxy \
   --set proxy.upstreamUrl=http://my-app.default.svc.cluster.local:3000 \
@@ -59,7 +58,6 @@ Use Chicane with `ingress-nginx` or Traefik `ForwardAuth`:
 
 ```bash
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane --create-namespace \
   --set deploymentMode=forward-auth \
   --set forwardAuth.trustedXffHops=1

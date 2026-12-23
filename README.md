@@ -95,7 +95,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
   -e POLICY_PATH=/etc/chicane/policies/local_demo.yaml \
   -e EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
   -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
-  ghcr.io/manifold-security/chicane:v0.1.0 proxy
+  ghcr.io/manifold-security/chicane:latest proxy
 ```
 
 `observe` mode logs what would trigger without changing any response. Switch to `shadow` once the counters look right.
@@ -241,7 +241,6 @@ flowchart LR
 ```bash
 # Start in observe mode (zero secrets required):
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane --create-namespace
 
 # Graduate to shadow mode once observe counters look clean:
@@ -250,7 +249,6 @@ kubectl -n chicane create secret generic chicane-secrets \
   --from-literal=EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)"
 
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane \
   --set extproc.mode=shadow \
   --set secret.existingSecret=chicane-secrets
