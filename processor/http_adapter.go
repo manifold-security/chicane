@@ -101,6 +101,7 @@ type HTTPRequestOptions struct {
 	ConnectionHeaders           map[string]struct{}
 	RepeatedHeaderLines         map[string][]string
 	CloudFrontJA4               string
+	CloudFrontASN               string
 	SyntheticAuthHeaderValues   []string
 	SyntheticAuthHeaderOverflow bool
 	// ExpectUpstreamResponse should be set true by adapters that invoke EvaluateHTTPResponse /
@@ -194,6 +195,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		ConnectionHeaders:           opts.ConnectionHeaders,
 		RepeatedHeaderLines:         opts.RepeatedHeaderLines,
 		CloudFrontJA4:               opts.CloudFrontJA4,
+		CloudFrontASN:               opts.CloudFrontASN,
 		ClientIP:                    opts.ClientIP,
 		ClientIPResolved:            opts.ClientIPResolved,
 		VerifiedClientIP:            opts.VerifiedClientIP,

@@ -217,7 +217,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 					}
 				}
 			} else {
-				for _, hdr := range []string{"X-Envoy-External-Address", "X-JA4", "X-TLS-JA4", "CloudFront-Viewer-JA4-Fingerprint"} {
+				for _, hdr := range []string{"X-Envoy-External-Address", "X-JA4", "X-TLS-JA4", "CloudFront-Viewer-JA4-Fingerprint", "CloudFront-Viewer-ASN"} {
 					pr.Out.Header.Del(hdr)
 					if pr.Out.Trailer != nil {
 						pr.Out.Trailer.Del(hdr)
@@ -386,14 +386,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	hdrs := normalizeRequestHeaders(r, h.trustedProxy)
 	dupOriginVerify := false
 	var candidateCFJA4 string
+	var candidateCFASN string
 	if ovHdr := peekSrv.OriginVerifyHeader(); ovHdr != "" {
 		dupOriginVerify = hasDuplicateHeader(r.Header, ovHdr)
-		// Pass CloudFront-Viewer-JA4-Fingerprint out-of-band when PROXY_TRUSTED_PROXY=false so
-		// DecisionBusStage can use it ONLY after constant-time origin verification passes, without
-		// exposing an unverified client header to CEL rules or forwarding it upstream.
+		// Pass CloudFront-Viewer-JA4-Fingerprint and CloudFront-Viewer-ASN out-of-band when
+		// PROXY_TRUSTED_PROXY=false so processor stages use them ONLY after constant-time origin
+		// verification passes, without exposing unverified client headers to CEL rules or upstream.
 		if !h.trustedProxy {
 			if vals := r.Header.Values("CloudFront-Viewer-JA4-Fingerprint"); len(vals) > 0 {
 				candidateCFJA4 = vals[len(vals)-1]
+			}
+			if vals := r.Header.Values("CloudFront-Viewer-ASN"); len(vals) > 0 {
+				candidateCFASN = vals[len(vals)-1]
 			}
 		}
 	}
@@ -413,6 +417,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		ConnectionHeaders:           connShadowHdrs,
 		RepeatedHeaderLines:         repeatedHeaderLines(r, h.trustedProxy),
 		CloudFrontJA4:               candidateCFJA4,
+		CloudFrontASN:               candidateCFASN,
 		SyntheticAuthHeaderValues:   synthJWTCands,
 		SyntheticAuthHeaderOverflow: synthJWTOverflow,
 		ExpectUpstreamResponse:      true,
@@ -625,10 +630,10 @@ func dropFoldableNames(hdrs http.Header) {
 	}
 }
 
-// isProxyMetadataHeader reports headers only a trusted fronting proxy may set (client address, scheme, TLS fingerprint).
+// isProxyMetadataHeader reports headers only a trusted fronting proxy may set (client address, scheme, TLS fingerprint, viewer ASN).
 func isProxyMetadataHeader(lowerKey string) bool {
 	switch lowerKey {
-	case "x-forwarded-for", "x-forwarded-proto", "x-envoy-external-address", "x-ja4", "x-tls-ja4", "cloudfront-viewer-ja4-fingerprint":
+	case "x-forwarded-for", "x-forwarded-proto", "x-envoy-external-address", "x-ja4", "x-tls-ja4", "cloudfront-viewer-ja4-fingerprint", "cloudfront-viewer-asn":
 		return true
 	}
 

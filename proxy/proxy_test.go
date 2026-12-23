@@ -320,7 +320,7 @@ func TestStandaloneProxySecurityValidationsAndCustomTransport(t *testing.T) {
 	// Custom Transport returning resp.Request == nil still runs ModifyResponse without panic.
 	var upstreamJA4 atomic.Value
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		upstreamJA4.Store(r.Header.Get("X-JA4") + "|" + r.Header.Get("X-TLS-JA4") + "|" + r.Header.Get("CloudFront-Viewer-JA4-Fingerprint"))
+		upstreamJA4.Store(r.Header.Get("X-JA4") + "|" + r.Header.Get("X-TLS-JA4") + "|" + r.Header.Get("CloudFront-Viewer-JA4-Fingerprint") + "|" + r.Header.Get("CloudFront-Viewer-ASN"))
 		// Upstream attempting to spoof guard-owned response headers must have them stripped on passthrough.
 		w.Header().Set("X-Defense-Action", "shadow_fake_win")
 		w.Header().Set("X-Defense-Actor-Class", "ai_agent")
@@ -350,12 +350,13 @@ func TestStandaloneProxySecurityValidationsAndCustomTransport(t *testing.T) {
 	is.NotContains(resp.Header.Get("Set-Cookie"), "Secure")
 
 	// GET /contact through nilRequestTransport still mints X-Schema-Contract cleanly
-	// and strips spoofed JA4 headers before forwarding to upstream when TrustedProxy=false.
+	// and strips spoofed JA4/ASN headers before forwarding to upstream when TrustedProxy=false.
 	ja4Req, err := http.NewRequest(http.MethodGet, proxySrv.URL+"/contact", nil)
 	must.NoError(err)
 	ja4Req.Header.Set("X-JA4", "spoof-1")
 	ja4Req.Header.Set("X-TLS-JA4", "spoof-2")
 	ja4Req.Header.Set("CloudFront-Viewer-JA4-Fingerprint", "spoof-3")
+	ja4Req.Header.Set("CloudFront-Viewer-ASN", "64512")
 	resp, err = proxySrv.Client().Do(ja4Req)
 	must.NoError(err)
 	_ = resp.Body.Close()
@@ -363,7 +364,7 @@ func TestStandaloneProxySecurityValidationsAndCustomTransport(t *testing.T) {
 	is.NotEmpty(resp.Header.Get("X-Schema-Contract"))
 	is.Empty(resp.Header.Get("X-Defense-Action"), "upstream spoofed X-Defense-Action must be stripped on passthrough")
 	is.Empty(resp.Header.Get("X-Defense-Actor-Class"), "upstream spoofed X-Defense-Actor-Class must be stripped on passthrough")
-	is.Equal("||", upstreamJA4.Load())
+	is.Equal("|||", upstreamJA4.Load())
 }
 
 func TestTrustedProxyPreservesForwardingChainAndDropsDuplicateKYA(t *testing.T) {
@@ -411,16 +412,93 @@ func TestTrustedProxyPreservesForwardingChainAndDropsDuplicateKYA(t *testing.T) 
 	dupReq.Header.Add("X-KYA-Key-ID", "key-b")
 	dupReq.Header.Add("X-KYA-Signature", "deadbeef")
 	dupReq.Header.Add("CloudFront-Viewer-JA4-Fingerprint", "t13d1516h2_8daaf6152771_e5627efa2ab1")
+	dupReq.Header.Add("CloudFront-Viewer-ASN", "13335")
 	dupReq.Header.Add("Cookie", "a=1")
 	dupReq.Header.Add("Cookie", "b=2")
 	normUntrusted := normalizeRequestHeaders(dupReq, false)
 	is.NotContains(normUntrusted, "x-kya-key-id")
 	is.NotContains(normUntrusted, "cloudfront-viewer-ja4-fingerprint")
+	is.NotContains(normUntrusted, "cloudfront-viewer-asn")
 	is.Equal("deadbeef", normUntrusted["x-kya-signature"])
 	is.Equal("a=1; b=2", normUntrusted["cookie"])
 
 	normTrusted := normalizeRequestHeaders(dupReq, true)
 	is.Equal("t13d1516h2_8daaf6152771_e5627efa2ab1", normTrusted["cloudfront-viewer-ja4-fingerprint"])
+	is.Equal("13335", normTrusted["cloudfront-viewer-asn"])
+}
+
+func TestStandaloneProxyCloudFrontASNOutOfBandOriginVerify(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+	const secret = "cf-asn-proxy-origin-verify-secret-0123456789abc"
+	t.Setenv("EXTPROC_ORIGIN_VERIFY_SECRET", secret)
+
+	var seenUpstreamASN atomic.Value
+	var seenUpstreamOV atomic.Value
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seenUpstreamASN.Store(r.Header.Get("CloudFront-Viewer-ASN"))
+		seenUpstreamOV.Store(r.Header.Get("X-Origin-Verify"))
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	pol, err := processor.LoadPolicy(filepath.Join("..", "policies", "marketing_site.yaml"))
+	must.NoError(err)
+	pol.Session.HashSalt = "proxy-cf-asn-origin-verify-salt-32-chars-minimum"
+	pol.Session.ASNHeader = "cloudfront-viewer-asn"
+	router, err := processor.NewRouter([]*processor.PolicySubset{pol}, slog.New(slog.DiscardHandler), processor.Options{Mode: processor.ModeShadow})
+	must.NoError(err)
+	defer func() { _ = router.Close() }()
+
+	upURL, err := url.Parse(upstream.URL)
+	must.NoError(err)
+	// TrustedProxy=false strips CloudFront-Viewer-ASN upstream while passing it out-of-band to
+	// processor stages only after constant-time X-Origin-Verify passes.
+	h, err := NewHandler(router, upURL, slog.New(slog.DiscardHandler), Options{TrustedProxy: false})
+	must.NoError(err)
+	proxySrv := httptest.NewServer(h)
+	defer proxySrv.Close()
+
+	// Normal upstream passthrough strips both CloudFront-Viewer-ASN and X-Origin-Verify.
+	seenUpstreamASN.Store("sentinel")
+	seenUpstreamOV.Store("sentinel")
+	reqPass, err := http.NewRequest(http.MethodGet, proxySrv.URL+"/about", nil)
+	must.NoError(err)
+	reqPass.Host = "www.example.com"
+	reqPass.Header.Set("X-Origin-Verify", secret)
+	reqPass.Header.Set("CloudFront-Viewer-ASN", "13335")
+	respPass, err := proxySrv.Client().Do(reqPass)
+	must.NoError(err)
+	_ = respPass.Body.Close()
+	is.Equal(http.StatusOK, respPass.StatusCode)
+	is.Empty(seenUpstreamASN.Load(), "CloudFront-Viewer-ASN must be stripped upstream when TrustedProxy=false")
+	is.Empty(seenUpstreamOV.Load(), "X-Origin-Verify must be stripped upstream")
+
+	// Decoy hit with valid X-Origin-Verify records AS13335 in attacker intel via out-of-band CloudFrontASN,
+	// while a spoofed request without a valid X-Origin-Verify records no ASN (fail closed).
+	reqHit := httptest.NewRequest(http.MethodGet, "http://www.example.com/.env", nil)
+	reqHit.RemoteAddr = "198.51.100.77:54321"
+	reqHit.Header.Set("X-Origin-Verify", secret)
+	reqHit.Header.Set("CloudFront-Viewer-ASN", "13335")
+	recHit := httptest.NewRecorder()
+	h.ServeHTTP(recHit, reqHit)
+	is.Equal(http.StatusOK, recHit.Code)
+
+	reqSpoof := httptest.NewRequest(http.MethodGet, "http://www.example.com/.env", nil)
+	reqSpoof.RemoteAddr = "198.51.100.78:54321"
+	reqSpoof.Header.Set("X-Origin-Verify", "wrong-secret-0123456789abcdefghijklmnopqrstuvwxyz")
+	reqSpoof.Header.Set("CloudFront-Viewer-ASN", "64512")
+	recSpoof := httptest.NewRecorder()
+	h.ServeHTTP(recSpoof, reqSpoof)
+	is.Equal(http.StatusOK, recSpoof.Code)
+
+	snap := router.AttackerIntelSnapshot(processor.AttackerIntelQuery{IncludeRawIP: true})
+	byIP := make(map[string]string, len(snap.Records))
+	for _, rec := range snap.Records {
+		byIP[rec.IP] = rec.ASN
+	}
+	is.Equal("AS13335", byIP["198.51.100.77"])
+	is.Empty(byIP["198.51.100.78"])
 }
 
 func TestStandaloneProxyStripsCloudFrontOriginVerifyHeaderUpstream(t *testing.T) {

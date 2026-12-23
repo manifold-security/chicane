@@ -12,6 +12,7 @@ http:
           X-JA4: ""
           X-TLS-JA4: ""
           CloudFront-Viewer-JA4-Fingerprint: ""
+          CloudFront-Viewer-ASN: ""
     chicane-forward-auth:
       forwardAuth:
         address: "http://chicane:8082/"

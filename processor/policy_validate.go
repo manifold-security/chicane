@@ -99,8 +99,9 @@ func (p *PolicySubset) Validate() error {
 		if hdr == "" {
 			return errors.New("session.cloudfront_origin_verify_header must not be empty or null when specified")
 		}
-		if !p.Session.TrustCloudFrontJA4 {
-			return errors.New("session.cloudfront_origin_verify_header requires session.trust_cloudfront_ja4: true")
+		hasCloudFrontASN := strings.HasPrefix(strings.ToLower(strings.TrimSpace(p.Session.ASNHeader)), "cloudfront-")
+		if !p.Session.TrustCloudFrontJA4 && !hasCloudFrontASN {
+			return errors.New("session.cloudfront_origin_verify_header requires session.trust_cloudfront_ja4: true or a cloudfront-* session.asn_header")
 		}
 		if !isSafeToken(hdr) {
 			return fmt.Errorf("session.cloudfront_origin_verify_header %q contains invalid characters", p.Session.CloudFrontOriginVerifyHeader.Value)

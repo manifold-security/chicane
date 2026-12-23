@@ -60,6 +60,7 @@ type RequestContext struct {
 	RepeatedHeaderLines         map[string][]string // lowercase header -> every line in arrival order, for headers sent more than once (read by CEL rules)
 	OriginVerified              bool                // true when cloudfront_origin_verify_header matched in constant time (header deleted from Headers)
 	CloudFrontJA4               string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
+	CloudFrontASN               string              // optional out-of-band CloudFront ASN candidate (used only after OriginVerified succeeds)
 	ClientIP                    string              // canonical client IP when resolved at the adapter boundary
 	ClientIPResolved            bool                // true when ClientIP was authoritatively resolved by the adapter
 	ClientASN                   string              // canonical attested ASN (e.g. "AS13335") when session.asn_header is configured
