@@ -200,6 +200,11 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 	rp := &httputil.ReverseProxy{
 		Transport: requestBindingTransport{base: transport},
 		Rewrite: func(pr *httputil.ProxyRequest) {
+			// A rule on "x-debug-token" does not match "x_debug_token", so the origin must not
+			// get that spelling either. Rules still see it and can match it by its own name.
+			dropFoldableNames(pr.Out.Header)
+			dropFoldableNames(pr.Out.Trailer)
+
 			// httputil.ReverseProxy strips Forwarded / X-Forwarded-* from pr.Out before Rewrite.
 			// When TrustedProxy is enabled, restore X-Forwarded-For before SetXForwarded() so
 			// SetXForwarded() appends the immediate peer to the trusted chain, and restore
@@ -593,6 +598,31 @@ func resolveVerifiedProxyClientIP(r *http.Request, trustedProxy bool, trustedXFF
 		return ""
 	}
 	return ip
+}
+
+// isPlainHeaderName reports whether name holds only letters, digits and "-". An origin may
+// fold any other character into "-": PHP, WSGI and Rack read X_Debug_Token as
+// X-Debug-Token, and PHP reads X.Debug.Token that way too.
+func isPlainHeaderName(name string) bool {
+	for i := range len(name) {
+		c := name[i]
+		isPlain := c == '-' || ('0' <= c && c <= '9') || ('a' <= c && c <= 'z') || ('A' <= c && c <= 'Z')
+		if !isPlain {
+			return false
+		}
+	}
+
+	return true
+}
+
+// dropFoldableNames deletes the headers an origin may read under another name. NGINX drops
+// the same names by default.
+func dropFoldableNames(hdrs http.Header) {
+	for name := range hdrs {
+		if !isPlainHeaderName(name) {
+			delete(hdrs, name)
+		}
+	}
 }
 
 // isProxyMetadataHeader reports headers only a trusted fronting proxy may set (client address, scheme, TLS fingerprint).

@@ -17,6 +17,18 @@ Start every new site in `EXTPROC_MODE=observe`. In `observe` mode, Chicane never
 
 Once `/_extproc/stats` confirms `0` unexpected triggers on real traffic, provision `EXTPROC_HASH_SALT` (`>= 32` characters) and switch to `EXTPROC_MODE=shadow` so canary hits, unverified protected writes, and labyrinth routes receive synthetic `200 OK` responses while clean browser traffic continues straight to your origin.
 
+### Header names that origins fold
+
+Origins that map header names to CGI variables read several spellings as one header: PHP, WSGI and Rack read `X_Debug_Token` as `X-Debug-Token`, and PHP reads `X.Debug.Token` that way too. A rule on `header(headers, "x-debug-token")` matches only the hyphen spelling, so the others must not reach the origin. Write header names with hyphens in policies.
+
+| Deployment | Header names with `_` or `.` |
+|---|---|
+| `chicane proxy` | Dropped before forwarding, with every other name that is not letters, digits and `-`. Rules still see them under their own name, e.g. `"x_debug_token" in headers` |
+| Envoy (`deploy/envoy/envoy.yaml`) | Dropped before rules run, likewise: `headers_with_underscores_action: DROP_HEADER` for `_`, the `header_mutation` filter for the rest |
+| Envoy Gateway | A request with `_` in a header name is rejected by default (`ClientTrafficPolicy` `headers.withUnderscoresAction`). That setting does not cover `.` |
+| Istio and other Envoy-based gateways | Envoy forwards both unless the gateway configures it otherwise |
+| `chicane forward-auth` | Not removed: Chicane answers only the auth subrequest, so the fronting proxy must drop them. NGINX drops both by default, and Caddy does from 2.11.6. HAProxy drops both with `option http-restrict-req-hdr-names delete`. Traefik drops both with `aliasHeadersStrategy: delete` (3.7.12+); on 3.6, `underscoreHeadersStrategy: delete` drops `_` and still forwards `.` |
+
 ---
 
 ## 1. Standalone HTTP reverse proxy (`chicane proxy`)
@@ -276,7 +288,7 @@ docker compose -f deploy/envoy/docker-compose.yml down
 
 ### Standalone Envoy `http_filters` configuration
 
-See [`deploy/envoy/envoy.compose.yaml`](../deploy/envoy/envoy.compose.yaml) for a complete bootstrap. The minimal filter block is:
+See [`deploy/envoy/envoy.compose.yaml`](../deploy/envoy/envoy.compose.yaml) for a complete bootstrap, which also drops [header names that origins fold](#header-names-that-origins-fold). The minimal filter block is:
 
 ```yaml
 http_filters:

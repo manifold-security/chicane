@@ -11,6 +11,10 @@ static_resources:
               typed_config:
                 "@type": type.googleapis.com/envoy.extensions.filters.network.http_connection_manager.v3.HttpConnectionManager
                 stat_prefix: ingress_http
+                # A rule on "x-debug-token" does not match "x_debug_token", which an origin that maps
+                # header names to CGI variables reads as the same header.
+                common_http_protocol_options:
+                  headers_with_underscores_action: DROP_HEADER
                 route_config:
                   name: local_route
                   virtual_hosts:
@@ -25,6 +29,19 @@ static_resources:
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.filters.http.header_mutation.v3.HeaderMutation
                       mutations:
+                        # "_" is dropped above. Drop every other name that is not letters, digits and
+                        # "-": PHP reads "x.debug.token" as "x-debug-token". ":" keeps the pseudo-headers.
+                        request_mutations:
+                          - remove_on_match:
+                              key_matcher:
+                                safe_regex:
+                                  regex: ".*[^a-z0-9:-].*"
+                        # Trailers reach the origin once the upstream speaks HTTP/2.
+                        request_trailers_mutations:
+                          - remove_on_match:
+                              key_matcher:
+                                safe_regex:
+                                  regex: ".*[^a-z0-9:-].*"
                         response_mutations:
                           - remove: x-defense-mutation-committed
                   - name: envoy.filters.http.ext_proc
