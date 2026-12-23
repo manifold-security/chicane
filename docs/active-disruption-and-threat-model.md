@@ -6,10 +6,12 @@ This document explains Chicane's threat model for **autonomous offensive agent f
 
 ## 1. Threat Anatomy: Planner/Worker AOFs
 
-Modern offensive agent suites (including **ARTEX** (`v0.3.15`), its forks **`failsafe`**, **`BaaRai`**, **ScopeWeaver**, **AntiFox**, and **Pojun**, and sibling multi-agent frameworks **Strix**, **PentAGI**, **Cairn**, and **HexStrike AI**) split work across:
+Modern offensive agent suites (including **ARTEX** (`v0.3.15`), its forks **`failsafe`**, **`BaaRai`**, **Hounded**, **ScopeWeaver**, **AntiFox**, and **Pojun**, and sibling multi-agent frameworks **CyberStrikeAI**, **Strix**, **PentAGI**, **Cairn**, and **HexStrike AI**) split work across:
 
 - **Stateless Planner rounds:** Read a shared task graph (`facts`, `running_intents`, worker closing messages) and issue new intents (`add_intent`), steer running sub-agents (`steer_work`), or terminate them (`kill_work`).
 - **Tool-calling Workers:** Execute HTTP/browser/shell recon against target hosts and record structured findings back into the shared task graph (`record_fact`).
+
+In Microsoft's December 2026 CyberStrikeAI ISP incident analysis, operators hot-swapped frameworks on the same attack infrastructure (moving from CyberStrikeAI to Hounded) and reached database credential exfiltration in 7 minutes and multi-host webshells plus an internal proxy relay in 13 minutes. That operational reality reinforces two design boundaries: keep WAF, patching, secret hygiene, and strict server egress filtering mandatory, and keep harness-specific prompt disruption (`intent_probe`) strictly secondary and opt-in behind model-agnostic primary controls (stealth decoys, behavioral error-exploration detection, watermarked canaries, shadow CRUD, and Cedar entity-graph holds).
 
 That planner/worker loop exposes three practical defensive levers before prompt-level disruption even comes into play:
 
