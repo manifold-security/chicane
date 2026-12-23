@@ -1091,6 +1091,10 @@ func isCrossOriginRequest(rc *RequestContext) bool {
 // arriving with SameSite=Lax cookies). Such requests stay strictly observation-only so third-party
 // embeds and external links cannot shadow a victim's browser session or confirm Cedar recon taint.
 func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
+	if rc != nil && rc.AttestedGoJA4 {
+		// An attested Go crypto/tls handshake is never an ambiguous browser GET.
+		return false
+	}
 	// Browsers always attach Origin on POST/PUT/PATCH/DELETE requests (even on plain HTTP with
 	// referrerpolicy="no-referrer"), so a metadata-free non-GET/HEAD request is a non-browser client.
 	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {

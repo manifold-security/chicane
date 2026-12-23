@@ -662,6 +662,11 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					}
 				}
 			}
+			if rawV6, hasV6 := sessObj["ipv6_slash64_bucketing"]; hasV6 {
+				if string(bytes.TrimSpace(rawV6)) == "null" {
+					return errors.New("site policy session.ipv6_slash64_bucketing must be a boolean, not null")
+				}
+			}
 			if rawGoJA4, hasGoJA4 := sessObj["go_tls_ja4_c"]; hasGoJA4 {
 				if string(bytes.TrimSpace(rawGoJA4)) == "null" {
 					return errors.New("site policy session.go_tls_ja4_c must be a list of 12-hex JA4_c strings, not null")
@@ -676,13 +681,31 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					}
 				}
 			}
-			if rawJC, hasJC := sessObj["ja4_campaign"]; hasJC && string(bytes.TrimSpace(rawJC)) != "null" {
+			if rawJC, hasJC := sessObj["ja4_campaign"]; hasJC {
+				if string(bytes.TrimSpace(rawJC)) == "null" {
+					return errors.New("site policy session.ja4_campaign must be an object, not null")
+				}
 				jcObj, err := validateExactKeys(rawJC, allowedJA4CampaignKeys, "site policy session.ja4_campaign")
 				if err != nil {
 					return err
 				}
-				if rawCascade, hasCas := jcObj["cascade_second_tool"]; hasCas && string(bytes.TrimSpace(rawCascade)) == "null" {
-					return errors.New("site policy session.ja4_campaign.cascade_second_tool must be a boolean, not null")
+				for field, rawVal := range jcObj {
+					trimmed := string(bytes.TrimSpace(rawVal))
+					if trimmed == "null" {
+						return fmt.Errorf("site policy session.ja4_campaign.%s must not be null", field)
+					}
+					switch field {
+					case "action":
+						var act string
+						if decErr := json.Unmarshal(rawVal, &act); decErr != nil || (act != string(ActionShadow) && act != string(ActionLabyrinth)) {
+							return fmt.Errorf("site policy session.ja4_campaign.action %q must be \"shadow\" or \"labyrinth\"", act)
+						}
+					case "min_distinct_ips", "window_seconds", "regular_min_seconds", "max_regulars", "ttl_seconds", "max_per_hour":
+						var num int
+						if decErr := json.Unmarshal(rawVal, &num); decErr != nil || num < 1 {
+							return fmt.Errorf("site policy session.ja4_campaign.%s must be a positive integer", field)
+						}
+					}
 				}
 			}
 			if rawMonPaths, hasMP := sessObj["monitor_paths"]; hasMP {

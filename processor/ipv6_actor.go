@@ -6,11 +6,11 @@ import (
 	"strings"
 )
 
-// canonicalActorIP canonicalizes rawIP for actor, session, swarm, and IP-decision bucketing.
+// canonicalActorIP canonicalizes rawIP for actor, session, swarm, and bucketed IP-decision tracking.
 // IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) are always unmapped to IPv4.
 // When ipv6Slash64 is true, IPv6 addresses collapse to their canonical /64 prefix
 // (e.g. "2001:db8:1:2::/64") so an attacker rotating host addresses within a single /64
-// cannot evade session, attack-wave, swarm, or IP decision tracking.
+// cannot evade session, attack-wave, swarm, or bucketed taint tracking.
 // Returns "" for invalid IP literals.
 func canonicalActorIP(rawIP string, ipv6Slash64 bool) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
@@ -41,9 +41,26 @@ func canonicalActorPrefix(rawIP string, ipv6Slash64 bool) (netip.Prefix, bool) {
 	return netip.PrefixFrom(addr, 128), true
 }
 
-// actorIPMatchesAllowlist reports whether rawIP matches any allowlisted CIDR.
-// When ipv6Slash64 is true, an IPv6 client's /64 is treated as protected if ANY allowlisted
-// prefix overlaps that /64 (so a /64-scoped action can never affect a protected host inside it).
+// exactIPMatchesAllowlist reports whether the exact client host address rawIP is contained in
+// any allowlisted CIDR. Use this for per-request authorization (e.g. scanner allowlists) so an
+// allowlisted IPv6 /128 never authorizes sibling addresses in its /64.
+func exactIPMatchesAllowlist(rawIP string, cidrs []netip.Prefix) bool {
+	if len(cidrs) == 0 {
+		return false
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	return slices.ContainsFunc(cidrs, func(pfx netip.Prefix) bool {
+		return pfx.Contains(addr)
+	})
+}
+
+// actorIPMatchesAllowlist reports whether rawIP's actor bucket overlaps any allowlisted CIDR.
+// Use ONLY to guard bucket-wide actions (e.g. skipping a /64-wide decision when a protected
+// /128 host lives inside that /64), NEVER for granting per-request authorization.
 func actorIPMatchesAllowlist(rawIP string, cidrs []netip.Prefix, ipv6Slash64 bool) bool {
 	if len(cidrs) == 0 {
 		return false

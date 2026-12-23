@@ -77,8 +77,23 @@ func TestIPv6Slash64BucketingAndAllowlistOverlap(t *testing.T) {
 		assert.False(t, bound2)
 		assert.Equal(t, h1, h2)
 
-		// Single allowlisted host inside a /64 protects sibling addresses in that /64.
-		rc, dec := srv.EvaluateHTTPHeadersWithOptions(
+		// Exact /128 allowlist authorizes ONLY the allowlisted host, NEVER sibling addresses in its /64.
+		rcAllowed, decAllowed := srv.EvaluateHTTPHeadersWithOptions(
+			http.MethodGet,
+			"/.env",
+			map[string]string{"user-agent": "curl/8.5.0"},
+			true,
+			HTTPRequestOptions{
+				ClientIP:            "2001:db8:1:2::99",
+				ClientIPResolved:    true,
+				VerifiedClientIP:    "2001:db8:1:2::99",
+				VerifiedClientIPSet: true,
+			},
+		)
+		assert.True(t, rcAllowed.ScannerAllowlisted)
+		assert.Equal(t, HTTPActionBypass, decAllowed.Action)
+
+		rcSibling, decSibling := srv.EvaluateHTTPHeadersWithOptions(
 			http.MethodGet,
 			"/.env",
 			map[string]string{"user-agent": "curl/8.5.0"},
@@ -90,8 +105,33 @@ func TestIPv6Slash64BucketingAndAllowlistOverlap(t *testing.T) {
 				VerifiedClientIPSet: true,
 			},
 		)
-		assert.True(t, rc.ScannerAllowlisted)
-		assert.Equal(t, HTTPActionBypass, dec.Action)
+		assert.False(t, rcSibling.ScannerAllowlisted)
+		assert.Equal(t, HTTPActionImmediate, decSibling.Action)
+
+		// PublishIPDecision targets ONLY the exact /128 host (never widens to the /64).
+		_, _, pubErr := srv.PublishIPDecision(IPDecisionInput{
+			IP:           "2001:db8:1:3::10",
+			Action:       ActionShadow,
+			Reason:       "exact host block",
+			AllowPrivate: true,
+		})
+		require.NoError(t, pubErr)
+		rcExact, _ := srv.EvaluateHTTPHeadersWithOptions(
+			http.MethodGet,
+			"/catalog",
+			map[string]string{"user-agent": "curl/8.5.0"},
+			true,
+			HTTPRequestOptions{ClientIP: "2001:db8:1:3::10", ClientIPResolved: true},
+		)
+		require.NotNil(t, rcExact.ActiveDecision)
+		rcOtherHost, _ := srv.EvaluateHTTPHeadersWithOptions(
+			http.MethodGet,
+			"/catalog",
+			map[string]string{"user-agent": "curl/8.5.0"},
+			true,
+			HTTPRequestOptions{ClientIP: "2001:db8:1:3::11", ClientIPResolved: true},
+		)
+		assert.Nil(t, rcOtherHost.ActiveDecision)
 	})
 
 	t.Run("slash64 disabled preserves host /128 isolation", func(t *testing.T) {
@@ -441,7 +481,26 @@ func TestJA4CampaignRotatingProxyWithRegularsSafety(t *testing.T) {
 		assert.Nil(t, rcMon.ActiveDecision)
 		assert.GreaterOrEqual(t, srv.stats.JA4CampaignRegularExemptions.Load(), int64(1))
 
-		// Second-tool cascade: 3 new non-regular IPs arrive with goJA4 while curlJA4 is active -> escalates goJA4!
+		// Second-tool cascade: 3 innocent browsers with a different JA4 must NOT cascade.
+		const browserJA4 = "t13d1516h2_8daaf6152771_e5627efa2ab1"
+		for _, benignIP := range []string{"198.51.100.81", "198.51.100.82", "198.51.100.83"} {
+			_, _ = srv.EvaluateHTTPHeadersWithOptions(
+				http.MethodGet,
+				"/catalog",
+				map[string]string{
+					"user-agent":     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+					"sec-fetch-site": "none",
+					"sec-fetch-dest": "document",
+					"x-ja4":          browserJA4,
+				},
+				true,
+				HTTPRequestOptions{ClientIP: benignIP, ClientIPResolved: true},
+			)
+		}
+		assert.Equal(t, int64(1), srv.stats.JA4CampaignEscalations.Load(), "innocent browsers must not trigger second-tool cascade")
+
+		// Second-tool cascade: 3 new non-regular IPs arriving with Go-http-client (corroborating script signal)
+		// while curlJA4 is active -> escalates goJA4!
 		for _, atkIP := range []string{"203.0.113.21", "203.0.113.22", "203.0.113.23"} {
 			_, _ = srv.EvaluateHTTPHeadersWithOptions(
 				http.MethodGet,
@@ -453,6 +512,18 @@ func TestJA4CampaignRotatingProxyWithRegularsSafety(t *testing.T) {
 		}
 		assert.Equal(t, int64(2), srv.stats.JA4CampaignEscalations.Load())
 
+		// Explicit DecisionStore JA4 labyrinth decision must NOT be downgraded or bypassed by local campaign state.
+		explicitJA4Hash := srv.HashJA4ForDecision(goJA4)
+		srv.decisions.Publish(ActiveDecision{
+			Scope:     ScopeJA4,
+			Value:     explicitJA4Hash,
+			Action:    ActionLabyrinth,
+			ActorType: ActorClassicScript,
+			Reason:    "manual operator block",
+			Source:    "operator",
+			ExpiresAt: time.Now().Add(time.Hour).Unix(),
+		}, time.Now())
+
 		rcNextGo, _ := srv.EvaluateHTTPHeadersWithOptions(
 			http.MethodGet,
 			"/catalog",
@@ -462,6 +533,8 @@ func TestJA4CampaignRotatingProxyWithRegularsSafety(t *testing.T) {
 		)
 		require.NotNil(t, rcNextGo.ActiveDecision)
 		assert.Equal(t, ScopeJA4, rcNextGo.ActiveDecision.Scope)
+		assert.Equal(t, ActionLabyrinth, rcNextGo.ActiveDecision.Action)
+		assert.Equal(t, "operator", rcNextGo.ActiveDecision.Source)
 	})
 }
 
@@ -487,6 +560,7 @@ decoys:
 name: bad-campaign-policy
 session:
   cookie_name: sid
+  trust_ingress_ja4: true
   ja4_campaign:
     enabled: true
     action: block
@@ -499,4 +573,53 @@ decoys:
 	_, err = loadPolicyFromYAML(t, badCampaign)
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "shadow")
+
+	inertCampaign := `
+name: inert-campaign-policy
+session:
+  cookie_name: sid
+  ja4_campaign:
+    enabled: true
+decoys:
+  - id: env
+    type: text_template
+    paths: ["/.env"]
+    body: "ok"
+`
+	_, err = loadPolicyFromYAML(t, inertCampaign)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "trust_ingress_ja4")
+
+	zeroCampaign := `
+name: zero-campaign-policy
+session:
+  cookie_name: sid
+  trust_ingress_ja4: true
+  ja4_campaign:
+    enabled: true
+    min_distinct_ips: 0
+decoys:
+  - id: env
+    type: text_template
+    paths: ["/.env"]
+    body: "ok"
+`
+	_, err = loadPolicyFromYAML(t, zeroCampaign)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "positive integer")
+
+	nullV6 := `
+name: null-v6-policy
+session:
+  cookie_name: sid
+  ipv6_slash64_bucketing: null
+decoys:
+  - id: env
+    type: text_template
+    paths: ["/.env"]
+    body: "ok"
+`
+	_, err = loadPolicyFromYAML(t, nullV6)
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "not null")
 }

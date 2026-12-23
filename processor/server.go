@@ -1621,9 +1621,20 @@ func (s *Server) recordOriginVerifyFailure() {
 	s.metrics.originVerifyFailures.Inc()
 }
 
+// HashExactIPForDecision canonicalizes ip to an exact /32 or /128 host (unmapping IPv4-in-IPv6,
+// never widening IPv6 to /64) and derives a policy-salted HMAC pseudonym for exact host-scoped
+// DecisionStore entries such as PublishIPDecision. Returns "" for invalid IP addresses.
+func (s *Server) HashExactIPForDecision(ip string) string {
+	canon := canonicalActorIP(ip, false)
+	if canon == "" {
+		return ""
+	}
+	return s.hmacTag("dec:ip", canon)[:24]
+}
+
 // HashIPForDecision canonicalizes ip with net/netip (unmapping IPv4-in-IPv6, compressing IPv6,
 // and optionally bucketing IPv6 to its canonical /64 when session.ipv6_slash64_bucketing is enabled)
-// and derives a policy-salted HMAC pseudonym for IP-scoped DecisionStore keys so raw client IP
+// and derives a policy-salted HMAC pseudonym for bucketed IP decision and taint keys so raw client IP
 // addresses are never written to Valkey. Returns "" for invalid IP addresses.
 func (s *Server) HashIPForDecision(ip string) string {
 	canon := canonicalActorIP(ip, s != nil && s.pol != nil && s.pol.Session.IPv6Slash64Bucketing)

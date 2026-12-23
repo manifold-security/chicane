@@ -45,7 +45,7 @@ func TestGenCanariesCLI(t *testing.T) {
 		Options{},
 	)
 	require.NoError(t, err)
-	assert.Contains(t, stdout.String(), "Disallow: /assets/routes.")
+	assert.Contains(t, stdout.String(), "Disallow: /_chunks/routes.")
 	_, statErr := os.Stat(filepath.Join(outDir, "canary-pack.yaml"))
 	require.NoError(t, statErr)
 }

@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -29,7 +30,7 @@ const (
 	logCanaryMaxAnswers    = 4
 	defaultLogCanaryCount  = 6
 	defaultTopLevelCount   = 2
-	defaultCanaryScriptDir = "/assets"
+	defaultCanaryScriptDir = "/_chunks"
 )
 
 var (
@@ -87,38 +88,57 @@ type logAnswerKey struct {
 // LogPathAnalyzer learns which paths a site genuinely serves vs. SPA catch-all filler responses
 // from streaming access logs without holding the log in memory.
 type LogPathAnalyzer struct {
-	times   map[string]int
-	answers map[string]map[logAnswerKey]struct{}
-	byAns   map[logAnswerKey]map[string]struct{}
+	times          map[string]int
+	answers        map[string]map[logAnswerKey]struct{}
+	byAns          map[logAnswerKey]map[string]struct{}
+	has304         map[string]struct{}
+	answerOverflow map[string]struct{}
+	deniedPaths    map[string]struct{}
 }
 
 // NewLogPathAnalyzer initializes a streaming path analyzer.
 func NewLogPathAnalyzer() *LogPathAnalyzer {
 	return &LogPathAnalyzer{
-		times:   map[string]int{},
-		answers: map[string]map[logAnswerKey]struct{}{},
-		byAns:   map[logAnswerKey]map[string]struct{}{},
+		times:          map[string]int{},
+		answers:        map[string]map[logAnswerKey]struct{}{},
+		byAns:          map[logAnswerKey]map[string]struct{}{},
+		has304:         map[string]struct{}{},
+		answerOverflow: map[string]struct{}{},
+		deniedPaths:    map[string]struct{}{},
 	}
 }
 
 // Add records a single observed HTTP response path, status, and response byte size.
+// Authenticated endpoints returning 401/403 are recorded for collision avoidance without
+// being treated as public route examples.
 func (a *LogPathAnalyzer) Add(rawPath string, status int, bytesOut int64) {
-	if status < 200 || status >= 400 {
-		return
-	}
 	norm, susp := normalizePath(rawPath)
 	if susp || norm == "" || !strings.HasPrefix(norm, "/") {
 		return
 	}
+	if status == 401 || status == 403 {
+		a.deniedPaths[norm] = struct{}{}
+		return
+	}
+	if status < 200 || status >= 400 {
+		return
+	}
 	a.times[norm]++
+	if status == 304 {
+		a.has304[norm] = struct{}{}
+	}
 	ans := logAnswerKey{status: status, bytesOut: bytesOut}
 	ansSet := a.answers[norm]
 	if ansSet == nil {
 		ansSet = map[logAnswerKey]struct{}{}
 		a.answers[norm] = ansSet
 	}
-	if len(ansSet) < logCanaryMaxAnswers {
-		ansSet[ans] = struct{}{}
+	if _, already := ansSet[ans]; !already {
+		if len(ansSet) < logCanaryMaxAnswers {
+			ansSet[ans] = struct{}{}
+		} else {
+			a.answerOverflow[norm] = struct{}{}
+		}
 	}
 	pathSet := a.byAns[ans]
 	if pathSet == nil {
@@ -143,7 +163,8 @@ func (a *LogPathAnalyzer) RealPaths() []string {
 }
 
 // InUsePaths returns every path answered even once with a distinct response (excluding SPA
-// catch-all filler returned for >= 5 distinct paths, while keeping 304 Not Modified).
+// catch-all filler returned for >= 5 distinct paths, while conservatively keeping 304 Not Modified,
+// overflowed signature sets, and 401/403 authenticated endpoints).
 func (a *LogPathAnalyzer) InUsePaths() []string {
 	anyPath := map[logAnswerKey]struct{}{}
 	for ans, paths := range a.byAns {
@@ -151,22 +172,29 @@ func (a *LogPathAnalyzer) InUsePaths() []string {
 			anyPath[ans] = struct{}{}
 		}
 	}
-	out := make([]string, 0, len(a.answers))
+	seen := make(map[string]struct{}, len(a.answers)+len(a.deniedPaths))
 	for p, ansSet := range a.answers {
-		distinct := false
-		for ans := range ansSet {
-			if ans.status == 304 {
-				distinct = true
-				break
-			}
-			if _, isFiller := anyPath[ans]; !isFiller {
-				distinct = true
-				break
+		_, kept304 := a.has304[p]
+		_, overflowed := a.answerOverflow[p]
+		distinct := kept304 || overflowed
+		if !distinct {
+			for ans := range ansSet {
+				if _, isFiller := anyPath[ans]; !isFiller {
+					distinct = true
+					break
+				}
 			}
 		}
 		if distinct {
-			out = append(out, p)
+			seen[p] = struct{}{}
 		}
+	}
+	for p := range a.deniedPaths {
+		seen[p] = struct{}{}
+	}
+	out := make([]string, 0, len(seen))
+	for p := range seen {
+		out = append(out, p)
 	}
 	slices.Sort(out)
 	return out
@@ -264,11 +292,22 @@ func ingestLogFile(a *LogPathAnalyzer, logPath string) error {
 
 	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	var nonEmpty, recognized int
 	for sc.Scan() {
-		a.IngestAccessLogLine(sc.Text())
+		line := sc.Text()
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		nonEmpty++
+		if a.IngestAccessLogLine(line) {
+			recognized++
+		}
 	}
 	if err := sc.Err(); err != nil {
 		return fmt.Errorf("scan access log %q: %w", logPath, err)
+	}
+	if nonEmpty > 0 && recognized == 0 {
+		return fmt.Errorf("access log %q had %d non-empty lines but 0 recognized combined/JSONL records", logPath, nonEmpty)
 	}
 	return nil
 }
@@ -281,6 +320,12 @@ func pathUnderPrefixes(normPath string, prefixes []string) bool {
 			continue
 		}
 		pLow := strings.ToLower(p)
+		if pLow == "/" {
+			if strings.HasPrefix(low, "/") {
+				return true
+			}
+			continue
+		}
 		if low == pLow || strings.HasPrefix(low, pLow+"/") {
 			return true
 		}
@@ -420,6 +465,12 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 	if !strings.HasPrefix(scriptDir, "/") || strings.ContainsAny(scriptDir, "?#\\ \t\r\n") {
 		return nil, fmt.Errorf("script-dir %q must be a clean absolute path prefix", opts.ScriptDir)
 	}
+	if _, escErr := url.PathUnescape(scriptDir); escErr != nil {
+		return nil, fmt.Errorf("script-dir %q contains invalid percent-escape: %w", opts.ScriptDir, escErr)
+	}
+	if normDir, susp := normalizePath(scriptDir); susp || normDir != scriptDir {
+		return nil, fmt.Errorf("script-dir %q must be a clean normalized path prefix", opts.ScriptDir)
+	}
 
 	analyzer := NewLogPathAnalyzer()
 	for _, lp := range opts.AccessLogs {
@@ -434,6 +485,11 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 
 	taken := map[string]struct{}{}
 	for _, p := range analyzer.InUsePaths() {
+		taken[strings.ToLower(p)] = struct{}{}
+	}
+	// Conservatively reserve every path considered real for modeling, even if multiple
+	// real routes returned an identical status and byte size.
+	for _, p := range analyzer.RealPaths() {
 		taken[strings.ToLower(p)] = struct{}{}
 	}
 	for _, p := range opts.RealPaths {
@@ -498,10 +554,19 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 			}
 		}
 		perm := rng.Perm(len(logCanaryLures))
-		take := min(count, len(logCanaryLures))
-		for i := range take {
+		for i := range len(logCanaryLures) {
+			if len(routes) == count {
+				break
+			}
 			cand := "/api/" + logCanaryLures[perm[i]][1]
-			taken[strings.ToLower(cand)] = struct{}{}
+			if pathUnderPrefixes(cand, opts.LeaveOut) {
+				continue
+			}
+			lowCand := strings.ToLower(cand)
+			if _, exists := taken[lowCand]; exists {
+				continue
+			}
+			taken[lowCand] = struct{}{}
 			routes = append(routes, cand)
 		}
 		singlePages := make([]string, 0, len(realFiltered))
@@ -549,8 +614,48 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 		return nil, fmt.Errorf("marshal route table: %w", err)
 	}
 
-	chunkID, chunkPaths, loaderJS, chunkBody := BuildWebpackChunkLure(secret, scriptDir)
-	scriptPath := fmt.Sprintf("%s/routes.%s.js", scriptDir, hex.EncodeToString(seed[:4]))
+	var (
+		chunkID    int
+		chunkPaths []string
+		loaderJS   string
+		chunkBody  string
+		scriptPath string
+		assetOK    bool
+	)
+	for attempt := range 16 {
+		derivedSecret := secret
+		scriptSeed := seed
+		if attempt > 0 {
+			derivedSecret = fmt.Sprintf("%s:retry:%d", secret, attempt)
+			scriptSeed = logCanaryHMACBytes(derivedSecret, "chicane canary routes")
+		}
+		chunkID, chunkPaths, loaderJS, chunkBody = BuildWebpackChunkLure(derivedSecret, scriptDir)
+		scriptPath = fmt.Sprintf("%s/routes.%s.js", scriptDir, hex.EncodeToString(scriptSeed[:4]))
+		collision := false
+		for _, candidate := range append([]string{scriptPath}, chunkPaths...) {
+			normCand, susp := normalizePath(candidate)
+			if susp || normCand == "" {
+				collision = true
+				break
+			}
+			if _, exists := taken[strings.ToLower(normCand)]; exists {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			assetOK = true
+			for _, candidate := range append([]string{scriptPath}, chunkPaths...) {
+				if normCand, susp := normalizePath(candidate); !susp && normCand != "" {
+					taken[strings.ToLower(normCand)] = struct{}{}
+				}
+			}
+			break
+		}
+	}
+	if !assetOK {
+		return nil, fmt.Errorf("could not derive collision-free canary script and webpack chunk paths under %q", scriptDir)
+	}
 	scriptBody := fmt.Sprintf("(function(){var r=%s;window.__routes=Object.freeze(r);%s})();\n", string(tableJSON), loaderJS)
 
 	freeTop := make([]string, 0, len(logCanaryTopLevelLures))

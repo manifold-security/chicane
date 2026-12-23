@@ -144,3 +144,86 @@ routing:
 	assert.Contains(t, string(dec.Immediate.Body), `"next_cursor"`)
 	assert.Contains(t, string(dec.Immediate.Body), `"service_token"`)
 }
+
+func TestGenerateLogCanariesCollisionAndValidationEdgeCases(t *testing.T) {
+	t.Parallel()
+	const secret = "edge-case-canary-secret-at-least-16"
+
+	t.Run("reserves 401/403 authenticated routes and identical-size real routes", func(t *testing.T) {
+		t.Parallel()
+		tmp := t.TempDir()
+		logPath := filepath.Join(tmp, "auth.jsonl")
+		var lines strings.Builder
+		// Five real API endpoints returning the exact same 200/512 payload (>=3 times each)
+		// PLUS an authenticated /api/exports endpoint returning only 401.
+		for range 3 {
+			for _, p := range []string{"/api/orders", "/api/users", "/api/items", "/api/billing", "/api/accounts"} {
+				lines.WriteString(`{"uri":"` + p + `","status":200,"bytes_out":512}` + "\n")
+			}
+		}
+		lines.WriteString(`{"uri":"/api/exports","status":401,"bytes_out":64}` + "\n")
+		require.NoError(t, os.WriteFile(logPath, []byte(lines.String()), 0o600))
+
+		b, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:     secret,
+			AccessLogs: []string{logPath},
+			Count:      4,
+		})
+		require.NoError(t, err)
+		for _, r := range b.Routes {
+			assert.NotEqual(t, "/api/exports", r, "authenticated 401 path must never be claimed as a decoy")
+			assert.NotEqual(t, "/api/orders", r)
+			assert.NotEqual(t, "/api/users", r)
+		}
+		assert.True(t, strings.HasPrefix(b.ScriptPath, "/_chunks/"), "default script dir avoids /assets static prefix")
+	})
+
+	t.Run("rejects malformed script-dir, unrecognized non-empty log, and leave-out root", func(t *testing.T) {
+		t.Parallel()
+		_, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:    secret,
+			RealPaths: []string{"/api/orders"},
+			ScriptDir: "/static%zz",
+		})
+		require.ErrorContains(t, err, "percent-escape")
+
+		tmp := t.TempDir()
+		badLog := filepath.Join(tmp, "garbage.log")
+		require.NoError(t, os.WriteFile(badLog, []byte("not a valid log line\nstill garbage\n"), 0o600))
+		_, err = GenerateLogCanaries(LogCanaryOptions{
+			Secret:     secret,
+			AccessLogs: []string{badLog},
+		})
+		require.ErrorContains(t, err, "0 recognized")
+
+		// --leave-out / excludes every candidate path (including fallback /api/...).
+		_, err = GenerateLogCanaries(LogCanaryOptions{
+			Secret:    secret,
+			RealPaths: []string{"/about"},
+			LeaveOut:  []string{"/"},
+			Count:     2,
+		})
+		require.ErrorContains(t, err, "collision-free")
+	})
+
+	t.Run("rederives webpack chunk path when colliding with --avoid", func(t *testing.T) {
+		t.Parallel()
+		base, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:    secret,
+			RealPaths: []string{"/api/orders"},
+			Count:     2,
+		})
+		require.NoError(t, err)
+
+		avoided := base.WebpackChunkPaths[0]
+		alt, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:     secret,
+			RealPaths:  []string{"/api/orders"},
+			AvoidPaths: []string{avoided},
+			Count:      2,
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, alt.WebpackChunkPaths, avoided)
+		assert.NotEqual(t, avoided, alt.ScriptPath)
+	})
+}

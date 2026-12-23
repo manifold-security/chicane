@@ -229,12 +229,12 @@ func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64)
 	}
 	mask := uint16(1) << sig
 	prev := st.mediumSignalMask
-	prevTS := st.mediumSignalFirstSec[sig]
+	prevTS := st.mediumSignalLastSec[sig]
 	if prev&mask == 0 || nowSec-prevTS > severalSignsWindowSec {
 		firstSignal = true
-		st.mediumSignalMask |= mask
-		st.mediumSignalFirstSec[sig] = nowSec
 	}
+	st.mediumSignalMask |= mask
+	st.mediumSignalLastSec[sig] = nowSec
 
 	cutoff := nowSec - severalSignsWindowSec
 	for i := range numMediumSignals {
@@ -242,9 +242,9 @@ func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64)
 		if st.mediumSignalMask&bit == 0 {
 			continue
 		}
-		if st.mediumSignalFirstSec[i] < cutoff {
+		if st.mediumSignalLastSec[i] < cutoff {
 			st.mediumSignalMask &^= bit
-			st.mediumSignalFirstSec[i] = 0
+			st.mediumSignalLastSec[i] = 0
 			continue
 		}
 		activeCount++
@@ -279,11 +279,15 @@ func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathH
 	if size < spaSweepMinBytes {
 		return false
 	}
+	if st.spaSweepSlots == nil {
+		st.spaSweepSlots = new([spaSweepMaxSlots]spaSweepSlot)
+	}
+	slots := st.spaSweepSlots
 	cutoff := nowSec - spaSweepWindowSec
 	writeIdx := 0
 	for i := range st.spaSweepCount {
-		if st.spaSweepSlots[i].ts >= cutoff {
-			st.spaSweepSlots[writeIdx] = st.spaSweepSlots[i]
+		if slots[i].ts >= cutoff {
+			slots[writeIdx] = slots[i]
 			writeIdx++
 		}
 	}
@@ -291,9 +295,9 @@ func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathH
 
 	updated := false
 	for i := range st.spaSweepCount {
-		if st.spaSweepSlots[i].size == size && st.spaSweepSlots[i].pathHash == pathHash {
-			if nowSec > st.spaSweepSlots[i].ts {
-				st.spaSweepSlots[i].ts = nowSec
+		if slots[i].size == size && slots[i].pathHash == pathHash {
+			if nowSec > slots[i].ts {
+				slots[i].ts = nowSec
 			}
 			updated = true
 			break
@@ -301,7 +305,7 @@ func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathH
 	}
 	if !updated {
 		if st.spaSweepCount < spaSweepMaxSlots {
-			st.spaSweepSlots[st.spaSweepCount] = spaSweepSlot{
+			slots[st.spaSweepCount] = spaSweepSlot{
 				ts:       nowSec,
 				size:     size,
 				pathHash: pathHash,
@@ -310,11 +314,11 @@ func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathH
 		} else {
 			oldest := 0
 			for i := 1; i < st.spaSweepCount; i++ {
-				if st.spaSweepSlots[i].ts < st.spaSweepSlots[oldest].ts {
+				if slots[i].ts < slots[oldest].ts {
 					oldest = i
 				}
 			}
-			st.spaSweepSlots[oldest] = spaSweepSlot{
+			slots[oldest] = spaSweepSlot{
 				ts:       nowSec,
 				size:     size,
 				pathHash: pathHash,
@@ -324,7 +328,7 @@ func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathH
 
 	distinct := 0
 	for i := range st.spaSweepCount {
-		if st.spaSweepSlots[i].size == size {
+		if slots[i].size == size {
 			distinct++
 		}
 	}
@@ -336,18 +340,22 @@ func (st *SessionTelemetry) recordSPAPathSweep(nowSec float64, size int64, pathH
 // or endpoint brute-forcing faster than human sign-in cadence.
 // Caller must hold the owning session shard lock.
 func (st *SessionTelemetry) recordRefusedPOSTBurst(nowSec float64, pathHash uint64) bool {
+	if st.refusedPostSlots == nil {
+		st.refusedPostSlots = new([refusedPostMaxSlots]refusedPostSlot)
+	}
+	slots := st.refusedPostSlots
 	cutoff := nowSec - refusedPostWindowSec
 	writeIdx := 0
 	for i := range st.refusedPostCount {
-		if st.refusedPostSlots[i].ts >= cutoff {
-			st.refusedPostSlots[writeIdx] = st.refusedPostSlots[i]
+		if slots[i].ts >= cutoff {
+			slots[writeIdx] = slots[i]
 			writeIdx++
 		}
 	}
 	st.refusedPostCount = writeIdx
 
 	if st.refusedPostCount < refusedPostMaxSlots {
-		st.refusedPostSlots[st.refusedPostCount] = refusedPostSlot{
+		slots[st.refusedPostCount] = refusedPostSlot{
 			ts:       nowSec,
 			pathHash: pathHash,
 		}
@@ -355,11 +363,11 @@ func (st *SessionTelemetry) recordRefusedPOSTBurst(nowSec float64, pathHash uint
 	} else {
 		oldest := 0
 		for i := 1; i < st.refusedPostCount; i++ {
-			if st.refusedPostSlots[i].ts < st.refusedPostSlots[oldest].ts {
+			if slots[i].ts < slots[oldest].ts {
 				oldest = i
 			}
 		}
-		st.refusedPostSlots[oldest] = refusedPostSlot{
+		slots[oldest] = refusedPostSlot{
 			ts:       nowSec,
 			pathHash: pathHash,
 		}
@@ -367,7 +375,7 @@ func (st *SessionTelemetry) recordRefusedPOSTBurst(nowSec float64, pathHash uint
 
 	count := 0
 	for i := range st.refusedPostCount {
-		if st.refusedPostSlots[i].pathHash == pathHash {
+		if slots[i].pathHash == pathHash {
 			count++
 		}
 	}
@@ -391,6 +399,11 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		return
 	}
 	if rc.KYAVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() || rc.DeceptionResponse {
+		return
+	}
+	// Static .js/.mjs requests exit before ScannerAllowlistStage; check exact scanner allowlist
+	// here so authorized scanners fetching scripts never accumulate behavioral medium signals.
+	if s.isAuthorizedScanner(rc) {
 		return
 	}
 	// Page-steered embeds (cross-origin or same-origin subresource embeds, unless Go TLS spoofed)
@@ -462,13 +475,17 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	rc.SeveralSignsFlagged = rc.Telemetry.SeveralSignsFlagged
 	if severalJustFired {
 		activeNames = rc.Telemetry.activeMediumSignalNames()
-		rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
-			identityConflict: rc.HeaderIdentityConflict,
-			fetchConflict:    rc.FetchMetadataConflict,
-			headlessCH:       rc.HeadlessClientHints,
-			tlsNameMismatch:  rc.TLSNameMismatch,
-			severalSigns:     rc.SeveralSignsFlagged,
-		})
+		// Preserve explicit request-level actor overrides from CEL rules or DecisionBus.
+		hasExplicitOverride := rc.MatchedCELRuleID != "" || (rc.ActiveDecision != nil && rc.ActiveDecision.ActorType != "")
+		if !hasExplicitOverride {
+			rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
+				identityConflict: rc.HeaderIdentityConflict,
+				fetchConflict:    rc.FetchMetadataConflict,
+				headlessCH:       rc.HeadlessClientHints,
+				tlsNameMismatch:  rc.TLSNameMismatch,
+				severalSigns:     rc.SeveralSignsFlagged,
+			})
+		}
 	}
 	sh.mu.Unlock()
 

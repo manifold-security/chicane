@@ -206,11 +206,11 @@ type SessionTelemetry struct {
 	ErrorExplorationRetries    int
 	ErrorExplorationRoutes     int
 	mediumSignalMask           uint16
-	mediumSignalFirstSec       [numMediumSignals]float64
+	mediumSignalLastSec        [numMediumSignals]float64
 	SeveralSignsFlagged        bool
-	spaSweepSlots              [spaSweepMaxSlots]spaSweepSlot
+	spaSweepSlots              *[spaSweepMaxSlots]spaSweepSlot
 	spaSweepCount              int
-	refusedPostSlots           [refusedPostMaxSlots]refusedPostSlot
+	refusedPostSlots           *[refusedPostMaxSlots]refusedPostSlot
 	refusedPostCount           int
 	uaCategory                 uaKind
 	DisclosedModel             string
@@ -514,7 +514,7 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
 	}
-	if strings.Contains(uaLow, announcedAssessmentUAPrefix) {
+	if strings.HasPrefix(uaLow, announcedAssessmentUAPrefix) {
 		return uaClassInfo{
 			kind:               uaKindCrawlerOrScript,
 			declaredAssessment: true,

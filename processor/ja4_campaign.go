@@ -22,6 +22,7 @@ const (
 
 	maxJA4CampaignFingerprints = 1000
 	maxJA4ActedIPs             = 16384
+	maxJA4BurstEntries         = 256
 	ja4ActedIPTTL              = 24 * time.Hour
 	ja4CommonCooldown          = time.Hour
 )
@@ -126,13 +127,15 @@ func validateJA4CampaignConfig(cfg JA4CampaignConfig) error {
 }
 
 type ja4FingerprintState struct {
-	cleanFirstSeen map[string]time.Time // ipHash -> earliest clean non-403 sighting
-	taintedBurst   map[string]time.Time // ipHash -> recent high-confidence taint sighting
-	arrivalBurst   map[string]time.Time // ipHash -> recent non-regular arrival while another JA4 is escalated
-	quietUntil     time.Time            // burst dedup or commonality cooldown
-	escalatedUntil time.Time
-	frozenRegulars map[string]struct{} // regulars captured when this JA4 was escalated
-	frozenUntil    time.Time           // prevents attacker IPs from aging into regulars for 24h after escalation
+	cleanFirstSeen  map[string]time.Time // ipHash -> earliest clean non-403 sighting
+	taintedBurst    map[string]time.Time // ipHash -> recent high-confidence taint sighting
+	arrivalBurst    map[string]time.Time // ipHash -> recent non-regular arrival while another JA4 is escalated
+	quietUntil      time.Time            // burst dedup or commonality cooldown
+	escalatedUntil  time.Time
+	escalatedAction DecisionAction
+	escalatedReason string
+	frozenRegulars  map[string]struct{} // regulars captured when this JA4 was escalated
+	frozenUntil     time.Time           // prevents attacker IPs from aging into regulars for 24h after escalation
 }
 
 type ja4CampaignDecision struct {
@@ -249,7 +252,7 @@ func (t *ja4CampaignTracker) RecordClean(ja4Hash, ipHash string, now time.Time) 
 				first = false
 			}
 		}
-		if !first && newestTS.After(now) {
+		if !first && !now.Before(newestTS) {
 			return
 		}
 		if !first {
@@ -257,6 +260,44 @@ func (t *ja4CampaignTracker) RecordClean(ja4Hash, ipHash string, now time.Time) 
 		}
 	}
 	st.cleanFirstSeen[ipHash] = now
+}
+
+// LookupActive returns the active local JA4 campaign decision for (ja4Hash, ipHash) along with
+// whether ipHash belongs to the frozen regulars snapshot captured at escalation time. Keeping the
+// escalation and its frozen regulars co-located prevents cross-replica exemption drift and avoids
+// overwriting higher-priority explicit DecisionStore verdicts.
+func (t *ja4CampaignTracker) LookupActive(
+	ja4Hash string,
+	ipHash string,
+	mode Mode,
+	now time.Time,
+) (ActiveDecision, bool, bool) {
+	if t == nil || ja4Hash == "" || ipHash == "" {
+		return ActiveDecision{}, false, false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	st, ok := t.byJA4.Peek(ja4Hash)
+	if !ok || !now.Before(st.escalatedUntil) {
+		return ActiveDecision{}, false, false
+	}
+	if _, exempt := st.frozenRegulars[ipHash]; exempt {
+		return ActiveDecision{}, true, true
+	}
+	action := st.escalatedAction
+	if mode == ModeObserve {
+		action = ActionObserve
+	}
+	return ActiveDecision{
+		Scope:     ScopeJA4,
+		Value:     ja4Hash,
+		Action:    action,
+		ActorType: ActorClassicScript,
+		Reason:    st.escalatedReason,
+		Source:    ja4CampaignDecisionSource,
+		ExpiresAt: st.escalatedUntil.Unix(),
+	}, false, true
 }
 
 // IsExemptRegular reports whether ipHash is a frozen regular of ja4Hash and must bypass a
@@ -276,6 +317,30 @@ func (t *ja4CampaignTracker) IsExemptRegular(ja4Hash, ipHash string, now time.Ti
 	return exempt
 }
 
+func pruneAndInsertBurst(burst map[string]time.Time, ipHash string, now, cutoff time.Time) {
+	for k, ts := range burst {
+		if ts.Before(cutoff) {
+			delete(burst, k)
+		}
+	}
+	if _, exists := burst[ipHash]; !exists && len(burst) >= maxJA4BurstEntries {
+		var oldestKey string
+		var oldestTS time.Time
+		first := true
+		for k, ts := range burst {
+			if first || ts.Before(oldestTS) {
+				oldestKey = k
+				oldestTS = ts
+				first = false
+			}
+		}
+		if !first {
+			delete(burst, oldestKey)
+		}
+	}
+	burst[ipHash] = now
+}
+
 // RecordTainted registers a high-confidence enforcement-eligible taint event for (ja4Hash, ipHash)
 // and escalates ja4Hash when >= minDistinctIPs distinct IPs trigger within WindowSeconds while
 // passing warmup, commonality, and hourly-cap safety gates.
@@ -292,17 +357,14 @@ func (t *ja4CampaignTracker) RecordTainted(ja4Hash, ipHash string, now time.Time
 	if st.frozenRegulars != nil {
 		delete(st.frozenRegulars, ipHash)
 	}
+	if now.Before(st.quietUntil) || now.Before(st.escalatedUntil) {
+		return ja4CampaignDecision{}
+	}
 
 	window := t.cfg.effectiveWindow()
-	cutoff := now.Add(-window)
-	for k, ts := range st.taintedBurst {
-		if ts.Before(cutoff) {
-			delete(st.taintedBurst, k)
-		}
-	}
-	st.taintedBurst[ipHash] = now
+	pruneAndInsertBurst(st.taintedBurst, ipHash, now, now.Add(-window))
 
-	if len(st.taintedBurst) < t.cfg.effectiveMinDistinctIPs() || now.Before(st.quietUntil) || now.Before(st.escalatedUntil) {
+	if len(st.taintedBurst) < t.cfg.effectiveMinDistinctIPs() {
 		return ja4CampaignDecision{}
 	}
 	st.quietUntil = now.Add(window)
@@ -317,7 +379,7 @@ func (t *ja4CampaignTracker) RecordTainted(ja4Hash, ipHash string, now time.Time
 
 // RecordArrival implements second-tool cascade detection: while at least one JA4 campaign
 // decision is active, >= minDistinctIPs new non-regular IPs arriving within WindowSeconds with a
-// different non-common JA4 escalate that next tool as well.
+// different non-common JA4 and a corroborating non-browser/adversarial signal escalate that tool.
 func (t *ja4CampaignTracker) RecordArrival(ja4Hash, ipHash string, now time.Time) ja4CampaignDecision {
 	if t == nil || !t.cfg.effectiveCascadeSecondTool() || ja4Hash == "" || ipHash == "" {
 		return ja4CampaignDecision{}
@@ -338,13 +400,7 @@ func (t *ja4CampaignTracker) RecordArrival(ja4Hash, ipHash string, now time.Time
 	}
 
 	window := t.cfg.effectiveWindow()
-	cutoff := now.Add(-window)
-	for k, ts := range st.arrivalBurst {
-		if ts.Before(cutoff) {
-			delete(st.arrivalBurst, k)
-		}
-	}
-	st.arrivalBurst[ipHash] = now
+	pruneAndInsertBurst(st.arrivalBurst, ipHash, now, now.Add(-window))
 
 	if len(st.arrivalBurst) < t.cfg.effectiveMinDistinctIPs() {
 		return ja4CampaignDecision{}
@@ -403,7 +459,10 @@ func (t *ja4CampaignTracker) tryEscalateLocked(
 	}
 
 	ttl := t.cfg.effectiveTTL()
+	action := t.cfg.effectiveAction()
 	st.escalatedUntil = now.Add(ttl)
+	st.escalatedAction = action
+	st.escalatedReason = reason
 	st.frozenRegulars = regulars
 	st.frozenUntil = now.Add(ja4ActedIPTTL)
 	t.hourlyEscalations = append(t.hourlyEscalations, now)
@@ -414,11 +473,11 @@ func (t *ja4CampaignTracker) tryEscalateLocked(
 		reason:    reason,
 		regulars:  len(regulars),
 		ttl:       ttl,
-		action:    t.cfg.effectiveAction(),
+		action:    action,
 	}
 }
 
-func (s *Server) applyJA4CampaignDecision(rc *RequestContext, ja4Hash string, res ja4CampaignDecision, now time.Time) {
+func (s *Server) applyJA4CampaignDecision(rc *RequestContext, ja4Hash string, res ja4CampaignDecision, _ time.Time) {
 	if s == nil {
 		return
 	}
@@ -440,18 +499,6 @@ func (s *Server) applyJA4CampaignDecision(rc *RequestContext, ja4Hash string, re
 	action := res.action
 	if s.mode == ModeObserve {
 		action = ActionObserve
-	}
-	dec := ActiveDecision{
-		Scope:     ScopeJA4,
-		Value:     ja4Hash,
-		Action:    action,
-		ActorType: ActorClassicScript,
-		Reason:    res.reason,
-		Source:    ja4CampaignDecisionSource,
-		ExpiresAt: now.Add(res.ttl).Unix(),
-	}
-	if s.decisions != nil {
-		s.decisions.Publish(dec, now)
 	}
 	s.incJA4CampaignEscalation()
 	if rc != nil {
@@ -494,7 +541,12 @@ func (s *Server) recordJA4CampaignCleanResponse(rc *RequestContext, statusCode i
 	if s == nil || s.ja4Campaign == nil || rc == nil {
 		return
 	}
-	if statusCode == http.StatusForbidden || rc.DeceptionResponse || rc.CanaryTripped || rc.ReconConfirmed || rc.ActiveDecision != nil {
+	if statusCode == http.StatusForbidden ||
+		rc.DeceptionResponse ||
+		rc.CanaryTripped ||
+		rc.ReconConfirmed ||
+		rc.ActiveDecision != nil ||
+		rc.HasEnforcedCanaryIPTaint() {
 		return
 	}
 	ja4 := s.attestedSwarmJA4(rc)
@@ -513,17 +565,30 @@ func (s *Server) recordJA4CampaignCleanResponse(rc *RequestContext, statusCode i
 	s.ja4Campaign.RecordClean(ja4Hash, ipHash, now)
 }
 
+func hasSecondToolCascadeSignal(rc *RequestContext) bool {
+	if rc == nil {
+		return false
+	}
+	return rc.TLSNameMismatch ||
+		rc.HandmadeMozillaUA ||
+		rc.SuspiciousPath ||
+		rc.HeaderIdentityConflict ||
+		rc.FetchMetadataConflict ||
+		rc.HeadlessClientHints ||
+		rc.HasEnforcedCanaryIPTaint() ||
+		rc.Actor.Class == ActorAIAgent ||
+		rc.Actor.Class == ActorClassicScript
+}
+
 func (s *Server) checkJA4SecondToolCascade(rc *RequestContext, ja4Hash, ipHash string, now time.Time) {
 	if s == nil || s.ja4Campaign == nil || rc == nil || ja4Hash == "" || ipHash == "" {
 		return
 	}
-	if rc.KYAVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() {
+	if rc.KYAVerified || rc.MonitorVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() || s.isAuthorizedScanner(rc) {
 		return
 	}
-	if s.scannerAllowlistStage != nil && len(s.scannerAllowlistCIDRs) > 0 {
-		if rawIP := authoritativeScannerClientIP(rc); rawIP != "" && actorIPMatchesAllowlist(rawIP, s.scannerAllowlistCIDRs, s.pol.Session.IPv6Slash64Bucketing) {
-			return
-		}
+	if !hasSecondToolCascadeSignal(rc) {
+		return
 	}
 	res := s.ja4Campaign.RecordArrival(ja4Hash, ipHash, now)
 	s.applyJA4CampaignDecision(rc, ja4Hash, res, now)

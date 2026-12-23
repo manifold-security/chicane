@@ -202,7 +202,7 @@ type genCanariesCmd struct {
 	Secret    string   `name:"secret" help:"Optional >=16-char HMAC seed (defaults to EXTPROC_HASH_SALT env var)."`
 	Count     int      `name:"count" default:"6" help:"Number of site-modeled API canary routes to generate (1..24)."`
 	TopLevel  int      `name:"top-level" default:"2" help:"Number of top-level wordlist canary routes not named in the script (0..5)."`
-	ScriptDir string   `name:"script-dir" default:"/assets" help:"Directory prefix for the canary script and fake webpack lazy chunk."`
+	ScriptDir string   `name:"script-dir" default:"/_chunks" help:"Directory prefix for the canary script and fake webpack lazy chunk (kept outside typical /assets static_prefixes)."`
 	Format    string   `name:"format" default:"yaml" help:"Stdout format when --out-dir is omitted: yaml, js, robots, or json."`
 	OutDir    string   `name:"out-dir" help:"Output directory to write canary-pack.yaml, routes.<hash>.js, robots-disallow.txt, and canary-manifest.json."`
 }

@@ -165,11 +165,7 @@ func (s *ScannerAllowlistStage) evaluateMatch(rc *RequestContext) (bool, string)
 	cidrMatched := false
 	if len(s.srv.scannerAllowlistCIDRs) > 0 {
 		if rawIP := authoritativeScannerClientIP(rc); rawIP != "" {
-			cidrMatched = actorIPMatchesAllowlist(
-				rawIP,
-				s.srv.scannerAllowlistCIDRs,
-				s.srv.pol.Session.IPv6Slash64Bucketing,
-			)
+			cidrMatched = exactIPMatchesAllowlist(rawIP, s.srv.scannerAllowlistCIDRs)
 		}
 	}
 

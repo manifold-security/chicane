@@ -707,6 +707,8 @@ func (s *Server) evaluateResponseCore(
 					identityConflict: rc.HeaderIdentityConflict,
 					fetchConflict:    rc.FetchMetadataConflict,
 					headlessCH:       rc.HeadlessClientHints,
+					tlsNameMismatch:  rc.TLSNameMismatch,
+					severalSigns:     rc.SeveralSignsFlagged,
 				})
 				sh.mu.Unlock()
 			}

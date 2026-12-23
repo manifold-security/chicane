@@ -436,15 +436,23 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if s.srv.decisions == nil {
 		return Decision{Kind: DecisionContinue}
 	}
-	var keys [3]DecisionKey
+	var keys [4]DecisionKey
 	n := 0
 	if rc.SessionHash != "" {
 		keys[n] = DecisionKey{Scope: ScopeSession, Value: rc.SessionHash}
 		n++
 	}
 	var ipHash string
+	var exactIPHash string
 	if ip := s.srv.clientIPForContext(rc); ip != "" {
-		if ipHash = s.srv.HashIPForDecision(ip); ipHash != "" {
+		exactIPHash = s.srv.HashExactIPForDecision(ip)
+		if exactIPHash != "" {
+			keys[n] = DecisionKey{Scope: ScopeIP, Value: exactIPHash}
+			n++
+		}
+		ipHash = s.srv.HashIPForDecision(ip)
+		if ipHash != "" && ipHash != exactIPHash &&
+			!actorIPMatchesAllowlist(ip, s.srv.scannerAllowlistCIDRs, true) {
 			keys[n] = DecisionKey{Scope: ScopeIP, Value: ipHash}
 			n++
 		}
@@ -462,11 +470,10 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 
 	now := time.Now()
 	extraTaintKey := ""
+	swarmJA4Hash := ""
 	if ipHash != "" && rc.KYABodySHA256 == "" {
-		swarmJA4Hash := ""
 		if swarmJA4 := s.srv.attestedSwarmJA4(rc); swarmJA4 != "" {
 			swarmJA4Hash = s.srv.HashJA4ForDecision(swarmJA4)
-			s.srv.checkJA4SecondToolCascade(rc, swarmJA4Hash, ipHash, now)
 		}
 		s.srv.recordSwarmBreadth(rc, ipHash, swarmJA4Hash, now)
 		reason, enforced, hit, needRemote := s.srv.lookupCanaryIPTaintLocal(ipHash, now)
@@ -486,19 +493,27 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		// taint-only lookup with its isolated backoff so taint timeouts never pause DecisionStore.
 		s.srv.lookupCanaryIPTaintRemote(rc, ipHash, now)
 	}
+	if ipHash != "" && swarmJA4Hash != "" && rc.KYABodySHA256 == "" {
+		s.srv.checkJA4SecondToolCascade(rc, swarmJA4Hash, ipHash, now)
+	}
+	if !ok && s.srv.ja4Campaign != nil && swarmJA4Hash != "" && ipHash != "" && rc.KYABodySHA256 == "" {
+		campDec, exemptReg, campOK := s.srv.ja4Campaign.LookupActive(swarmJA4Hash, ipHash, s.srv.mode, now)
+		if campOK {
+			if exemptReg || rc.MonitorVerified || s.srv.isAuthorizedScanner(rc) {
+				s.srv.incJA4CampaignRegularExemption()
+				s.srv.logTelemetry(
+					rc,
+					"ja4_campaign_regular_exempted",
+					slog.String("defense.ja4_hash", swarmJA4Hash),
+				)
+				return Decision{Kind: DecisionContinue}
+			}
+			dec = campDec
+			ok = true
+		}
+	}
 	if !ok {
 		return Decision{Kind: DecisionContinue}
-	}
-	if dec.Scope == ScopeJA4 && dec.Source == ja4CampaignDecisionSource && s.srv.ja4Campaign != nil && ipHash != "" {
-		if s.srv.ja4Campaign.IsExemptRegular(dec.Value, ipHash, now) || s.srv.isAuthorizedScanner(rc) {
-			s.srv.incJA4CampaignRegularExemption()
-			s.srv.logTelemetry(
-				rc,
-				"ja4_campaign_regular_exempted",
-				slog.String("defense.ja4_hash", dec.Value),
-			)
-			return Decision{Kind: DecisionContinue}
-		}
 	}
 	rc.ActiveDecision = &dec
 	if dec.ActorType != "" && rc.Actor.Class != ActorAIAgent {

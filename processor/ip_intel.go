@@ -727,7 +727,7 @@ func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDr
 	if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
 		expUnix++
 	}
-	ipHash := s.HashIPForDecision(addr.String())
+	ipHash := s.HashExactIPForDecision(addr.String())
 	dec := ActiveDecision{
 		Scope:     ScopeIP,
 		Value:     ipHash,
