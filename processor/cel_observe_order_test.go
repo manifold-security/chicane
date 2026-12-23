@@ -227,9 +227,6 @@ func TestStockObserveRuleSparesShadowRule(t *testing.T) {
 	const shadowRule = "shadow-unattested-mutations"
 	const clusterHost = "?x=http://db.prod.svc.cluster.local/"
 
-	pol, err := LoadPolicy(filepath.Join("..", "policies", "attacker_lab.yaml"))
-	require.NoError(t, err)
-
 	for _, tc := range []struct{ method, path, body, wantRule string }{
 		{http.MethodPost, "/api/account/email", `{"email":"a@example.com"}`, shadowRule},
 		{http.MethodPost, "/api/account/mfa", `{"method":"totp"}`, shadowRule},
@@ -239,6 +236,9 @@ func TestStockObserveRuleSparesShadowRule(t *testing.T) {
 	} {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
 			t.Parallel()
+			// NewServer writes a missing hash salt into the policy, so subtests cannot share one.
+			pol, err := LoadPolicy(filepath.Join("..", "policies", "attacker_lab.yaml"))
+			require.NoError(t, err)
 			srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
 			t.Cleanup(func() { _ = srv.Close() })
 
