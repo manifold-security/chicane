@@ -26,14 +26,17 @@ The agent believes it found secrets and changed data. Your application never saw
 
 ## Why not just block?
 
-A `403 Forbidden` is feedback. It tells an autonomous agent its approach failed, so it rotates headers, switches tools and tries the next endpoint.
+A `403 Forbidden` is feedback. It tells an autonomous agent its approach failed, so it rotates headers, switches tools and tries the next endpoint. Meanwhile, real-world agentic intrusions move fast: in Microsoft's December 2026 CyberStrikeAI ISP analysis, attackers moved from first command to database credential harvesting in 7 minutes and to multi-host webshells and proxy relays in 13 minutes.
 
-A convincing `200 OK` gives it nothing to adapt to. Chicane lets defenders:
+Chicane does not replace your WAF, patching, secret hygiene or outbound egress controls. Those stay mandatory. Chicane adds the sub-7-minute tripwire, write-containment layer and WAF intel feeder (`chicane export-intel`) by exploiting the invariant autonomous agents still share: they read every response and test every credential they find.
+
+A convincing `200 OK` gives an agent nothing to adapt to. Chicane lets defenders:
 
 - Divert automated reconnaissance away from real infrastructure.
 - Burn the attacker's time, context window and token budget.
 - Trace synthetic credentials when they are reused from another session or IP.
 - Observe attempted writes without committing them.
+- Feed confirmed high-confidence IPs, CIDRs, JA4s and ASNs back into upstream WAFs and SIEMs.
 
 Every inline decision is deterministic. Defender LLM cost: `$0`.
 
@@ -157,7 +160,7 @@ Chicane is an extra layer, not a replacement for anything.
 - Touching a decoy does not prove the client is an AI agent.
 - The ForwardAuth mode (NGINX, Traefik, Caddy, HAProxy) sees headers only. It can block, but cannot serve decoy bodies or shadow writes. Use `proxy` or `serve` for those.
 
-Keep your authentication, authorization, WAF, rate limiting and patching. Start every deployment in `observe` mode and validate policies against real traffic before switching to `shadow`.
+Keep your authentication, authorization, WAF, rate limiting, patching, secret management (no plaintext secrets in config files) and deny-by-default server egress filtering. Start every deployment in `observe` mode and validate policies against real traffic before switching to `shadow`.
 
 ## Benchmarks
 
@@ -264,8 +267,8 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | Offline YAML 1.2, JSON Schema, import DAG, CEL, and Cedar compiler check |
 | `chicane audit-coverage --min-percent 100 <policy.yaml>` | Audit 7-phase kill-chain canary coverage and suggest collision-free decoy paths |
 | `chicane scaffold-decoy --from-url https://...` | Generate a brand-matched, zero-upstream `decoy_vhost` honeypot policy |
-| `chicane gen-lures` | Mint repo-safe `.env.local` / `.mcp.json` lures from a policy, or standalone `.env.decoy` lures with `--standalone` |
-| `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed high-confidence attacker IPs, CIDRs, and JA4s for upstream WAFs |
+| `chicane gen-lures` | Mint repo-safe `.env.local` / `.mcp.json` lures and frontend JS bundle canary snippets (`--include-js` / `--format js`) from a policy, or standalone `.env.decoy` lures with `--standalone` |
+| `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed high-confidence attacker IPs, CIDRs, JA4s, and ASNs for upstream WAFs |
 | `chicane kya-sign --policy ... --key-id ...` | Sign audience-bound v2 `X-KYA-*` request headers (`EXTPROC_KYA_SECRET`) |
 
 
