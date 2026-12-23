@@ -458,7 +458,7 @@
     "rules": {
       "type": "array",
       "maxItems": 128,
-      "description": "Optional declarative CEL predicate rules evaluated in order after KYA & DecisionBus.",
+      "description": "Optional declarative CEL predicate rules evaluated in order after KYA & DecisionBus, `observe` rules after all others.",
       "items": {
         "type": "object",
         "additionalProperties": false,

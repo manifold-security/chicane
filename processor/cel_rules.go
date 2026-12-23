@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"cmp"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -267,8 +268,8 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 	return out, nil
 }
 
-// CELRuleStage evaluates compiled CEL `when:` predicates in declaration order.
-// First matching rule wins. Fails open on any unexpected runtime evaluation error.
+// CELRuleStage evaluates compiled CEL `when:` predicates in declaration order, observe rules
+// after all others. First matching rule wins. Fails open on any unexpected runtime evaluation error.
 // Non-protected static assets matching `routing.static_prefixes` take the <5µs static fast-path
 // before headerStages run, so CEL rules evaluate dynamic and protected routes only.
 type CELRuleStage struct {
@@ -280,6 +281,15 @@ type CELRuleStage struct {
 	usesDecodedQuery bool
 }
 
+// evalOrder ranks the rule for evaluation: 0 for a rule that acts, 1 for one that only records or labels.
+func (r compiledCELRule) evalOrder() int {
+	if r.spec.Action == CELActionObserve {
+		return 1
+	}
+
+	return 0
+}
+
 func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbolethStage, rules []compiledCELRule) *CELRuleStage {
 	if len(rules) == 0 {
 		return nil
@@ -289,6 +299,13 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 		usesForm = usesForm || r.usesFormRendered
 		usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
 	}
+
+	// The first match ends evaluation, and an observe rule only records or labels. With observe
+	// rules last, a match on one cannot keep another rule from acting.
+	slices.SortStableFunc(rules, func(a, b compiledCELRule) int {
+		return cmp.Compare(a.evalOrder(), b.evalOrder())
+	})
+
 	return &CELRuleStage{
 		srv:              srv,
 		waster:           waster,
