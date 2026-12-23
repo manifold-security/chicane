@@ -63,6 +63,7 @@ type AttackerIntelRecord struct {
 	Reasons          []string  `json:"reasons"`
 	UserAgents       []string  `json:"user_agents,omitempty"`
 	JA4              string    `json:"ja4,omitempty"`
+	ASN              string    `json:"asn,omitempty"`
 	ActorClass       string    `json:"actor_class,omitempty"`
 	DisclosedModel   string    `json:"disclosed_model,omitempty"`
 	DisclosedHarness string    `json:"disclosed_harness,omitempty"`
@@ -319,7 +320,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 	}
 	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
 
-	var ua, ja4, actorClass, model, harness, plantID string
+	var ua, ja4, asn, actorClass, model, harness, plantID string
 	if rc != nil {
 		if rawUA := strings.TrimSpace(rc.Headers["user-agent"]); rawUA != "" {
 			ua = sanitizeLogValue(rawUA, 160)
@@ -327,6 +328,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		if attested := s.attestedSwarmJA4(rc); attested != "" {
 			ja4 = sanitizeLogValue(attested, 64)
 		}
+		asn = cmp.Or(rc.ClientASN, s.attestedASN(rc))
 		if rc.Actor.Class != "" {
 			actorClass = string(rc.Actor.Class)
 		}
@@ -353,6 +355,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 			HitCount:         1,
 			Reasons:          []string{cleanReason},
 			JA4:              ja4,
+			ASN:              asn,
 			ActorClass:       actorClass,
 			DisclosedModel:   model,
 			DisclosedHarness: harness,
@@ -379,6 +382,9 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
 		if rec.JA4 == "" && ja4 != "" {
 			rec.JA4 = ja4
+		}
+		if rec.ASN == "" && asn != "" {
+			rec.ASN = asn
 		}
 		if actorClass != "" && (rec.ActorClass == "" || actorClass == string(ActorAIAgent)) {
 			rec.ActorClass = actorClass
@@ -546,6 +552,9 @@ func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
 	}
 	if out.JA4 == "" && remote.JA4 != "" {
 		out.JA4 = remote.JA4
+	}
+	if out.ASN == "" && remote.ASN != "" {
+		out.ASN = remote.ASN
 	}
 	if remote.ActorClass != "" && (out.ActorClass == "" || remote.ActorClass == string(ActorAIAgent)) {
 		out.ActorClass = remote.ActorClass
@@ -958,8 +967,12 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 				"confidence":      conf,
 				"indicator_types": []string{"malicious-activity"},
 			}
-			if len(rec.Reasons) > 0 {
-				indicator["labels"] = rec.Reasons
+			labels := slices.Clone(rec.Reasons)
+			if rec.ASN != "" {
+				labels = append(labels, "asn:"+rec.ASN)
+			}
+			if len(labels) > 0 {
+				indicator["labels"] = labels
 			}
 			objects = append(objects, indicator)
 		}

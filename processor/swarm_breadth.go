@@ -17,7 +17,9 @@ const (
 	swarmWindowMs             = 60_000
 	swarmAlertCooldownMs      = 60_000
 	swarmIPJA4Threshold       = 6
+	swarmIdentityThreshold    = 8
 	swarmIPThreshold          = 12
+	swarmASNThreshold         = 24
 )
 
 type swarmSessionEntry struct {
@@ -371,6 +373,28 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	ijCount := ijRes.count
 	ijElevUntil := ijRes.elevatedUntilMs
 
+	// Track per-identity and per-ASN breadth in a dedicated advisory swarmTracker (separate LRU
+	// capacity from enforcement ip:/ij: buckets) and strictly as advisory telemetry/alert signals
+	// (never flipping rc.SwarmElevated for enforcing Cedar holds).
+	idKey := ""
+	idCount := 0
+	if s.advisorySwarm != nil {
+		if idHash := s.attestedIdentityHash(rc); idHash != "" {
+			idKey = "id:" + idHash
+			idCount = s.advisorySwarm.recordLocal(idKey, rc.SessionHash, nowMs, swarmIdentityThreshold, false).count
+		}
+	}
+
+	asnKey := ""
+	asnCount := 0
+	if asn := s.attestedASN(rc); asn != "" {
+		rc.ClientASN = asn
+		if s.advisorySwarm != nil {
+			asnKey = "asn:" + s.hmacTag("swarm:asn", asn)[:16]
+			asnCount = s.advisorySwarm.recordLocal(asnKey, rc.SessionHash, nowMs, swarmASNThreshold, false).count
+		}
+	}
+
 	routeTemplate := ""
 	if rc.EntityRoute != nil {
 		routeTemplate = rc.EntityRoute.routeTemplate
@@ -470,6 +494,15 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 		}
 	}
 
+	if idKey != "" {
+		rc.IdentityBreadthCount = idCount
+		rc.IdentityBreadthElevated = idCount >= swarmIdentityThreshold
+	}
+	if asnKey != "" {
+		rc.ASNBreadthCount = asnCount
+		rc.ASNBreadthElevated = asnCount >= swarmASNThreshold
+	}
+
 	if ja4Hash != "" {
 		switch {
 		case ijCount >= swarmIPJA4Threshold:
@@ -507,6 +540,14 @@ func (s *Server) recordSwarmBreadth(rc *RequestContext, ipHash, ja4Hash string, 
 	}
 	if ipCount >= swarmIPThreshold {
 		s.maybeEmitSwarmAlert(ipKey, "ip", ipCount, nowMs, meta)
+	}
+	if idKey != "" && idCount >= swarmIdentityThreshold && s.advisorySwarm != nil && !meta.suppressAlert && s.advisorySwarm.tryClaimAlert(idKey, nowMs) {
+		s.incSwarmBreadthAlert()
+		s.logSwarmAlert("identity", idCount, meta)
+	}
+	if asnKey != "" && asnCount >= swarmASNThreshold && s.advisorySwarm != nil && !meta.suppressAlert && s.advisorySwarm.tryClaimAlert(asnKey, nowMs) {
+		s.incSwarmBreadthAlert()
+		s.logSwarmAlert("asn", asnCount, meta)
 	}
 }
 

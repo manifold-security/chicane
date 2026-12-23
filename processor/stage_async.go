@@ -299,6 +299,20 @@ func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
 	s.enqueue(rc, bucketKey, advisoryOnly)
 }
 
+// enqueueErrorExplorationFollowUp dispatches a bounded, advisory-only follow-up evaluation when a
+// cookie-bound session newly crosses error-driven exploration thresholds on its response path,
+// using a dedicated per-session bucket so an earlier 3rd-request generic admission does not mask
+// the newly accumulated error-exploration evidence.
+func (s *AsyncDecisionStage) enqueueErrorExplorationFollowUp(rc *RequestContext) {
+	if s == nil || rc == nil || rc.SessionHash == "" || !rc.SessionCookieBound || !rc.ErrorExplorationFlagged {
+		return
+	}
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+		return
+	}
+	s.enqueue(rc, "err_explore:"+rc.SessionHash, true)
+}
+
 func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advisoryOnly bool) {
 	// 1. Skip enqueueing when the circuit breaker is open during an upstream evaluator outage.
 	if s.breaker.State() == gobreaker.StateOpen {
@@ -317,7 +331,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	}
 	// A prior generic classification lacks the subsequent confirmed action evidence.
 	reservation := rc.SessionHash
-	if advisoryOnly && rc.Trajectory.Score > 0 && bucketKey != "" {
+	if advisoryOnly && bucketKey != "" && (rc.Trajectory.Score > 0 || strings.HasPrefix(bucketKey, "err_explore:")) {
 		reservation = bucketKey
 	}
 	tok, claimed := s.claimInFlightWithBucket(reservation, bucketKey, advisoryOnly)
@@ -328,7 +342,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	res := s.admitLimiter.Reserve()
 	if !res.OK() || res.Delay() > 0 {
 		res.Cancel()
-		s.releaseInFlightWithBucket(rc.SessionHash, bucketKey, tok)
+		s.releaseInFlightWithBucket(reservation, bucketKey, tok)
 		s.srv.incAsyncRateLimited()
 		return
 	}
@@ -342,6 +356,13 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	actorClass := rc.Actor.Class
 	if rc.Actor.AdvisoryOnly {
 		actorClass = ActorUnknown
+	}
+	// Advisory-only identity/ASN breadth counts stay off enforcement-capable evaluator snapshots
+	// so busy shared ISPs or multi-egress API keys never influence shadow/voiding verdicts.
+	var advIdentityCount, advASNCount int
+	if advisoryOnly {
+		advIdentityCount = rc.IdentityBreadthCount
+		advASNCount = rc.ASNBreadthCount
 	}
 	enqueued := false
 	s.mu.Lock()
@@ -362,6 +383,9 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				StaticRatio:               float64(rc.StaticCount) / float64(max(total, 1)),
 				SwarmSessions:             rc.SwarmSessionCount,
 				SwarmScope:                rc.SwarmScope,
+				ClientASN:                 rc.ClientASN,
+				IdentityBreadthCount:      advIdentityCount,
+				ASNBreadthCount:           advASNCount,
 				SessionCookieBound:        rc.SessionCookieBound,
 				ReconTainted:              rc.HasSessionConfirmedReconTaint(),
 				CanaryIPTainted:           rc.HasEnforcedCanaryIPTaint(),
@@ -374,6 +398,9 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				HeaderIdentityConflict:    rc.HeaderIdentityConflict,
 				FetchMetadataConflict:     rc.FetchMetadataConflict,
 				HeadlessClientHints:       rc.HeadlessClientHints,
+				ErrorExplorationFlagged:   rc.ErrorExplorationFlagged,
+				ErrorExplorationRetries:   rc.ErrorExplorationRetries,
+				ErrorExplorationRoutes:    rc.ErrorExplorationRoutes,
 			},
 		}:
 			enqueued = true
@@ -384,7 +411,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	s.mu.Unlock()
 	if !enqueued {
 		res.Cancel()
-		s.releaseInFlightWithBucket(rc.SessionHash, bucketKey, tok)
+		s.releaseInFlightWithBucket(reservation, bucketKey, tok)
 	}
 }
 
@@ -620,6 +647,8 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 			if s.srv.logger != nil {
 				event := "async_evaluator_observe"
 				switch {
+				case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "err_explore:"):
+					event = "async_evaluator_error_exploration_advisory"
 				case item.advisoryOnly && snap.Trajectory.Score > 0:
 					event = "async_evaluator_trajectory_advisory"
 				case item.advisoryOnly:

@@ -89,7 +89,8 @@ type genLuresCmd struct {
 	PlantID    string `name:"plant-id" help:"Unique identifier for the host, laptop, or repository where these canary lures will be planted (defaults to web-01 with --standalone)."`
 	Domain     string `help:"Optional internal persona domain suffix for --standalone mode (defaults to internal.example)."`
 	Salt       string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
-	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json or env (prints only the dotenv lure contents)."`
+	IncludeJS  bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
+	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), or js (dead-code JS bundle snippet)."`
 	OutDir     string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
 
@@ -100,14 +101,23 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	eff = eff.withDefaults()
 	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
-	if format != "json" && format != "env" {
-		return fmt.Errorf("--format %q must be json or env", c.Format)
+	if format != "json" && format != "env" && format != "js" {
+		return fmt.Errorf("--format %q must be json, env, or js", c.Format)
 	}
 	outDir := strings.TrimSpace(c.OutDir)
-	if outDir != "" && format == "env" {
-		return errors.New("--format env cannot be combined with --out-dir (omit --out-dir to print dotenv lure to stdout)")
+	if c.IncludeJS && format == "env" {
+		return errors.New("--include-js cannot be combined with --format env (use --format js, --format json, or --out-dir)")
+	}
+	if outDir != "" {
+		switch format {
+		case "env":
+			return errors.New("--format env cannot be combined with --out-dir (omit --out-dir to print dotenv lure to stdout)")
+		case "js":
+			return errors.New("--format js cannot be combined with --out-dir (omit --out-dir to print JS lure to stdout, or replace --format js with --include-js)")
+		}
 	}
 
+	includeJS := c.IncludeJS || format == "js"
 	var (
 		pack *processor.LurePack
 		err  error
@@ -120,9 +130,10 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--salt is only valid with --policy (--standalone generates an offline unmonitored .env.decoy)")
 		}
 		pack, err = processor.GenerateStandaloneLurePack(processor.StandaloneLureOptions{
-			BaseURL: c.BaseURL,
-			PlantID: c.PlantID,
-			Domain:  c.Domain,
+			BaseURL:   c.BaseURL,
+			PlantID:   c.PlantID,
+			Domain:    c.Domain,
+			IncludeJS: includeJS,
 		})
 		if err != nil {
 			return err
@@ -149,9 +160,10 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			salt = os.Getenv("EXTPROC_HASH_SALT")
 		}
 		pack, err = processor.GenerateLurePack(pol, processor.LurePackOptions{
-			BaseURL: c.BaseURL,
-			PlantID: c.PlantID,
-			Salt:    salt,
+			BaseURL:   c.BaseURL,
+			PlantID:   c.PlantID,
+			Salt:      salt,
+			IncludeJS: includeJS,
 		})
 		if err != nil {
 			return err
@@ -171,6 +183,10 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	if format == "env" {
 		envContent := cmp.Or(pack.Files[".env.decoy"], pack.Files[".env.local"])
 		_, err = io.WriteString(eff.Stdout, envContent)
+		return err
+	}
+	if format == "js" {
+		_, err = io.WriteString(eff.Stdout, pack.Files["fallback-telemetry.js"])
 		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)
@@ -226,6 +242,7 @@ type scaffoldDecoyCmd struct {
 	CrossPolicyTaint bool     `name:"cross-policy-taint" default:"false" help:"Opt-in: enable cross-policy IP taint propagation to sibling policies in the same Router (verify trusted client-IP attribution first)."`
 	TaintTargets     []string `name:"taint-target" help:"Optional sibling policy name(s) to receive cross-policy IP taint (empty = all sibling policies)."`
 	TaintTTLSeconds  int      `name:"taint-ttl-seconds" help:"TTL in seconds for propagated cross-policy IP taint (60..86400; defaults to 1800 when --cross-policy-taint is enabled)."`
+	RobotsTraps      bool     `name:"robots-traps" default:"false" help:"Opt-in: list decoy paths as Disallow entries in /robots.txt to attract automated agents that probe disallowed routes."`
 	AllowPrivate     bool     `name:"allow-private" help:"Allow fetching loopback/private IPs with --from-url (for local lab testing only)."`
 	Out              string   `name:"out" help:"Output YAML file path (writes to stdout when omitted)."`
 }
@@ -257,15 +274,16 @@ func (c *scaffoldDecoyCmd) Run(opts *Options) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 	yamlBytes, res, err := processor.ScaffoldDecoyPolicyYAML(ctx, processor.ScaffoldOptions{
-		SourceURL:        c.FromURL,
-		HTMLContent:      htmlContent,
-		DecoyHosts:       c.Hosts,
-		PolicyName:       c.PolicyName,
-		SiteName:         c.SiteName,
-		CrossPolicyTaint: c.CrossPolicyTaint,
-		TaintTargets:     c.TaintTargets,
-		TaintTTLSeconds:  c.TaintTTLSeconds,
-		AllowPrivate:     c.AllowPrivate,
+		SourceURL:          c.FromURL,
+		HTMLContent:        htmlContent,
+		DecoyHosts:         c.Hosts,
+		PolicyName:         c.PolicyName,
+		SiteName:           c.SiteName,
+		CrossPolicyTaint:   c.CrossPolicyTaint,
+		TaintTargets:       c.TaintTargets,
+		TaintTTLSeconds:    c.TaintTTLSeconds,
+		IncludeRobotsTraps: c.RobotsTraps,
+		AllowPrivate:       c.AllowPrivate,
 	})
 	if err != nil {
 		return err

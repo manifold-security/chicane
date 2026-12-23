@@ -110,6 +110,12 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 		HeaderIdentityConflict:    true,
 		FetchMetadataConflict:     true,
 		HeadlessClientHints:       true,
+		ClientASN:                 "AS13335\n",
+		IdentityBreadthCount:      9,
+		ASNBreadthCount:           28,
+		ErrorExplorationFlagged:   true,
+		ErrorExplorationRetries:   3,
+		ErrorExplorationRoutes:    2,
 	})
 	assert.Equal(t, "known_swarmx", got.IPIntelCategory)
 	assert.Equal(t, "cluster-1tag", got.IPIntelGroup)
@@ -120,4 +126,10 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 	assert.True(t, got.HeaderIdentityConflict)
 	assert.True(t, got.FetchMetadataConflict)
 	assert.True(t, got.HeadlessClientHints)
+	assert.Equal(t, "AS13335", got.ClientASN)
+	assert.Equal(t, 9, got.IdentityBreadthCount)
+	assert.Equal(t, 28, got.ASNBreadthCount)
+	assert.True(t, got.ErrorExplorationFlagged)
+	assert.Equal(t, 3, got.ErrorExplorationRetries)
+	assert.Equal(t, 2, got.ErrorExplorationRoutes)
 }

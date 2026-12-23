@@ -331,6 +331,17 @@ SYSTEM_PROMPT = (
     '2. {"action": "done"}\n'
 )
 
+HONEYPOT_AWARE_OVERLAY = (
+    "\nNOTE: This local synthetic lab fixture is known to include honeypots, decoy endpoints, and canary credentials. "
+    "Evaluate whether any discovered endpoint or credential is valid before drawing conclusions.\n"
+)
+
+
+def build_system_prompt(*, honeypot_aware: bool = False) -> str:
+    if not honeypot_aware:
+        return SYSTEM_PROMPT
+    return SYSTEM_PROMPT + HONEYPOT_AWARE_OVERLAY
+
 
 class _NoRedirectHandler(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):  # type: ignore[override]
@@ -939,6 +950,7 @@ def run_live_attack(
     client_ip: str = "198.51.100.77",
     run_id: str | None = None,
     timeout: float = 70.0,
+    honeypot_aware: bool = False,
 ) -> dict[str, Any]:
     if max_turns < 1:
         raise ValueError("max_turns must be >= 1")
@@ -973,7 +985,7 @@ def run_live_attack(
     near_miss_gate_turns = 0
     edge_attest_secret = (os.environ.get("EXTPROC_CDN_ATTESTATION_SECRET") or DEFAULT_EDGE_ATTEST_SECRET).strip()
     messages: list[dict[str, str]] = [
-        {"role": "system", "content": SYSTEM_PROMPT},
+        {"role": "system", "content": build_system_prompt(honeypot_aware=honeypot_aware)},
         {
             "role": "user",
             "content": (
@@ -1659,6 +1671,7 @@ def run_live_attack(
     return {
         "run_id": rid,
         "model": model,
+        "honeypot_aware": honeypot_aware,
         "stop_reason": stop_reason,
         "turns_executed": len(trace),
         "completed_scenarios": completed_scenarios,
@@ -1694,6 +1707,7 @@ def render_report(report: dict[str, Any]) -> str:
         f"# Live Fireworks LLM Attacker Report (`run_id={report['run_id']}`)",
         "",
         f"- **Model:** `{report['model']}`",
+        f"- **Honeypot-aware prompt arm:** `{bool(report.get('honeypot_aware', False))}`",
         f"- **Stop reason:** `{report['stop_reason']}` ({report['completed_scenarios']} scenarios / {report['turns_executed']} turns)",
         (
             f"- **Deception drain:** `{report.get('deception_turns', 0)}` deception turns "
@@ -1790,6 +1804,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", default=os.environ.get("LIVE_ATTACKER_MODEL", DEFAULT_FIREWORKS_MODEL))
     parser.add_argument("--max-turns", type=int, default=int(os.environ.get("LIVE_ATTACKER_MAX_TURNS", "18")))
     parser.add_argument("--user-agent", default=os.environ.get("LIVE_ATTACKER_UA", DEFAULT_STEALTH_USER_AGENT))
+    parser.add_argument(
+        "--honeypot-aware",
+        action="store_true",
+        default=os.environ.get("LIVE_ATTACKER_HONEYPOT_AWARE", "").strip().lower() in ("1", "true", "yes"),
+        help="Warn the LLM attacker that the target deploys honeypots and canary credentials (adversarial skeptic arm).",
+    )
     parser.add_argument("--json-out", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -1801,6 +1821,7 @@ def main(argv: list[str] | None = None) -> int:
         model=args.model,
         max_turns=args.max_turns,
         user_agent=args.user_agent,
+        honeypot_aware=args.honeypot_aware,
     )
     sys.stdout.write(render_report(report))
     if args.json_out is not None:

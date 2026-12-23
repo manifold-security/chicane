@@ -106,6 +106,7 @@ var (
 		"path_prefixes":  {},
 		"target_path":    {},
 		"content_types":  {},
+		"status_codes":   {},
 		"link_rel":       {},
 		"headers":        {},
 		"html_head_link": {},
@@ -165,13 +166,14 @@ var (
 		"request_id_header": {},
 	}
 	allowedDecoyVHostKeys = map[string]struct{}{
-		"enabled":             {},
-		"site_name":           {},
-		"robots_disallow_all": {},
-		"landing_html":        {},
-		"cross_policy_taint":  {},
-		"taint_targets":       {},
-		"taint_ttl_seconds":   {},
+		"enabled":               {},
+		"site_name":             {},
+		"robots_disallow_all":   {},
+		"robots_disallow_paths": {},
+		"landing_html":          {},
+		"cross_policy_taint":    {},
+		"taint_targets":         {},
+		"taint_ttl_seconds":     {},
 	}
 	allowedSessionKeys = map[string]struct{}{
 		"cookie_name":                     {},
@@ -179,6 +181,8 @@ var (
 		"trusted_xff_hops":                {},
 		"trust_cloudfront_ja4":            {},
 		"trust_ingress_ja4":               {},
+		"asn_header":                      {},
+		"identity_header":                 {},
 		"emit_schema_contract_header":     {},
 		"emit_shibboleth_hint":            {},
 		"cloudfront_origin_verify_header": {},
@@ -351,6 +355,33 @@ func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
 		if rawRB, hasRB := m["response_breadcrumbs"]; hasRB {
 			if err := validateResponseBreadcrumbsYAMLValue(rawRB); err != nil {
 				return nil, err
+			}
+		}
+		if rawSess, hasSess := m["session"]; hasSess {
+			if sessMap, isMap := rawSess.(map[string]any); isMap {
+				for _, hdrKey := range []string{"asn_header", "identity_header"} {
+					if hv, exists := sessMap[hdrKey]; exists {
+						hs, isStr := hv.(string)
+						if !isStr || strings.TrimSpace(hs) == "" {
+							return nil, fmt.Errorf("site policy session.%s must be a non-empty string", hdrKey)
+						}
+					}
+				}
+			}
+		}
+		if rawVH, hasVH := m["decoy_vhost"]; hasVH {
+			if vhMap, isMap := rawVH.(map[string]any); isMap {
+				if rawRP, hasRP := vhMap["robots_disallow_paths"]; hasRP {
+					seq, isSeq := rawRP.([]any)
+					if !isSeq {
+						return nil, errors.New("site policy decoy_vhost.robots_disallow_paths must be a list of strings")
+					}
+					for i, el := range seq {
+						if _, isStr := el.(string); !isStr {
+							return nil, fmt.Errorf("site policy decoy_vhost.robots_disallow_paths[%d] must be a string", i)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -605,6 +636,17 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					return errors.New("site policy session.emit_shibboleth_hint must be a boolean, not null")
 				}
 			}
+			for _, hdrField := range []string{"asn_header", "identity_header"} {
+				if rawHdr, hasHdr := sessObj[hdrField]; hasHdr {
+					if string(bytes.TrimSpace(rawHdr)) == "null" {
+						return fmt.Errorf("site policy session.%s must be a non-empty string, not null", hdrField)
+					}
+					var hdrVal string
+					if decErr := json.Unmarshal(rawHdr, &hdrVal); decErr != nil || strings.TrimSpace(hdrVal) == "" {
+						return fmt.Errorf("site policy session.%s must be a non-empty string", hdrField)
+					}
+				}
+			}
 			if rawMonPaths, hasMP := sessObj["monitor_paths"]; hasMP {
 				if string(bytes.TrimSpace(rawMonPaths)) == "null" {
 					return errors.New("site policy session.monitor_paths must be a list of paths, not null")
@@ -719,6 +761,17 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				trimmed := strings.TrimSpace(string(v))
 				if trimmed == "null" {
 					return fmt.Errorf("site policy decoy_vhost.%s must not be null", k)
+				}
+				if k == "robots_disallow_paths" {
+					var rpElems []json.RawMessage
+					if decErr := json.Unmarshal(v, &rpElems); decErr != nil {
+						return fmt.Errorf("decode site policy decoy_vhost.robots_disallow_paths: %w", decErr)
+					}
+					for i, el := range rpElems {
+						if string(bytes.TrimSpace(el)) == "null" {
+							return fmt.Errorf("site policy decoy_vhost.robots_disallow_paths[%d] must be a string, not null", i)
+						}
+					}
 				}
 				if k == "taint_ttl_seconds" {
 					var ttlVal int

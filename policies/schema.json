@@ -127,6 +127,20 @@
           "default": false,
           "description": "Opt-in flag to treat X-JA4 / X-TLS-JA4 as ingress-attested fingerprints for IP+JA4 swarm breadth tracking. Enable only when the reverse proxy strips and overwrites both headers on every inbound request."
         },
+        "asn_header": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Opt-in ingress-attested header carrying the client Autonomous System Number (e.g. cf-ipasn or x-client-asn) for ASN-level swarm breadth tracking and attacker intel enrichment. Enable only when your CDN or reverse proxy strips and overwrites this header."
+        },
+        "identity_header": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Opt-in ingress-attested header carrying an authenticated account or API key identifier (e.g. x-authenticated-user or x-api-key-id) for per-identity swarm breadth tracking across rotating proxy IPs. Enable only when your auth proxy overwrites this header."
+        },
         "emit_schema_contract_header": {
           "type": "boolean",
           "default": true,
@@ -1087,6 +1101,18 @@
         "enabled": { "type": "boolean", "default": false },
         "site_name": { "type": "string", "maxLength": 80 },
         "robots_disallow_all": { "type": "boolean", "default": true },
+        "robots_disallow_paths": {
+          "type": "array",
+          "maxItems": 16,
+          "uniqueItems": true,
+          "description": "Optional decoy paths emitted as explicit Disallow entries in /robots.txt (without tainting polite crawlers on /robots.txt) to lure automated agents that probe disallowed routes.",
+          "items": {
+            "type": "string",
+            "minLength": 2,
+            "maxLength": 128,
+            "pattern": "^/[!-~]+$"
+          }
+        },
         "landing_html": {
           "type": "string",
           "maxLength": 65536,
@@ -1230,6 +1256,17 @@
             "minLength": 3,
             "maxLength": 128,
             "pattern": "^[a-z0-9][a-z0-9!#$&^_.+-]*/[a-z0-9][a-z0-9!#$&^_.+-]*$"
+          }
+        },
+        "status_codes": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 4,
+          "uniqueItems": true,
+          "description": "Optional HTTP response status codes eligible for this breadcrumb (defaults to [200]; 400, 404, and 422 emit header-only breadcrumbs).",
+          "items": {
+            "type": "integer",
+            "enum": [200, 400, 404, 422]
           }
         },
         "link_rel": {

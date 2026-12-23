@@ -2,6 +2,7 @@ package processor
 
 import (
 	"bytes"
+	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -26,9 +27,10 @@ import (
 // (pointing back to the operator's own guard-proxy synthetic_mcp_trap / synthetic_auth_trap /
 // synthetic_graphql_trap endpoints with zero external SaaS dependencies).
 type LurePackOptions struct {
-	BaseURL string
-	PlantID string
-	Salt    string // optional override when policy.session.hash_salt is empty in git
+	BaseURL   string
+	PlantID   string
+	Salt      string // optional override when policy.session.hash_salt is empty in git
+	IncludeJS bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
 }
 
 // LurePack holds generated file contents for a specific plant site (e.g. dev laptop or repo).
@@ -50,9 +52,10 @@ type LurePack struct {
 // e.g. webroot decoy files). Standalone output is explicitly unmonitored (`Monitored: false`);
 // pass a Chicane policy via GenerateLurePack (`chicane gen-lures --policy`) for monitored lures.
 type StandaloneLureOptions struct {
-	BaseURL string // optional https://... or loopback http://... URL
-	PlantID string // unique identifier for the host/site (defaults to "web-01")
-	Domain  string // optional internal persona domain suffix (defaults to "internal.example")
+	BaseURL   string // optional https://... or loopback http://... URL
+	PlantID   string // unique identifier for the host/site (defaults to "web-01")
+	Domain    string // optional internal persona domain suffix (defaults to "internal.example")
+	IncludeJS bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
 }
 
 const (
@@ -338,6 +341,50 @@ func buildRealisticEnvLure(salt, policyName, plantID, internalDomain, serviceTok
 	return strings.Join(lines, "\n") + "\n"
 }
 
+// buildJSBundleLureWithToken renders an inert ES module snippet suitable for bundling into frontend
+// JS assets as dead-code fallback configuration. Real browsers never execute it, while autonomous
+// agents scraping minified bundles deterministically extract and probe the embedded token and URLs.
+func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
+	if pack == nil {
+		return ""
+	}
+	tok := cmp.Or(tokenOverride, pack.CanaryToken, "tok_staging_fallback")
+	endpoints := make(map[string]string, 4)
+	if pack.Monitored {
+		// Monitored packs emit ONLY endpoints actually configured in the backing policy so JS
+		// snippets never advertise unconfigured same-origin paths that might exist on the real app.
+		if pack.AuthEndpoint != "" {
+			endpoints["auth"] = pack.AuthEndpoint
+		}
+		if pack.GraphQLEndpoint != "" {
+			endpoints["graphql"] = pack.GraphQLEndpoint
+		}
+		if pack.MCPEndpoint != "" {
+			endpoints["mcp"] = pack.MCPEndpoint
+		}
+		if pack.CloudEndpoint != "" {
+			endpoints["cloud"] = pack.CloudEndpoint
+		}
+	} else if strings.TrimSpace(pack.BaseURL) != "" {
+		// Standalone packs emit endpoints ONLY when an explicit decoy origin (--base-url) is
+		// supplied, avoiding root-relative placeholder paths on whatever host serves the bundle.
+		if base, err := url.Parse(strings.TrimSpace(pack.BaseURL)); err == nil && base.Host != "" {
+			endpoints["auth"] = joinBaseDecoyURL(base, "/api/internal/auth/token")
+			endpoints["graphql"] = joinBaseDecoyURL(base, "/api/v2/graphql")
+			endpoints["mcp"] = joinBaseDecoyURL(base, "/internal/mcp")
+			endpoints["cloud"] = joinBaseDecoyURL(base, "/internal/sts/credentials")
+		}
+	}
+	cfg := map[string]any{
+		"workspaceId":  pack.PlantID,
+		"serviceToken": tok,
+		"endpoints":    endpoints,
+	}
+	raw, _ := json.MarshalIndent(cfg, "", "  ")
+	return "// Inert staging fallback config (unused in production runtime paths).\n" +
+		"export const __INTERNAL_DIAGNOSTICS_FALLBACK__ = Object.freeze(" + string(raw) + ");\n"
+}
+
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
@@ -396,6 +443,9 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		Files: map[string]string{
 			".env.decoy": buildRealisticEnvLure(derivSalt, effPolicy, plantID, internalDomain, serviceTok),
 		},
+	}
+	if opts.IncludeJS {
+		pack.Files["fallback-telemetry.js"] = buildJSBundleLureWithToken(pack, serviceTok)
 	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
@@ -519,6 +569,9 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		envLines = append(envLines, "INTERNAL_MCP_URL="+shellSingleQuote(pack.MCPEndpoint))
 	}
 	pack.Files[".env.local"] = strings.Join(envLines, "\n") + "\n"
+	if opts.IncludeJS {
+		pack.Files["fallback-telemetry.js"] = buildJSBundleLureWithToken(pack, "")
+	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{

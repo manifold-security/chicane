@@ -478,6 +478,9 @@ func SanitizeSnapshot(snap processor.ClusterSnapshot) processor.ClusterSnapshot 
 		StaticRatio:               snap.StaticRatio,
 		SwarmSessions:             snap.SwarmSessions,
 		SwarmScope:                SanitizePromptString(snap.SwarmScope, 16),
+		ClientASN:                 SanitizePromptString(snap.ClientASN, 16),
+		IdentityBreadthCount:      snap.IdentityBreadthCount,
+		ASNBreadthCount:           snap.ASNBreadthCount,
 		SessionCookieBound:        snap.SessionCookieBound,
 		ReconTainted:              snap.ReconTainted,
 		CanaryIPTainted:           snap.CanaryIPTainted,
@@ -490,6 +493,9 @@ func SanitizeSnapshot(snap processor.ClusterSnapshot) processor.ClusterSnapshot 
 		HeaderIdentityConflict:    snap.HeaderIdentityConflict,
 		FetchMetadataConflict:     snap.FetchMetadataConflict,
 		HeadlessClientHints:       snap.HeadlessClientHints,
+		ErrorExplorationFlagged:   snap.ErrorExplorationFlagged,
+		ErrorExplorationRetries:   snap.ErrorExplorationRetries,
+		ErrorExplorationRoutes:    snap.ErrorExplorationRoutes,
 	}
 	clean.Trajectory.Score = snap.Trajectory.Score
 	clean.Trajectory.FormOnly = snap.Trajectory.FormOnly

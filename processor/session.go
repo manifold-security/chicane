@@ -85,6 +85,9 @@ func (s *Server) canonicalSampleEntry(rc *RequestContext) string {
 }
 
 func (s *Server) updateSessionTelemetry(rc *RequestContext) {
+	if rc.RequestArrivedAt.IsZero() {
+		rc.RequestArrivedAt = time.Now()
+	}
 	sh := s.shardFor(rc.SessionHash)
 	rc.Shard = sh
 
@@ -118,7 +121,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	// without forwarded address metadata), keep telemetry ephemeral so unrelated clients
 	// sharing a User-Agent never collide on shared session state or shadow markers.
 	if rc.SessionHash == "" {
-		nowSec := float64(time.Now().UnixNano()) / 1e9
+		nowSec := float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 		tel := &SessionTelemetry{}
 		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
 		if disclosedModel != "" {
@@ -178,6 +181,11 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		tel.AttackWaveTainted = false
 		tel.AttackWaveExpiresAt = time.Time{}
 	}
+	// Expire stale 60s error-exploration slots before copying fields and classifying so clients
+	// resuming clean traffic do not remain flagged on old errors.
+	if tel.errorExploreCount > 0 || tel.ErrorExplorationFlagged {
+		_, _ = tel.pruneErrorExploration(nowSec)
+	}
 	// Slide the 30-minute idle TTL in-place under the single shard lock (zero inner mutex or 2nd clock call).
 	sh.sessions.Add(rc.SessionHash, ttlEntry[*SessionTelemetry]{val: tel, expiresAtNano: expNano})
 	rc.Telemetry = tel
@@ -198,6 +206,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.CanaryTripped = tel.CanaryTripped
 	rc.ReconConfirmed = tel.ReconConfirmed
 	rc.AttackWaveTainted = tel.AttackWaveTainted
+	rc.ErrorExplorationFlagged = tel.ErrorExplorationFlagged
+	rc.ErrorExplorationRetries = tel.ErrorExplorationRetries
+	rc.ErrorExplorationRoutes = tel.ErrorExplorationRoutes
 	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 	if declaredOffensiveHarness != "" && !rc.SessionCookieBound && rc.Actor.Class != ActorAIAgent {
 		rc.Actor = ActorVerdict{

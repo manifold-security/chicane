@@ -405,6 +405,7 @@ type Stats struct {
 	BreadcrumbsInjected        atomic.Int64
 	SwarmBreadthAlerts         atomic.Int64
 	AttackWaveAlerts           atomic.Int64
+	ErrorExplorationAlerts     atomic.Int64
 	Labyrinth404Decoys         atomic.Int64
 	NearMissGateSteps          atomic.Int64
 	SyntheticAuthTokensMinted  atomic.Int64
@@ -514,6 +515,7 @@ type Server struct {
 	canaryIPTaint            *canaryIPTaintStore
 	canaryIPMirrorEnabled    bool
 	swarm                    *swarmTracker
+	advisorySwarm            *swarmTracker
 	attackWave               *attackWaveTracker
 	nearMissGateMu           sync.Mutex
 	nearMissGates            *ttlCache[string, nearMissGateState]
@@ -690,6 +692,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		attackerIntel:               newAttackerIntelStore(intelHook),
 		ownedIntelWebhook:           ownedIntelHook,
 		swarm:                       newSwarmTracker(),
+		advisorySwarm:               newSwarmTracker(),
 		attackWave:                  newAttackWaveTracker(),
 		nearMissGates:               mustNewTTLCache[string, nearMissGateState](maxTrackedNearMissGates, nearMissGateTTL),
 		deceptionDelaySem:           make(chan struct{}, maxConcurrentDeceptionDelays),
@@ -1657,6 +1660,47 @@ func (s *Server) attestedSwarmJA4(rc *RequestContext) string {
 	return ""
 }
 
+// normalizeASN canonicalizes a positive 32-bit Autonomous System Number ("13335" or "AS13335")
+// into "AS<uint32>", rejecting malformed or zero values so cardinality stays strictly bounded.
+func normalizeASN(raw string) string {
+	s := strings.TrimSpace(raw)
+	if len(s) >= 2 && (s[0] == 'A' || s[0] == 'a') && (s[1] == 'S' || s[1] == 's') {
+		s = s[2:]
+	}
+	if len(s) == 0 || len(s) > 10 {
+		return ""
+	}
+	n, err := strconv.ParseUint(s, 10, 32)
+	if err != nil || n == 0 {
+		return ""
+	}
+	return "AS" + strconv.FormatUint(n, 10)
+}
+
+// attestedASN returns the canonical client ASN ONLY when the policy explicitly opts into
+// session.asn_header (meaning the CDN or reverse proxy strips and overwrites that header).
+func (s *Server) attestedASN(rc *RequestContext) string {
+	if s == nil || rc == nil || s.pol.Session.ASNHeader == "" {
+		return ""
+	}
+	hdr := strings.ToLower(strings.TrimSpace(s.pol.Session.ASNHeader))
+	return normalizeASN(rc.Headers[hdr])
+}
+
+// attestedIdentityHash returns a policy-salted HMAC pseudonym for an ingress-attested account or
+// API-key identifier ONLY when session.identity_header is explicitly configured.
+func (s *Server) attestedIdentityHash(rc *RequestContext) string {
+	if s == nil || rc == nil || s.pol.Session.IdentityHeader == "" {
+		return ""
+	}
+	hdr := strings.ToLower(strings.TrimSpace(s.pol.Session.IdentityHeader))
+	raw := strings.TrimSpace(rc.Headers[hdr])
+	if raw == "" || len(raw) > 128 {
+		return ""
+	}
+	return s.hmacTag("swarm:id", raw)[:24]
+}
+
 // PublishDecision inserts a canonical ActiveDecision into the local LRU and mirrors it to Valkey.
 func (s *Server) PublishDecision(dec ActiveDecision) bool {
 	ok, _ := s.decisions.Publish(dec, time.Now())
@@ -1694,6 +1738,7 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"canary_token_replays":         s.stats.CanaryTokenReplays.Load(),
 		"swarm_breadth_alerts":         s.stats.SwarmBreadthAlerts.Load(),
 		"attack_wave_alerts":           s.stats.AttackWaveAlerts.Load(),
+		"error_exploration_alerts":     s.stats.ErrorExplorationAlerts.Load(),
 		"labyrinth_404_decoys":         s.stats.Labyrinth404Decoys.Load(),
 		"near_miss_gate_steps":         s.stats.NearMissGateSteps.Load(),
 		"synthetic_auth_tokens_minted": s.stats.SyntheticAuthTokensMinted.Load(),

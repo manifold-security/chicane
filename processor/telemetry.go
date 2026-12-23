@@ -55,6 +55,11 @@ func (s *Server) incAttackWaveAlert() {
 	s.metrics.attackWaveAlerts.Inc()
 }
 
+func (s *Server) incErrorExplorationAlert() {
+	s.stats.ErrorExplorationAlerts.Add(1)
+	s.metrics.errorExplorationAlerts.Inc()
+}
+
 func (s *Server) incLabyrinth404Decoy() {
 	s.stats.Labyrinth404Decoys.Add(1)
 	s.metrics.labyrinth404Decoys.Inc()

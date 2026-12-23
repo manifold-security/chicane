@@ -616,6 +616,7 @@ func (s *Server) evaluateResponseCore(
 			wasAlreadyFlagged = true
 		}
 		s.recordAttackWaveOnResponse(rc, statusCode, now)
+		s.recordErrorExplorationOnResponse(rc, statusCode, now)
 		if allowLabyrinthReplace && !rc.BypassFurther {
 			if imm := s.maybeBuild404LabyrinthResponse(rc, statusCode, wasAlreadyFlagged); imm != nil {
 				return nil, imm
