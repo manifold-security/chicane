@@ -581,7 +581,6 @@ func (s *Server) evaluateResponseCore(
 		s.entityGraphStage.OnResponseStatus(rc, statusCode)
 	}
 	s.recordMediumSignalsOnResponse(rc, statusCode, now)
-	s.recordJA4CampaignCleanResponse(rc, statusCode, now)
 	// Apply deferred StaticCount/DynamicCount credit for static-prefixed .map requests only once
 	// upstream confirms the status code (2xx or 304 Not Modified revalidation -> static; 4xx/5xx -> dynamic)
 	// so concurrent session requests never observe provisional human credit from a missing *.js.map probe.
@@ -643,6 +642,9 @@ func (s *Server) evaluateResponseCore(
 			}
 		}
 	}
+	// Record clean JA4 baseline sightings only after 404 labyrinth replacement so diverted
+	// requests cannot contribute to the campaign's regular-client exemptions.
+	s.recordJA4CampaignCleanResponse(rc, statusCode, now)
 	// Pending responses cannot grant form proof, issue aliases or seed a completed trajectory.
 	completed := completed2xx(statusCode) && !rc.EntityHoldBlocked && !rc.mutationStaged()
 	// When Redis is enabled, keep local and shared expiries strictly aligned: only extend the expiry when

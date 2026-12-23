@@ -139,11 +139,11 @@ type ja4FingerprintState struct {
 	cleanSightings map[string]cleanRegularSighting // ipHash -> earliest + latest clean non-403 sighting
 	newestCleanKey string                          // cached newest firstSeen entry for O(1) fast rejection when full
 	newestCleanTS  time.Time
+	lastStalePrune time.Time            // rate-limits stale-slot reclamation scans when full
 	taintedBurst   map[string]time.Time // ipHash -> recent high-confidence taint sighting
 	arrivalBurst   map[string]time.Time // ipHash -> recent non-regular arrival while another JA4 is escalated
 	quietUntil     time.Time            // burst dedup or commonality cooldown
 	escalatedUntil time.Time
-	frozenUntil    time.Time // prevents attacker IPs from aging into regulars for 24h after escalation
 }
 
 type ja4CampaignDecision struct {
@@ -157,8 +157,9 @@ type ja4CampaignDecision struct {
 
 // ja4CampaignTracker detects rotating-proxy multi-IP attacks sharing an attested JA4 fingerprint
 // and enforces warmup, commonality, hourly-cap, and regular-IP exemption safety bounds.
-// Active escalations and their frozen regulars live in `active` outside the `byJA4` LRU so
-// fingerprint churn can never evict an active campaign or its regular exemptions before expiry.
+// Active escalations, their frozen regulars, and 24h admission freezes live outside the `byJA4`
+// LRU so fingerprint churn can never evict an active campaign, its regular exemptions, or its
+// post-escalation freeze before expiry.
 type ja4CampaignTracker struct {
 	mu                 sync.Mutex
 	cfg                JA4CampaignConfig
@@ -167,6 +168,7 @@ type ja4CampaignTracker struct {
 	actedIPs           *simplelru.LRU[string, time.Time] // ipHash -> expiry (24h)
 	hourlyEscalations  []time.Time
 	active             map[string]*activeJA4Campaign // ja4Hash -> active escalation + frozen regulars
+	frozen             map[string]time.Time          // ja4Hash -> 24h new-regular admission freeze deadline
 	maxCleanTrackedCap int
 }
 
@@ -186,6 +188,7 @@ func newJA4CampaignTracker(cfg JA4CampaignConfig, startedAt time.Time) *ja4Campa
 		byJA4:              byJA4,
 		actedIPs:           actedIPs,
 		active:             map[string]*activeJA4Campaign{},
+		frozen:             map[string]time.Time{},
 		maxCleanTrackedCap: cleanCap,
 	}
 }
@@ -219,12 +222,21 @@ func (t *ja4CampaignTracker) markActedLocked(ipHash string, now time.Time) {
 	t.actedIPs.Add(ipHash, now.Add(ja4ActedIPTTL))
 }
 
-func (t *ja4CampaignTracker) hasActiveEscalationLocked(now time.Time) bool {
+func (t *ja4CampaignTracker) sweepExpiredLocked(now time.Time) {
 	for k, camp := range t.active {
 		if !now.Before(camp.expiresAt) {
 			delete(t.active, k)
 		}
 	}
+	for k, exp := range t.frozen {
+		if !now.Before(exp) {
+			delete(t.frozen, k)
+		}
+	}
+}
+
+func (t *ja4CampaignTracker) hasActiveEscalationLocked(now time.Time) bool {
+	t.sweepExpiredLocked(now)
 	return len(t.active) > 0
 }
 
@@ -252,11 +264,9 @@ func (t *ja4CampaignTracker) RecordClean(ja4Hash, ipHash string, now time.Time) 
 		return
 	}
 	st := t.getOrCreateLocked(ja4Hash)
-	// Do not admit new regulars while a 24h post-escalation freeze window is active so attacker IPs
-	// seen during a campaign cannot age into regulars for a subsequent wave.
-	if now.Before(st.frozenUntil) {
-		return
-	}
+	// Always refresh existing regulars' lastSeen even during a 24h post-escalation freeze so
+	// actively visiting exempt clients never go stale across a freeze window (without changing
+	// any active campaign's frozen snapshot or admitting new IPs).
 	if existing, exists := st.cleanSightings[ipHash]; exists {
 		if now.After(existing.lastSeen) {
 			existing.lastSeen = now
@@ -269,6 +279,32 @@ func (t *ja4CampaignTracker) RecordClean(ja4Hash, ipHash string, now time.Time) 
 		}
 		st.cleanSightings[ipHash] = existing
 		return
+	}
+	// Do not admit new regulars while a 24h post-escalation freeze window is active so attacker IPs
+	// seen during a campaign cannot age into regulars for a subsequent wave.
+	if freezeExp, frozen := t.frozen[ja4Hash]; frozen {
+		if now.Before(freezeExp) {
+			return
+		}
+		delete(t.frozen, ja4Hash)
+	}
+	if len(st.cleanSightings) >= t.maxCleanTrackedCap {
+		// Reclaim expired sightings (>24h idle) at most once per minute when full so replacement
+		// legitimate clients are not permanently starved by departed baselines.
+		if st.lastStalePrune.IsZero() || now.Sub(st.lastStalePrune) >= time.Minute {
+			staleCutoff := now.Add(-ja4ActedIPTTL)
+			removed := false
+			for k, sight := range st.cleanSightings {
+				if sight.lastSeen.Before(staleCutoff) {
+					delete(st.cleanSightings, k)
+					removed = true
+				}
+			}
+			st.lastStalePrune = now
+			if removed {
+				st.refreshNewestClean()
+			}
+		}
 	}
 	if len(st.cleanSightings) >= t.maxCleanTrackedCap {
 		// O(1) fast path: when full and incoming sighting is not strictly older than the cached
@@ -543,8 +579,9 @@ func (t *ja4CampaignTracker) tryEscalateLocked(
 	ttl := t.cfg.effectiveTTL()
 	action := t.cfg.effectiveAction()
 	exp := now.Add(ttl)
+	t.sweepExpiredLocked(now)
 	st.escalatedUntil = exp
-	st.frozenUntil = now.Add(ja4ActedIPTTL)
+	t.frozen[ja4Hash] = now.Add(ja4ActedIPTTL)
 	t.hourlyEscalations = append(t.hourlyEscalations, now)
 	t.active[ja4Hash] = &activeJA4Campaign{
 		expiresAt:      exp,
@@ -627,6 +664,7 @@ func (s *Server) recordJA4CampaignCleanResponse(rc *RequestContext, statusCode i
 		return
 	}
 	if statusCode == http.StatusForbidden ||
+		rc.StaticFastPath ||
 		rc.DeceptionResponse ||
 		rc.CanaryTripped ||
 		rc.ReconConfirmed ||
@@ -661,8 +699,8 @@ func hasSecondToolCascadeSignal(rc *RequestContext) bool {
 		rc.FetchMetadataConflict ||
 		rc.HeadlessClientHints ||
 		rc.HasEnforcedCanaryIPTaint() ||
-		rc.Actor.Class == ActorAIAgent ||
-		rc.Actor.Class == ActorClassicScript
+		rc.SeveralSignsFlagged ||
+		rc.Actor.Class == ActorAIAgent
 }
 
 func (s *Server) checkJA4SecondToolCascade(rc *RequestContext, ja4Hash, ipHash string, now time.Time) {

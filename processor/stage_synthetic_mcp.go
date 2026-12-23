@@ -892,9 +892,15 @@ func (s *SyntheticMCPTrapStage) mcpSessionCandidateSeeds(rc *RequestContext) []s
 
 // mcpSessionID mints a fresh, caller-bound, statelessly HMAC-authenticated RFC 4122 UUIDv4 per
 // `initialize` so distinct initializations receive unique IDs bound to the caller scope that any
-// replica sharing HASH_SALT can verify in constant time.
+// replica sharing HASH_SALT can verify in constant time. Uses the first candidate verification seed
+// so cookie-less IPv6 callers stay exact-host bound even when /64 actor bucketing is enabled.
 func (s *SyntheticMCPTrapStage) mcpSessionID(rc *RequestContext, mcp syntheticMCPRuntime) string {
-	seed := s.srv.callerPersonaSeed(rc)
+	var seed string
+	if seeds := s.mcpSessionCandidateSeeds(rc); len(seeds) > 0 {
+		seed = seeds[0]
+	} else {
+		seed = s.srv.callerPersonaSeed(rc)
+	}
 	var b [16]byte
 	if _, err := rand.Read(b[:8]); err != nil {
 		// Fallback to deterministic tag if CSPRNG were ever unavailable.

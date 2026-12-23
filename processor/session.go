@@ -132,17 +132,40 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		nowSec := float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 		tel := &SessionTelemetry{}
 		tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+		var (
+			triggeredMedSignals []string
+			severalJustFired    bool
+			activeMedNames      []string
+		)
 		if rc.TLSNameMismatch {
-			_, _, _ = tel.recordMediumSignal(mediumSignalTLSNameMismatch, nowSec)
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalTLSNameMismatch, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalTLSNameMismatch.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
 		}
 		if rc.HandmadeMozillaUA {
-			_, _, _ = tel.recordMediumSignal(mediumSignalHandmadeMozillaUA, nowSec)
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalHandmadeMozillaUA, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalHandmadeMozillaUA.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
 		}
 		if hasHeaderAnomaly {
-			_, _, _ = tel.recordMediumSignal(mediumSignalHeaderAnomaly, nowSec)
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalHeaderAnomaly, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalHeaderAnomaly.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
 		}
 		rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
 		anomalies.severalSigns = tel.SeveralSignsFlagged
+		if severalJustFired {
+			activeMedNames = tel.activeMediumSignalNames()
+		}
 		if disclosedModel != "" {
 			tel.DisclosedModel = disclosedModel
 			s.incShibbolethDisclosure()
@@ -161,6 +184,17 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
 		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
+		for _, sigName := range triggeredMedSignals {
+			s.incBehavioralSignal(sigName)
+		}
+		if severalJustFired {
+			s.incSeveralSignsAlert()
+			s.logTelemetry(
+				rc,
+				"several_signs_detected",
+				slog.String("defense.medium_signals", strings.Join(activeMedNames, ",")),
+			)
+		}
 		if rc.DeclaredAssessment {
 			s.logTelemetry(rc, "artex_assessment_announced")
 		}
@@ -180,6 +214,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		tel = &SessionTelemetry{}
 	}
 	tel.recordWithDeferredStatic(nowSec, rc.IsStatic, rc.DeferStaticCredit, hasSecFetch, ua, uaInfo)
+	// Expire medium signals older than the 1-hour window before evaluating current ingress signals.
+	tel.pruneMediumSignals(nowSec)
 	var (
 		triggeredMedSignals []string
 		severalJustFired    bool

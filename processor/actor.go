@@ -208,6 +208,7 @@ type SessionTelemetry struct {
 	mediumSignalMask           uint16
 	mediumSignalLastSec        [numMediumSignals]float64
 	SeveralSignsFlagged        bool
+	severalSignsAlerted        bool
 	spaSweepSlots              *[spaSweepMaxSlots]spaSweepSlot
 	spaSweepCount              int
 	refusedPostSlots           *[refusedPostMaxSlots]refusedPostSlot
@@ -504,6 +505,16 @@ func classifyUAInfo(ua string) uaClassInfo {
 
 func classifyUAUncached(trimmed string) uaClassInfo {
 	uaLow := strings.ToLower(trimmed)
+	info := classifyUACore(trimmed, uaLow)
+	// Keep assessment announcements strictly advisory without suppressing any scanner, crawler,
+	// or AI-provider classification that also appears in the User-Agent string.
+	if strings.HasPrefix(uaLow, announcedAssessmentUAPrefix) {
+		info.declaredAssessment = true
+	}
+	return info
+}
+
+func classifyUACore(trimmed, uaLow string) uaClassInfo {
 	for _, pref := range offensiveAgentUAPrefixes {
 		if strings.HasPrefix(uaLow, pref) {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
@@ -514,15 +525,6 @@ func classifyUAUncached(trimmed string) uaClassInfo {
 	for _, mark := range offensiveAgentUASubstrings {
 		if containsProductToken(nonURLLow, mark) {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
-		}
-	}
-	// Keep assessment announcements strictly advisory: log DeclaredAssessment without
-	// self-escalating the UA class or contributing to enforcing JA4 cascades.
-	declaredAssessment := strings.HasPrefix(uaLow, announcedAssessmentUAPrefix)
-	if declaredAssessment {
-		return uaClassInfo{
-			kind:               uaKindNone,
-			declaredAssessment: true,
 		}
 	}
 	matchedAICrawler := false

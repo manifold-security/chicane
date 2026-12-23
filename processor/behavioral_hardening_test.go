@@ -137,6 +137,55 @@ func TestIPv6Slash64BucketingAndAllowlistOverlap(t *testing.T) {
 		assert.Nil(t, rcOtherHost.ActiveDecision)
 	})
 
+	t.Run("cookieless IPv6 MCP initialize and tools/list round-trip stays exact-host bound", func(t *testing.T) {
+		t.Parallel()
+		pol := newBehavioralHardeningPolicy(t, func(p *PolicySubset) {
+			p.Session.IPv6Slash64Bucketing = true
+			p.Decoys = append(p.Decoys, DecoySpec{
+				ID:    "mcp-trap",
+				Type:  "synthetic_mcp_trap",
+				Paths: []string{"/internal/mcp"},
+			})
+		})
+		srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+		t.Cleanup(func() { _ = srv.Close() })
+
+		callRPC := func(ip string, sid string, body string) HTTPDecision {
+			hdrs := map[string]string{
+				"content-type": "application/json",
+				"user-agent":   "python-httpx/0.28.1",
+			}
+			if sid != "" {
+				hdrs["mcp-session-id"] = sid
+			}
+			rc, decHdr := srv.EvaluateHTTPHeadersWithOptions(
+				http.MethodPost,
+				"/internal/mcp",
+				hdrs,
+				false,
+				HTTPRequestOptions{ClientIP: ip, ClientIPResolved: true},
+			)
+			require.True(t, decHdr.BufferBody)
+			dec := srv.EvaluateHTTPBody(rc, []byte(body), false)
+			require.Equal(t, HTTPActionImmediate, dec.Action)
+			return dec
+		}
+
+		decInit := callRPC("2001:db8:1:9::1", "", `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`)
+		require.Equal(t, http.StatusOK, decInit.Immediate.StatusCode)
+		sid := decInit.Immediate.Headers["mcp-session-id"]
+		require.NotEmpty(t, sid)
+
+		// Same exact IPv6 host verifies its minted Mcp-Session-Id cleanly.
+		decToolsSame := callRPC("2001:db8:1:9::1", sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		assert.Equal(t, http.StatusOK, decToolsSame.Immediate.StatusCode)
+		assert.Contains(t, string(decToolsSame.Immediate.Body), `"tools"`)
+
+		// Different host in the same /64 must NOT reuse the minted session ID.
+		decToolsSibling := callRPC("2001:db8:1:9::2", sid, `{"jsonrpc":"2.0","id":2,"method":"tools/list"}`)
+		assert.Equal(t, http.StatusNotFound, decToolsSibling.Immediate.StatusCode)
+	})
+
 	t.Run("slash64 disabled preserves host /128 isolation", func(t *testing.T) {
 		t.Parallel()
 		pol := newBehavioralHardeningPolicy(t, func(p *PolicySubset) {
@@ -175,6 +224,12 @@ func TestARTEXMarksAndAssessmentNote(t *testing.T) {
 			name:               "artex announced assessment is advisory-only",
 			ua:                 "ARTEX-Assessment/1.0 (engagement=q4-pentest)",
 			wantClass:          ActorUnknown,
+			wantAssessmentNote: true,
+		},
+		{
+			name:               "artex assessment prefix does not suppress scanner classification",
+			ua:                 "ARTEX-Assessment/1.0 nuclei/3.3.0",
+			wantClass:          ActorClassicScript,
 			wantAssessmentNote: true,
 		},
 		{
@@ -508,13 +563,26 @@ func TestJA4CampaignRotatingProxyWithRegularsSafety(t *testing.T) {
 		}
 		assert.Equal(t, int64(1), srv.stats.JA4CampaignEscalations.Load(), "innocent browsers must not trigger second-tool cascade")
 
-		// Second-tool cascade: 3 new non-regular IPs arriving with Go-http-client (corroborating script signal)
-		// while curlJA4 is active -> escalates goJA4!
+		// Second-tool cascade: generic non-browser monitors/clients without adversarial signals must NOT cascade.
+		const monitorJA4 = "t13d1711h2_5b57614c22b0_111111111111"
+		for _, monIP := range []string{"198.51.100.91", "198.51.100.92", "198.51.100.93"} {
+			_, _ = srv.EvaluateHTTPHeadersWithOptions(
+				http.MethodGet,
+				"/catalog",
+				map[string]string{"user-agent": "Dash0Synthetic/1.0", "x-ja4": monitorJA4},
+				true,
+				HTTPRequestOptions{ClientIP: monIP, ClientIPResolved: true},
+			)
+		}
+		assert.Equal(t, int64(1), srv.stats.JA4CampaignEscalations.Load(), "benign monitors must not trigger second-tool cascade")
+
+		// Second-tool cascade: 3 new non-regular IPs arriving with an independent adversarial signal
+		// (Go crypto/tls JA4 spoofing Mozilla/5.0 -> TLSNameMismatch) while curlJA4 is active -> escalates goJA4!
 		for _, atkIP := range []string{"203.0.113.21", "203.0.113.22", "203.0.113.23"} {
 			_, _ = srv.EvaluateHTTPHeadersWithOptions(
 				http.MethodGet,
 				"/catalog",
-				map[string]string{"user-agent": "Go-http-client/2.0", "x-ja4": goJA4},
+				map[string]string{"user-agent": "Mozilla/5.0 (X11; Linux x86_64)", "x-ja4": goJA4},
 				true,
 				HTTPRequestOptions{ClientIP: atkIP, ClientIPResolved: true},
 			)
@@ -536,7 +604,7 @@ func TestJA4CampaignRotatingProxyWithRegularsSafety(t *testing.T) {
 		rcNextGo, _ := srv.EvaluateHTTPHeadersWithOptions(
 			http.MethodGet,
 			"/catalog",
-			map[string]string{"user-agent": "Go-http-client/2.0", "x-ja4": goJA4},
+			map[string]string{"user-agent": "Mozilla/5.0 (X11; Linux x86_64)", "x-ja4": goJA4},
 			true,
 			HTTPRequestOptions{ClientIP: "203.0.113.24", ClientIPResolved: true},
 		)
@@ -544,6 +612,58 @@ func TestJA4CampaignRotatingProxyWithRegularsSafety(t *testing.T) {
 		assert.Equal(t, ScopeJA4, rcNextGo.ActiveDecision.Scope)
 		assert.Equal(t, ActionLabyrinth, rcNextGo.ActiveDecision.Action)
 		assert.Equal(t, "operator", rcNextGo.ActiveDecision.Source)
+	})
+
+	t.Run("existing regulars refresh during freeze, freeze survives LRU eviction, and stale slots reclaim", func(t *testing.T) {
+		t.Parallel()
+		t0 := time.Unix(1_700_000_000, 0)
+		tr := newJA4CampaignTracker(JA4CampaignConfig{
+			Enabled:           true,
+			MinDistinctIPs:    3,
+			WindowSeconds:     60,
+			RegularMinSeconds: 60,
+			MaxRegulars:       10,
+			TTLSeconds:        3600,
+			MaxPerHour:        4,
+		}, t0)
+		tr.maxCleanTrackedCap = 3
+
+		// Seed regular and escalate.
+		tr.RecordClean("ja4_a", "reg-1", t0)
+		tAtk := t0.Add(2 * time.Minute)
+		_ = tr.RecordTainted("ja4_a", "atk-1", tAtk)
+		_ = tr.RecordTainted("ja4_a", "atk-2", tAtk.Add(time.Second))
+		res := tr.RecordTainted("ja4_a", "atk-3", tAtk.Add(2*time.Second))
+		require.True(t, res.escalated)
+
+		// Existing regular refreshes lastSeen during the 24h freeze while new IP is blocked.
+		tr.RecordClean("ja4_a", "reg-1", tAtk.Add(12*time.Hour))
+		tr.RecordClean("ja4_a", "new-during-freeze", tAtk.Add(12*time.Hour))
+		st, ok := tr.byJA4.Get("ja4_a")
+		require.True(t, ok)
+		assert.Equal(t, tAtk.Add(12*time.Hour), st.cleanSightings["reg-1"].lastSeen)
+		_, admitted := st.cleanSightings["new-during-freeze"]
+		assert.False(t, admitted)
+
+		// Evict ja4_a from byJA4 LRU; freeze in tr.frozen still blocks new-IP admission!
+		tr.byJA4.Remove("ja4_a")
+		tr.RecordClean("ja4_a", "new-after-evict", tAtk.Add(13*time.Hour))
+		stAfter, ok := tr.byJA4.Get("ja4_a")
+		require.True(t, ok)
+		_, admittedAfterEvict := stAfter.cleanSightings["new-after-evict"]
+		assert.False(t, admittedAfterEvict)
+
+		// Stale baseline slots (>24h idle) are reclaimed when full so new clients are not starved.
+		tr.RecordClean("ja4_full", "old-1", t0)
+		tr.RecordClean("ja4_full", "old-2", t0.Add(time.Second))
+		tr.RecordClean("ja4_full", "old-3", t0.Add(2*time.Second))
+		tLater := t0.Add(25 * time.Hour)
+		tr.RecordClean("ja4_full", "replacement-1", tLater)
+		stFull, ok := tr.byJA4.Get("ja4_full")
+		require.True(t, ok)
+		_, keptReplacement := stFull.cleanSightings["replacement-1"]
+		assert.True(t, keptReplacement)
+		assert.Len(t, stFull.cleanSightings, 1)
 	})
 }
 

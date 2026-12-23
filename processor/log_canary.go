@@ -56,14 +56,15 @@ var (
 
 // LogCanaryOptions configures log-derived canary route and fake webpack chunk generation.
 type LogCanaryOptions struct {
-	Secret        string   // >=16-char HMAC seed so two deployments never share routes or chunk IDs
-	AccessLogs    []string // nginx/Apache combined or JSONL access logs (plain or .gz)
-	RealPaths     []string // optional explicit real paths (when generating without log files)
-	AvoidPaths    []string // additional paths that no canary may collide with
-	LeaveOut      []string // sensitive path prefixes (e.g. /admin, /internal) omitted from imitation and script
-	Count         int      // number of API/site-modeled canary routes (default 6)
-	TopLevelCount int      // number of root wordlist lures not named in the script (default 2)
-	ScriptDir     string   // directory prefix for the canary script and fake webpack chunk (default /assets)
+	Secret            string   // >=16-char HMAC seed so two deployments never share routes or chunk IDs
+	AccessLogs        []string // nginx/Apache combined or JSONL access logs (plain or .gz)
+	RealPaths         []string // optional explicit public real paths (modeled and eligible for public route script)
+	AvoidPaths        []string // additional paths that no canary may collide with
+	LeaveOut          []string // sensitive path prefixes (e.g. /admin, /internal) omitted from imitation and script
+	Count             int      // number of API/site-modeled canary routes (default 6)
+	TopLevelCount     int      // number of root wordlist lures not named in the script (default 2)
+	ScriptDir         string   // directory prefix for the canary script and fake webpack chunk (default /_chunks)
+	IgnoreSPACatchAll bool     // opt-in: release 200 OK >=512B responses identical across >=5 paths as reusable SPA catch-all filler
 }
 
 // LogCanaryBundle holds the generated site-native canary routes, webpack fake chunk lure,
@@ -110,14 +111,15 @@ func NewLogPathAnalyzer() *LogPathAnalyzer {
 }
 
 // Add records a single observed HTTP response path, status, and response byte size.
-// Authenticated or method-restricted endpoints returning 401/403/405 are recorded for
-// collision avoidance and excluded from public route examples.
+// Route-specific auth/method/validation error responses (400, 401, 403, 405, 409, 415, 422, 429)
+// are recorded for collision avoidance and excluded from public route modeling.
 func (a *LogPathAnalyzer) Add(rawPath string, status int, bytesOut int64) {
 	norm, susp := normalizePath(rawPath)
 	if susp || norm == "" || !strings.HasPrefix(norm, "/") {
 		return
 	}
-	if status == 401 || status == 403 || status == 405 {
+	switch status {
+	case 400, 401, 403, 405, 409, 415, 422, 429:
 		a.deniedPaths[norm] = struct{}{}
 		return
 	}
@@ -171,18 +173,32 @@ func (a *LogPathAnalyzer) RealPaths() []string {
 	return out
 }
 
-// InUsePaths returns every path answered even once with a distinct response (excluding SPA
-// catch-all filler returned for >= 5 distinct paths, while conservatively keeping 304 Not Modified,
-// overflowed signature sets, and 401/403 authenticated endpoints).
+// InUsePaths returns every path observed with a 2xx/3xx or route-specific error response,
+// conservatively reserving all observed paths by default.
 func (a *LogPathAnalyzer) InUsePaths() []string {
+	return a.InUsePathsWithOptions(false)
+}
+
+// InUsePathsWithOptions returns observed paths reserved against canary collisions.
+// When ignoreSPACatchAll is false (the safe default), every observed 2xx/3xx and route-specific
+// error path stays reserved. When ignoreSPACatchAll is explicitly true, 200 OK bodies >=512 bytes
+// with identical size across >=5 distinct paths are treated as reusable SPA catch-all filler while
+// still preserving 304 Not Modified, overflowed signature sets, and error paths.
+func (a *LogPathAnalyzer) InUsePathsWithOptions(ignoreSPACatchAll bool) []string {
 	anyPath := map[logAnswerKey]struct{}{}
-	for ans, paths := range a.byAns {
-		if len(paths) >= logCanaryAnyPathThresh {
-			anyPath[ans] = struct{}{}
+	if ignoreSPACatchAll {
+		for ans, paths := range a.byAns {
+			if len(paths) >= logCanaryAnyPathThresh {
+				anyPath[ans] = struct{}{}
+			}
 		}
 	}
 	seen := make(map[string]struct{}, len(a.answers)+len(a.deniedPaths))
 	for p, ansSet := range a.answers {
+		if !ignoreSPACatchAll {
+			seen[p] = struct{}{}
+			continue
+		}
 		_, kept304 := a.has304[p]
 		_, overflowed := a.answerOverflow[p]
 		distinct := kept304 || overflowed
@@ -324,20 +340,20 @@ func ingestLogFile(a *LogPathAnalyzer, logPath string) error {
 	return nil
 }
 
-func validateLeaveOutPrefixes(rawPrefixes []string) ([]string, error) {
-	if len(rawPrefixes) == 0 {
+func validateCleanPathList(flagName string, rawPaths []string) ([]string, error) {
+	if len(rawPaths) == 0 {
 		return nil, nil
 	}
-	out := make([]string, 0, len(rawPrefixes))
-	seen := make(map[string]struct{}, len(rawPrefixes))
-	for i, raw := range rawPrefixes {
+	out := make([]string, 0, len(rawPaths))
+	seen := make(map[string]struct{}, len(rawPaths))
+	for i, raw := range rawPaths {
 		trimmed := strings.TrimSpace(raw)
 		if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "?#\\ \t\r\n") {
-			return nil, fmt.Errorf("leave-out[%d] %q must be a clean absolute path prefix", i, raw)
+			return nil, fmt.Errorf("%s[%d] %q must be a clean absolute path", flagName, i, raw)
 		}
 		norm, susp := normalizePath(trimmed)
 		if susp || norm == "" {
-			return nil, fmt.Errorf("leave-out[%d] %q contains invalid or non-canonical path segments", i, raw)
+			return nil, fmt.Errorf("%s[%d] %q contains invalid or non-canonical path segments", flagName, i, raw)
 		}
 		low := strings.ToLower(norm)
 		if _, dup := seen[low]; !dup {
@@ -346,6 +362,10 @@ func validateLeaveOutPrefixes(rawPrefixes []string) ([]string, error) {
 		}
 	}
 	return out, nil
+}
+
+func validateLeaveOutPrefixes(rawPrefixes []string) ([]string, error) {
+	return validateCleanPathList("leave-out", rawPrefixes)
 }
 
 func pathUnderPrefixes(normPath string, normalizedLowerPrefixes []string) bool {
@@ -508,6 +528,13 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 	if err != nil {
 		return nil, err
 	}
+	if pathUnderPrefixes(scriptDir, leaveOut) {
+		return nil, fmt.Errorf("script-dir %q falls under an excluded --leave-out prefix", scriptDir)
+	}
+	avoidLower, err := validateCleanPathList("avoid", opts.AvoidPaths)
+	if err != nil {
+		return nil, err
+	}
 
 	analyzer := NewLogPathAnalyzer()
 	for _, lp := range opts.AccessLogs {
@@ -516,17 +543,20 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 		}
 	}
 
-	realRaw := make([]string, 0, len(opts.RealPaths)+len(analyzer.times))
-	realRaw = append(realRaw, analyzer.RealPaths()...)
+	// Keep log-inferred paths private for route morphology modeling; only explicitly operator-
+	// supplied RealPaths are eligible for inclusion in the public route script (`window.__routes`).
+	logRealPaths := analyzer.RealPaths()
+	realRaw := make([]string, 0, len(opts.RealPaths)+len(logRealPaths))
+	realRaw = append(realRaw, logRealPaths...)
 	realRaw = append(realRaw, opts.RealPaths...)
 
 	taken := map[string]struct{}{}
-	for _, p := range analyzer.InUsePaths() {
+	for _, p := range analyzer.InUsePathsWithOptions(opts.IgnoreSPACatchAll) {
 		taken[strings.ToLower(p)] = struct{}{}
 	}
-	// Conservatively reserve every path considered real for modeling, even if multiple
-	// real routes returned an identical status and byte size.
-	for _, p := range analyzer.RealPaths() {
+	// Conservatively reserve every path considered real for modeling, even when IgnoreSPACatchAll
+	// is enabled and multiple real routes returned an identical status and byte size.
+	for _, p := range logRealPaths {
 		taken[strings.ToLower(p)] = struct{}{}
 	}
 	for _, p := range opts.RealPaths {
@@ -534,10 +564,8 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 			taken[strings.ToLower(norm)] = struct{}{}
 		}
 	}
-	for _, p := range opts.AvoidPaths {
-		if norm, susp := normalizePath(p); !susp && norm != "" {
-			taken[strings.ToLower(norm)] = struct{}{}
-		}
+	for _, pLow := range avoidLower {
+		taken[pLow] = struct{}{}
 	}
 
 	realFiltered := make([]string, 0, len(realRaw))
@@ -551,10 +579,22 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 		}
 		realFiltered = append(realFiltered, norm)
 	}
+	explicitPublicFiltered := make([]string, 0, len(opts.RealPaths))
+	for _, p := range opts.RealPaths {
+		norm, susp := normalizePath(p)
+		if susp || !strings.HasPrefix(norm, "/") {
+			continue
+		}
+		if pathUnderPrefixes(norm, leaveOut) {
+			continue
+		}
+		explicitPublicFiltered = append(explicitPublicFiltered, norm)
+	}
 
 	seed := logCanaryHMACBytes(secret, "chicane canary routes")
 	rng := rand.New(rand.NewChaCha8(seed)) // #nosec G404 -- deterministic HMAC-seeded ChaCha8 generator for canary route synthesis
 	models := canaryModelPaths(realFiltered)
+	explicitModels := canaryModelPaths(explicitPublicFiltered)
 
 	routes := make([]string, 0, count)
 	var beside []string
@@ -590,11 +630,13 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 			taken[strings.ToLower(cand)] = struct{}{}
 			routes = append(routes, cand)
 		}
-		perm := rng.Perm(len(models))
-		takeBeside := min(len(models), count)
-		beside = make([]string, 0, takeBeside)
-		for i := range takeBeside {
-			beside = append(beside, models[perm[i]])
+		if len(explicitModels) > 0 {
+			perm := rng.Perm(len(explicitModels))
+			takeBeside := min(len(explicitModels), count)
+			beside = make([]string, 0, takeBeside)
+			for i := range takeBeside {
+				beside = append(beside, explicitModels[perm[i]])
+			}
 		}
 	} else {
 		for p := range taken {
@@ -618,9 +660,9 @@ func GenerateLogCanaries(opts LogCanaryOptions) (*LogCanaryBundle, error) {
 			taken[lowCand] = struct{}{}
 			routes = append(routes, cand)
 		}
-		singlePages := make([]string, 0, len(realFiltered))
+		singlePages := make([]string, 0, len(explicitPublicFiltered))
 		seenPage := map[string]struct{}{}
-		for _, p := range realFiltered {
+		for _, p := range explicitPublicFiltered {
 			seg := strings.Trim(p, "/")
 			if !strings.ContainsRune(seg, '/') && reCanaryWordSeg.MatchString(seg) {
 				if _, dup := seenPage[p]; !dup {

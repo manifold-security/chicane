@@ -195,16 +195,17 @@ func (c *genLuresCmd) Run(opts *Options) error {
 }
 
 type genCanariesCmd struct {
-	AccessLog []string `name:"access-log" help:"Access log file(s) in nginx/Apache combined or JSONL format (plain or .gz; repeatable)."`
-	RealPath  []string `name:"real-path" help:"Optional real route path(s) to imitate without reading an access log (repeatable)."`
-	Avoid     []string `name:"avoid" help:"Additional path(s) that generated canaries must not collide with (repeatable)."`
-	LeaveOut  []string `name:"leave-out" help:"Sensitive path prefix(es) (e.g. /admin, /internal) excluded from imitation and the public route script."`
-	Secret    string   `name:"secret" help:"Optional >=16-char HMAC seed (defaults to EXTPROC_HASH_SALT env var)."`
-	Count     int      `name:"count" default:"6" help:"Number of site-modeled API canary routes to generate (1..24)."`
-	TopLevel  int      `name:"top-level" default:"2" help:"Number of top-level wordlist canary routes not named in the script (0..5)."`
-	ScriptDir string   `name:"script-dir" default:"/_chunks" help:"Directory prefix for the canary script and fake webpack lazy chunk (kept outside typical /assets static_prefixes)."`
-	Format    string   `name:"format" default:"yaml" help:"Stdout format when --out-dir is omitted: yaml, js, robots, or json."`
-	OutDir    string   `name:"out-dir" help:"Output directory to write canary-pack.yaml, routes.<hash>.js, robots-disallow.txt, and canary-manifest.json."`
+	AccessLog         []string `name:"access-log" help:"Access log file(s) in nginx/Apache combined or JSONL format (plain or .gz; repeatable)."`
+	RealPath          []string `name:"real-path" help:"Optional real route path(s) to imitate without reading an access log (repeatable)."`
+	Avoid             []string `name:"avoid" help:"Additional path(s) that generated canaries must not collide with (repeatable)."`
+	LeaveOut          []string `name:"leave-out" help:"Sensitive path prefix(es) (e.g. /admin, /internal) excluded from imitation and the public route script."`
+	Secret            string   `name:"secret" help:"Optional >=16-char HMAC seed (defaults to EXTPROC_HASH_SALT env var)."`
+	Count             int      `name:"count" default:"6" help:"Number of site-modeled API canary routes to generate (1..24)."`
+	TopLevel          int      `name:"top-level" default:"2" help:"Number of top-level wordlist canary routes not named in the script (0..5)."`
+	ScriptDir         string   `name:"script-dir" default:"/_chunks" help:"Directory prefix for the canary script and fake webpack lazy chunk (kept outside typical /assets static_prefixes)."`
+	IgnoreSPACatchAll bool     `name:"ignore-spa-catchall" help:"Opt-in: allow reusing paths that only returned an identical >=512B 200 OK body across >=5 distinct paths (SPA catch-all filler)."`
+	Format            string   `name:"format" default:"yaml" help:"Stdout format when --out-dir is omitted: yaml, js, robots, or json."`
+	OutDir            string   `name:"out-dir" help:"Output directory to write canary-pack.yaml, routes.<hash>.js, robots-disallow.txt, and canary-manifest.json."`
 }
 
 func (c *genCanariesCmd) Run(opts *Options) error {
@@ -227,14 +228,15 @@ func (c *genCanariesCmd) Run(opts *Options) error {
 		return errors.New("specify at least one --access-log or --real-path")
 	}
 	bundle, err := processor.GenerateLogCanaries(processor.LogCanaryOptions{
-		Secret:        secret,
-		AccessLogs:    c.AccessLog,
-		RealPaths:     c.RealPath,
-		AvoidPaths:    c.Avoid,
-		LeaveOut:      c.LeaveOut,
-		Count:         c.Count,
-		TopLevelCount: c.TopLevel,
-		ScriptDir:     c.ScriptDir,
+		Secret:            secret,
+		AccessLogs:        c.AccessLog,
+		RealPaths:         c.RealPath,
+		AvoidPaths:        c.Avoid,
+		LeaveOut:          c.LeaveOut,
+		Count:             c.Count,
+		TopLevelCount:     c.TopLevel,
+		ScriptDir:         c.ScriptDir,
+		IgnoreSPACatchAll: c.IgnoreSPACatchAll,
 	})
 	if err != nil {
 		return err

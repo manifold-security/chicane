@@ -220,9 +220,43 @@ func hashNormalizedNumericPath(normPath string) uint64 {
 	return h.Sum64()
 }
 
+// pruneMediumSignals expires medium signals older than severalSignsWindowSec and refreshes
+// SeveralSignsFlagged so sessions resuming benign traffic do not remain permanently flagged.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) pruneMediumSignals(nowSec float64) int {
+	if st == nil || st.mediumSignalMask == 0 {
+		if st != nil {
+			st.SeveralSignsFlagged = false
+		}
+		return 0
+	}
+	evalNow := nowSec
+	for i := range numMediumSignals {
+		if st.mediumSignalMask&(uint16(1)<<i) != 0 && st.mediumSignalLastSec[i] > evalNow {
+			evalNow = st.mediumSignalLastSec[i]
+		}
+	}
+	cutoff := evalNow - severalSignsWindowSec
+	activeCount := 0
+	for i := range numMediumSignals {
+		bit := uint16(1) << i
+		if st.mediumSignalMask&bit == 0 {
+			continue
+		}
+		if st.mediumSignalLastSec[i] < cutoff {
+			st.mediumSignalMask &^= bit
+			st.mediumSignalLastSec[i] = 0
+			continue
+		}
+		activeCount++
+	}
+	st.SeveralSignsFlagged = activeCount >= severalSignsThreshold
+	return activeCount
+}
+
 // recordMediumSignal records a distinct medium-confidence behavioral signal on st within a
 // rolling 1-hour window. When >= severalSignsThreshold distinct medium signals accumulate
-// within severalSignsWindowSec, it raises SeveralSignsFlagged once.
+// within severalSignsWindowSec, it sets SeveralSignsFlagged and returns severalJustTriggered once.
 // Caller must hold the owning session shard lock.
 func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64) (firstSignal, severalJustTriggered bool, activeCount int) {
 	if sig >= numMediumSignals {
@@ -240,27 +274,9 @@ func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64)
 		st.mediumSignalLastSec[sig] = nowSec
 	}
 
-	evalNow := nowSec
-	for i := range numMediumSignals {
-		if st.mediumSignalMask&(uint16(1)<<i) != 0 && st.mediumSignalLastSec[i] > evalNow {
-			evalNow = st.mediumSignalLastSec[i]
-		}
-	}
-	cutoff := evalNow - severalSignsWindowSec
-	for i := range numMediumSignals {
-		bit := uint16(1) << i
-		if st.mediumSignalMask&bit == 0 {
-			continue
-		}
-		if st.mediumSignalLastSec[i] < cutoff {
-			st.mediumSignalMask &^= bit
-			st.mediumSignalLastSec[i] = 0
-			continue
-		}
-		activeCount++
-	}
-	if activeCount >= severalSignsThreshold && !st.SeveralSignsFlagged {
-		st.SeveralSignsFlagged = true
+	activeCount = st.pruneMediumSignals(nowSec)
+	if activeCount >= severalSignsThreshold && !st.severalSignsAlerted {
+		st.severalSignsAlerted = true
 		severalJustTriggered = true
 	}
 	return firstSignal, severalJustTriggered, activeCount
@@ -404,11 +420,25 @@ func parsePositiveContentLength(raw string) int64 {
 	return n
 }
 
+func (s *Server) isStaticMonitorExempt(rc *RequestContext) bool {
+	if s == nil || rc == nil || !rc.MonitorVerified || rc.SuspiciousPath || rc.IsProtected {
+		return false
+	}
+	if rc.RawMethod != http.MethodGet && rc.RawMethod != http.MethodHead {
+		return false
+	}
+	rawPathPart, _, _ := strings.Cut(rc.RawPath, "?")
+	if rawPathPart != rc.Path || !s.isMonitorAllowedPath(rc.Path) {
+		return false
+	}
+	return rc.ActiveDecision == nil && !rc.CanaryTripped && !rc.CanaryReplayObserved && !s.isLocallyShadowed(rc.SessionHash)
+}
+
 func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode int, now time.Time) {
 	if s == nil || rc == nil || rc.Telemetry == nil || rc.SessionHash == "" {
 		return
 	}
-	if rc.KYAVerified || rc.MonitorBypassed || rc.IsScannerDeceptionExempt() || rc.DeceptionResponse {
+	if rc.KYAVerified || rc.MonitorBypassed || s.isStaticMonitorExempt(rc) || rc.IsScannerDeceptionExempt() || rc.DeceptionResponse {
 		return
 	}
 	// Static .js/.mjs requests exit before ScannerAllowlistStage; check exact scanner allowlist
@@ -486,20 +516,23 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 			}
 		}
 	}
+	prevSeveral := rc.SeveralSignsFlagged
 	rc.SeveralSignsFlagged = rc.Telemetry.SeveralSignsFlagged
 	if severalJustFired {
 		activeNames = rc.Telemetry.activeMediumSignalNames()
-		// Preserve explicit actor overrides only when a CEL rule or DecisionBus actually assigned ActorType.
+	}
+	if rc.SeveralSignsFlagged && !prevSeveral {
+		// Preserve explicit actor overrides and higher-confidence request-scoped attribution
+		// (e.g. cookieless OpenHack ai_agent or IP-intel spoofing evidence): several_signs only
+		// elevates unclassified or browser-assumed verdicts to classic_script.
 		hasExplicitOverride := s.matchedCELRuleSetsActor(rc.MatchedCELRuleID) ||
 			(rc.ActiveDecision != nil && rc.ActiveDecision.ActorType != "")
-		if !hasExplicitOverride {
-			rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
-				identityConflict: rc.HeaderIdentityConflict,
-				fetchConflict:    rc.FetchMetadataConflict,
-				headlessCH:       rc.HeadlessClientHints,
-				tlsNameMismatch:  rc.TLSNameMismatch,
-				severalSigns:     rc.SeveralSignsFlagged,
-			})
+		if !hasExplicitOverride && (rc.Actor.Class == ActorUnknown || rc.Actor.Class == ActorHuman) {
+			rc.Actor = ActorVerdict{
+				Class:      ActorClassicScript,
+				Confidence: 0.86,
+				Evidence:   evSeveralSigns,
+			}
 		}
 	}
 	sh.mu.Unlock()

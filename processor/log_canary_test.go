@@ -44,23 +44,25 @@ func TestGenerateLogCanariesAndWebpackChunkRoundTrip(t *testing.T) {
 
 	const secret = "deployment-canary-secret-at-least-16"
 	bundle, err := GenerateLogCanaries(LogCanaryOptions{
-		Secret:        secret,
-		AccessLogs:    []string{gzPath, combinedPath},
-		LeaveOut:      []string{"/admin"},
-		Count:         6,
-		TopLevelCount: 2,
-		ScriptDir:     "/assets",
+		Secret:            secret,
+		AccessLogs:        []string{gzPath, combinedPath},
+		LeaveOut:          []string{"/admin"},
+		Count:             6,
+		TopLevelCount:     2,
+		ScriptDir:         "/assets",
+		IgnoreSPACatchAll: true,
 	})
 	require.NoError(t, err)
 
 	// Deterministic output for the same secret and inputs.
 	bundle2, err := GenerateLogCanaries(LogCanaryOptions{
-		Secret:        secret,
-		AccessLogs:    []string{gzPath, combinedPath},
-		LeaveOut:      []string{"/admin"},
-		Count:         6,
-		TopLevelCount: 2,
-		ScriptDir:     "/assets",
+		Secret:            secret,
+		AccessLogs:        []string{gzPath, combinedPath},
+		LeaveOut:          []string{"/admin"},
+		Count:             6,
+		TopLevelCount:     2,
+		ScriptDir:         "/assets",
+		IgnoreSPACatchAll: true,
 	})
 	require.NoError(t, err)
 	assert.Equal(t, bundle, bundle2)
@@ -68,15 +70,17 @@ func TestGenerateLogCanariesAndWebpackChunkRoundTrip(t *testing.T) {
 	assert.Len(t, bundle.Routes, 6)
 	assert.Len(t, bundle.TopLevelRoutes, 2)
 	assert.Len(t, bundle.WebpackChunkPaths, 2)
+	assert.Empty(t, bundle.NamedRealPaths, "log-inferred routes must stay private for modeling and never publish in JS by default")
 	assert.Contains(t, bundle.ScriptBody, "window.__routes=Object.freeze(")
 	assert.Contains(t, bundle.ScriptBody, "window.__chunks=c;")
 	assert.Contains(t, bundle.WebpackChunkBody, "self.webpackChunk")
 
-	// --leave-out /admin must never appear in routes or named real paths.
+	// --leave-out /admin and log-only real routes must never appear in public JS.
 	for _, p := range append(append([]string{}, bundle.Routes...), bundle.NamedRealPaths...) {
 		assert.False(t, strings.HasPrefix(p, "/admin"), "sensitive prefix leaked: %s", p)
 	}
 	assert.NotContains(t, bundle.ScriptBody, "/admin")
+	assert.NotContains(t, bundle.ScriptBody, "/rest/user/profile")
 
 	// robots.txt disallows ONLY the script (without trailing $) and never exposes decoy routes.
 	assert.Equal(t, "Disallow: "+bundle.ScriptPath+"\n", bundle.RobotsDisallowLine)
@@ -196,14 +200,14 @@ func TestGenerateLogCanariesCollisionAndValidationEdgeCases(t *testing.T) {
 		})
 		require.ErrorContains(t, err, "0 recognized")
 
-		// --leave-out / excludes every candidate path (including fallback /api/...).
+		// --leave-out / excludes every candidate path (including script-dir and fallback /api/...).
 		_, err = GenerateLogCanaries(LogCanaryOptions{
 			Secret:    secret,
 			RealPaths: []string{"/about"},
 			LeaveOut:  []string{"/"},
 			Count:     2,
 		})
-		require.ErrorContains(t, err, "collision-free")
+		require.ErrorContains(t, err, "leave-out")
 	})
 
 	t.Run("rederives webpack chunk path when colliding with --avoid", func(t *testing.T) {
@@ -265,6 +269,59 @@ func TestGenerateLogCanariesCollisionAndValidationEdgeCases(t *testing.T) {
 			assert.NotEqual(t, "/api/v2/webhooks", r)
 			assert.NotEqual(t, "/api/v2/backups", r)
 			assert.NotEqual(t, "/api/v2/exports", r)
+		}
+	})
+
+	t.Run("reserves 422, identical-size single-hit real routes by default, keeps SSO 302 private, and validates --avoid and --script-dir", func(t *testing.T) {
+		t.Parallel()
+		// Invalid --avoid must fail loudly instead of silently skipping reservation.
+		_, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:     secret,
+			RealPaths:  []string{"/api/orders"},
+			AvoidPaths: []string{"/api//exports"},
+		})
+		require.ErrorContains(t, err, "avoid")
+
+		// --script-dir under --leave-out must be rejected.
+		_, err = GenerateLogCanaries(LogCanaryOptions{
+			Secret:    secret,
+			RealPaths: []string{"/api/orders"},
+			LeaveOut:  []string{"/internal"},
+			ScriptDir: "/internal/chunks",
+		})
+		require.ErrorContains(t, err, "leave-out")
+
+		tmp := t.TempDir()
+		logPath := filepath.Join(tmp, "conservative.jsonl")
+		var lines strings.Builder
+		for range 4 {
+			lines.WriteString(`{"uri":"/api/orders","status":200,"bytes_out":1400}` + "\n")
+			// Staff route redirecting unauthenticated callers to SSO 302 must stay out of public JS.
+			lines.WriteString(`{"uri":"/staff/console","status":302,"bytes_out":0}` + "\n")
+		}
+		// Live POST endpoint that only returned 422 validation error in sampled logs.
+		lines.WriteString(`{"uri":"/api/exports","status":422,"bytes_out":120}` + "\n")
+		// Five distinct single-hit real routes returning identical 200/512 payload must stay reserved by default!
+		for _, p := range []string{"/api/backups", "/api/tokens", "/api/secrets", "/api/keys", "/api/audits"} {
+			lines.WriteString(`{"uri":"` + p + `","status":200,"bytes_out":512}` + "\n")
+		}
+		require.NoError(t, os.WriteFile(logPath, []byte(lines.String()), 0o600))
+
+		b, err := GenerateLogCanaries(LogCanaryOptions{
+			Secret:     secret,
+			AccessLogs: []string{logPath},
+			Count:      3,
+		})
+		require.NoError(t, err)
+		assert.NotContains(t, b.ScriptBody, "/staff/console")
+		assert.Empty(t, b.NamedRealPaths)
+		for _, r := range b.Routes {
+			assert.NotEqual(t, "/api/exports", r, "422 route must stay reserved")
+			assert.NotEqual(t, "/api/backups", r, "identical-size real route must stay reserved by default")
+			assert.NotEqual(t, "/api/tokens", r)
+			assert.NotEqual(t, "/api/secrets", r)
+			assert.NotEqual(t, "/api/keys", r)
+			assert.NotEqual(t, "/api/audits", r)
 		}
 	})
 }
