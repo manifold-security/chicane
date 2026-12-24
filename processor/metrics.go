@@ -66,6 +66,8 @@ var (
 		"attacker_intel_medium",
 		"attacker_intel_high",
 		"shibboleth_disclosure",
+		"two_hop_error_leak",
+		"jwt_forgery",
 		"watermark_collision",
 		"oversized_body",
 		urlTooLong,

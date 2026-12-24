@@ -122,6 +122,8 @@ var (
 		"protected_read_paths":      {},
 		"next_url":                  {},
 		"require_minted_credential": {},
+		"weak_signing_secret":       {},
+		"leak_on_unauthorized":      {},
 	}
 	allowedSyntheticGraphQLKeys = map[string]struct{}{
 		"service_name":    {},
@@ -289,6 +291,7 @@ var (
 		"paths":                  {},
 		"content_type":           {},
 		"status_code":            {},
+		"observe_only":           {},
 		"read_only":              {},
 		"body":                   {},
 		"json":                   {},
@@ -987,6 +990,9 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 			if k == "status_code" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].status_code must be an integer, not null", scope, i)
 			}
+			if k == "observe_only" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].observe_only must be a boolean, not null", scope, i)
+			}
 			if k == "read_only" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].read_only must be a boolean, not null", scope, i)
 			}
@@ -1067,8 +1073,12 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					return err
 				}
 				for ak, aval := range authFields {
-					if string(bytes.TrimSpace(aval)) == "null" {
+					trimmedAuthVal := string(bytes.TrimSpace(aval))
+					if trimmedAuthVal == "null" {
 						return fmt.Errorf("%s decoys[%d].synthetic_auth.%s must not be null", scope, i, ak)
+					}
+					if ak == "weak_signing_secret" && trimmedAuthVal == `""` {
+						return fmt.Errorf("%s decoys[%d].synthetic_auth.weak_signing_secret must not be empty (omit to use strong signing)", scope, i)
 					}
 				}
 				continue

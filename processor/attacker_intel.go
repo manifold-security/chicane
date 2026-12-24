@@ -172,8 +172,12 @@ func classifyIntelConfidence(reason string, hitCount int64) string {
 	if hitCount >= 2 {
 		return intelConfidenceHigh
 	}
+	if strings.HasPrefix(reason, "canary_jwt_weak_replay:") {
+		return intelConfidenceMedium
+	}
 	for _, highPrefix := range []string{
 		"canary_token_replay:",
+		"two_hop_error_leak:",
 		"canary_jwt_",
 		"synthetic_auth_trap:",
 		"synthetic_graphql_trap:",

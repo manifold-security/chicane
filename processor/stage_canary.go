@@ -130,6 +130,7 @@ type canaryTokenOwner struct {
 	OriginPath    string   `json:"p"`
 	ExpiresAtNano int64    `json:"e"`
 	IsTrace       bool     `json:"tr,omitempty"`
+	FromErrorGate bool     `json:"eg,omitempty"`
 	MatchedToken  string   `json:"-"`
 	PlantID       string   `json:"-"`
 }
@@ -302,6 +303,7 @@ func mergeCanaryTokenOwners(local, remote canaryTokenOwner) canaryTokenOwner {
 		out.ExpiresAtNano = remote.ExpiresAtNano
 	}
 	out.IsTrace = local.IsTrace && remote.IsTrace
+	out.FromErrorGate = local.FromErrorGate || remote.FromErrorGate
 	addIssuer := func(sess string) {
 		if sess == "" || out.hasIssuer(sess) || len(out.Issuers) >= maxCanaryIssuersPerToken {
 			return
@@ -426,6 +428,9 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 		rc.Telemetry.CanaryTripped = true
 		rc.Telemetry.ReconConfirmed = true
 		rc.Telemetry.CanaryTokenReplayed = true
+		if owner.FromErrorGate {
+			rc.Telemetry.ErrorGateFollowed = true
+		}
 		if crossSession {
 			rc.Telemetry.CanaryTokenCrossSessionHit = true
 		}
@@ -439,6 +444,10 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 			rc.Actor.Class = ActorAIAgent
 		}
 		sh.mu.Unlock()
+		if owner.FromErrorGate {
+			s.srv.incTwoHopErrorLeak()
+			s.srv.recordActorClass(rc.Actor.Class)
+		}
 
 		// Enforce only against the replaying session; never void an unrelated issuing session's
 		// pending writes solely because another caller presented a token from a public decoy.
@@ -453,8 +462,15 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 		rc.VerifiedPlantID = owner.PlantID
 	}
 	taintReason := "canary_token_replay_observed:" + owner.DecoyID
+	if owner.FromErrorGate {
+		taintReason = "two_hop_error_leak_observed:" + owner.DecoyID
+	}
 	if enforceSession {
-		taintReason = "canary_token_replay:" + owner.DecoyID
+		if owner.FromErrorGate {
+			taintReason = "two_hop_error_leak:" + owner.DecoyID
+		} else {
+			taintReason = "canary_token_replay:" + owner.DecoyID
+		}
 	}
 	s.srv.publishCanaryIPTaint(rc, taintReason)
 	replayAttrs := []slog.Attr{
@@ -464,6 +480,9 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 		slog.String("defense.canary_source", source.String()),
 		slog.Bool("defense.cross_session", crossSession),
 		slog.Bool("defense.canary_enforced", enforceSession),
+	}
+	if owner.FromErrorGate {
+		replayAttrs = append(replayAttrs, slog.Bool("defense.two_hop_error_leak", true))
 	}
 	if fp := s.srv.canaryTokenFingerprint(owner.MatchedToken); fp != "" {
 		replayAttrs = append(replayAttrs, slog.String("defense.token_fingerprint", fp))
@@ -492,9 +511,11 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 
+	d := s.srv.pol.Decoys[idx]
+	isObserveOnly := d.ObserveOnly != nil && *d.ObserveOnly
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
-	enforceRecon := !crossOrigin && !ambiguousBrowser
+	enforceRecon := !crossOrigin && !ambiguousBrowser && !isObserveOnly
 	if enforceRecon {
 		sh := rc.Shard
 		if sh == nil {
@@ -511,23 +532,25 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 			s.srv.markShadowed(rc.SessionHash)
 		}
 	}
-	hitReason := "canary_hit:" + s.srv.pol.Decoys[idx].ID
+	hitReason := "canary_hit:" + d.ID
 	if !enforceRecon {
-		hitReason = "canary_hit_observed:" + s.srv.pol.Decoys[idx].ID
+		hitReason = "canary_hit_observed:" + d.ID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
 	s.srv.incCanaryIntercept()
-	s.srv.recordDecoyHit(s.srv.pol.Decoys[idx].ID)
+	s.srv.recordDecoyHit(d.ID)
 	if enforceRecon {
 		s.srv.recordActorClass(rc.Actor.Class)
 	}
-	s.srv.logTelemetry(
-		rc,
-		"canary_hit",
-		slog.String("defense.decoy_id", s.srv.pol.Decoys[idx].ID),
+	hitAttrs := []slog.Attr{
+		slog.String("defense.decoy_id", d.ID),
 		slog.Bool("defense.cross_origin", crossOrigin),
 		slog.Bool("defense.ambiguous_origin", ambiguousBrowser),
-	)
+	}
+	if isObserveOnly {
+		hitAttrs = append(hitAttrs, slog.Bool("defense.observe_only", true))
+	}
+	s.srv.logTelemetry(rc, "canary_hit", hitAttrs...)
 
 	if rc.Mode == ModeObserve {
 		return Decision{Kind: DecisionContinue}
@@ -588,6 +611,9 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	if answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath); probed {
 		tmpl, d.StatusCode = answer.body, &answer.statusCode
 	}
+	fromErrorGate := d.ObserveOnly != nil && *d.ObserveOnly &&
+		d.StatusCode != nil && *d.StatusCode >= http.StatusBadRequest &&
+		!isCrossOriginRequest(rc) && !isMetadataAmbiguousBrowserGET(rc)
 
 	var bodyBytes []byte
 	if len(tmpl) > 0 {
@@ -614,7 +640,7 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 					// path never collide or overwrite each other's token attribution.
 					tok := s.srv.resolveCanaryTokenForScope(rc, seed, domainTag, tokenKey, d.ID, headOnly)
 					if !headOnly {
-						tok = s.srv.recordIssuedCanaryTokenScoped(rc, d.ID, domainTag, tok, tokenKey, originLabel)
+						tok = s.srv.recordIssuedCanaryTokenScopedWithGate(rc, d.ID, domainTag, tok, tokenKey, originLabel, fromErrorGate)
 					}
 					return tok
 				}
@@ -668,6 +694,12 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 		switch *d.StatusCode {
 		case http.StatusBadRequest:
 			statusCode = typev3.StatusCode_BadRequest
+		case http.StatusUnauthorized:
+			statusCode = typev3.StatusCode_Unauthorized
+			// RFC 9110 §15.5.2: 401 responses must carry a WWW-Authenticate challenge header.
+			publicHdrs = map[string]string{"www-authenticate": `Bearer realm="internal"`}
+		case http.StatusForbidden:
+			statusCode = typev3.StatusCode_Forbidden
 		case http.StatusNotFound:
 			statusCode = typev3.StatusCode_NotFound
 		case http.StatusMethodNotAllowed:
@@ -707,6 +739,10 @@ func (s *Server) resolveCanaryTokenForScope(rc *RequestContext, seed, domainTag,
 }
 
 func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string) string {
+	return s.recordIssuedCanaryTokenScopedWithGate(rc, decoyID, domainTag, tok, keyScope, rawOriginPath, false)
+}
+
+func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string, fromErrorGate bool) string {
 	originPath := strings.Clone(sanitizeLogValue(rawOriginPath, 128))
 	var mirrorOwner canaryTokenOwner
 	var issuerCapFull bool
@@ -718,6 +754,7 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 				DecoyID:       decoyID,
 				OriginPath:    originPath,
 				ExpiresAtNano: freshExp,
+				FromErrorGate: fromErrorGate,
 			}
 			mirrorOwner = owner
 			return owner, true
@@ -729,6 +766,7 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 			}
 			existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
 		}
+		existing.FromErrorGate = existing.FromErrorGate || fromErrorGate
 		existing.ExpiresAtNano = freshExp
 		mirrorOwner = existing
 		return existing, true
@@ -743,6 +781,7 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 				DecoyID:       decoyID,
 				OriginPath:    originPath,
 				ExpiresAtNano: nowNano + shadowTTL.Nanoseconds(),
+				FromErrorGate: fromErrorGate,
 			}
 			mirrorOwner = owner
 			return owner, true

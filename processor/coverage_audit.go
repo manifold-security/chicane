@@ -46,7 +46,8 @@ func decoyTrapClasses(d DecoySpec) []string {
 		if phase := decoyAttackPhase(d); phase == "recon" || phase == "credential_bait" {
 			classes = append(classes, trapClassRead)
 		}
-		if d.ParamProbe != nil || len(classes) == 0 {
+		isErrorGate := d.ObserveOnly != nil && *d.ObserveOnly && d.StatusCode != nil && *d.StatusCode >= 400
+		if d.ParamProbe != nil || isErrorGate || len(classes) == 0 {
 			classes = append(classes, trapClassReason)
 		}
 		if d.ParamProbe != nil && d.ParamProbe.hasCanaryToken() {

@@ -234,6 +234,15 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 			if _, err := mustRun(d.ID+":token_exchange", d.Type, http.MethodPost, p, nil, `{"grant_type":"client_credentials","client_id":"ci-sync","client_secret":"invalid-secret"}`); err != nil {
 				return nil, err
 			}
+			if d.SyntheticAuth != nil && d.SyntheticAuth.LeakOnUnauthorized {
+				rp := "/api/internal/admin/session"
+				if len(d.SyntheticAuth.ProtectedReadPaths) > 0 {
+					rp = d.SyntheticAuth.ProtectedReadPaths[0]
+				}
+				if _, err := mustRun(d.ID+":unauthorized_leak", d.Type, http.MethodGet, rp, nil, ""); err != nil {
+					return nil, err
+				}
+			}
 
 		case "synthetic_graphql_trap":
 			p := d.Paths[0]

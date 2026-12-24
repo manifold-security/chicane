@@ -233,7 +233,10 @@ func (rc *RequestContext) HasEnforcedCanaryIPTaint() bool {
 
 func isObservedOnlyIPTaint(reason string) bool {
 	return strings.HasPrefix(reason, "canary_token_replay_observed:") ||
+		strings.HasPrefix(reason, "two_hop_error_leak_observed:") ||
 		strings.HasPrefix(reason, "canary_jwt_replay_observed:") ||
+		strings.HasPrefix(reason, "canary_jwt_weak_replay_observed:") ||
+		strings.HasPrefix(reason, "canary_jwt_forged_observed:") ||
 		strings.HasPrefix(reason, "canary_hit_observed:") ||
 		strings.HasPrefix(reason, "near_miss_gate_observed:") ||
 		strings.HasPrefix(reason, "synthetic_auth_trap_observed:") ||

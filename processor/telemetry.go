@@ -44,6 +44,14 @@ func (s *Server) incCanaryTokenReplay() {
 	s.metrics.incDeception("canary_replay")
 }
 
+func (s *Server) incTwoHopErrorLeak() {
+	s.metrics.incSignal("two_hop_error_leak")
+}
+
+func (s *Server) incJWTForgery() {
+	s.metrics.incSignal("jwt_forgery")
+}
+
 func (s *Server) incSwarmBreadthAlert() {
 	s.stats.SwarmBreadthAlerts.Add(1)
 	s.metrics.incSignal("swarm_breadth")
