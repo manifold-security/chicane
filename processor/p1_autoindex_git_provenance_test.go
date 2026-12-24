@@ -429,7 +429,9 @@ func TestHiddenLinkBreadcrumbsProvenanceRobotsCommentsWebLuresAndIntelWebhook(t 
 	must.NoError(err)
 	is.Equal(outHTML, string(gzPlain))
 
-	// <base> element suppresses hidden-link injection.
+	// <base> element suppresses head-link and hidden-link injection (leaving documents without an
+	// independent comment-only breadcrumb untouched), while an independent comment-only breadcrumb
+	// paired with a hidden link still inserts its comment on <base> pages.
 	baseHTML := `<!doctype html><html><head><base href="https://other.example/"></head><body>Hi</body></html>`
 	respBase := &http.Response{
 		StatusCode:    http.StatusOK,
@@ -442,6 +444,70 @@ func TestHiddenLinkBreadcrumbsProvenanceRobotsCommentsWebLuresAndIntelWebhook(t 
 	baseOut, err := io.ReadAll(respBase.Body)
 	must.NoError(err)
 	is.Equal(baseHTML, string(baseOut))
+
+	// Separate policy with an independent comment-only head cue + hidden body link on the same route:
+	// <base> suppresses only the hidden <a> link while still injecting the HTML comment.
+	polCmtBase := &PolicySubset{Name: "p1-cmt-base"}
+	polCmtBase.Session.CookieName = "sid"
+	polCmtBase.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	polCmtBase.Decoys = pol.Decoys
+	polCmtBase.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{
+		{
+			ID:             "comment-plus-hidden",
+			Paths:          []string{"/"},
+			TargetPath:     "/backups",
+			QueryMarker:    "v=2",
+			HTMLComment:    "mirror: {{target_path}}",
+			HTMLHiddenLink: true,
+		},
+	}
+	must.NoError(polCmtBase.Validate())
+	srvCmtBase := NewServer(polCmtBase, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvCmtBase.Close() })
+	rcCmtBase, _ := srvCmtBase.EvaluateHTTPHeaders(http.MethodGet, "/", map[string]string{
+		"x-envoy-external-address": "198.51.100.88",
+		"cookie":                   "sid=html-visitor",
+	}, true)
+	respCmtBase := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(baseHTML)),
+		ContentLength: int64(len(baseHTML)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/", nil),
+	}
+	must.NoError(srvCmtBase.MaybeInjectHTMLBreadcrumbs(rcCmtBase, respCmtBase))
+	cmtBaseOut, err := io.ReadAll(respCmtBase.Body)
+	must.NoError(err)
+	is.NotContains(string(cmtBaseOut), `<a href=`)
+	is.Contains(string(cmtBaseOut), `<!-- mirror: /backups?v=2 --></head>`)
+
+	// Minified HTML omitting optional </body> still receives hidden nofollow link before </html>.
+	minifiedHTML := `<!doctype html><html><head><title>Min</title></head><body><main>Hi</main></html>`
+	respMin := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(minifiedHTML)),
+		ContentLength: int64(len(minifiedHTML)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rc, respMin))
+	minOut, err := io.ReadAll(respMin.Body)
+	must.NoError(err)
+	is.Contains(string(minOut), `<a href="/backups?v=1" hidden rel="nofollow" aria-hidden="true" tabindex="-1">Backup mirror</a></html>`)
+
+	// Legacy <frameset> documents do not receive hidden body link injection.
+	framesetHTML := `<!doctype html><html><head><title>FS</title></head><frameset cols="50%,50%"></frameset></html>`
+	respFS := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(framesetHTML)),
+		ContentLength: int64(len(framesetHTML)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rc, respFS))
+	fsOut, err := io.ReadAll(respFS.Body)
+	must.NoError(err)
+	is.NotContains(string(fsOut), `<a href=`)
 
 	// 2. decoy_vhost.robots_lure_comments emits # comments in /robots.txt without tainting.
 	vhPol := &PolicySubset{Name: "p1-vh-robots", Hosts: []string{"staging.example.test"}}
@@ -701,4 +767,317 @@ func TestPrefixDecoyAndBreadcrumbValidationGuards(t *testing.T) {
 	assert.Contains(t, prefPack.Files["robots-lure.txt"], "Disallow: /prefix/backups\n")
 	assert.Contains(t, prefPack.Files["reverse-proxy-403-hop.conf"], "location = /prefix/backup-archive {")
 	assert.NotContains(t, prefPack.Files["reverse-proxy-403-hop.conf"], "location = /prefix/backups {")
+}
+
+func TestP1OCRRound2Regressions(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	// 1. Non-decoy application routes with ?v=... or ?lure=... never populate LurePlacement or leak into telemetry.
+	var logBuf bytes.Buffer
+	pol := &PolicySubset{Name: "p1-r2-reg"}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Rules = []CELRuleSpec{{
+		ID:     "obs-products",
+		Action: CELActionObserve,
+		When:   `path == "/products"`,
+	}}
+	pol.Decoys = []DecoySpec{
+		{
+			ID:          "backup-gate",
+			Type:        "text_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			Paths:       []string{"/backups"},
+			Body:        "<h1>403</h1>",
+		},
+		{
+			ID:    "backup-archive-decoy",
+			Type:  "text_template",
+			Paths: []string{"/backup-archive"},
+			Body:  "{}",
+		},
+		{
+			ID:    "autoindex-lab",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/archive"},
+			Labyrinth: &LabyrinthConfig{
+				Format:    "html_autoindex",
+				AuthAware: true,
+			},
+		},
+		{
+			ID:    "json-lab",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/api/internal/leases"},
+			Labyrinth: &LabyrinthConfig{
+				AuthAware: true,
+			},
+		},
+		{
+			ID:          whiteboxSourceMapDecoyID,
+			Type:        "json_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			Paths:       []string{"/static/app.js.map"},
+			JSON:        map[string]any{"error": "forbidden", "ref": "{{canary_token_lower}}"},
+		},
+		{
+			ID:          "git-refs",
+			Type:        "text_template",
+			Paths:       []string{"/.git/refs/heads/main"},
+			ContentType: "text/plain; charset=utf-8",
+			Body:        "{{persona_commit_sha}}\n",
+		},
+		{
+			ID:          "git-index",
+			Type:        "text_template",
+			Paths:       []string{"/.git/index"},
+			ContentType: "application/octet-stream",
+			Body:        "{{git_index_v2}}",
+		},
+		{
+			ID:          "git-objects",
+			Type:        "text_template",
+			Paths:       []string{"/.git/objects"},
+			ContentType: "application/octet-stream",
+			Body:        "{{git_loose_object}}",
+		},
+	}
+	pol.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{{
+		ID:             "hidden-only",
+		Paths:          []string{"/landing"},
+		TargetPath:     "/backups",
+		QueryMarker:    "v=1",
+		HTMLHiddenLink: true,
+	}}
+	must.NoError(pol.Validate())
+
+	srv := NewServer(pol, slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo})), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	rcApp, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/products?v=1&lure=secret123", map[string]string{
+		"x-envoy-external-address": "198.51.100.101",
+		"cookie":                   "sid=benign-user",
+	}, true)
+	is.Empty(rcApp.LurePlacement, "non-decoy application route must not extract query params as LurePlacement")
+	is.NotContains(logBuf.String(), "defense.lure_placement")
+	is.NotContains(logBuf.String(), "secret123")
+
+	// Arbitrary non-configured v=foo on a decoy path is also ignored (only configured markers or v=1..4 match).
+	rcArbitrary, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/backups?v=arbitrary", map[string]string{
+		"x-envoy-external-address": "198.51.100.101",
+		"cookie":                   "sid=benign-user",
+	}, true)
+	is.Empty(rcArbitrary.LurePlacement)
+
+	// 2. Hidden-link-only breadcrumb marks rc.HasHTMLBreadcrumbs = true and leaves <base> pages untouched.
+	rcLand, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/landing", map[string]string{
+		"x-envoy-external-address": "198.51.100.101",
+		"cookie":                   "sid=benign-user",
+	}, true)
+	is.True(rcLand.HasHTMLBreadcrumbs, "html_hidden_link alone must mark HasHTMLBreadcrumbs")
+	baseOnly := `<!doctype html><html><head><base href="/sub/"></head><body>Ok</body></html>`
+	respBaseOnly := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(baseOnly)),
+		ContentLength: int64(len(baseOnly)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/landing", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rcLand, respBaseOnly))
+	baseOnlyOut, err := io.ReadAll(respBaseOnly.Body)
+	must.NoError(err)
+	is.Equal(baseOnly, string(baseOnlyOut))
+
+	// 3. DecisionBus ActionLabyrinth delegates html_autoindex children to TokenWasterStage (HTML, not fallback JSON).
+	published, _ := srv.decisions.Publish(ActiveDecision{
+		Scope:     ScopeIP,
+		Value:     srv.HashIPForDecision("198.51.100.102"),
+		Action:    ActionLabyrinth,
+		ActorType: ActorAIAgent,
+		Source:    "test-bus",
+		Reason:    "confirmed",
+		ExpiresAt: time.Now().Add(5 * time.Minute).Unix(),
+	}, time.Now())
+	must.True(published)
+	rcBus, decBus := srv.EvaluateHTTPHeaders(http.MethodGet, "/archive/snap-a/snap-b/", map[string]string{
+		"x-envoy-external-address": "198.51.100.102",
+		"cookie":                   "sid=lab-bus-sess",
+	}, true)
+	must.NotNil(decBus.Immediate)
+	is.Equal(http.StatusOK, decBus.Immediate.StatusCode)
+	is.Equal("text/html; charset=utf-8", decBus.Immediate.Headers["content-type"])
+	is.Contains(string(decBus.Immediate.Body), "<h1>Index of /archive/snap-a/snap-b/</h1>")
+	is.Equal(3, rcBus.TrapDepth)
+
+	// 4. Rejected 401 (invalid auth) and 400 (invalid cursor) requests on labyrinths do NOT inflate TrapDepth.
+	rcBadAuth, decBadAuth := srv.EvaluateHTTPHeaders(http.MethodGet, "/archive/d2/d3/d4/", map[string]string{
+		"x-envoy-external-address": "198.51.100.103",
+		"cookie":                   "sid=bad-auth-agent",
+		"authorization":            "Bearer bogus-not-a-canary",
+	}, true)
+	must.NotNil(decBadAuth.Immediate)
+	is.Equal(http.StatusUnauthorized, decBadAuth.Immediate.StatusCode)
+	is.Equal(0, rcBadAuth.TrapDepth)
+
+	rcBadCur, decBadCur := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/internal/leases?page=9&cursor=forged", map[string]string{
+		"x-envoy-external-address": "198.51.100.103",
+		"cookie":                   "sid=bad-auth-agent",
+	}, true)
+	must.NotNil(decBadCur.Immediate)
+	is.Equal(http.StatusBadRequest, decBadCur.Immediate.StatusCode)
+	is.Equal(0, rcBadCur.TrapDepth)
+	recs103, _ := srv.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	for _, r := range recs103 {
+		if r.IP == "198.51.100.103" {
+			is.Equal(0, r.TrapDepth, "401/400 rejected labyrinth requests must not inflate recorded TrapDepth")
+		}
+	}
+
+	// 5. isKnownDecoyPath / decoyPrefixTemplate do not misclassify /.git/objects/info/packs as a decoy.
+	is.True(srv.isKnownDecoyPath("/.git/objects"))
+	is.True(srv.isKnownDecoyPath("/.git/objects/ab/" + strings.Repeat("c", 38)))
+	is.False(srv.isKnownDecoyPath("/.git/objects/info/packs"))
+	is.Empty(srv.decoyPrefixTemplate("/.git/objects/info/packs"))
+
+	// 6. Git HEAD commit SHA stays invariant when canary issuer cache reaches maxCanaryIssuersPerToken
+	//    across cookie-less callers sharing an IP-derived persona, and 200 OK Git blob token replay
+	//    is NOT falsely labeled two_hop_error_leak.
+	gitHdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.104",
+		"user-agent":               "git-dumper/1.0",
+	}
+	rcRef1, decRef1 := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/refs/heads/main", gitHdrs, true)
+	headBefore := strings.TrimSpace(string(decRef1.Immediate.Body))
+	stableTok := strings.ToUpper(srv.resolveCanaryTokenForScope(rcRef1, srv.callerPersonaSeed(rcRef1), "errgate:canary", whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
+	for i := range maxCanaryIssuersPerToken + 2 {
+		srv.recordIssuedCanaryTokenScopedWithGate(
+			&RequestContext{SessionHash: "cap-filler-" + string(rune('a'+i)), Path: "/static/app.js.map"},
+			whiteboxSourceMapDecoyID, "errgate:canary", stableTok, whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, false,
+		)
+	}
+	_, decRef2 := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/refs/heads/main", map[string]string{
+		"x-envoy-external-address": "198.51.100.104",
+		"user-agent":               "curl/8.7.1",
+	}, true)
+	is.Equal(headBefore, strings.TrimSpace(string(decRef2.Immediate.Body)), "advertised Git HEAD SHA must remain stable across canary issuer cache saturation")
+	_, decCommitObj := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+headBefore[:2]+"/"+headBefore[2:], map[string]string{
+		"x-envoy-external-address": "198.51.100.104",
+		"user-agent":               "curl/8.7.1",
+	}, true)
+	is.Equal(http.StatusOK, decCommitObj.Immediate.StatusCode)
+
+	// Fresh IP fetches Git blob (200 OK) without ever visiting observe_only 403 /static/app.js.map;
+	// replaying the blob's token must NOT classify as two_hop_error_leak.
+	freshGitHdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.105",
+		"cookie":                   "sid=git-blob-only",
+	}
+	_, decIdxFresh := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/index", freshGitHdrs, true)
+	pos := 12
+	var freshBlobTok string
+	for range 3 {
+		oidHex := hex.EncodeToString(decIdxFresh.Immediate.Body[pos+40 : pos+60])
+		nameLen := int(binary.BigEndian.Uint16(decIdxFresh.Immediate.Body[pos+60:pos+62]) & 0x0fff)
+		pos += 62 + nameLen + (8 - ((62 + nameLen) % 8))
+		_, decB := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+oidHex[:2]+"/"+oidHex[2:], freshGitHdrs, true)
+		zr, zErr := zlib.NewReader(bytes.NewReader(decB.Immediate.Body))
+		must.NoError(zErr)
+		plain, rErr := io.ReadAll(zr)
+		_ = zr.Close()
+		must.NoError(rErr)
+		if m := regexp.MustCompile(`smap_[0-9a-f]{12}`).FindString(string(plain)); m != "" {
+			freshBlobTok = m
+		}
+	}
+	must.NotEmpty(freshBlobTok)
+	rcBlobReplay, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/real-route", map[string]string{
+		"x-envoy-external-address": "198.51.100.105",
+		"cookie":                   "sid=git-blob-only",
+		"authorization":            "Bearer " + freshBlobTok,
+	}, true)
+	is.True(rcBlobReplay.CanaryReplayEnforced)
+	is.NotEqual(evErrorGateFollowed, rcBlobReplay.Actor.Evidence, "200 OK Git blob token must not trigger two_hop_error_leak")
+
+	// 7. DeferWrite preserves pending onApplied callback and merges TrapDepth/LurePlacements.
+	m := &valkeyIntelMirror{
+		deferred: make(map[string]intelMirrorWriteOp, 4),
+		deferCh:  make(chan struct{}, 1),
+	}
+	var cbCalled bool
+	var cbDelta int64
+	is.True(m.DeferWrite(intelMirrorWriteOp{
+		record: AttackerIntelRecord{
+			IPHash:         "ip-coalesce",
+			TrapDepth:      4,
+			LurePlacements: []string{"v=3"},
+			ExpiresAt:      time.Now().Add(time.Hour),
+		},
+		hitDelta: 2,
+		onApplied: func(appliedDelta, _ int64, _ bool) {
+			cbCalled = true
+			cbDelta = appliedDelta
+		},
+	}))
+	is.True(m.DeferWrite(intelMirrorWriteOp{
+		record: AttackerIntelRecord{
+			IPHash:         "ip-coalesce",
+			TrapDepth:      2,
+			LurePlacements: []string{"v=1"},
+			ExpiresAt:      time.Now().Add(2 * time.Hour),
+		},
+		hitDelta: 0,
+	}))
+	ops := m.takeDeferred()
+	must.Len(ops, 1)
+	is.Equal(int64(2), ops[0].hitDelta)
+	is.Equal(4, ops[0].record.TrapDepth)
+	is.Equal([]string{"v=3", "v=1"}, ops[0].record.LurePlacements)
+	must.NotNil(ops[0].onApplied)
+	ops[0].onApplied(ops[0].hitDelta, 2, true)
+	is.True(cbCalled)
+	is.Equal(int64(2), cbDelta)
+
+	// 8. Percent-encoded response_breadcrumbs.path_prefixes overlapping autoindex prefix is rejected.
+	pEnc := &PolicySubset{Name: "p1-enc-bc"}
+	pEnc.Session.CookieName = "sid"
+	pEnc.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pEnc.Decoys = []DecoySpec{
+		{ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/archive"}, Labyrinth: &LabyrinthConfig{Format: "html_autoindex"}},
+		{ID: "target", Type: "text_template", Paths: []string{"/lure"}, Body: "ok"},
+	}
+	pEnc.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{{
+		ID: "enc-bc", PathPrefixes: []string{"/%61rchive/"}, TargetPath: "/lure", LinkRel: "alternate",
+	}}
+	must.ErrorContains(pEnc.Validate(), "response_breadcrumbs")
+
+	// 9. GenerateLurePack avoids colliding with BOTH /backups and /backup-archive decoys, accepts
+	//    explicit WebHopPath, and rejects colliding WebHopPath.
+	packAvoid, err := GenerateLurePack(pol, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "collision-test",
+		IncludeWeb: true,
+	})
+	must.NoError(err)
+	is.Contains(packAvoid.Files["reverse-proxy-403-hop.conf"], "location = /archive-index {")
+	is.NotContains(packAvoid.Files["reverse-proxy-403-hop.conf"], "location = /backup-archive {")
+
+	_, errCollide := GenerateLurePack(pol, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "collision-test",
+		IncludeWeb: true,
+		WebHopPath: "/backup-archive",
+	})
+	must.ErrorContains(errCollide, "collides with an existing policy route")
+
+	packExplicit, err := GenerateLurePack(pol, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "collision-test",
+		IncludeWeb: true,
+		WebHopPath: "/legacy-exports",
+	})
+	must.NoError(err)
+	is.Contains(packExplicit.Files["reverse-proxy-403-hop.conf"], "location = /legacy-exports {")
 }

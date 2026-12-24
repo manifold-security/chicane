@@ -1913,7 +1913,7 @@ func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string, has
 				}
 			}
 			for _, bpp := range b.PathPrefixes {
-				if rawPrefixOverlapsDecoyPrefix(bpp, a.prefix) {
+				if bp, ok := normalizeBreadcrumbPrefix(bpp); ok && rawPrefixOverlapsDecoyPrefix(bp.prefix, a.prefix) {
 					return fmt.Errorf("decoys[%d] (%q) %s prefix %q overlaps response_breadcrumbs %q path_prefixes %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, b.ID, bpp)
 				}
 			}

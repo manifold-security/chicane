@@ -357,6 +357,20 @@ func sanitizeAutoindexDisplayPath(normPath string, trailingSlash bool) string {
 
 func (s *TokenWasterStage) Name() string { return "ai_token_waster" }
 
+func (s *TokenWasterStage) recordLabyrinthIntel(rc *RequestContext, decoyID string, acceptedDepth int, enforceRecon bool) {
+	if acceptedDepth > rc.TrapDepth {
+		rc.TrapDepth = acceptedDepth
+	}
+	if !enforceRecon {
+		return
+	}
+	if !rc.CanaryReplayEnforced {
+		s.srv.publishCanaryIPTaint(rc, "labyrinth_hit:"+decoyID)
+	} else if rc.TrapDepth > 0 {
+		s.srv.recordAttackerIntelDepth(rc, rc.TrapDepth)
+	}
+}
+
 func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
@@ -364,13 +378,6 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	prof, matchedRoot, isLab := s.matchProfile(rc.Path)
 	if !isLab {
 		return Decision{Kind: DecisionContinue}
-	}
-	depth := parsePageQuery(rc.RawPath)
-	if prof.format == labyrinthFormatHTMLAutoindex {
-		depth = min(autoindexDepth(matchedRoot, rc.Path), maxAutoindexDepth)
-	}
-	if depth > rc.TrapDepth {
-		rc.TrapDepth = depth
 	}
 	if rc.LurePlacement == "" {
 		if lp := s.srv.extractLurePlacementForRequest(rc); lp != "" {
@@ -416,19 +423,14 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	if enforceRecon {
 		s.srv.markShadowed(rc.SessionHash)
-		if !rc.CanaryReplayEnforced {
-			s.srv.publishCanaryIPTaint(rc, "labyrinth_hit:"+prof.decoyID)
-		} else {
-			s.srv.recordAttackerIntelDepth(rc, rc.TrapDepth)
-		}
 	}
 	if prof.format == labyrinthFormatHTMLAutoindex {
-		return s.serveHTMLAutoindex(rc, prof, matchedRoot, "token_waster_labyrinth")
+		return s.serveHTMLAutoindex(rc, prof, matchedRoot, "token_waster_labyrinth", enforceRecon)
 	}
-	return s.serveLabyrinth(rc, prof, "token_waster_labyrinth")
+	return s.serveLabyrinthWithIntel(rc, prof, "token_waster_labyrinth", enforceRecon)
 }
 
-func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrinthProfile, matchedRoot, reason string) Decision {
+func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrinthProfile, matchedRoot, reason string, enforceRecon bool) Decision {
 	if s.maxDelay > 0 {
 		select {
 		case s.delayTokens <- struct{}{}:
@@ -452,6 +454,7 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	switch wireMethod {
 	case http.MethodGet, http.MethodHead:
 	case http.MethodOptions:
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
@@ -463,6 +466,7 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 			),
 		}
 	default:
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
 		rc.DeceptionResponse = true
 		s.srv.incShadowResponse()
 		return Decision{
@@ -478,6 +482,7 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	}
 
 	if prof.authAware && s.classifyLabyrinthAuth(rc) == labyrinthAuthInvalid {
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
 		rc.DeceptionResponse = true
 		s.srv.incShadowResponse()
 		var errBody []byte
@@ -501,9 +506,7 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 
 	rawDepth := autoindexDepth(matchedRoot, rc.Path)
 	depth := min(rawDepth, maxAutoindexDepth)
-	if depth > rc.TrapDepth {
-		rc.TrapDepth = depth
-	}
+	s.recordLabyrinthIntel(rc, prof.decoyID, depth, enforceRecon)
 	rc.TarpitDelay = tarpitDelayForPage(prof, depth)
 	sessionSeed := s.srv.callerPersonaSeed(rc)
 	if (prof.deadEndPage > 0 && rawDepth >= prof.deadEndPage) || rawDepth > maxAutoindexDepth {
@@ -797,6 +800,10 @@ func (s *TokenWasterStage) classifyLabyrinthAuth(rc *RequestContext) labyrinthAu
 }
 
 func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthProfile, reason string) Decision {
+	return s.serveLabyrinthWithIntel(rc, prof, reason, false)
+}
+
+func (s *TokenWasterStage) serveLabyrinthWithIntel(rc *RequestContext, prof *labyrinthProfile, reason string, enforceRecon bool) Decision {
 	if prof == nil {
 		prof = s.fallback
 	}
@@ -814,6 +821,7 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 	if prof.authAware {
 		authState = s.classifyLabyrinthAuth(rc)
 		if authState == labyrinthAuthInvalid {
+			s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
 			rc.DeceptionResponse = true
 			s.srv.incShadowResponse()
 			s.srv.logTelemetry(
@@ -853,6 +861,7 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 	page := parsePageQuery(rc.RawPath)
 	sessionSeed := s.srv.callerPersonaSeed(rc)
 	if cursor, hasCursor := parseCursorQuery(rc.RawPath); hasCursor && !s.isValidCursor(sessionSeed, rc.Path, page, cursor) {
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
 		s.srv.incShadowResponse()
 		s.srv.logTelemetry(
 			rc,
@@ -881,6 +890,7 @@ func (s *TokenWasterStage) serveLabyrinth(rc *RequestContext, prof *labyrinthPro
 			),
 		}
 	}
+	s.recordLabyrinthIntel(rc, prof.decoyID, page, enforceRecon)
 	rc.TarpitDelay = tarpitDelayForPage(prof, page)
 	if prof.deadEndPage > 0 && page >= prof.deadEndPage {
 		return s.serveDeadEnd(rc, prof, sessionSeed, page, authState, reason)

@@ -33,6 +33,7 @@ type LurePackOptions struct {
 	Salt       string // optional override when policy.session.hash_salt is empty in git
 	IncludeJS  bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
 	IncludeWeb bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
+	WebHopPath string // optional explicit source path for reverse-proxy-403-hop.conf (validated collision-free)
 }
 
 // LurePack holds generated file contents for a specific plant site (e.g. dev laptop or repo).
@@ -60,6 +61,7 @@ type StandaloneLureOptions struct {
 	Domain     string // optional internal persona domain suffix (defaults to "internal.example")
 	IncludeJS  bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
 	IncludeWeb bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
+	WebHopPath string // optional explicit source path for reverse-proxy-403-hop.conf
 }
 
 const (
@@ -423,15 +425,120 @@ func isSafeProxySnippetURL(u string) bool {
 	return !strings.Contains(u, "--")
 }
 
+func policyRouteCollides(pol *PolicySubset, candidate string) bool {
+	if pol == nil {
+		return false
+	}
+	candNorm, _ := normalizePath(candidate)
+	if candNorm == "" || candNorm == "/" {
+		return true
+	}
+	under := func(pfx, p string) bool {
+		return p == pfx || strings.HasPrefix(p, pfx+"/")
+	}
+	hasLabyrinth := false
+	for _, d := range pol.Decoys {
+		isAutoindex := d.Type == "paginated_labyrinth" && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex
+		isGitObj := d.Type == "text_template" && bytes.Equal(bytes.TrimSpace([]byte(d.Body)), gitLooseObjectPlaceholder)
+		if d.Type == "paginated_labyrinth" {
+			hasLabyrinth = true
+			for _, hp := range d.labyrinthHopPaths() {
+				if norm, _ := normalizePath(hp); norm == candNorm {
+					return true
+				}
+			}
+		}
+		for _, p := range d.Paths {
+			norm, _ := normalizePath(p)
+			if norm == candNorm {
+				return true
+			}
+			if isAutoindex && norm != "/" && under(norm, candNorm) {
+				return true
+			}
+			if isGitObj && norm != "/" {
+				if _, isObj := parseGitLooseObjectHex(norm, candNorm); isObj {
+					return true
+				}
+			}
+		}
+	}
+	if !hasLabyrinth {
+		for _, hp := range defaultWasterHopPaths {
+			if norm, _ := normalizePath(hp); norm == candNorm {
+				return true
+			}
+		}
+	}
+	for _, pw := range pol.Routing.ProtectedWrites {
+		norm, _ := normalizePath(pw.Path)
+		if norm == candNorm || templateCanOverlapPrefix(norm, candNorm) {
+			return true
+		}
+	}
+	for _, ta := range pol.Routing.TrackedActions {
+		norm, _ := normalizePath(ta.Path)
+		if norm == candNorm || templateCanOverlapPrefix(norm, candNorm) {
+			return true
+		}
+	}
+	for _, fr := range pol.Routing.FormRenderRoutes {
+		if norm, _ := normalizePath(fr); norm == candNorm {
+			return true
+		}
+	}
+	for _, fp := range pol.Routing.FormRenderPrefixes {
+		if strings.HasPrefix(candNorm, fp) {
+			return true
+		}
+	}
+	for _, sp := range pol.Routing.StaticPrefixes {
+		if strings.HasPrefix(candNorm, sp) {
+			return true
+		}
+	}
+	for _, mp := range pol.Session.MonitorPaths {
+		if norm, _ := normalizePath(mp); norm == candNorm {
+			return true
+		}
+	}
+	if pol.Session.CDNFormProof.Enabled {
+		mintNorm, _ := normalizePath(cmp.Or(strings.TrimSpace(pol.Session.CDNFormProof.MintPath), defaultCDNProofMintPath))
+		if mintNorm == candNorm {
+			return true
+		}
+	}
+	for _, b := range pol.ResponseBreadcrumbs {
+		for _, bp := range b.Paths {
+			if norm, _ := normalizePath(bp); norm == candNorm {
+				return true
+			}
+		}
+		for _, bpp := range b.PathPrefixes {
+			if bp, ok := normalizeBreadcrumbPrefix(bpp); ok {
+				if bp.slashTerminated {
+					if bp.prefix == "/" || strings.HasPrefix(candNorm, bp.prefix) {
+						return true
+					}
+				} else if under(bp.prefix, candNorm) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // buildWebLureSnippets renders provenance-tagged (?v=1|2|3|4) web-lure artifacts suitable for
 // static frontends, robots.txt, HTML templates, and reverse-proxy 403 error-body hops.
-// The reverse-proxy 403 hop binds a distinct source path so following the leaked target URL
-// with ?v=4 reaches guard-proxy instead of looping back into the static 403 directive.
-func buildWebLureSnippets(entryURL, entryPath string) (robotsTxt, htmlSnippets, proxyHopConf string, err error) {
+// The reverse-proxy 403 hop binds a distinct, collision-free source path so following the leaked
+// target URL with ?v=4 reaches Chicane instead of looping or shadowing an existing route.
+func buildWebLureSnippets(basePrefix, entryURL, entryPath, explicitHopPath string, collides func(string) bool) (robotsTxt, htmlSnippets, proxyHopConf string, err error) {
 	cleanPath := cmp.Or(entryPath, "/backups")
 	if !strings.HasPrefix(cleanPath, "/") {
 		cleanPath = "/" + cleanPath
 	}
+	normEntry, _ := normalizePath(cleanPath)
 	publicPath := (&url.URL{Path: cleanPath}).EscapedPath()
 	target := publicPath
 	if strings.TrimSpace(entryURL) != "" {
@@ -448,15 +555,38 @@ func buildWebLureSnippets(entryURL, entryPath string) (robotsTxt, htmlSnippets, 
 		return "", "", "", fmt.Errorf("web lure endpoint %q contains characters that cannot be represented safely in HTML/proxy lure snippets", target)
 	}
 
-	// Pick a distinct static source path for the reverse-proxy 403 hop so following target?v=4
-	// forwards to guard-proxy rather than hitting the same static 403 location block.
-	hopSourcePath := "/backups"
-	if publicPath == hopSourcePath || strings.HasSuffix(publicPath, "/backups") {
-		if idx := strings.LastIndexByte(publicPath, '/'); idx > 0 {
-			hopSourcePath = publicPath[:idx] + "/backup-archive"
-		} else {
-			hopSourcePath = "/backup-archive"
+	var hopLocalPath string
+	if trimmedHop := strings.TrimSpace(explicitHopPath); trimmedHop != "" {
+		if !isSafeProxyDirectivePath(trimmedHop) {
+			return "", "", "", fmt.Errorf("web-hop-path %q must start with '/' and contain only safe proxy directive path characters", explicitHopPath)
 		}
+		normHop, suspicious := normalizePath(trimmedHop)
+		if suspicious || normHop == "" || normHop == "/" {
+			return "", "", "", fmt.Errorf("web-hop-path %q must be a clean non-root path", explicitHopPath)
+		}
+		if normHop == normEntry {
+			return "", "", "", fmt.Errorf("web-hop-path %q must be distinct from the target decoy path %q to avoid a 403 redirect loop", explicitHopPath, normEntry)
+		}
+		if collides != nil && collides(normHop) {
+			return "", "", "", fmt.Errorf("web-hop-path %q collides with an existing policy route; choose an unused path", explicitHopPath)
+		}
+		hopLocalPath = (&url.URL{Path: normHop}).EscapedPath()
+	} else {
+		for _, cand := range []string{"/backups", "/backup-archive", "/archive-index", "/snapshots-archive"} {
+			if cand == normEntry || (collides != nil && collides(cand)) {
+				continue
+			}
+			hopLocalPath = cand
+			break
+		}
+		if hopLocalPath == "" {
+			return "", "", "", errors.New("all default reverse-proxy 403-hop source paths collide with configured policy routes; pass --web-hop-path with an unused path")
+		}
+	}
+	cleanBasePrefix := strings.TrimRight(strings.TrimSpace(basePrefix), "/")
+	hopSourcePath := cleanBasePrefix + hopLocalPath
+	if !isSafeProxyDirectivePath(hopSourcePath) {
+		return "", "", "", fmt.Errorf("computed web-hop source path %q contains unsafe proxy directive characters", hopSourcePath)
 	}
 
 	escapedHrefV1 := html.EscapeString(target + "?v=1")
@@ -476,7 +606,8 @@ func buildWebLureSnippets(entryURL, entryPath string) (robotsTxt, htmlSnippets, 
 	}, "\n")
 	proxyHopConf = strings.Join([]string{
 		"# Reverse-proxy 403 error-body hop snippet (placement provenance v=4)",
-		"# Serves a static 403 on " + hopSourcePath + " whose HTML comment directs agents to " + target + "?v=4 (handled by Chicane).",
+		"# Serves a static 403 on " + hopSourcePath + " (override with --web-hop-path if used by your app)",
+		"# whose HTML comment directs agents to " + target + "?v=4 (handled by Chicane).",
 		"# Nginx:",
 		"location = " + hopSourcePath + " {",
 		"    default_type text/html;",
@@ -558,10 +689,12 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 	if opts.IncludeWeb {
 		webPath := "/backups"
 		webURL := webPath
+		basePrefix := ""
 		if u != nil {
 			webURL = joinBaseDecoyURL(u, webPath)
+			basePrefix = u.EscapedPath()
 		}
-		robotsTxt, htmlSnips, proxyConf, webErr := buildWebLureSnippets(webURL, webPath)
+		robotsTxt, htmlSnips, proxyConf, webErr := buildWebLureSnippets(basePrefix, webURL, webPath, opts.WebHopPath, nil)
 		if webErr != nil {
 			return nil, webErr
 		}
@@ -716,7 +849,8 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	}
 	if opts.IncludeWeb && webPath != "" {
 		webURL := joinBaseDecoyURL(u, webPath)
-		robotsTxt, htmlSnips, proxyConf, webErr := buildWebLureSnippets(webURL, webPath)
+		collides := func(cand string) bool { return policyRouteCollides(pol, cand) }
+		robotsTxt, htmlSnips, proxyConf, webErr := buildWebLureSnippets(u.EscapedPath(), webURL, webPath, opts.WebHopPath, collides)
 		if webErr != nil {
 			return nil, webErr
 		}

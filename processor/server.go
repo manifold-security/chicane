@@ -15,6 +15,7 @@ import (
 	"maps"
 	"net/http"
 	"net/netip"
+	"net/url"
 	"os"
 	"reflect"
 	"slices"
@@ -1109,9 +1110,13 @@ func (s *Server) decoyPrefixTemplate(normPath string) string {
 			return pfx + "/*"
 		}
 	}
-	if s.gitObjectPrefixDecoyIdx >= 0 && s.gitObjectPrefix != "" &&
-		(normPath == s.gitObjectPrefix || strings.HasPrefix(normPath, s.gitObjectPrefix+"/")) {
-		return s.gitObjectPrefix + "/*"
+	if s.gitObjectPrefixDecoyIdx >= 0 && s.gitObjectPrefix != "" {
+		if normPath == s.gitObjectPrefix {
+			return s.gitObjectPrefix + "/*"
+		}
+		if _, isLooseObj := parseGitLooseObjectHex(s.gitObjectPrefix, normPath); isLooseObj {
+			return s.gitObjectPrefix + "/*"
+		}
 	}
 	return ""
 }
@@ -1409,19 +1414,43 @@ func (s *Server) indexPolicy() {
 			return cmp.Compare(a, b)
 		})
 	}
-	for _, b := range s.pol.ResponseBreadcrumbs {
-		if b.QueryMarker == "" || !isValidBreadcrumbQueryMarker(b.QueryMarker) {
-			continue
+	addBreadcrumbMarker := func(rawTarget, marker string) {
+		if !isValidBreadcrumbQueryMarker(marker) {
+			return
 		}
-		tpNorm, _ := normalizePath(b.TargetPath)
+		tpNorm, _ := normalizePath(rawTarget)
 		if tpNorm == "" {
-			continue
+			return
 		}
 		if s.breadcrumbMarkersByPath == nil {
 			s.breadcrumbMarkersByPath = map[string][]string{}
 		}
-		if !slices.Contains(s.breadcrumbMarkersByPath[tpNorm], b.QueryMarker) {
-			s.breadcrumbMarkersByPath[tpNorm] = append(s.breadcrumbMarkersByPath[tpNorm], b.QueryMarker)
+		if !slices.Contains(s.breadcrumbMarkersByPath[tpNorm], marker) {
+			s.breadcrumbMarkersByPath[tpNorm] = append(s.breadcrumbMarkersByPath[tpNorm], marker)
+		}
+	}
+	for _, b := range s.pol.ResponseBreadcrumbs {
+		if b.QueryMarker != "" {
+			addBreadcrumbMarker(b.TargetPath, b.QueryMarker)
+		}
+	}
+	for _, cmt := range s.pol.DecoyVHost.RobotsLureComments {
+		for field := range strings.FieldsSeq(cmt) {
+			rawPath, rawQuery, hasQ := strings.Cut(field, "?")
+			if !hasQ || rawQuery == "" {
+				continue
+			}
+			if strings.HasPrefix(rawPath, "http://") || strings.HasPrefix(rawPath, "https://") {
+				if parsed, err := url.Parse(rawPath); err == nil && parsed.Path != "" {
+					rawPath = parsed.Path
+				}
+			}
+			if !strings.HasPrefix(rawPath, "/") {
+				continue
+			}
+			for part := range strings.SplitSeq(rawQuery, "&") {
+				addBreadcrumbMarker(rawPath, part)
+			}
 		}
 	}
 	if len(s.shadowPaths) > 0 || len(s.pol.Routing.ProtectedWrites) > 0 {

@@ -312,11 +312,20 @@ func appendBoundedUnique(dst []string, val string, maxItems int) []string {
 	return append(dst, val)
 }
 
+func isBuiltinWebLureMarker(part string) bool {
+	switch part {
+	case "v=1", "v=2", "v=3", "v=4":
+		return true
+	default:
+		return false
+	}
+}
+
 // extractLurePlacementProvenance scans rawPath's query string without allocating a url.Values map.
-// When configuredMarkers is non-empty (exact key=value pairs configured on response_breadcrumbs
-// targeting this destination path), any matching configured marker is returned first; otherwise
-// standard lure placement keys ("v=<val>" or "lure=<val>", value 1..32 safe chars) are matched.
-func extractLurePlacementProvenance(rawPath string, configuredMarkers ...string) string {
+// Configured exact key=value markers targeting the request path are checked first; built-in
+// gen-lures web placement markers ("v=1".."v=4") are accepted only when allowBuiltin is true
+// (i.e. on known decoy paths or decoy vhosts) so ordinary application query params are never logged.
+func extractLurePlacementProvenance(rawPath string, allowBuiltin bool, configuredMarkers ...string) string {
 	_, query, ok := strings.Cut(rawPath, "?")
 	if !ok || query == "" {
 		return ""
@@ -329,38 +338,26 @@ func extractLurePlacementProvenance(rawPath string, configuredMarkers ...string)
 		if len(configuredMarkers) > 0 && slices.Contains(configuredMarkers, part) {
 			return part
 		}
-		if stdMatch != "" {
-			continue
-		}
-		k, v, hasEq := strings.Cut(part, "=")
-		if !hasEq || (k != "v" && k != "lure") || len(v) == 0 || len(v) > 32 {
-			continue
-		}
-		valid := true
-		for i := range len(v) {
-			c := v[i]
-			if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' {
-				valid = false
-				break
-			}
-		}
-		if valid {
-			stdMatch = k + "=" + v
+		if allowBuiltin && stdMatch == "" && isBuiltinWebLureMarker(part) {
+			stdMatch = part
 		}
 	}
 	return stdMatch
 }
 
 func (s *Server) extractLurePlacementForRequest(rc *RequestContext) string {
-	if rc == nil || rc.RawPath == "" {
+	if s == nil || rc == nil || rc.RawPath == "" {
 		return ""
 	}
-	if s != nil && len(s.breadcrumbMarkersByPath) > 0 {
-		if markers := s.breadcrumbMarkersByPath[rc.Path]; len(markers) > 0 {
-			return extractLurePlacementProvenance(rc.RawPath, markers...)
-		}
+	var configured []string
+	if len(s.breadcrumbMarkersByPath) > 0 {
+		configured = s.breadcrumbMarkersByPath[rc.Path]
 	}
-	return extractLurePlacementProvenance(rc.RawPath)
+	allowBuiltin := s.isKnownDecoyPath(rc.Path) || s.pol.DecoyVHost.Enabled
+	if len(configured) == 0 && !allowBuiltin {
+		return ""
+	}
+	return extractLurePlacementProvenance(rc.RawPath, allowBuiltin, configured...)
 }
 
 func formatHumanIntelReason(reason string) string {
@@ -488,8 +485,8 @@ func (s *Server) recordAttackerIntelDepth(rc *RequestContext, depth int) {
 			if now.After(entry.record.LastSeen) {
 				entry.record.LastSeen = now
 			}
-			// Extend ExpiresAt to a fresh window so Valkey's expMs >= prevScore guard accepts
-			// the updated depth/placement metadata across replicas without incrementing hits.
+			// Refresh ExpiresAt while active depth increases; Valkey flush merges TrapDepth and
+			// LurePlacements via CAS-merge so shallower hits on other replicas never regress them.
 			if refreshed := now.Add(st.ttl); refreshed.After(entry.record.ExpiresAt) {
 				entry.record.ExpiresAt = refreshed
 			}
@@ -658,7 +655,10 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 					targetEntry.record.HitCount = max(targetEntry.localHits, targetEntry.clusterHits)
 					if targetEntry.record.HitCount >= 2 && targetEntry.record.Confidence != intelConfidenceHigh {
 						targetEntry.record.Confidence = intelConfidenceHigh
+						enrichIntelRecordSummary(&targetEntry.record)
 						enqueueIntelWebhookLocked(st, targetEntry, appliedAt)
+					} else {
+						enrichIntelRecordSummary(&targetEntry.record)
 					}
 				},
 			}

@@ -99,6 +99,7 @@ type genLuresCmd struct {
 	Salt       string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
 	IncludeJS  bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
 	IncludeWeb bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
+	WebHopPath string `name:"web-hop-path" help:"Optional explicit unused source path for reverse-proxy-403-hop.conf (requires --include-web or --format web; validated against policy routes)."`
 	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), or web (robots/HTML/403-hop snippets)."`
 	OutDir     string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
@@ -133,6 +134,9 @@ func (c *genLuresCmd) Run(opts *Options) error {
 
 	includeJS := c.IncludeJS || format == "js"
 	includeWeb := c.IncludeWeb || format == "web"
+	if strings.TrimSpace(c.WebHopPath) != "" && !includeWeb {
+		return errors.New("--web-hop-path requires --include-web or --format web")
+	}
 	var (
 		pack *processor.LurePack
 		err  error
@@ -150,6 +154,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			Domain:     c.Domain,
 			IncludeJS:  includeJS,
 			IncludeWeb: includeWeb,
+			WebHopPath: c.WebHopPath,
 		})
 		if err != nil {
 			return err
@@ -181,6 +186,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			Salt:       salt,
 			IncludeJS:  includeJS,
 			IncludeWeb: includeWeb,
+			WebHopPath: c.WebHopPath,
 		})
 		if err != nil {
 			return err

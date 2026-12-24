@@ -657,7 +657,7 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	if len(tmpl) > 0 {
 		if bytes.Equal(bytes.TrimSpace(tmpl), gitIndexV2Placeholder) {
 			smapDomain := s.srv.sourceMapCanaryDomain()
-			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
 			bodyBytes = buildPersonaGitIndexV2ForTrap(s.srv.personaForCaller(rc), smapTok, false, "")
 		} else if bytes.Equal(bytes.TrimSpace(tmpl), gitLooseObjectPlaceholder) {
 			if rc.Path == s.srv.gitObjectPrefix {
@@ -670,7 +670,7 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 				)
 			}
 			smapDomain := s.srv.sourceMapCanaryDomain()
-			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
 			objBytes, leaksToken, found := buildPersonaGitLooseObject(s.srv.personaForCaller(rc), smapTok, s.srv.gitObjectPrefix, rc.Path)
 			if !found {
 				return s.srv.immediateResponse(
@@ -682,8 +682,9 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 				)
 			}
 			if leaksToken && !headOnly {
-				smapFromErrorGate := smapDomain != "canary"
-				s.srv.recordIssuedCanaryTokenScopedWithGate(rc, whiteboxSourceMapDecoyID, smapDomain, strings.ToUpper(smapTok), whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, smapFromErrorGate)
+				// Served in a 200 OK Git blob: pass fromErrorGate=false so a replay is never
+				// falsely labeled two_hop_error_leak unless a genuine 4xx error gate also issued it.
+				s.srv.recordIssuedCanaryTokenScopedWithGate(rc, whiteboxSourceMapDecoyID, smapDomain, strings.ToUpper(smapTok), whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, false)
 			}
 			return s.srv.immediateResponse(
 				typev3.StatusCode_OK,
@@ -1535,9 +1536,6 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 		}
 	}
 	if includeHeadersQuery {
-		if rc.Path != "" && rc.Path != "/" {
-			scanRaw(rc.Path, canarySourceQuery)
-		}
 		if _, query, hasQuery := strings.Cut(rc.RawPath, "?"); hasQuery && query != "" {
 			skipPresignCred := ""
 			if cloud, isPresign := s.syntheticCloudServesPresignArchive(rc); isPresign && s.syntheticCloudStage != nil {
@@ -1590,6 +1588,11 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 					}
 				}
 			}
+		}
+		// Scan URL path segments AFTER query parameters so ordinary hex path IDs never consume
+		// bounded Valkey lookup slots ahead of query-embedded canary tokens.
+		if rc.Path != "" && rc.Path != "/" {
+			scanRaw(rc.Path, canarySourceQuery)
 		}
 	}
 	if remoteCapped {

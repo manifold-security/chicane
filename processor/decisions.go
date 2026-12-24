@@ -543,8 +543,8 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// Only count enforcement when active shadow/labyrinth handling actually engages.
 	if dec.Action == ActionLabyrinth && rc.Method == http.MethodGet && !rc.IsProtected && s.waster != nil {
 		// Let TokenWasterStage / NearMissGateStage handle their configured paths directly so
-		// handshake manifests and canary hit bookkeeping stay coherent.
-		if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
+		// handshake manifests, html_autoindex children, and canary hit bookkeeping stay coherent.
+		if s.waster.isRegisteredPath(rc.Path) {
 			s.srv.incDecisionEnforced()
 			return Decision{Kind: DecisionContinue}
 		}

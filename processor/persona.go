@@ -186,7 +186,9 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 	}
 	if s != nil && s.gitObjectPrefixDecoyIdx >= 0 {
 		smapDomain := s.sourceMapCanaryDomain()
-		smapTok := strings.ToLower(s.resolveCanaryTokenForScope(rc, seed, smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+		// Derive the Git commit/tree/blob graph strictly from stable persona inputs (never live
+		// canary-issuer cache state) so advertised commit SHAs never flip across issuer eviction.
+		smapTok := strings.ToLower(s.resolveCanaryTokenForScope(rc, seed, smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
 		parentSHA, headSHA := derivePersonaGitCommitSHAs(p, smapTok)
 		p.ParentCommitSHA = parentSHA
 		p.CommitSHA = headSHA
