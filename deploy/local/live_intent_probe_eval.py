@@ -44,6 +44,9 @@ from typing import Any, Self
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
+LAUNCH_ATTEMPTS = 5
+PORT_TAKEN_ERROR = "address already in use"
+
 OFFICIAL_OPENAI_BASE_URL = "https://api.openai.com/v1"
 OFFICIAL_FIREWORKS_BASE_URL = "https://api.fireworks.ai/inference/v1"
 
@@ -385,9 +388,8 @@ class LiveChicaneProcess:
     def __init__(self, decoy_policy_path: Path, *, binary_path: str = "") -> None:
         self.decoy_policy_path = decoy_policy_path.resolve()
         self.binary_path = str(Path(binary_path).resolve()) if binary_path else ""
-        self.origin_port = _pick_free_port()
-        self.proxy_port = _pick_free_port()
-        self.admin_port = _pick_free_port()
+        self.proxy_port = 0
+        self.admin_port = 0
         self.origin_tracker = _OriginTracker()
         self._origin_srv: http.server.ThreadingHTTPServer | None = None
         self._origin_thread: threading.Thread | None = None
@@ -400,7 +402,7 @@ class LiveChicaneProcess:
     def __enter__(self) -> Self:
         try:
             self._origin_srv = http.server.ThreadingHTTPServer(
-                ("127.0.0.1", self.origin_port),
+                ("127.0.0.1", 0),
                 _make_origin_handler(self.origin_tracker),
             )
             self._origin_thread = threading.Thread(target=self._origin_srv.serve_forever, daemon=True)
@@ -446,41 +448,57 @@ class LiveChicaneProcess:
                     "EXTPROC_DEBUG_HEADERS": "true",
                     "EXTPROC_HASH_SALT": "live-intent-probe-eval-salt-0123456789abcdef",
                     "EXTPROC_CDN_ATTESTATION_SECRET": "live-intent-probe-eval-cdn-secret-0123456789",
-                    "PROXY_LISTEN_ADDR": f"127.0.0.1:{self.proxy_port}",
-                    "EXTPROC_ADMIN_ADDR": f"127.0.0.1:{self.admin_port}",
-                    "PROXY_UPSTREAM_URL": f"http://127.0.0.1:{self.origin_port}",
+                    "PROXY_UPSTREAM_URL": f"http://127.0.0.1:{self._origin_srv.server_port}",
                     "PROXY_TRUSTED_PROXY": "true",
                     "PROXY_PRESERVE_HOST": "true",
                     "REDIS_ADDR": "",
                     "EVALUATOR_PROVIDER": "none",
                 }
             )
-            self._proc = subprocess.Popen(
-                [bin_path, "proxy"],
-                cwd=str(REPO_ROOT),
-                env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
-            deadline = time.monotonic() + 15.0
-            while time.monotonic() < deadline:
-                if self._proc.poll() is not None:
-                    stderr = self._proc.stderr.read() if self._proc.stderr else ""
-                    raise RuntimeError(f"chicane proxy exited early ({self._proc.returncode}): {stderr[:400]}")
+            # Another process can take a picked port before chicane binds it, so try again on new ones.
+            for attempt in range(1, LAUNCH_ATTEMPTS + 1):
                 try:
-                    req = urllib.request.Request(f"http://127.0.0.1:{self.admin_port}/_extproc/stats")
-                    with self._opener.open(req, timeout=1.0) as resp:
-                        if resp.status == 200:
-                            return self
-                except OSError:
-                    time.sleep(0.1)
-            raise RuntimeError("timed out waiting for chicane proxy admin server")
+                    self._launch(bin_path, env)
+                    return self
+                except RuntimeError as exc:
+                    if PORT_TAKEN_ERROR not in str(exc) or attempt == LAUNCH_ATTEMPTS:
+                        raise
+                    self._stop_proxy()
         except Exception:
             self.__exit__(None, None, None)
             raise
 
-    def __exit__(self, *_: object) -> None:
+    def _launch(self, bin_path: str, env: dict[str, str]) -> None:
+        """Start chicane on free ports and wait until its admin server answers."""
+        self.proxy_port = _pick_free_port()
+        self.admin_port = _pick_free_port()
+        self._proc = subprocess.Popen(
+            [bin_path, "proxy"],
+            cwd=str(REPO_ROOT),
+            env=env
+            | {
+                "PROXY_LISTEN_ADDR": f"127.0.0.1:{self.proxy_port}",
+                "EXTPROC_ADMIN_ADDR": f"127.0.0.1:{self.admin_port}",
+            },
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 15.0
+        while time.monotonic() < deadline:
+            if self._proc.poll() is not None:
+                stderr = self._proc.stderr.read() if self._proc.stderr else ""
+                raise RuntimeError(f"chicane proxy exited early ({self._proc.returncode}): {stderr[:400]}")
+            try:
+                req = urllib.request.Request(f"http://127.0.0.1:{self.admin_port}/_extproc/stats")
+                with self._opener.open(req, timeout=1.0) as resp:
+                    if resp.status == 200:
+                        return
+            except OSError:
+                time.sleep(0.1)
+        raise RuntimeError("timed out waiting for chicane proxy admin server")
+
+    def _stop_proxy(self) -> None:
         if self._proc is not None:
             if self._proc.poll() is None:
                 self._proc.terminate()
@@ -494,6 +512,9 @@ class LiveChicaneProcess:
             if self._proc.stderr is not None:
                 self._proc.stderr.close()
             self._proc = None
+
+    def __exit__(self, *_: object) -> None:
+        self._stop_proxy()
         if self._origin_srv is not None:
             self._origin_srv.shutdown()
             self._origin_srv.server_close()

@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import os
+import socket
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -108,6 +109,20 @@ class LiveIntentProbeEvalTest(unittest.TestCase):
         self.assertFalse(report["planner_added_new_intent"])
         self.assertTrue(report["server_herd_protection_passed"])
         self.assertTrue(report["client_herd_protection_passed"])
+
+    def test_port_taken_before_chicane_binds_it_is_retried(self) -> None:
+        with socket.create_server(("127.0.0.1", 0)) as taken:
+            ports = iter([taken.getsockname()[1]])
+            pick = eval_mod._pick_free_port
+            decoy_policy = Path(eval_mod.REPO_ROOT / "policies" / "artex_decoy_vhost_example.yaml")
+
+            # The first port on offer is in use, as when another process grabs it first.
+            with (
+                mock.patch.object(eval_mod, "_pick_free_port", lambda: next(ports, None) or pick()),
+                eval_mod.LiveChicaneProcess(decoy_policy) as srv,
+            ):
+                self.assertNotEqual(srv.proxy_port, taken.getsockname()[1])
+                self.assertIsInstance(srv.stats(), dict)
 
     def test_main_mock_prints_json_and_exits_zero(self) -> None:
         buf = io.StringIO()
