@@ -366,7 +366,7 @@ func (s *Server) syntheticCloudServesPresignArchive(rc *RequestContext) (synthet
 }
 
 func (s *SyntheticCloudTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if !s.srv.handlesSyntheticCloud(rc) {
+	if rc == nil || rc.Mode == ModeBlock || !s.srv.handlesSyntheticCloud(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if cloud, isCred := s.srv.syntheticCloudByPath[rc.Path]; isCred {
@@ -445,7 +445,7 @@ func (s *SyntheticCloudTrapStage) handleCredentialsHeaders(rc *RequestContext, c
 }
 
 func (s *SyntheticCloudTrapStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc == nil || !rc.SyntheticCloudPending || rc.Mode == ModeObserve {
+	if rc == nil || !rc.SyntheticCloudPending || !rc.Mode.DecoysEnabled() {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.SyntheticCloudPending = false
@@ -567,7 +567,7 @@ func (s *SyntheticCloudTrapStage) recordTrapHit(rc *RequestContext, cloud synthe
 
 	s.srv.incCanaryIntercept()
 	s.srv.recordDecoyHit(cloud.decoyID)
-	if enforceRecon && rc.Mode == ModeShadow {
+	if enforceRecon && rc.Mode.labyrinthsEnabled() {
 		if rc.Telemetry != nil {
 			sh := rc.Shard
 			if sh == nil {
@@ -585,19 +585,21 @@ func (s *SyntheticCloudTrapStage) recordTrapHit(rc *RequestContext, cloud synthe
 			}
 			sh.mu.Unlock()
 		}
-		s.srv.markShadowed(rc.SessionHash)
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
 	}
 	hitReason := "synthetic_cloud_trap:" + cloud.decoyID
 	if !enforceRecon || rc.Mode == ModeObserve {
 		hitReason = "synthetic_cloud_trap_observed:" + cloud.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
-	if rc.Mode == ModeShadow && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
+	if rc.Mode.labyrinthsEnabled() && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
 		s.srv.syntheticAuthStage.enforceSyntheticJWT(rc, "canary_jwt_cloud_use:"+cloud.decoyID)
 	}
 	hitAttrs := []slog.Attr{
 		slog.String("defense.decoy_id", cloud.decoyID),
-		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode == ModeShadow),
+		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode.labyrinthsEnabled()),
 	}
 	if verifiedPlant, _, ok := s.srv.verifyLureTokenInHeaders(rc); ok {
 		hitAttrs = append(hitAttrs,
@@ -650,7 +652,7 @@ func (s *SyntheticCloudTrapStage) resolveLinks(mode Mode, cloud syntheticCloudRu
 		unlockEndpoint = s.srv.primaryBackupNearMissGatePath()
 	}
 
-	if mode == ModeShadow {
+	if mode.labyrinthsEnabled() {
 		if cloud.nextURL != "" {
 			pathAndQuery, frag, hasFrag := strings.Cut(cloud.nextURL, "#")
 			pathOnly, rawQuery, _ := strings.Cut(pathAndQuery, "?")

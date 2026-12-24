@@ -202,9 +202,9 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 	case rc.EntityHold:
 		effHold := cmp.Or(rc.EntityHoldAction, holdAction)
 		switch {
-		case effHold == EntityHoldObserve:
+		case effHold == EntityHoldObserve || rc.Mode == ModeDecoyAlert:
 			recAction = RecActionObserve
-		case effHold == EntityHoldBlock || (effHold == EntityHoldShadow && rc.Mode == ModeChallenge):
+		case effHold == EntityHoldBlock || (effHold == EntityHoldShadow && (rc.Mode == ModeChallenge || rc.Mode == ModeBlock)):
 			recAction = RecActionBlock
 		case effHold == EntityHoldShadow:
 			recAction = RecActionContainShadow
@@ -214,9 +214,20 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 	case labyrinthEligible &&
 		((rc.ActiveDecision != nil && rc.ActiveDecision.Action == ActionLabyrinth) ||
 			rc.MatchedCELAction == CELActionLabyrinth):
-		recAction = RecActionDivertLabyrinth
+		if rc.Mode == ModeBlock {
+			recAction = RecActionBlock
+		} else {
+			recAction = RecActionDivertLabyrinth
+		}
 	case shadowContained || rc.CanaryReplayEnforced || (watermarkBleed && rc.IsProtected):
-		recAction = RecActionContainShadow
+		switch rc.Mode {
+		case ModeBlock:
+			recAction = RecActionBlock
+		case ModeDecoyAlert:
+			recAction = RecActionObserve
+		default:
+			recAction = RecActionContainShadow
+		}
 	case missingFormProof:
 		recAction = RecActionPendingVerification
 	case attestedProvenance && !compromisedSignal:

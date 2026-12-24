@@ -93,10 +93,33 @@ func ParseEvaluatorMode(raw string) (EvaluatorMode, error) {
 }
 
 const (
-	ModeObserve   Mode = "observe"
-	ModeChallenge Mode = "challenge"
-	ModeShadow    Mode = "shadow"
+	ModeObserve    Mode = "observe"
+	ModeChallenge  Mode = "challenge"
+	ModeDecoyAlert Mode = "decoy_alert"
+	ModeBlock      Mode = "block"
+	ModeShadow     Mode = "shadow"
 )
+
+// DecoysEnabled reports whether decoys and the breadcrumbs that lead to them are served.
+func (m Mode) DecoysEnabled() bool {
+	return m == ModeShadow || m == ModeDecoyAlert || m == ModeChallenge
+}
+
+// labyrinthsEnabled reports whether labyrinths and the CEL decoy and labyrinth actions are served.
+func (m Mode) labyrinthsEnabled() bool {
+	return m == ModeShadow || m == ModeDecoyAlert
+}
+
+// enforcesRoutes reports whether a protected write can be refused, probed or held.
+func (m Mode) enforcesRoutes() bool {
+	return m == ModeChallenge || m == ModeBlock || m == ModeShadow
+}
+
+// keepsFromOrigin reports whether a flagged request to a real route is kept from the origin:
+// the shadow store answers it in ModeShadow, a 403 in ModeBlock.
+func (m Mode) keepsFromOrigin() bool {
+	return m == ModeShadow || m == ModeBlock
+}
 
 // ParseMode validates a mode string explicitly so typos never silently enter active modes.
 func ParseMode(raw string) (Mode, error) {
@@ -105,10 +128,14 @@ func ParseMode(raw string) (Mode, error) {
 		return ModeObserve, nil
 	case ModeChallenge:
 		return ModeChallenge, nil
+	case ModeDecoyAlert:
+		return ModeDecoyAlert, nil
+	case ModeBlock:
+		return ModeBlock, nil
 	case ModeShadow:
 		return ModeShadow, nil
 	default:
-		return "", fmt.Errorf("invalid mode %q: expected observe, challenge, or shadow", raw)
+		return "", fmt.Errorf("invalid mode %q: expected observe, challenge, decoy_alert, block, or shadow", raw)
 	}
 }
 
@@ -123,7 +150,7 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 	}
 	if p.Session.HashSalt == "" {
 		if mode != ModeObserve {
-			return errors.New("EXTPROC_HASH_SALT is required in challenge and shadow modes")
+			return fmt.Errorf("EXTPROC_HASH_SALT is required in %s mode", mode)
 		}
 		p.Session.HashSalt = rand.Text()
 		p.Session.hashSaltEphemeral = true
@@ -346,7 +373,7 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 			if prevSecret != "" {
 				return errors.New("EXTPROC_ORIGIN_VERIFY_SECRET_PREVIOUS requires EXTPROC_ORIGIN_VERIFY_SECRET")
 			}
-			if mode != ModeObserve && p.requireFormRenderForced && !p.hasIndependentFormRenderRoute() &&
+			if mode.enforcesRoutes() && p.requireFormRenderForced && !p.hasIndependentFormRenderRoute() &&
 				p.Session.CDNFormProof.Enabled && !p.Session.CDNFormProof.AllowUnverifiedOrigin {
 				return fmt.Errorf("EXTPROC_REQUIRE_FORM_RENDER=true on CDN-only policy %q requires EXTPROC_ORIGIN_VERIFY_SECRET or EXTPROC_ALLOW_UNVERIFIED_ORIGIN_PROOF=true so /_chicane/proof can mint tokens", p.Name)
 			}
@@ -439,6 +466,7 @@ type Stats struct {
 	EstimatedTokensBurned        atomic.Int64
 	ShadowResponses              atomic.Int64
 	ShadowWrites                 atomic.Int64
+	BlockedResponses             atomic.Int64
 	CDNFormProofsMinted          atomic.Int64
 	CDNFormProofsChecked         atomic.Int64
 	CDNFormProofsVerified        atomic.Int64
@@ -667,7 +695,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	deceptionHdrs, deceptionReqIDHdr := compileDeceptionHeaders(pol.DeceptionHeaders)
 	breadcrumbs, hasHTMLBreadcrumbs := compileResponseBreadcrumbs(pol)
 	personaDom, personaDomFallback := extractPersonaDomainDetailed(pol.Hosts)
-	if personaDomFallback && ((mode != ModeObserve && len(pol.Decoys) > 0) || pol.DecoyVHost.Enabled) {
+	if personaDomFallback && ((mode.DecoysEnabled() && len(pol.Decoys) > 0) || (mode != ModeBlock && pol.DecoyVHost.Enabled)) {
 		logger.Warn(
 			"policy defines no usable public host for decoy persona domain; falling back to default domain",
 			"policy", pol.Name,
@@ -1965,6 +1993,7 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"estimated_tokens_burned":      s.stats.EstimatedTokensBurned.Load(),
 		"shadow_responses":             s.stats.ShadowResponses.Load(),
 		"shadow_writes":                s.stats.ShadowWrites.Load(),
+		"blocked_responses":            s.stats.BlockedResponses.Load(),
 		"cdn_form_proofs_minted":       s.stats.CDNFormProofsMinted.Load(),
 		"cdn_form_proofs_checked":      s.stats.CDNFormProofsChecked.Load(),
 		"cdn_form_proofs_verified":     s.stats.CDNFormProofsVerified.Load(),

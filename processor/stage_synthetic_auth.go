@@ -146,7 +146,7 @@ func (s *Server) isSyntheticAuthPath(p string) bool {
 }
 
 func (s *SyntheticAuthTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.KYAVerified || rc.ScannerAllowlisted || len(s.srv.syntheticAuthByPath) == 0 {
+	if rc == nil || rc.Mode == ModeBlock || rc.KYAVerified || rc.ScannerAllowlisted || len(s.srv.syntheticAuthByPath) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
 	if auth, isTokenPath := s.srv.syntheticAuthByPath[rc.Path]; isTokenPath {
@@ -159,7 +159,7 @@ func (s *SyntheticAuthTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 }
 
 func (s *SyntheticAuthTrapStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc == nil || !rc.SyntheticAuthPending || rc.Mode == ModeObserve {
+	if rc == nil || !rc.SyntheticAuthPending || !rc.Mode.DecoysEnabled() {
 		return Decision{Kind: DecisionContinue}
 	}
 	auth, ok := s.srv.syntheticAuthByPath[rc.Path]
@@ -656,10 +656,10 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 			return Decision{Kind: DecisionContinue}
 		}
 		// Explicit credential headers are never attached ambiently by browsers on cross-origin embeds,
-		// so presenting a verified synthetic JWT on a protected read path in ModeShadow always enforces
+		// so presenting a verified synthetic JWT on a protected read path always enforces
 		// replay shadowing even if caller-supplied Sec-Fetch-Site/Origin metadata caused recordTrapHit to
 		// treat the probe as cross-origin.
-		if rc.Mode == ModeShadow {
+		if rc.Mode.labyrinthsEnabled() {
 			s.enforceSyntheticJWT(rc, "canary_jwt_trap_use:"+containAuth.decoyID)
 		}
 	} else {
@@ -795,12 +795,16 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 }
 
 func (s *SyntheticAuthTrapStage) overflowRejectDecision(rc *RequestContext, decoyID string) Decision {
-	attrs := []slog.Attr{slog.Bool("defense.replay_enforced", rc.Mode != ModeObserve)}
+	enforceReject := rc.Mode.DecoysEnabled()
+	if decoyID == "" {
+		enforceReject = rc.Mode.enforcesRoutes()
+	}
+	attrs := []slog.Attr{slog.Bool("defense.replay_enforced", enforceReject)}
 	if decoyID != "" {
 		attrs = append(attrs, slog.String("defense.decoy_id", decoyID))
 	}
 	s.srv.logTelemetry(rc, "synthetic_auth_header_overflow", attrs...)
-	if rc.Mode == ModeObserve {
+	if !enforceReject {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.srv.recordActorClass(rc.Actor.Class)
@@ -890,7 +894,7 @@ func (s *SyntheticAuthTrapStage) checkSyntheticJWTReplay(rc *RequestContext) Dec
 	}
 	if rc.SyntheticAuthHeaderOverflow {
 		// Always reject overflowing credential-header floods with an identical 400 response outside
-		// ModeObserve (independent of candidate order or whether a retained JWT matched) so neither
+		// ModeObserve and ModeDecoyAlert (independent of candidate order or whether a retained JWT matched) so neither
 		// adapter ordering nor verification outcome leaks an oracle or bypasses containment.
 		return s.overflowRejectDecision(rc, "")
 	}
@@ -970,9 +974,9 @@ func (s *SyntheticAuthTrapStage) handleVerifiedJWTContainment(
 	onProtectedRead bool,
 ) {
 	// Explicit credential headers (Authorization, X-Auth-Token, X-Admin-Token) are never attached
-	// ambiently by browsers on cross-origin embeds, so enforce in ModeShadow regardless of
+	// ambiently by browsers on cross-origin embeds, so enforce wherever decoys answer regardless of
 	// caller-controlled Sec-Fetch-Site/Origin metadata (matching CanaryReplayStage).
-	enforce := rc.Mode == ModeShadow
+	enforce := rc.Mode.labyrinthsEnabled()
 
 	if !rc.CanaryReplayObserved {
 		rc.CanaryReplayObserved = true
@@ -1088,7 +1092,9 @@ func (s *SyntheticAuthTrapStage) enforceSyntheticJWTWithForgery(rc *RequestConte
 		}
 		sh.mu.Unlock()
 	}
-	s.srv.markShadowed(rc.SessionHash)
+	if rc.Mode == ModeShadow {
+		s.srv.markShadowed(rc.SessionHash)
+	}
 	s.srv.publishCanaryIPTaint(rc, taintReason)
 }
 

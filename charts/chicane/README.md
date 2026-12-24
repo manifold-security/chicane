@@ -26,7 +26,7 @@ curl -sS http://127.0.0.1:9090/_extproc/stats
 
 ## Enable active shadow deception (`shadow` mode)
 
-Modes `challenge` and `shadow` require a `>= 32`-character `EXTPROC_HASH_SALT` in a Kubernetes `Secret` so session watermarks, canary tokens, and KYA v2 signatures stay consistent across replicas:
+Every mode but `observe` requires a `>= 32`-character `EXTPROC_HASH_SALT` in a Kubernetes `Secret` so session watermarks, canary tokens, and KYA v2 signatures stay consistent across replicas:
 
 ```bash
 kubectl -n chicane create secret generic chicane-secrets \
@@ -104,7 +104,7 @@ extensionPolicies:
 | --- | --- | --- |
 | `deploymentMode` | `extproc` | `extproc` (Envoy gRPC `:50051`), `proxy` (HTTP reverse proxy `:8080`), or `forward-auth` (`:8082`). |
 | `replicaCount` | `2` | Pod replica count when `autoscaling.enabled=false`. |
-| `extproc.mode` | `observe` | `observe`, `challenge`, or `shadow`. |
+| `extproc.mode` | `observe` | `observe`, `challenge`, `decoy_alert`, `block`, or `shadow`. |
 | `extproc.policyPath` | `""` (`saas_scanner_site.yaml` in `extproc`/`proxy`, `forwardAuth.policyPath` in `forward-auth`) | Explicit primary policy path override inside the image. |
 | `extproc.extraPolicyPaths` | `[]` | Additional policy paths routed by `hosts`. |
 | `extproc.customPolicyYaml` | `""` | Inline single-file YAML policy mounted via ConfigMap. |

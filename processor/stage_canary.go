@@ -412,7 +412,7 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 	// canaryCandidateEnforceable enforces one unified origin-safe predicate across session taint,
 	// shadowing, ReconConfirmed, and enforced IP taint.
 	enforceSession := s.srv.canaryCandidateEnforceable(rc, source, owner)
-	if owner.PlantID != "" && rc.Mode == ModeObserve {
+	if rc.Mode == ModeBlock || (owner.PlantID != "" && rc.Mode == ModeObserve) {
 		enforceSession = false
 	}
 	if rc.CanaryReplayObserved && !enforceSession {
@@ -525,7 +525,7 @@ type CanaryShibbolethStage struct{ srv *Server }
 func (s *CanaryShibbolethStage) Name() string { return "canary_shibboleth" }
 
 func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
+	if rc == nil || rc.Mode == ModeBlock || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	idx, hit := s.srv.canaryByPath[rc.Path]

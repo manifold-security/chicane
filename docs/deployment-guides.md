@@ -11,6 +11,18 @@ Chicane runs as one self-contained Go binary (`chicane`) across three network mo
 | HTTP ForwardAuth | `chicane forward-auth` | NGINX `auth_request`, Traefik `ForwardAuth`, Caddy `forward_auth`, HAProxy | Headers-only: CEL rules, canary decoys, labyrinth triggers, Valkey Decision Bus, KYA v2 signatures | `< 1.0 ms` |
 | Custom Go binary | `guardapp.Execute(...)` | Any of the three modes above | Full pipeline plus custom in-process `processor.AsyncEvaluator` providers | Same as chosen mode |
 
+### Modes
+
+| `EXTPROC_MODE` | Decoys and breadcrumbs | Labyrinths | Real routes |
+| --- | --- | --- | --- |
+| `observe` | Log only | Log only | Untouched |
+| `challenge` | Served | Log only | Risky writes get a `422` probe or are refused |
+| `decoy_alert` | Served | Served | Untouched, except that a `decoy` or `labyrinth` rule answers what it matches |
+| `block` | Off | Off | `403` wherever `shadow` would send a fake answer |
+| `shadow` | Served | Served | Flagged writes and reads get a fake answer |
+
+`block` treats a planted token as evidence only: it logs the replay and refuses nothing for it. A `decoy_vhost` host has no backend, so in `block` it answers `403`.
+
 ### Rollout order (`observe` -> `challenge` -> `shadow`)
 
 Start every new site in `EXTPROC_MODE=observe`. In `observe` mode, Chicane never alters status codes, headers, or bodies, requires zero secrets, and still emits structured JSON logs plus Prometheus counters on `:9090/metrics`.

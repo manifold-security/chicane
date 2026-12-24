@@ -162,6 +162,25 @@ func TestURLLengthLimit(t *testing.T) {
 		assert.Empty(t, rc.MatchedCELRuleID)
 	})
 
+	t.Run("decoy_alert mode only records", func(t *testing.T) {
+		t.Parallel()
+		srv := newURLLimitServer(t, urlLimitLine(urlLimitSet), ModeDecoyAlert, discard)
+
+		rc, dec := evalSizedURL(srv, http.MethodGet, "/search", urlLimitSet+1, evasionClientIP)
+
+		assert.False(t, uriTooLong(dec))
+		assert.Equal(t, urlLimitSearchRule, rc.MatchedCELRuleID, "the rules still run")
+	})
+
+	t.Run("block mode refuses too", func(t *testing.T) {
+		t.Parallel()
+		srv := newURLLimitServer(t, urlLimitLine(urlLimitSet), ModeBlock, discard)
+
+		_, dec := evalSizedURL(srv, http.MethodGet, "/search", urlLimitSet+1, evasionClientIP)
+
+		requireURITooLong(t, dec)
+	})
+
 	for _, mode := range []Mode{ModeObserve, ModeChallenge} {
 		t.Run(string(mode)+" mode only records", func(t *testing.T) {
 			t.Parallel()

@@ -1,12 +1,22 @@
 package processor
 
 import (
+	"cmp"
 	"context"
 	"log/slog"
 	"math/rand/v2"
 	"strings"
 	"unicode"
+
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 )
+
+const (
+	actionBlock403 = "block_403"
+	ruleIDAttr     = "defense.rule_id"
+)
+
+var staticBlockJSON = []byte(`{"error":"forbidden"}`)
 
 // --- Synchronized Stats + Prometheus Metric Helpers ---
 
@@ -254,6 +264,41 @@ func (s *Server) incShadowWrite() {
 	s.metrics.incDeception("shadow_write")
 }
 
+// blockDecision answers with a plain 403 in ModeBlock and records who was blocked and why.
+// ruleID names the rule or check, e.g. "watermark_collision"; when it is empty, reason does.
+func (s *Server) blockDecision(rc *RequestContext, ruleID, reason string) Decision {
+	ruleID = cmp.Or(ruleID, reason)
+	s.stats.BlockedResponses.Add(1)
+	s.metrics.incAction("block", "enforced")
+
+	s.logTelemetry(
+		rc,
+		actionBlock403,
+		slog.String("defense.block_rule", sanitizeLogValue(ruleID, 128)),
+		slog.String("defense.block_reason", sanitizeLogValue(reason, 256)),
+	)
+
+	var debugHdrs map[string]string
+	if s.debugHeaders {
+		debugHdrs = map[string]string{
+			"x-defense-action":      actionBlock403,
+			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-defense-rule-id":     sanitizeLogValue(ruleID, 128),
+		}
+	}
+
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.immediateResponse(
+			typev3.StatusCode_Forbidden,
+			"application/json; charset=utf-8",
+			staticBlockJSON,
+			map[string]string{"cache-control": "no-store"},
+			debugHdrs,
+		),
+	}
+}
+
 func (s *Server) incCDNFormProofMinted() {
 	s.stats.CDNFormProofsMinted.Add(1)
 	s.metrics.cdnFormProofMinted.Inc()
@@ -458,6 +503,20 @@ func isDecoyTelemetryEvent(rc *RequestContext, action string, extra []slog.Attr)
 	}
 }
 
+// telemetryRuleID names what fired: the rule or decoy in the event's own attributes, else the
+// CEL rule the request matched, else "". One field to read, whichever stage logged the line.
+func telemetryRuleID(rc *RequestContext, extra []slog.Attr) string {
+	id := ""
+	for _, a := range extra {
+		switch a.Key {
+		case "cel.rule_id", "defense.decoy_id", "defense.canary_decoy", "defense.block_rule":
+			id = cmp.Or(id, a.Value.String())
+		}
+	}
+
+	return cmp.Or(id, rc.MatchedCELRuleID)
+}
+
 func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, action string, extra ...slog.Attr) {
 	if !s.logger.Enabled(context.Background(), level) {
 		return
@@ -472,8 +531,9 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	if host == "" {
 		host = normalizeHost(rc.Headers["host"])
 	}
+	ruleID := telemetryRuleID(rc, extra)
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 20+len(extra))
+	attrs := make([]slog.Attr, 0, 21+len(extra))
 	attrs = append(attrs,
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
@@ -483,6 +543,7 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 		slog.String("http.path", sanitizeLogValue(logPath, 128)),
 		slog.String("http.user_agent", sanitizeLogValue(rc.Headers["user-agent"], 128)),
 		slog.String("defense.action", action),
+		slog.String(ruleIDAttr, sanitizeLogValue(ruleID, 128)),
 		slog.Bool("defense.is_decoy", isDecoyTelemetryEvent(rc, action, extra)),
 		slog.String("defense.actor_class", string(rc.Actor.Class)),
 		slog.Float64("defense.actor_confidence", rc.Actor.Confidence),
@@ -526,7 +587,7 @@ func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction E
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 20)
+	attrs := make([]slog.Attr, 0, 21)
 	attrs = append(attrs,
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
@@ -534,6 +595,7 @@ func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction E
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
 		slog.String("http.path", sanitizeLogValue(ev.RouteTemplate, 128)),
 		slog.String("defense.action", "entity_graph_hold"),
+		slog.String(ruleIDAttr, sanitizeLogValue(reason, 128)),
 		slog.String("defense.entity_hold_action", string(holdAction)),
 		slog.String("defense.tracked_action", ev.Action),
 		slog.String("defense.entity_hold_reason", sanitizeLogValue(reason, 256)),

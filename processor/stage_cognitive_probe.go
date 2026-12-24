@@ -75,7 +75,7 @@ func (s *CognitiveProbeStage) probeImmediateResponse(rc *RequestContext) Decisio
 }
 
 func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc.Mode == ModeObserve || !rc.IsProtected || !rc.RequireFormRender {
+	if !rc.Mode.enforcesRoutes() || !rc.IsProtected || !rc.RequireFormRender {
 		return Decision{Kind: DecisionContinue}
 	}
 
@@ -176,6 +176,10 @@ func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
 					ImmediateResponse: s.srv.shadowWriteResponseForRequest(rc, rc.BodyMap, "cognitive_probe_llm_confirmed"),
 				}
 			}
+			if rc.Mode == ModeBlock {
+				s.srv.markShadowed(rc.SessionHash)
+				return s.srv.blockDecision(rc, "cognitive_probe_llm_confirmed", "cognitive_probe_llm_confirmed")
+			}
 			return Decision{Kind: DecisionContinue}
 		}
 		if delta < probeScriptReplayMaxSeconds {
@@ -196,6 +200,10 @@ func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
 					Kind:              DecisionImmediate,
 					ImmediateResponse: s.srv.shadowWriteResponseForRequest(rc, rc.BodyMap, "cognitive_probe_script_replay"),
 				}
+			}
+			if rc.Mode == ModeBlock {
+				s.srv.markShadowed(rc.SessionHash)
+				return s.srv.blockDecision(rc, "cognitive_probe_script_replay", "cognitive_probe_script_replay")
 			}
 			return s.probeImmediateResponse(rc)
 		}
@@ -225,8 +233,11 @@ func (s *SettlementStage) OnRequestBody(rc *RequestContext) Decision {
 	if s.srv.entityGraph == nil {
 		s.srv.scoreWrite(rc)
 	}
-	if rc.Mode == ModeShadow && !rc.IsScannerDeceptionExempt() {
+	if rc.Mode.keepsFromOrigin() && !rc.IsScannerDeceptionExempt() {
 		if !s.srv.stageWriteIfActive(rc.SessionHash, rc.Path) {
+			if rc.Mode == ModeBlock {
+				return s.srv.blockDecision(rc, "settlement_race_intercept", "session_blocked")
+			}
 			s.srv.incShadowResponse()
 			s.srv.logTelemetry(rc, "shadow_settlement_race_intercept")
 			return Decision{

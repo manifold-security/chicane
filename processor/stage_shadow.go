@@ -41,12 +41,16 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// Check local immutable route map BEFORE isShadowed() so ~95% of traffic avoids global cache locks
 	// and synchronous Redis GET round-trips. Also defer when KYA body verification is pending.
 	scannerExemptHdr := rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
-	if rc.Mode != ModeShadow || rc.KYABodySHA256 != "" || scannerExemptHdr || !s.srv.isShadowableRoute(rc.Path, rc.IsProtected) || (!s.srv.isShadowed(rc.SessionHash) && !rc.DecisionRequiresShadow()) {
+	if !rc.Mode.keepsFromOrigin() || rc.KYABodySHA256 != "" || scannerExemptHdr || !s.srv.isShadowableRoute(rc.Path, rc.IsProtected) || (!s.srv.isShadowed(rc.SessionHash) && !rc.DecisionRequiresShadow()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.Method == http.MethodGet || rc.Method == http.MethodHead {
 		if !s.srv.allowsShadowGetReadback(rc.Path) {
 			return Decision{Kind: DecisionContinue}
+		}
+		if rc.Mode == ModeBlock {
+			s.srv.recordActorClass(rc.Actor.Class)
+			return s.srv.blockDecision(rc, rc.MatchedCELRuleID, "contained_read")
 		}
 		rc.ShadowRouted = true
 		rc.DeceptionResponse = true
@@ -73,6 +77,10 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	// unsupported write verbs (PUT/PATCH/DELETE) fail-closed with 405 Method Not Allowed so
 	// shadowed sessions neither receive fake 200 receipts nor leak writes to the origin.
 	if allowHdr, rejected := s.srv.shadowWriteMethodRejected(rc.Path, rc.Method); rejected {
+		if rc.Mode == ModeBlock {
+			s.srv.recordActorClass(rc.Actor.Class)
+			return s.srv.blockDecision(rc, rc.MatchedCELRuleID, "contained_method")
+		}
 		rc.ShadowRouted = true
 		rc.DeceptionResponse = true
 		s.srv.incShadowResponse()
@@ -123,6 +131,10 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		rc.ShadowBodyPending = true
 		return Decision{Kind: DecisionContinue}
 	}
+	if rc.Mode == ModeBlock {
+		s.srv.recordActorClass(rc.Actor.Class)
+		return s.srv.blockDecision(rc, rc.MatchedCELRuleID, "contained_write")
+	}
 	rc.ShadowRouted = true
 	rc.DeceptionResponse = true
 	s.srv.incShadowResponse()
@@ -138,7 +150,7 @@ func (s *ShadowRouterStage) OnRequestHeaders(rc *RequestContext) Decision {
 
 func (s *ShadowRouterStage) OnRequestBody(rc *RequestContext) Decision {
 	scannerExemptBody := rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
-	if rc.Mode != ModeShadow || scannerExemptBody || (!rc.IsProtected && !isShadowWriteMethod(rc.Method)) {
+	if !rc.Mode.keepsFromOrigin() || scannerExemptBody || (!rc.IsProtected && !isShadowWriteMethod(rc.Method)) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && !s.srv.allowsShadowGetReadback(rc.Path) {
@@ -160,6 +172,9 @@ func (s *ShadowRouterStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.IsProtected && (rc.BodyOversized || rc.BodyTooManyKeys || rc.BodyDuplicateKey || rc.BodyTooDeep || (rc.BodyMalformedForm && !formParityRoute)) {
 		rc.ShadowBodyPending = true
 		return Decision{Kind: DecisionContinue}
+	}
+	if rc.Mode == ModeBlock {
+		return s.srv.blockDecision(rc, rc.MatchedCELRuleID, "contained_write")
 	}
 	// Non-protected stateful_shadow_crud routes enforce the same body limits before writing shadow state.
 	if rc.BodyOversized {

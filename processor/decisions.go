@@ -536,12 +536,17 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		slog.String("decision.reason", dec.Reason),
 	)
 
-	if rc.Mode != ModeShadow || dec.Action == ActionObserve {
+	if !rc.Mode.keepsFromOrigin() || dec.Action == ActionObserve {
 		return Decision{Kind: DecisionContinue}
 	}
 
-	// Only count enforcement when active shadow/labyrinth handling actually engages.
-	if dec.Action == ActionLabyrinth && rc.Method == http.MethodGet && !rc.IsProtected && s.waster != nil {
+	// Only count enforcement when active shadow/labyrinth/block handling actually engages.
+	if dec.Action == ActionLabyrinth && rc.Method == http.MethodGet && !rc.IsProtected && (rc.Mode == ModeBlock || s.waster != nil) {
+		if rc.Mode == ModeBlock {
+			s.srv.incDecisionEnforced()
+			s.srv.recordActorClass(rc.Actor.Class)
+			return s.srv.blockDecision(rc, "decision_bus:"+dec.Source, cmp.Or(dec.Reason, "decision_bus_labyrinth_blocked"))
+		}
 		// Let TokenWasterStage / NearMissGateStage handle their configured paths directly so
 		// handshake manifests, html_autoindex children, and canary hit bookkeeping stay coherent.
 		if s.waster.isRegisteredPath(rc.Path) {

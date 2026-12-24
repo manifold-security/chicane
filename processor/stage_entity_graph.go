@@ -57,7 +57,7 @@ func (s *EntityGraphStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 
 	ceiling := s.srv.entityGraph.effectiveActionCeiling(ev)
-	enforcing := rc.Mode != ModeObserve && ceiling != EntityHoldObserve
+	enforcing := rc.Mode.enforcesRoutes() && ceiling != EntityHoldObserve
 
 	// Fail closed on ambiguous/malformed/unparseable entity extraction for enforcing protected writes
 	// so attackers cannot bypass Cedar holds via duplicate query/form keys or oversized/malformed bodies.
@@ -128,7 +128,7 @@ func (s *EntityGraphStage) applyHoldDecision(
 ) Decision {
 	ceiling := s.srv.entityGraph.effectiveActionCeiling(ev)
 	effectiveAction = capHoldAction(effectiveAction, ceiling)
-	if rc.Mode == ModeObserve || ceiling == EntityHoldObserve || effectiveAction == "" {
+	if !rc.Mode.enforcesRoutes() || ceiling == EntityHoldObserve || effectiveAction == "" {
 		effectiveAction = EntityHoldObserve
 	}
 	if effectiveAction == EntityHoldHeader && rc.DisallowBodyHeaderMutation {
@@ -187,6 +187,9 @@ func (s *EntityGraphStage) applyHoldDecision(
 	case EntityHoldBlock:
 		rc.EntityHoldBlocked = true
 		s.srv.entityGraph.ReleaseInflight(ev)
+		if rc.Mode == ModeBlock {
+			return s.srv.blockDecision(rc, reason, "entity_graph_hold")
+		}
 		var dbgHdrs map[string]string
 		if s.srv.debugHeaders {
 			dims := s.srv.AssessDimensions(rc)
