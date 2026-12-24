@@ -1420,16 +1420,27 @@ func scanRawTextClose(buf []byte, pos int, lowerTag string) (int, bool) {
 	return -1, false
 }
 
-// scanSafeHTMLInsertionPoints tokenizes an entire HTML5 document (comments, declarations, quoted
-// attributes on standard and dotted custom elements, and rawtext/RCDATA/script elements) so literal
-// "</head>" or "</body>" strings never trigger mis-insertion. It reports whether any <base> element
-// appears so link injection can be suppressed independently of comments, and falls back to an
-// unambiguous </html> closing tag when optional </body> is omitted (excluding <frameset> documents).
+func isHTMLHeadMetadataTag(lowerName string) bool {
+	switch lowerName {
+	case "html", "head", "title", "base", "link", "meta", "style", "script", "noscript", "template", "frameset":
+		return true
+	default:
+		return false
+	}
+}
+
+// scanSafeHTMLInsertionPoints tokenizes an entire HTML5 document (comments, CDATA sections,
+// declarations, quoted attributes on standard and dotted custom elements, and rawtext/RCDATA/script
+// elements) so literal "</head>" or "</body>" strings never trigger mis-insertion. It reports
+// whether any <base> element appears so link injection can be suppressed independently of comments,
+// and falls back to an unambiguous </html> closing tag when optional </body> (and/or <body> /
+// </head>) is omitted (excluding <frameset> documents).
 func scanSafeHTMLInsertionPoints(buf []byte, checkBase bool) (headCloseIdx, bodyCloseIdx int, hasBase bool) {
 	headCloseIdx = -1
 	bodyCloseIdx = -1
 	htmlCloseIdx := -1
 	sawBodyOpen := false
+	sawBodyContent := false
 	sawFrameset := false
 
 	i := 0
@@ -1457,6 +1468,14 @@ func scanSafeHTMLInsertionPoints(buf []byte, checkBase bool) (headCloseIdx, body
 				return -1, -1, false
 			}
 			i += 4 + end + 3
+			continue
+		}
+		if bytes.HasPrefix(buf[i:], []byte("<![CDATA[")) {
+			end := bytes.Index(buf[i+9:], []byte("]]>"))
+			if end < 0 {
+				return -1, -1, false
+			}
+			i += 9 + end + 3
 			continue
 		}
 		if next == '!' || next == '?' {
@@ -1530,6 +1549,10 @@ func scanSafeHTMLInsertionPoints(buf []byte, checkBase bool) (headCloseIdx, body
 			sawBodyOpen = true
 		case "frameset":
 			sawFrameset = true
+		default:
+			if !isHTMLHeadMetadataTag(tagName) {
+				sawBodyContent = true
+			}
 		}
 		i = closeGt + 1
 		if isRawTextOrRCDATATag(tagName) {
@@ -1542,7 +1565,7 @@ func scanSafeHTMLInsertionPoints(buf []byte, checkBase bool) (headCloseIdx, body
 	}
 
 	if !sawFrameset && bodyCloseIdx < 0 && htmlCloseIdx >= 0 &&
-		(sawBodyOpen || (headCloseIdx >= 0 && htmlCloseIdx > headCloseIdx)) {
+		(sawBodyOpen || sawBodyContent || (headCloseIdx >= 0 && htmlCloseIdx > headCloseIdx)) {
 		bodyCloseIdx = htmlCloseIdx
 	}
 	return headCloseIdx, bodyCloseIdx, hasBase
@@ -1740,6 +1763,9 @@ func (s *Server) MaybeInjectHTMLBreadcrumbs(rc *RequestContext, resp *http.Respo
 			continue
 		}
 		if len(b.htmlHeadLink) > 0 {
+			// Keep a breadcrumb's head comment coupled to its own head link so <base> suppresses
+			// that breadcrumb's head cue atomically (preserving legacy safety-guard semantics),
+			// while comment-only breadcrumbs (including those paired with html_hidden_link) survive.
 			combinedHeadWithLink.Write(b.htmlHeadLink)
 			if len(b.htmlHeadComment) > 0 {
 				combinedHeadWithLink.Write(b.htmlHeadComment)

@@ -1434,22 +1434,41 @@ func (s *Server) indexPolicy() {
 			addBreadcrumbMarker(b.TargetPath, b.QueryMarker)
 		}
 	}
+	policyHosts := make(map[string]struct{}, len(s.pol.Hosts))
+	for _, h := range s.pol.Hosts {
+		if nh := normalizeHost(h); nh != "" {
+			policyHosts[nh] = struct{}{}
+		}
+	}
 	for _, cmt := range s.pol.DecoyVHost.RobotsLureComments {
 		for field := range strings.FieldsSeq(cmt) {
-			rawPath, rawQuery, hasQ := strings.Cut(field, "?")
-			if !hasQ || rawQuery == "" {
+			if !strings.ContainsRune(field, '?') {
 				continue
 			}
-			if strings.HasPrefix(rawPath, "http://") || strings.HasPrefix(rawPath, "https://") {
-				if parsed, err := url.Parse(rawPath); err == nil && parsed.Path != "" {
-					rawPath = parsed.Path
+			parsed, err := url.Parse(field)
+			if err != nil || parsed.RawQuery == "" {
+				continue
+			}
+			if parsed.Scheme != "" {
+				if parsed.Scheme != "http" && parsed.Scheme != "https" {
+					continue
+				}
+				urlHost := normalizeHost(parsed.Host)
+				if urlHost == "" {
+					continue
+				}
+				if len(policyHosts) > 0 {
+					if _, owned := policyHosts[urlHost]; !owned {
+						continue
+					}
 				}
 			}
-			if !strings.HasPrefix(rawPath, "/") {
+			escPath := parsed.EscapedPath()
+			if !strings.HasPrefix(escPath, "/") {
 				continue
 			}
-			for part := range strings.SplitSeq(rawQuery, "&") {
-				addBreadcrumbMarker(rawPath, part)
+			for part := range strings.SplitSeq(parsed.RawQuery, "&") {
+				addBreadcrumbMarker(escPath, part)
 			}
 		}
 	}

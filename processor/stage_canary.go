@@ -683,8 +683,10 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 			}
 			if leaksToken && !headOnly {
 				// Served in a 200 OK Git blob: pass fromErrorGate=false so a replay is never
-				// falsely labeled two_hop_error_leak unless a genuine 4xx error gate also issued it.
-				s.srv.recordIssuedCanaryTokenScopedWithGate(rc, whiteboxSourceMapDecoyID, smapDomain, strings.ToUpper(smapTok), whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, false)
+				// falsely labeled two_hop_error_leak unless a genuine 4xx error gate also issued it,
+				// and allowSessionFallback=false so the reader is always registered for the exact
+				// stable persona token embedded in the served Git blob.
+				s.srv.recordIssuedCanaryTokenScopedWithOptions(rc, whiteboxSourceMapDecoyID, smapDomain, strings.ToUpper(smapTok), whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, false, false)
 			}
 			return s.srv.immediateResponse(
 				typev3.StatusCode_OK,
@@ -821,6 +823,10 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 }
 
 func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string, fromErrorGate bool) string {
+	return s.recordIssuedCanaryTokenScopedWithOptions(rc, decoyID, domainTag, tok, keyScope, rawOriginPath, fromErrorGate, true)
+}
+
+func (s *Server) recordIssuedCanaryTokenScopedWithOptions(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string, fromErrorGate, allowSessionFallback bool) string {
 	originPath := strings.Clone(sanitizeLogValue(rawOriginPath, 128))
 	lurePlacement := cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
 	var mirrorOwner canaryTokenOwner
@@ -841,10 +847,20 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 		}
 		if rc.SessionHash != "" && !existing.hasIssuer(rc.SessionHash) {
 			if len(existing.Issuers) >= maxCanaryIssuersPerToken {
-				issuerCapFull = true
-				return existing, false
+				if allowSessionFallback {
+					issuerCapFull = true
+					return existing, false
+				}
+				// Fixed-byte artifact (e.g. Git loose blob): keep the issuer slice bounded at
+				// maxCanaryIssuersPerToken via FIFO rotation while registering the current reader
+				// for the exact token served.
+				rotated := make([]string, 0, maxCanaryIssuersPerToken)
+				rotated = append(rotated, existing.Issuers[1:]...)
+				rotated = append(rotated, rc.SessionHash)
+				existing.Issuers = rotated
+			} else {
+				existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
 			}
-			existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
 		}
 		existing.FromErrorGate = existing.FromErrorGate || fromErrorGate
 		if lurePlacement != "" {

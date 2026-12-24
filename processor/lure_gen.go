@@ -433,100 +433,120 @@ func policyRouteCollides(pol *PolicySubset, candidate string) bool {
 	if candNorm == "" || candNorm == "/" {
 		return true
 	}
-	under := func(pfx, p string) bool {
-		return p == pfx || strings.HasPrefix(p, pfx+"/")
+	candLower := strings.ToLower(candNorm)
+	samePath := func(a, b string) bool {
+		return strings.EqualFold(a, b)
 	}
-	hasLabyrinth := false
+	underCI := func(pfx, p string) bool {
+		pl := strings.ToLower(pfx)
+		return p == pl || strings.HasPrefix(p, pl+"/")
+	}
+	hasJSONLabyrinth := false
 	for _, d := range pol.Decoys {
 		isAutoindex := d.Type == "paginated_labyrinth" && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex
 		isGitObj := d.Type == "text_template" && bytes.Equal(bytes.TrimSpace([]byte(d.Body)), gitLooseObjectPlaceholder)
 		if d.Type == "paginated_labyrinth" {
-			hasLabyrinth = true
+			if !isAutoindex {
+				hasJSONLabyrinth = true
+			}
 			for _, hp := range d.labyrinthHopPaths() {
-				if norm, _ := normalizePath(hp); norm == candNorm {
+				if norm, _ := normalizePath(hp); samePath(norm, candNorm) {
 					return true
 				}
 			}
 		}
 		for _, p := range d.Paths {
 			norm, _ := normalizePath(p)
-			if norm == candNorm {
+			if samePath(norm, candNorm) {
 				return true
 			}
-			if isAutoindex && norm != "/" && under(norm, candNorm) {
+			if isAutoindex && norm != "/" && underCI(norm, candLower) {
 				return true
 			}
 			if isGitObj && norm != "/" {
-				if _, isObj := parseGitLooseObjectHex(norm, candNorm); isObj {
+				if _, isObj := parseGitLooseObjectHex(strings.ToLower(norm), candLower); isObj {
 					return true
 				}
 			}
 		}
 	}
-	if !hasLabyrinth {
+	if !hasJSONLabyrinth {
 		for _, hp := range defaultWasterHopPaths {
-			if norm, _ := normalizePath(hp); norm == candNorm {
+			if norm, _ := normalizePath(hp); samePath(norm, candNorm) {
 				return true
 			}
 		}
 	}
 	for _, pw := range pol.Routing.ProtectedWrites {
 		norm, _ := normalizePath(pw.Path)
-		if norm == candNorm || templateCanOverlapPrefix(norm, candNorm) {
+		if samePath(norm, candNorm) {
+			return true
+		}
+		if segs, err := parseTemplateSegments(strings.ToLower(norm)); err == nil && matchTemplateSegments(segs, candLower) {
 			return true
 		}
 	}
 	for _, ta := range pol.Routing.TrackedActions {
 		norm, _ := normalizePath(ta.Path)
-		if norm == candNorm || templateCanOverlapPrefix(norm, candNorm) {
+		if samePath(norm, candNorm) {
+			return true
+		}
+		if segs, err := parseTemplateSegments(strings.ToLower(norm)); err == nil && matchTemplateSegments(segs, candLower) {
 			return true
 		}
 	}
 	for _, fr := range pol.Routing.FormRenderRoutes {
-		if norm, _ := normalizePath(fr); norm == candNorm {
+		if norm, _ := normalizePath(fr); samePath(norm, candNorm) {
 			return true
 		}
 	}
 	for _, fp := range pol.Routing.FormRenderPrefixes {
-		if strings.HasPrefix(candNorm, fp) {
+		if strings.HasPrefix(candLower, strings.ToLower(fp)) {
 			return true
 		}
 	}
 	for _, sp := range pol.Routing.StaticPrefixes {
-		if strings.HasPrefix(candNorm, sp) {
+		if strings.HasPrefix(candLower, strings.ToLower(sp)) {
 			return true
 		}
 	}
 	for _, mp := range pol.Session.MonitorPaths {
-		if norm, _ := normalizePath(mp); norm == candNorm {
+		if norm, _ := normalizePath(mp); samePath(norm, candNorm) {
 			return true
 		}
 	}
 	if pol.Session.CDNFormProof.Enabled {
 		mintNorm, _ := normalizePath(cmp.Or(strings.TrimSpace(pol.Session.CDNFormProof.MintPath), defaultCDNProofMintPath))
-		if mintNorm == candNorm {
+		if samePath(mintNorm, candNorm) {
 			return true
 		}
 	}
 	for _, b := range pol.ResponseBreadcrumbs {
 		for _, bp := range b.Paths {
-			if norm, _ := normalizePath(bp); norm == candNorm {
+			if norm, _ := normalizePath(bp); samePath(norm, candNorm) {
 				return true
 			}
 		}
 		for _, bpp := range b.PathPrefixes {
 			if bp, ok := normalizeBreadcrumbPrefix(bpp); ok {
 				if bp.slashTerminated {
-					if bp.prefix == "/" || strings.HasPrefix(candNorm, bp.prefix) {
+					if bp.prefix == "/" || strings.HasPrefix(candLower, strings.ToLower(bp.prefix)) {
 						return true
 					}
-				} else if under(bp.prefix, candNorm) {
+				} else if underCI(bp.prefix, candLower) {
 					return true
 				}
 			}
 		}
 	}
 	return false
+}
+
+func isLiteralProxyPath(p string) bool {
+	if !isSafeProxyDirectivePath(p) || strings.ContainsRune(p, '%') {
+		return false
+	}
+	return (&url.URL{Path: p}).EscapedPath() == p
 }
 
 // buildWebLureSnippets renders provenance-tagged (?v=1|2|3|4) web-lure artifacts suitable for
@@ -557,23 +577,23 @@ func buildWebLureSnippets(basePrefix, entryURL, entryPath, explicitHopPath strin
 
 	var hopLocalPath string
 	if trimmedHop := strings.TrimSpace(explicitHopPath); trimmedHop != "" {
-		if !isSafeProxyDirectivePath(trimmedHop) {
-			return "", "", "", fmt.Errorf("web-hop-path %q must start with '/' and contain only safe proxy directive path characters", explicitHopPath)
+		if !isLiteralProxyPath(trimmedHop) {
+			return "", "", "", fmt.Errorf("web-hop-path %q must start with '/' and contain only unescaped literal proxy path characters", explicitHopPath)
 		}
 		normHop, suspicious := normalizePath(trimmedHop)
 		if suspicious || normHop == "" || normHop == "/" {
 			return "", "", "", fmt.Errorf("web-hop-path %q must be a clean non-root path", explicitHopPath)
 		}
-		if normHop == normEntry {
-			return "", "", "", fmt.Errorf("web-hop-path %q must be distinct from the target decoy path %q to avoid a 403 redirect loop", explicitHopPath, normEntry)
+		if strings.EqualFold(normHop, normEntry) {
+			return "", "", "", fmt.Errorf("web-hop-path %q must be distinct (case-insensitively) from the target decoy path %q to avoid a 403 redirect loop", explicitHopPath, normEntry)
 		}
 		if collides != nil && collides(normHop) {
 			return "", "", "", fmt.Errorf("web-hop-path %q collides with an existing policy route; choose an unused path", explicitHopPath)
 		}
-		hopLocalPath = (&url.URL{Path: normHop}).EscapedPath()
+		hopLocalPath = normHop
 	} else {
 		for _, cand := range []string{"/backups", "/backup-archive", "/archive-index", "/snapshots-archive"} {
-			if cand == normEntry || (collides != nil && collides(cand)) {
+			if strings.EqualFold(cand, normEntry) || (collides != nil && collides(cand)) {
 				continue
 			}
 			hopLocalPath = cand
@@ -585,8 +605,8 @@ func buildWebLureSnippets(basePrefix, entryURL, entryPath, explicitHopPath strin
 	}
 	cleanBasePrefix := strings.TrimRight(strings.TrimSpace(basePrefix), "/")
 	hopSourcePath := cleanBasePrefix + hopLocalPath
-	if !isSafeProxyDirectivePath(hopSourcePath) {
-		return "", "", "", fmt.Errorf("computed web-hop source path %q contains unsafe proxy directive characters", hopSourcePath)
+	if !isLiteralProxyPath(hopSourcePath) {
+		return "", "", "", fmt.Errorf("computed web-hop source path %q contains percent-encoded or unsafe proxy directive characters", hopSourcePath)
 	}
 
 	escapedHrefV1 := html.EscapeString(target + "?v=1")

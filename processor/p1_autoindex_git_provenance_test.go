@@ -1080,4 +1080,133 @@ func TestP1OCRRound2Regressions(t *testing.T) {
 	})
 	must.NoError(err)
 	is.Contains(packExplicit.Files["reverse-proxy-403-hop.conf"], "location = /legacy-exports {")
+
+	// 10. Case-insensitive Caddy collision (/BACKUPS) and percent-encoded Nginx mismatch (/old%20archive) rejected.
+	_, errCI := GenerateLurePack(pol, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "collision-test",
+		IncludeWeb: true,
+		WebHopPath: "/BACKUPS",
+	})
+	must.ErrorContains(errCI, "case-insensitively")
+
+	_, errPct := GenerateLurePack(pol, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "collision-test",
+		IncludeWeb: true,
+		WebHopPath: "/old%20archive",
+	})
+	must.ErrorContains(errPct, "unescaped literal")
+
+	// 11. HTML-autoindex-only policy protects implicit default JSON hop routes, while protected_writes
+	//     template /backups/{id} does not falsely block /backups itself.
+	pAutoOnly := &PolicySubset{Name: "p1-auto-only"}
+	pAutoOnly.Session.CookieName = "sid"
+	pAutoOnly.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pAutoOnly.Routing.ProtectedWrites = []ProtectedWriteSpec{{Method: http.MethodPost, Path: "/backups/{id}"}}
+	pAutoOnly.Decoys = []DecoySpec{{
+		ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}
+	must.NoError(pAutoOnly.Validate())
+	_, errDefaultHop := GenerateLurePack(pAutoOnly, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "auto-only",
+		IncludeWeb: true,
+		WebHopPath: defaultWasterHopPaths[0],
+	})
+	must.ErrorContains(errDefaultHop, "collides with an existing policy route")
+	packOK, errOK := GenerateLurePack(pAutoOnly, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "auto-only",
+		IncludeWeb: true,
+		WebHopPath: "/backups",
+	})
+	must.NoError(errOK)
+	is.Contains(packOK.Files["reverse-proxy-403-hop.conf"], "location = /backups {")
+
+	// 12. Segment-boundary breadcrumb prefix (/backup%73) does not falsely collide with /backups-old.
+	pSeg := &PolicySubset{Name: "p1-seg-bc"}
+	pSeg.Session.CookieName = "sid"
+	pSeg.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pSeg.Decoys = []DecoySpec{
+		{ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/backups-old"}, Labyrinth: &LabyrinthConfig{Format: "html_autoindex"}},
+		{ID: "target", Type: "text_template", Paths: []string{"/lure"}, Body: "ok"},
+	}
+	pSeg.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{{
+		ID: "seg-bc", PathPrefixes: []string{"/backup%73"}, TargetPath: "/lure", LinkRel: "alternate",
+	}}
+	must.NoError(pSeg.Validate())
+
+	// 13. Omitted </head> + <body> + </body> injects hidden link before </html>, while SVG CDATA does not misfire.
+	implicitBody := `<!doctype html><html><head><title>App</title><p>Ready</p></html>`
+	respImp := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(implicitBody)),
+		ContentLength: int64(len(implicitBody)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/landing", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rcLand, respImp))
+	impOut, err := io.ReadAll(respImp.Body)
+	must.NoError(err)
+	is.Contains(string(impOut), `<a href="/backups?v=1" hidden rel="nofollow" aria-hidden="true" tabindex="-1">Archive index</a></html>`)
+
+	svgCDATA := `<!doctype html><html><head><title>S</title></head><body><svg><![CDATA[> </html>]]></svg>`
+	respSVG := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(svgCDATA)),
+		ContentLength: int64(len(svgCDATA)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/landing", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rcLand, respSVG))
+	svgOut, err := io.ReadAll(respSVG.Body)
+	must.NoError(err)
+	is.Equal(svgCDATA, string(svgOut), "</html> inside SVG CDATA must not trigger body injection")
+
+	// 14. External host in decoy_vhost.robots_lure_comments is skipped while same-host fragment is stripped.
+	vhPol := &PolicySubset{Name: "p1-vh-host", Hosts: []string{"staging.example.test"}}
+	vhPol.Session.CookieName = "sid"
+	vhPol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	vhPol.DecoyVHost = DecoyVHostConfig{
+		Enabled: true,
+		RobotsLureComments: []string{
+			"partner: https://other.example/archive?source=partner",
+			"mirror: https://staging.example.test/archive?source=robots#top",
+		},
+	}
+	must.NoError(vhPol.Validate())
+	srvVHHost := NewServer(vhPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvVHHost.Close() })
+	rcExt, _ := srvVHHost.EvaluateHTTPHeaders(http.MethodGet, "/archive?source=partner", map[string]string{"x-envoy-external-address": "198.51.100.106"}, true)
+	is.Empty(rcExt.LurePlacement, "external host robots lure URL must not be indexed as local provenance")
+	rcOwn, _ := srvVHHost.EvaluateHTTPHeaders(http.MethodGet, "/archive?source=robots", map[string]string{"x-envoy-external-address": "198.51.100.106"}, true)
+	is.Equal("source=robots", rcOwn.LurePlacement, "same-host robots lure URL must strip #fragment and match provenance")
+
+	// 15. Git blob reader after issuer-cap saturation is still registered for exact served token (query replay works).
+	satHdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.104",
+		"user-agent":               "late-dumper/2.0",
+	}
+	_, decIdxSat := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/index", satHdrs, true)
+	posSat := 12
+	var satTok string
+	for range 3 {
+		oidHex := hex.EncodeToString(decIdxSat.Immediate.Body[posSat+40 : posSat+60])
+		nameLen := int(binary.BigEndian.Uint16(decIdxSat.Immediate.Body[posSat+60:posSat+62]) & 0x0fff)
+		posSat += 62 + nameLen + (8 - ((62 + nameLen) % 8))
+		_, decB := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+oidHex[:2]+"/"+oidHex[2:], satHdrs, true)
+		zr, zErr := zlib.NewReader(bytes.NewReader(decB.Immediate.Body))
+		must.NoError(zErr)
+		plain, rErr := io.ReadAll(zr)
+		_ = zr.Close()
+		must.NoError(rErr)
+		if m := regexp.MustCompile(`smap_[0-9a-f]{12}`).FindString(string(plain)); m != "" {
+			satTok = m
+		}
+	}
+	must.NotEmpty(satTok)
+	rcSatQueryReplay, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/real-route?token="+satTok, satHdrs, true)
+	is.True(rcSatQueryReplay.CanaryReplayEnforced, "reader of fixed-byte Git blob must be registered for exact served token even after issuer cap")
 }

@@ -63,8 +63,7 @@ const (
 // ARGV[6] = maxEntries
 // ARGV[7] = keyTTLMs
 // ARGV[8] = maxPrune
-// ARGV[9] = expectedPrevBlob
-// ARGV[10] = forceWrite ("1" to skip CAS mismatch on final retry)
+// ARGV[9] = expectedPrevBlob ("" when writing a fresh/unmerged record)
 var intelUpsertScript = redis.NewScript(`
 local idxKey = KEYS[1]
 local recKey = KEYS[2]
@@ -78,7 +77,6 @@ local maxEntries = tonumber(ARGV[6])
 local keyTTLMs = tonumber(ARGV[7])
 local maxPrune = tonumber(ARGV[8])
 local expectedPrev = ARGV[9] or ""
-local forceWrite = ARGV[10] or "0"
 
 local expired = redis.call("ZRANGEBYSCORE", idxKey, "-inf", nowMs, "LIMIT", 0, maxPrune)
 if #expired > 0 then
@@ -90,6 +88,11 @@ end
 local prevScore = tonumber(redis.call("ZSCORE", idxKey, ipHash))
 local totalHits = 0
 if prevScore == nil or prevScore <= nowMs then
+	if expectedPrev ~= "" then
+		-- The previously observed record expired or was evicted; signal empty conflict so the
+		-- caller retries with its fresh unmerged record rather than resurrecting stale intel.
+		return {0, ""}
+	end
 	redis.call("ZADD", idxKey, expMs, ipHash)
 	redis.call("HSET", recKey, ipHash, encBlob)
 	if hitDelta > 0 then
@@ -100,7 +103,7 @@ if prevScore == nil or prevScore <= nowMs then
 	end
 else
 	local curBlob = redis.call("HGET", recKey, ipHash) or ""
-	if forceWrite ~= "1" and curBlob ~= "" and curBlob ~= expectedPrev then
+	if curBlob ~= "" and curBlob ~= expectedPrev then
 		return {0, curBlob}
 	end
 	local finalExp = expMs
@@ -441,12 +444,12 @@ func (m *valkeyIntelMirror) flushOne(op intelMirrorWriteOp) {
 	}
 	rec := op.record
 	expectedPrev := ""
-	const maxCASAttempts = 3
+	const maxCASAttempts = 4
 
 	ctx, cancel := context.WithTimeout(m.writeCtx, m.workerTimeout())
 	defer cancel()
 
-	for attempt := range maxCASAttempts {
+	for range maxCASAttempts {
 		now := time.Now().UTC()
 		nowMs := now.UnixMilli()
 		expMs := rec.ExpiresAt.UTC().UnixMilli()
@@ -465,10 +468,6 @@ func (m *valkeyIntelMirror) flushOne(op intelMirrorWriteOp) {
 			}
 			return
 		}
-		forceWrite := "0"
-		if attempt == maxCASAttempts-1 {
-			forceWrite = "1"
-		}
 		start := time.Now()
 		res, err := intelUpsertScript.Run(
 			ctx,
@@ -483,7 +482,6 @@ func (m *valkeyIntelMirror) flushOne(op intelMirrorWriteOp) {
 			keyTTL.Milliseconds(),
 			intelMirrorMaxPrunePerWrite,
 			expectedPrev,
-			forceWrite,
 		).Slice()
 		if errors.Is(err, context.Canceled) && m.writeCtx.Err() != nil {
 			if op.onApplied != nil {
@@ -522,15 +520,20 @@ func (m *valkeyIntelMirror) flushOne(op intelMirrorWriteOp) {
 			}
 			return
 		}
-		// status == 0: another replica holds a different active ciphertext; decrypt, merge, and retry CAS.
+		// status == 0: CAS mismatch (concurrent active record or entry expired mid-retry).
+		// Always rebuild from the original op.record so expired state is never carried forward.
 		curBlob, _ := res[1].(string)
+		rec = op.record
 		if curBlob != "" {
-			if remoteRec, okOpen := m.open(rec.IPHash, []byte(curBlob)); okOpen && remoteRec.ExpiresAt.After(now) {
-				rec = mergeIntelRecords(remoteRec, rec)
+			if remoteRec, okOpen := m.open(op.record.IPHash, []byte(curBlob)); okOpen && remoteRec.ExpiresAt.After(now) {
+				rec = mergeIntelRecords(remoteRec, op.record)
 			}
 		}
 		expectedPrev = curBlob
 	}
+	// Retry exhaustion: never clobber another replica's concurrent commit; report failure so
+	// onApplied rolls back queuedHits and future traffic retries cleanly.
+	m.drops.Add(1)
 	if op.onApplied != nil {
 		op.onApplied(op.hitDelta, 0, false)
 	}
