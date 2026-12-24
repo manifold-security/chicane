@@ -37,6 +37,7 @@ var (
 	evCrossSessCanaryReplay     = []string{"cross_session_canary_token_replay"}
 	evWatermarkBleed            = []string{"cross_session_polymorphic_watermark_bleed"}
 	evWatermarkBleedLLM         = []string{"cross_session_polymorphic_watermark_bleed", "capability_probe_semantic_json_repair_without_ui"}
+	evWatermarkBleedErrorGate   = []string{"cross_session_polymorphic_watermark_bleed", "error_body_leak_followed"}
 	evWatermarkBleedOffensiveUA = []string{"cross_session_polymorphic_watermark_bleed", "declared_aof_harness_ua"}
 	evWatermarkBleedThink       = []string{"cross_session_polymorphic_watermark_bleed", "llm_inference_think_time_band"}
 	evProbeLLM                  = []string{"capability_probe_semantic_json_repair_without_ui"}
@@ -688,6 +689,13 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 				Class:      ActorAIAgent,
 				Confidence: 0.99,
 				Evidence:   evWatermarkBleedLLM,
+			}
+		}
+		if st.ErrorGateFollowed {
+			return ActorVerdict{
+				Class:      ActorAIAgent,
+				Confidence: 0.98,
+				Evidence:   evWatermarkBleedErrorGate,
 			}
 		}
 		if !st.ProbeScriptReplay && st.uaCategory == uaKindOffensiveAgent {

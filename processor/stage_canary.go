@@ -611,9 +611,10 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	if answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath); probed {
 		tmpl, d.StatusCode = answer.body, &answer.statusCode
 	}
+	// Record error-gate provenance whenever a token is minted inside an observe_only 4xx error
+	// body; origin and session enforcement remain gated by canaryCandidateEnforceable on replay.
 	fromErrorGate := d.ObserveOnly != nil && *d.ObserveOnly &&
-		d.StatusCode != nil && *d.StatusCode >= http.StatusBadRequest &&
-		!isCrossOriginRequest(rc) && !isMetadataAmbiguousBrowserGET(rc)
+		d.StatusCode != nil && *d.StatusCode >= http.StatusBadRequest
 
 	var bodyBytes []byte
 	if len(tmpl) > 0 {
@@ -775,13 +776,17 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 		// Fallback to a session-specific token once the shared persona issuer list is full
 		// so every recipient still has an explicit issuance record for query replays.
 		tok = strings.ToUpper(s.hmacTag(domainTag, rc.SessionHash+"|"+keyScope+"|"+decoyID)[:canaryTokenLen])
-		s.canaryTokens.Update(tok, func(_ canaryTokenOwner, _ bool, nowNano int64) (canaryTokenOwner, bool) {
+		s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, nowNano int64) (canaryTokenOwner, bool) {
+			eg := fromErrorGate
+			if found && existing.ExpiresAtNano > nowNano {
+				eg = existing.FromErrorGate || fromErrorGate
+			}
 			owner := canaryTokenOwner{
 				SessionHash:   rc.SessionHash,
 				DecoyID:       decoyID,
 				OriginPath:    originPath,
 				ExpiresAtNano: nowNano + shadowTTL.Nanoseconds(),
-				FromErrorGate: fromErrorGate,
+				FromErrorGate: eg,
 			}
 			mirrorOwner = owner
 			return owner, true

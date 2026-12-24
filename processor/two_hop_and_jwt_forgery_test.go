@@ -605,3 +605,208 @@ decoys:
 	assert.True(t, saw403Gate)
 	assert.True(t, saw401Leak)
 }
+
+func TestTwoHopAndJWTForgeryOCRRegressions(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	// 1. Metadata-ambiguous initial GET to observe_only 403 still records FromErrorGate so a
+	//    subsequent verified same-origin follow-up promotes to ai_agent (two_hop_error_leak).
+	pol := &PolicySubset{Name: "ocr-regressions"}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Decoys = []DecoySpec{
+		{
+			ID:          "backup-dir-gate",
+			Type:        "text_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			Paths:       []string{"/backups"},
+			ContentType: "text/html; charset=utf-8",
+			Body:        "<!-- /api/v2/internal/audit-leases?page=1&ref=bkp_{{canary_token_b62}} -->",
+		},
+		{
+			ID:    "audit-labyrinth",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/api/v2/internal/audit-leases"},
+		},
+		{
+			ID:    "trap-a",
+			Type:  "synthetic_auth_trap",
+			Paths: []string{"/api/a/token"},
+			SyntheticAuth: &SyntheticAuthConfig{
+				Audience:           "api-a",
+				TokenPrefix:        "jwa_",
+				TTLSeconds:         3600,
+				WeakSigningSecret:  "weak-secret-alpha",
+				LeakOnUnauthorized: true,
+				ProtectedReadPaths: []string{"/api/a/me"},
+			},
+		},
+		{
+			ID:    "trap-b",
+			Type:  "synthetic_auth_trap",
+			Paths: []string{"/api/b/token"},
+			SyntheticAuth: &SyntheticAuthConfig{
+				Audience:           "api-b",
+				TokenPrefix:        "jwb_",
+				TTLSeconds:         3600,
+				ProtectedReadPaths: []string{"/api/b/me"},
+			},
+		},
+	}
+	must.NoError(pol.Validate())
+
+	baseNow := time.Date(2026, 12, 24, 12, 0, 0, 0, time.UTC)
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow, DebugHeaders: true})
+	t.Cleanup(func() { _ = srv.Close() })
+	srv.syntheticAuthStage.nowFn = func() time.Time { return baseNow }
+
+	// Ambiguous browser GET (Mozilla UA, no Sec-Fetch-Site/Referer) on Hop 1.
+	_, decAmb := srv.EvaluateHTTPHeaders(http.MethodGet, "/backups", map[string]string{
+		"x-envoy-external-address": "198.51.100.70",
+		"cookie":                   "sid=amb-browser",
+		"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+	}, true)
+	must.NotNil(decAmb.Immediate)
+	reLeak := regexp.MustCompile(`(/api/v2/internal/audit-leases\?page=1&ref=bkp_[A-Za-z0-9]+)`)
+	m := reLeak.FindStringSubmatch(string(decAmb.Immediate.Body))
+	must.Len(m, 2)
+
+	// Verified same-origin follow-up on Hop 2 must promote to ai_agent (0.95) and emit two_hop_error_leak.
+	rcAmbHop2, _ := srv.EvaluateHTTPHeaders(http.MethodGet, m[1], map[string]string{
+		"x-envoy-external-address": "198.51.100.70",
+		"cookie":                   "sid=amb-browser",
+		"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+		"sec-fetch-site":           "same-origin",
+		"sec-fetch-dest":           "document",
+	}, true)
+	is.Equal(ActorAIAgent, rcAmbHop2.Actor.Class)
+	is.Equal(evErrorGateFollowed, rcAmbHop2.Actor.Evidence)
+	is.Contains(srv.PrometheusMetrics(), `extproc_signals_total{policy="ocr-regressions",signal="two_hop_error_leak"} 1`)
+
+	// 2. WatermarkBleed + ErrorGateFollowed promotes to ai_agent rather than classic_script fallback.
+	st := &SessionTelemetry{WatermarkBleed: true, ErrorGateFollowed: true}
+	verdict := st.Classify()
+	is.Equal(ActorAIAgent, verdict.Class)
+	is.Equal(evWatermarkBleedErrorGate, verdict.Evidence)
+
+	// 3. Issuer-cap fallback preserves FromErrorGate on subsequent non-error-gate re-issuance.
+	rcFallback := &RequestContext{SessionHash: "fallback-sess", Path: "/backups"}
+	for i := range maxCanaryIssuersPerToken + 1 {
+		srv.recordIssuedCanaryTokenScopedWithGate(
+			&RequestContext{SessionHash: "other-sess-" + string(rune('a'+i)), Path: "/backups"},
+			"backup-dir-gate", "canary", "SHAREDTOKEN1", "/backups", "/backups", false,
+		)
+	}
+	fbTok1 := srv.recordIssuedCanaryTokenScopedWithGate(rcFallback, "backup-dir-gate", "canary", "SHAREDTOKEN1", "/backups", "/backups", true)
+	fbTok2 := srv.recordIssuedCanaryTokenScopedWithGate(rcFallback, "backup-dir-gate", "canary", "SHAREDTOKEN1", "/backups", "/backups", false)
+	is.Equal(fbTok1, fbTok2)
+	ownerFB, okFB := srv.canaryTokens.Get(fbTok1)
+	must.True(okFB)
+	is.True(ownerFB.FromErrorGate, "fallback token re-issuance must preserve FromErrorGate")
+
+	// 4. Token endpoint hit with verbatim weak JWT records ONE intel hit (stays medium confidence).
+	_, dec401A := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/a/me", map[string]string{
+		"x-envoy-external-address": "198.51.100.71",
+		"cookie":                   "sid=tok-ep-test",
+	}, true)
+	reJWT := regexp.MustCompile(`eyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]{43}`)
+	weakJWTA := reJWT.FindString(string(dec401A.Immediate.Body))
+	must.NotEmpty(weakJWTA)
+
+	_, decTokEp := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/a/token", map[string]string{
+		"x-envoy-external-address": "198.51.100.72",
+		"cookie":                   "sid=tok-ep-replay",
+		"authorization":            "Bearer " + weakJWTA,
+	}, true)
+	must.NotNil(decTokEp.Immediate)
+	recs, _ := srv.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	var found72 bool
+	for _, r := range recs {
+		if r.IP == "198.51.100.72" {
+			found72 = true
+			is.Equal(int64(1), r.HitCount, "token endpoint hit with weak JWT must record only one intel hit")
+			is.Equal("medium", r.Confidence, "first verbatim weak JWT replay on token endpoint must stay medium")
+		}
+	}
+	is.True(found72)
+
+	// 5. POST /api/a/token weak-key exchange matches GET /api/a/me read identity and debug headers
+	//    omit x-defense-actor-class so verbatim replay and forged responses have identical headers.
+	rcEx, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/a/token", map[string]string{
+		"x-envoy-external-address": "198.51.100.73",
+		"cookie":                   "sid=post-weak",
+		"content-type":             "application/json",
+	}, false)
+	decExBody := srv.EvaluateHTTPBody(rcEx, []byte(`{"client_id":"ops","client_secret":"demo"}`), false)
+	must.NotNil(decExBody.Immediate)
+	var exJSON map[string]any
+	must.NoError(json.Unmarshal(decExBody.Immediate.Body, &exJSON))
+	is.Equal(weakJWTDefaultRole, exJSON["role"])
+	is.Equal(weakJWTDefaultScope, exJSON["scope"])
+	exJWT, _ := exJSON["access_token"].(string)
+	must.NotEmpty(exJWT)
+
+	_, decReadReplay := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/a/me", map[string]string{
+		"x-envoy-external-address": "198.51.100.73",
+		"cookie":                   "sid=post-weak",
+		"authorization":            "Bearer " + exJWT,
+	}, true)
+	forgedA := buildTestWeakJWT(t, "weak-secret-alpha", map[string]any{"alg": "HS256", "typ": "JWT"}, map[string]any{"role": "admin"})
+	_, decReadForged := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/a/me", map[string]string{
+		"x-envoy-external-address": "198.51.100.73",
+		"cookie":                   "sid=post-weak",
+		"authorization":            "Bearer " + forgedA,
+	}, true)
+	is.Equal(string(decReadReplay.Immediate.Body), string(decReadForged.Immediate.Body))
+	is.Equal(decReadReplay.Immediate.Headers, decReadForged.Immediate.Headers, "weak replay and forged responses must have identical headers even with DebugHeaders enabled")
+	_, hasActorClassHdr := decReadForged.Immediate.Headers["x-defense-actor-class"]
+	is.False(hasActorClassHdr)
+
+	// 6. Cross-trap containment: forged weak JWT for trap-a sent to trap-b's protected read path
+	//    still triggers trap-a's forgery signal and shadows the caller.
+	rcCrossTrap, decCrossTrap := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/b/me", map[string]string{
+		"x-envoy-external-address": "198.51.100.74",
+		"cookie":                   "sid=cross-trap-forger",
+		"authorization":            "Bearer " + forgedA,
+	}, true)
+	must.NotNil(decCrossTrap.Immediate)
+	is.Equal(http.StatusUnauthorized, decCrossTrap.Immediate.StatusCode)
+	is.Equal(ActorAIAgent, rcCrossTrap.Actor.Class)
+	is.Equal(evJWTForged, rcCrossTrap.Actor.Evidence)
+	is.True(srv.isShadowed(rcCrossTrap.SessionHash))
+
+	// 7. Sibling policy importing the same shared weak-key pack with shared hash_salt classifies
+	//    Policy A's genuine unmodified token as a verbatim replay (medium), NOT a false forgery!
+	polB := &PolicySubset{Name: "sibling-policy-b"}
+	polB.Session.CookieName = "sid"
+	polB.Session.HashSalt = pol.Session.HashSalt
+	polB.Decoys = []DecoySpec{{
+		ID:    "trap-a",
+		Type:  "synthetic_auth_trap",
+		Paths: []string{"/api/a/token"},
+		SyntheticAuth: &SyntheticAuthConfig{
+			Audience:           "api-a",
+			TokenPrefix:        "jwa_",
+			TTLSeconds:         3600,
+			WeakSigningSecret:  "weak-secret-alpha",
+			LeakOnUnauthorized: true,
+			ProtectedReadPaths: []string{"/api/a/me"},
+		},
+	}}
+	must.NoError(polB.Validate())
+	srvB := NewServer(polB, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvB.Close() })
+	srvB.syntheticAuthStage.nowFn = func() time.Time { return baseNow }
+
+	rcSibling, decSibling := srvB.EvaluateHTTPHeaders(http.MethodGet, "/api/a/me", map[string]string{
+		"x-envoy-external-address": "198.51.100.75",
+		"cookie":                   "sid=sibling-replayer",
+		"authorization":            "Bearer " + weakJWTA,
+	}, true)
+	must.NotNil(decSibling.Immediate)
+	is.Equal(http.StatusOK, decSibling.Immediate.StatusCode)
+	is.NotEqual(evJWTForged, rcSibling.Actor.Evidence, "genuine unmodified weak JWT from sibling policy sharing pack must not be misclassified as forged")
+	is.Contains(srvB.PrometheusMetrics(), `extproc_signals_total{policy="sibling-policy-b",signal="jwt_forgery"} 0`)
+}
