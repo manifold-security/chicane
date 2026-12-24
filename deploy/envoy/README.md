@@ -38,7 +38,7 @@ EVALUATOR_API_KEY="$EVALUATOR_API_KEY" \
 
 ## 2. Single-container `docker run`
 
-Pull from GHCR (`ghcr.io/manifold-security/chicane:v0.3.0`) or build locally (`docker build -t chicane:local .`), then run either as an Envoy `ext_proc` gRPC server or as a standalone HTTP reverse proxy without Redis:
+Pull from GHCR (`ghcr.io/manifold-security/chicane:latest`) or build locally (`docker build -t chicane:local .`), then run either as an Envoy `ext_proc` gRPC server or as a standalone HTTP reverse proxy without Redis:
 
 ```bash
 # Mode A: Envoy ext_proc gRPC filter on :50051
@@ -48,7 +48,7 @@ docker run --rm -p 127.0.0.1:50051:50051 -p 127.0.0.1:9090:9090 \
   -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
   -v "$PWD/policies/local_demo.yaml:/etc/chicane/policies/site.yaml:ro" \
   -e POLICY_PATH=/etc/chicane/policies/site.yaml \
-  ghcr.io/manifold-security/chicane:v0.3.0 serve
+  ghcr.io/manifold-security/chicane:latest serve
 
 # Mode B: Standalone HTTP reverse proxy in front of any local upstream
 docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
@@ -57,7 +57,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
   -e POLICY_PATH=/etc/chicane/policies/local_demo.yaml \
   -e EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
   -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
-  ghcr.io/manifold-security/chicane:v0.3.0 proxy
+  ghcr.io/manifold-security/chicane:latest proxy
 ```
 
 ## 3. Kubernetes & Envoy Gateway

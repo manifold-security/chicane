@@ -47,7 +47,7 @@ docker run --rm \
   -e POLICY_PATH=/etc/chicane/policies/local_demo.yaml \
   -e EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
   -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
-  ghcr.io/manifold-security/chicane:v0.1.0 proxy
+  ghcr.io/manifold-security/chicane:latest proxy
 ```
 
 ### Docker Compose (with optional Valkey)
@@ -332,7 +332,6 @@ kubectl -n chicane create secret generic chicane-secrets \
   --from-literal=EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)"
 
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane \
   --set deploymentMode=extproc \
   --set extproc.mode=shadow \
@@ -343,7 +342,6 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 
 ```bash
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane --create-namespace \
   --set deploymentMode=proxy \
   --set extproc.mode=shadow \
@@ -357,7 +355,6 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 
 ```bash
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
-  --version 0.1.0 \
   --namespace chicane --create-namespace \
   --set deploymentMode=forward-auth \
   --set extproc.mode=shadow \
