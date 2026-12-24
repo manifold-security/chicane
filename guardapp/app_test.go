@@ -519,6 +519,26 @@ decoys:
 		must.NoError(Run([]string{"validate-policy", polPath}, &out, Options{}))
 		is.Contains(out.String(), `OK: policy "weak-jwt-salt-collision"`)
 	})
+
+	t.Run("gen-lures --format web emits provenance-tagged robots, HTML, and 403-hop snippets", func(t *testing.T) {
+		must := require.New(t)
+		is := assert.New(t)
+
+		var out bytes.Buffer
+		must.NoError(Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--base-url", "https://decoy.example.test",
+			"--plant-id", "edge-01",
+			"--format", "web",
+		}, &out, Options{}))
+		rendered := out.String()
+		is.Contains(rendered, "Disallow: /backups")
+		is.Contains(rendered, "https://decoy.example.test/backups?v=3")
+		is.Contains(rendered, `href="https://decoy.example.test/backups?v=1" hidden rel="nofollow"`)
+		is.Contains(rendered, `<!-- archive-mirror: https://decoy.example.test/backups?v=2 -->`)
+		is.Contains(rendered, "https://decoy.example.test/backups?v=4")
+	})
 }
 
 type stubPolicyRubricEval struct {

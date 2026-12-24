@@ -133,7 +133,9 @@ type RequestContext struct {
 	CanaryTripped               bool
 	ReconConfirmed              bool // origin-verified decoy/labyrinth hit or enforced canary token replay (Cedar reconTainted eligible)
 	CanaryReplayObserved        bool
-	CanaryReplayEnforced        bool // session telemetry/taint enforced on replay (shadow markers are only written in ModeShadow)
+	TrapDepth                   int    // max labyrinth page or autoindex directory depth observed on this request
+	LurePlacement               string // optional sanitized lure placement provenance marker (e.g. "v=1")
+	CanaryReplayEnforced        bool   // session telemetry/taint enforced on replay (shadow markers are only written in ModeShadow)
 	CanaryIPTainted             bool
 	CanaryIPTaintReason         string
 	CanaryIPTaintEnforced       bool

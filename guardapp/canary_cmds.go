@@ -98,7 +98,8 @@ type genLuresCmd struct {
 	Domain     string `help:"Optional internal persona domain suffix for --standalone mode (defaults to internal.example)."`
 	Salt       string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
 	IncludeJS  bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
-	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), or js (dead-code JS bundle snippet)."`
+	IncludeWeb bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
+	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), or web (robots/HTML/403-hop snippets)."`
 	OutDir     string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
 
@@ -109,12 +110,15 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	eff = eff.withDefaults()
 	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
-	if format != "json" && format != "env" && format != "js" {
-		return fmt.Errorf("--format %q must be json, env, or js", c.Format)
+	if format != "json" && format != "env" && format != "js" && format != "web" {
+		return fmt.Errorf("--format %q must be json, env, js, or web", c.Format)
 	}
 	outDir := strings.TrimSpace(c.OutDir)
-	if c.IncludeJS && format == "env" {
-		return errors.New("--include-js cannot be combined with --format env (use --format js, --format json, or --out-dir)")
+	if c.IncludeJS && (format == "env" || format == "web") {
+		return fmt.Errorf("--include-js cannot be combined with --format %s (use --format js, --format json, or --out-dir)", format)
+	}
+	if c.IncludeWeb && (format == "env" || format == "js") {
+		return fmt.Errorf("--include-web cannot be combined with --format %s (use --format web, --format json, or --out-dir)", format)
 	}
 	if outDir != "" {
 		switch format {
@@ -122,10 +126,13 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--format env cannot be combined with --out-dir (omit --out-dir to print dotenv lure to stdout)")
 		case "js":
 			return errors.New("--format js cannot be combined with --out-dir (omit --out-dir to print JS lure to stdout, or replace --format js with --include-js)")
+		case "web":
+			return errors.New("--format web cannot be combined with --out-dir (omit --out-dir to print web snippets to stdout, or replace --format web with --include-web)")
 		}
 	}
 
 	includeJS := c.IncludeJS || format == "js"
+	includeWeb := c.IncludeWeb || format == "web"
 	var (
 		pack *processor.LurePack
 		err  error
@@ -138,10 +145,11 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--salt is only valid with --policy (--standalone generates an offline unmonitored .env.decoy)")
 		}
 		pack, err = processor.GenerateStandaloneLurePack(processor.StandaloneLureOptions{
-			BaseURL:   c.BaseURL,
-			PlantID:   c.PlantID,
-			Domain:    c.Domain,
-			IncludeJS: includeJS,
+			BaseURL:    c.BaseURL,
+			PlantID:    c.PlantID,
+			Domain:     c.Domain,
+			IncludeJS:  includeJS,
+			IncludeWeb: includeWeb,
 		})
 		if err != nil {
 			return err
@@ -168,10 +176,11 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			salt = os.Getenv("EXTPROC_HASH_SALT")
 		}
 		pack, err = processor.GenerateLurePack(pol, processor.LurePackOptions{
-			BaseURL:   c.BaseURL,
-			PlantID:   c.PlantID,
-			Salt:      salt,
-			IncludeJS: includeJS,
+			BaseURL:    c.BaseURL,
+			PlantID:    c.PlantID,
+			Salt:       salt,
+			IncludeJS:  includeJS,
+			IncludeWeb: includeWeb,
 		})
 		if err != nil {
 			return err
@@ -195,6 +204,11 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	if format == "js" {
 		_, err = io.WriteString(eff.Stdout, pack.Files["fallback-telemetry.js"])
+		return err
+	}
+	if format == "web" {
+		combined := pack.Files["robots-lure.txt"] + "\n" + pack.Files["html-lures.html"] + "\n" + pack.Files["reverse-proxy-403-hop.conf"]
+		_, err = io.WriteString(eff.Stdout, combined)
 		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)

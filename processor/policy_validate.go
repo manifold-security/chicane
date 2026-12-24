@@ -325,15 +325,36 @@ func (p *PolicySubset) Validate() error {
 	if err := validateScannerAllowlistConfig(p.ScannerAllowlist); err != nil {
 		return err
 	}
-	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" || len(vh.RobotsDisallowPaths) > 0 {
+	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" || len(vh.RobotsDisallowPaths) > 0 || len(vh.RobotsLureComments) > 0 {
 		if vh.Enabled && len(p.Hosts) == 0 {
 			return errors.New("decoy_vhost.enabled requires at least one explicit hostname in hosts")
 		}
 		if len(vh.RobotsDisallowPaths) > 0 && !vh.Enabled {
 			return errors.New("decoy_vhost.robots_disallow_paths requires decoy_vhost.enabled: true")
 		}
+		if len(vh.RobotsLureComments) > 0 && !vh.Enabled {
+			return errors.New("decoy_vhost.robots_lure_comments requires decoy_vhost.enabled: true")
+		}
 		if len(vh.RobotsDisallowPaths) > maxDecoyVHostRobotsEntries {
 			return fmt.Errorf("decoy_vhost.robots_disallow_paths count %d exceeds maximum of %d", len(vh.RobotsDisallowPaths), maxDecoyVHostRobotsEntries)
+		}
+		if len(vh.RobotsLureComments) > maxDecoyVHostRobotsLureComments {
+			return fmt.Errorf("decoy_vhost.robots_lure_comments count %d exceeds maximum of %d", len(vh.RobotsLureComments), maxDecoyVHostRobotsLureComments)
+		}
+		seenRobotsComments := make(map[string]struct{}, len(vh.RobotsLureComments))
+		for i, cmt := range vh.RobotsLureComments {
+			if cmt != strings.TrimSpace(cmt) || cmt == "" || len(cmt) > maxDecoyVHostRobotsLureCommentLen {
+				return fmt.Errorf("decoy_vhost.robots_lure_comments[%d] must be 1..%d trimmed printable ASCII chars", i, maxDecoyVHostRobotsLureCommentLen)
+			}
+			for j := range len(cmt) {
+				if cmt[j] < 0x20 || cmt[j] > 0x7e {
+					return fmt.Errorf("decoy_vhost.robots_lure_comments[%d] must contain single-line printable ASCII only", i)
+				}
+			}
+			if _, dup := seenRobotsComments[cmt]; dup {
+				return fmt.Errorf("decoy_vhost.robots_lure_comments[%d] %q is duplicated", i, cmt)
+			}
+			seenRobotsComments[cmt] = struct{}{}
 		}
 		seenRobots := make(map[string]struct{}, len(vh.RobotsDisallowPaths))
 		for i, rp := range vh.RobotsDisallowPaths {
@@ -673,6 +694,14 @@ func (p *PolicySubset) Validate() error {
 			if d.Type != "paginated_labyrinth" {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth config is only valid for type paginated_labyrinth", i, d.ID)
 			}
+			switch d.Labyrinth.Format {
+			case "", labyrinthFormatJSON, labyrinthFormatHTMLAutoindex:
+			default:
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.format %q must be \"json\" or \"html_autoindex\"", i, d.ID, d.Labyrinth.Format)
+			}
+			if d.Labyrinth.Format == labyrinthFormatHTMLAutoindex && len(d.Labyrinth.HopPaths) > 0 {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.hop_paths is not valid when labyrinth.format is \"html_autoindex\" (configure directory roots in paths)", i, d.ID)
+			}
 			if d.Labyrinth.PageSize < 0 || d.Labyrinth.PageSize > maxLabyrinthPageSize {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.page_size %d must be between 1 and %d", i, d.ID, d.Labyrinth.PageSize, maxLabyrinthPageSize)
 			}
@@ -1000,11 +1029,7 @@ func (p *PolicySubset) Validate() error {
 			claimPaths[norm] = struct{}{}
 		}
 		if d.Type == "paginated_labyrinth" {
-			effHops := defaultWasterHopPaths
-			if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
-				effHops = d.Labyrinth.HopPaths
-			}
-			for _, hp := range effHops {
+			for _, hp := range d.labyrinthHopPaths() {
 				norm, _ := normalizePath(hp)
 				claimPaths[norm] = struct{}{}
 			}
@@ -1143,10 +1168,13 @@ func (p *PolicySubset) Validate() error {
 	}
 	hasLabyrinthDecoy := false
 	for _, d := range p.Decoys {
-		if d.Type == "paginated_labyrinth" {
+		if d.Type == "paginated_labyrinth" && (d.Labyrinth == nil || d.Labyrinth.Format != labyrinthFormatHTMLAutoindex) {
 			hasLabyrinthDecoy = true
 			break
 		}
+	}
+	if err := validatePrefixDecoys(p, decoyPathOwner); err != nil {
+		return err
 	}
 	if err := validateResponseBreadcrumbs(p, decoyPathOwner, entryDecoyTypeByPath, secondaryDecoyPaths, intentProbeCallbacks, hasLabyrinthDecoy); err != nil {
 		return err
@@ -1741,4 +1769,110 @@ func isValidGraphQLFieldIdentifier(s string) bool {
 		}
 	}
 	return true
+}
+
+func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string) error {
+	type prefixSpec struct {
+		decoyIdx int
+		decoyID  string
+		kind     string
+		prefix   string
+	}
+	var prefixes []prefixSpec
+	gitObjDecoyID := ""
+	for i, d := range p.Decoys {
+		if d.Type == "paginated_labyrinth" && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+			for _, dp := range d.Paths {
+				norm, _ := normalizePath(dp)
+				if norm == "/" {
+					return fmt.Errorf("decoys[%d] (%q) html_autoindex path must not be root '/'", i, d.ID)
+				}
+				prefixes = append(prefixes, prefixSpec{decoyIdx: i, decoyID: d.ID, kind: "html_autoindex", prefix: norm})
+			}
+		}
+		if d.Type == "text_template" && strings.TrimSpace(d.Body) == string(gitLooseObjectPlaceholder) {
+			if gitObjDecoyID != "" {
+				return fmt.Errorf("decoys[%d] (%q) {{git_loose_object}} conflicts with decoy %q (at most one per policy)", i, d.ID, gitObjDecoyID)
+			}
+			if len(d.Paths) != 1 {
+				return fmt.Errorf("decoys[%d] (%q) {{git_loose_object}} must specify exactly one prefix path (e.g. /.git/objects)", i, d.ID)
+			}
+			norm, _ := normalizePath(d.Paths[0])
+			if norm == "/" {
+				return fmt.Errorf("decoys[%d] (%q) {{git_loose_object}} path must not be root '/'", i, d.ID)
+			}
+			gitObjDecoyID = d.ID
+			prefixes = append(prefixes, prefixSpec{decoyIdx: i, decoyID: d.ID, kind: "git_loose_object", prefix: norm})
+		}
+	}
+	if len(prefixes) == 0 {
+		return nil
+	}
+	underPrefix := func(pfx, target string) bool {
+		return target == pfx || strings.HasPrefix(target, pfx+"/")
+	}
+	for i, a := range prefixes {
+		for j := i + 1; j < len(prefixes); j++ {
+			b := prefixes[j]
+			if underPrefix(a.prefix, b.prefix) || underPrefix(b.prefix, a.prefix) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q overlaps with decoy %q prefix %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, b.decoyID, b.prefix)
+			}
+		}
+		for path, owner := range decoyPathOwner {
+			if owner != a.decoyID && strings.HasPrefix(path, a.prefix+"/") {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q shadows decoy %q path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, owner, path)
+			}
+		}
+		for _, pw := range p.Routing.ProtectedWrites {
+			pwNorm, _ := normalizePath(pw.Path)
+			if underPrefix(a.prefix, pwNorm) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.protected_writes path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, pw.Path)
+			}
+		}
+		for _, ta := range p.Routing.TrackedActions {
+			taNorm, _ := normalizePath(ta.Path)
+			if underPrefix(a.prefix, taNorm) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.tracked_actions path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, ta.Path)
+			}
+		}
+		for _, fr := range p.Routing.FormRenderRoutes {
+			frNorm, _ := normalizePath(fr)
+			if underPrefix(a.prefix, frNorm) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.form_render_routes entry %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, fr)
+			}
+		}
+		for _, fp := range p.Routing.FormRenderPrefixes {
+			fpTrim := strings.TrimRight(fp, "/")
+			if fpTrim != "" && (underPrefix(a.prefix, fpTrim) || underPrefix(fpTrim, a.prefix)) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.form_render_prefixes entry %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, fp)
+			}
+		}
+		for _, sp := range p.Routing.StaticPrefixes {
+			spTrim := strings.TrimRight(sp, "/")
+			if spTrim != "" && (underPrefix(a.prefix, spTrim) || underPrefix(spTrim, a.prefix)) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.static_prefixes entry %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, sp)
+			}
+		}
+		for _, mp := range p.Session.MonitorPaths {
+			mpNorm, _ := normalizePath(mp)
+			if underPrefix(a.prefix, mpNorm) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with session.monitor_paths entry %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, mp)
+			}
+		}
+		if p.Session.CDNFormProof.Enabled {
+			mintNorm, _ := normalizePath(cmp.Or(strings.TrimSpace(p.Session.CDNFormProof.MintPath), defaultCDNProofMintPath))
+			if underPrefix(a.prefix, mintNorm) {
+				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with session.cdn_form_proof.mint_path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, mintNorm)
+			}
+		}
+		for _, b := range p.ResponseBreadcrumbs {
+			for _, bp := range b.Paths {
+				bpNorm, _ := normalizePath(bp)
+				if underPrefix(a.prefix, bpNorm) {
+					return fmt.Errorf("decoys[%d] (%q) %s prefix %q shadows response_breadcrumbs %q path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, b.ID, bp)
+				}
+			}
+		}
+	}
+	return nil
 }

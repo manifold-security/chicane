@@ -2,12 +2,15 @@ package processor
 
 import (
 	"bytes"
+	"compress/zlib"
 	"crypto/rand"
-	"crypto/sha1" //nolint:gosec // Git index v2 specification mandates a trailing 20-byte SHA-1 checksum.
+	"crypto/sha1" //nolint:gosec // Git index v2 and loose object specifications mandate SHA-1 digests.
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +36,7 @@ var (
 	personaNowPlaceholder          = []byte("{{persona_now_rfc3339}}")
 	personaRequestIDPlaceholder    = []byte("{{persona_request_id}}")
 	gitIndexV2Placeholder          = []byte("{{git_index_v2}}")
+	gitLooseObjectPlaceholder      = []byte("{{git_loose_object}}")
 )
 
 // decoyPersona holds deterministic, zero-state infrastructure identifiers derived from the
@@ -410,4 +414,149 @@ func buildPersonaGitIndexV2ForTrap(p decoyPersona, syncTokenLower string, fallba
 	trailer := sha1.Sum(buf) //nolint:gosec // Git index v2 specification mandates SHA-1 checksum trailer.
 	buf = append(buf, trailer[:]...)
 	return buf
+}
+
+type gitTreeEntry struct {
+	mode string
+	name string
+	sha1 [20]byte
+}
+
+func buildGitLoosePayload(objType string, content []byte) ([20]byte, []byte) {
+	header := fmt.Appendf(nil, "%s %d\x00", objType, len(content))
+	raw := make([]byte, 0, len(header)+len(content))
+	raw = append(raw, header...)
+	raw = append(raw, content...)
+	return sha1.Sum(raw), raw //nolint:gosec // Git loose object format mandates SHA-1.
+}
+
+func buildGitTreePayload(entries []gitTreeEntry) ([20]byte, []byte) {
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b gitTreeEntry) int {
+		an, bn := a.name, b.name
+		if a.mode == "40000" {
+			an += "/"
+		}
+		if b.mode == "40000" {
+			bn += "/"
+		}
+		return strings.Compare(an, bn)
+	})
+	var body bytes.Buffer
+	for _, ent := range sorted {
+		body.WriteString(ent.mode)
+		body.WriteByte(' ')
+		body.WriteString(ent.name)
+		body.WriteByte(0)
+		body.Write(ent.sha1[:])
+	}
+	return buildGitLoosePayload("tree", body.Bytes())
+}
+
+func zlibCompressGitObject(raw []byte) []byte {
+	var out bytes.Buffer
+	zw := zlib.NewWriter(&out)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	return out.Bytes()
+}
+
+func parseGitLooseObjectHex(prefix, reqPath string) (string, bool) {
+	if !strings.HasPrefix(reqPath, prefix+"/") {
+		return "", false
+	}
+	rel := reqPath[len(prefix)+1:]
+	dir, file, ok := strings.Cut(rel, "/")
+	if !ok || len(dir) != 2 || len(file) != 38 || strings.ContainsRune(file, '/') {
+		return "", false
+	}
+	full := dir + file
+	for i := range len(full) {
+		c := full[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	return full, true
+}
+
+// buildPersonaGitLooseObject returns a passive, read-only zlib-compressed Git loose object
+// (blob, tree, or commit) matching the caller's /.git/index, /.git/refs/heads/main, and
+// /.git/logs/HEAD persona artifacts. Returns (nil, false) for unknown object IDs.
+func buildPersonaGitLooseObject(p decoyPersona, syncTokenLower, prefix, reqPath string) ([]byte, bool) {
+	oid, ok := parseGitLooseObjectHex(prefix, reqPath)
+	if !ok {
+		return nil, false
+	}
+	entries := whiteboxSourceMapEntries(p, syncTokenLower)
+
+	type treeNode struct {
+		files   []gitTreeEntry
+		subdirs map[string]*treeNode
+	}
+	root := &treeNode{subdirs: map[string]*treeNode{}}
+	for _, ent := range entries {
+		blobSHA, blobRaw := buildGitLoosePayload("blob", []byte(ent.content))
+		if hex.EncodeToString(blobSHA[:]) == oid {
+			return zlibCompressGitObject(blobRaw), true
+		}
+		parts := strings.Split(ent.path, "/")
+		cur := root
+		for _, seg := range parts[:len(parts)-1] {
+			child := cur.subdirs[seg]
+			if child == nil {
+				child = &treeNode{subdirs: map[string]*treeNode{}}
+				cur.subdirs[seg] = child
+			}
+			cur = child
+		}
+		cur.files = append(cur.files, gitTreeEntry{
+			mode: "100644",
+			name: parts[len(parts)-1],
+			sha1: blobSHA,
+		})
+	}
+
+	var matchedTreeRaw []byte
+	var walkTree func(n *treeNode) [20]byte
+	walkTree = func(n *treeNode) [20]byte {
+		treeEntries := make([]gitTreeEntry, 0, len(n.files)+len(n.subdirs))
+		treeEntries = append(treeEntries, n.files...)
+		for name, child := range n.subdirs {
+			childSHA := walkTree(child)
+			treeEntries = append(treeEntries, gitTreeEntry{
+				mode: "40000",
+				name: name,
+				sha1: childSHA,
+			})
+		}
+		tSHA, tRaw := buildGitTreePayload(treeEntries)
+		if hex.EncodeToString(tSHA[:]) == oid {
+			matchedTreeRaw = tRaw
+		}
+		return tSHA
+	}
+	rootTreeSHA := walkTree(root)
+	if matchedTreeRaw != nil {
+		return zlibCompressGitObject(matchedTreeRaw), true
+	}
+
+	rootTreeHex := hex.EncodeToString(rootTreeSHA[:])
+	if oid == strings.ToLower(p.CommitSHA) {
+		commitBody := fmt.Sprintf(
+			"tree %s\nparent %s\nauthor Release Bot <%s> %s +0000\ncommitter Release Bot <%s> %s +0000\n\nrotate %s and mirror leases for %s\n",
+			rootTreeHex, strings.ToLower(p.ParentCommitSHA), p.AuthorEmail, p.LatestUnix, p.AuthorEmail, p.LatestUnix, p.KMSKey, p.EnvID,
+		)
+		_, raw := buildGitLoosePayload("commit", []byte(commitBody))
+		return zlibCompressGitObject(raw), true
+	}
+	if oid == strings.ToLower(p.ParentCommitSHA) {
+		commitBody := fmt.Sprintf(
+			"tree %s\nauthor Release Bot <%s> %s +0000\ncommitter Release Bot <%s> %s +0000\n\ninitialize %s sync worker\n",
+			rootTreeHex, p.AuthorEmail, p.InitialUnix, p.AuthorEmail, p.InitialUnix, p.EnvID,
+		)
+		_, raw := buildGitLoosePayload("commit", []byte(commitBody))
+		return zlibCompressGitObject(raw), true
+	}
+	return nil, false
 }

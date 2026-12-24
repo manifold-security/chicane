@@ -60,6 +60,19 @@ decoys:
     body: |
       {{persona_commit_sha}}
 
+  - id: git-metadata-trap
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/description
+      - /.git/info/exclude
+      - /.git/info/refs
+      - /.git/COMMIT_EDITMSG
+    content_type: text/plain; charset=utf-8
+    body: |
+      {{persona_commit_sha}}	refs/heads/main
+      # {{persona_env_id}} sync worker ({{persona_kms_key}})
+
   - id: git-index-trap
     type: text_template
     read_only: true
@@ -67,6 +80,14 @@ decoys:
       - /.git/index
     content_type: application/octet-stream
     body: "{{git_index_v2}}"
+
+  - id: git-objects-trap
+    type: text_template
+    read_only: true
+    paths:
+      - /.git/objects
+    content_type: application/octet-stream
+    body: "{{git_loose_object}}"
 
   - id: git-reflog-trap
     type: text_template

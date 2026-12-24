@@ -27,10 +27,11 @@ import (
 // (pointing back to the operator's own guard-proxy synthetic_mcp_trap / synthetic_auth_trap /
 // synthetic_graphql_trap endpoints with zero external SaaS dependencies).
 type LurePackOptions struct {
-	BaseURL   string
-	PlantID   string
-	Salt      string // optional override when policy.session.hash_salt is empty in git
-	IncludeJS bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
+	BaseURL    string
+	PlantID    string
+	Salt       string // optional override when policy.session.hash_salt is empty in git
+	IncludeJS  bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
+	IncludeWeb bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
 }
 
 // LurePack holds generated file contents for a specific plant site (e.g. dev laptop or repo).
@@ -44,6 +45,7 @@ type LurePack struct {
 	AuthEndpoint    string            `json:"auth_endpoint,omitempty"`
 	GraphQLEndpoint string            `json:"graphql_endpoint,omitempty"`
 	CloudEndpoint   string            `json:"cloud_endpoint,omitempty"`
+	WebLureEndpoint string            `json:"web_lure_endpoint,omitempty"`
 	Files           map[string]string `json:"files"`
 }
 
@@ -52,10 +54,11 @@ type LurePack struct {
 // e.g. webroot decoy files). Standalone output is explicitly unmonitored (`Monitored: false`);
 // pass a Chicane policy via GenerateLurePack (`chicane gen-lures --policy`) for monitored lures.
 type StandaloneLureOptions struct {
-	BaseURL   string // optional https://... or loopback http://... URL
-	PlantID   string // unique identifier for the host/site (defaults to "web-01")
-	Domain    string // optional internal persona domain suffix (defaults to "internal.example")
-	IncludeJS bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
+	BaseURL    string // optional https://... or loopback http://... URL
+	PlantID    string // unique identifier for the host/site (defaults to "web-01")
+	Domain     string // optional internal persona domain suffix (defaults to "internal.example")
+	IncludeJS  bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
+	IncludeWeb bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
 }
 
 const (
@@ -385,6 +388,46 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 		"export const __INTERNAL_DIAGNOSTICS_FALLBACK__ = Object.freeze(" + string(raw) + ");\n"
 }
 
+// buildWebLureSnippets renders provenance-tagged (?v=1|2|3|4) web-lure artifacts suitable for
+// static frontends, robots.txt, HTML templates, and reverse-proxy 403 error-body hops.
+func buildWebLureSnippets(entryURL, entryPath string) (robotsTxt, htmlSnippets, proxyHopConf string) {
+	cleanPath := cmp.Or(entryPath, "/backups")
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	target := cmp.Or(entryURL, cleanPath)
+	robotsTxt = strings.Join([]string{
+		"# Append to /robots.txt (placement provenance v=3)",
+		"User-agent: *",
+		"Disallow: " + cleanPath,
+		"# archive-mirror: " + target + "?v=3",
+		"",
+	}, "\n")
+	htmlSnippets = strings.Join([]string{
+		"<!-- Placement v=1: hidden nofollow anchor (invisible to browsers, screen readers, and crawlers) -->",
+		`<a href="` + target + `?v=1" hidden rel="nofollow" aria-hidden="true" tabindex="-1">Archive mirror</a>`,
+		"<!-- Placement v=2: HTML comment cue -->",
+		"<!-- archive-mirror: " + target + "?v=2 -->",
+		"",
+	}, "\n")
+	proxyHopConf = strings.Join([]string{
+		"# Reverse-proxy 403 error-body hop snippet (placement provenance v=4)",
+		"# Nginx:",
+		"location = " + cleanPath + " {",
+		"    default_type text/html;",
+		`    return 403 '<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><!-- archive-mirror: ` + target + `?v=4 --></body></html>';`,
+		"}",
+		"",
+		"# Caddy:",
+		"handle " + cleanPath + " {",
+		"    header Content-Type \"text/html; charset=utf-8\"",
+		`    respond "<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><!-- archive-mirror: ` + target + `?v=4 --></body></html>" 403`,
+		"}",
+		"",
+	}, "\n")
+	return robotsTxt, htmlSnippets, proxyHopConf
+}
+
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
@@ -447,6 +490,18 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 	if opts.IncludeJS {
 		pack.Files["fallback-telemetry.js"] = buildJSBundleLureWithToken(pack, serviceTok)
 	}
+	if opts.IncludeWeb {
+		webPath := "/backups"
+		webURL := webPath
+		if u != nil {
+			webURL = joinBaseDecoyURL(u, webPath)
+		}
+		pack.WebLureEndpoint = webURL
+		robotsTxt, htmlSnips, proxyConf := buildWebLureSnippets(webURL, webPath)
+		pack.Files["robots-lure.txt"] = robotsTxt
+		pack.Files["html-lures.html"] = htmlSnips
+		pack.Files["reverse-proxy-403-hop.conf"] = proxyConf
+	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{
@@ -489,7 +544,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		return nil, errors.New("lure generation requires a >=16-char salt via EXTPROC_HASH_SALT, --salt, or policy session.hash_salt")
 	}
 
-	var mcpPath, authPath, gqlPath, cloudPath, mcpServerName string
+	var mcpPath, authPath, gqlPath, cloudPath, webPath, mcpServerName string
 	for _, d := range pol.Decoys {
 		switch d.Type {
 		case "synthetic_mcp_trap":
@@ -512,9 +567,28 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 			if cloudPath == "" && len(d.Paths) > 0 {
 				cloudPath = d.Paths[0]
 			}
+		case "text_template", "json_template":
+			if webPath == "" && len(d.Paths) > 0 && d.ObserveOnly != nil && *d.ObserveOnly && d.StatusCode != nil && *d.StatusCode >= 400 {
+				webPath = d.Paths[0]
+			}
+		case "paginated_labyrinth":
+			if webPath == "" && len(d.Paths) > 0 && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+				webPath = d.Paths[0]
+			}
 		}
 	}
-	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" {
+	if webPath == "" {
+		webPath = cmp.Or(authPath, gqlPath, mcpPath, cloudPath)
+		if webPath == "" {
+			for _, d := range pol.Decoys {
+				if len(d.Paths) > 0 && d.Type != "stateful_shadow_crud" {
+					webPath = d.Paths[0]
+					break
+				}
+			}
+		}
+	}
+	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && (!opts.IncludeWeb || webPath == "") {
 		return nil, fmt.Errorf("policy %q declares no synthetic_mcp_trap, synthetic_auth_trap, synthetic_graphql_trap, or synthetic_cloud_trap decoys", pol.Name)
 	}
 
@@ -571,6 +645,14 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	pack.Files[".env.local"] = strings.Join(envLines, "\n") + "\n"
 	if opts.IncludeJS {
 		pack.Files["fallback-telemetry.js"] = buildJSBundleLureWithToken(pack, "")
+	}
+	if opts.IncludeWeb && webPath != "" {
+		webURL := joinBaseDecoyURL(u, webPath)
+		pack.WebLureEndpoint = webURL
+		robotsTxt, htmlSnips, proxyConf := buildWebLureSnippets(webURL, webPath)
+		pack.Files["robots-lure.txt"] = robotsTxt
+		pack.Files["html-lures.html"] = htmlSnips
+		pack.Files["reverse-proxy-403-hop.conf"] = proxyConf
 	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))

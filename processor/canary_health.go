@@ -138,11 +138,7 @@ func decoyEffectivePaths(d DecoySpec) []string {
 		}
 	}
 	if d.Type == "paginated_labyrinth" {
-		hops := defaultWasterHopPaths
-		if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
-			hops = d.Labyrinth.HopPaths
-		}
-		for _, hp := range hops {
+		for _, hp := range d.labyrinthHopPaths() {
 			if norm, _ := normalizePath(hp); norm != "" && !slices.Contains(out, norm) {
 				out = append(out, norm)
 			}

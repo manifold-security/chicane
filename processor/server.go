@@ -542,6 +542,9 @@ type Server struct {
 	canaryByPath                map[string]int
 	decoyIndexByID              map[string]int
 	canaryTemplates             map[int][]byte
+	gitObjectPrefix             string
+	gitObjectPrefixDecoyIdx     int
+	autoindexPrefixes           []string
 	paramProbes                 map[int]paramProbe
 	nearMissGateByPath          map[string]nearMissGateRuntime
 	syntheticAuthByPath         map[string]syntheticAuthRuntime
@@ -719,6 +722,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		canaryByPath:                map[string]int{},
 		decoyIndexByID:              map[string]int{},
 		canaryTemplates:             map[int][]byte{},
+		gitObjectPrefixDecoyIdx:     -1,
 		paramProbes:                 map[int]paramProbe{},
 		nearMissGateByPath:          map[string]nearMissGateRuntime{},
 		syntheticAuthByPath:         map[string]syntheticAuthRuntime{},
@@ -1085,6 +1089,42 @@ func (s *Server) UseHeaderStage(st HeaderStage) { s.headerStages = append(s.head
 // UseBodyStage appends a custom request-body stage during startup (not concurrency-safe after Serve).
 func (s *Server) UseBodyStage(st BodyStage) { s.bodyStages = append(s.bodyStages, st) }
 
+func (s *Server) sourceMapCanaryDomain() string {
+	if smapIdx, ok := s.decoyIndexByID[whiteboxSourceMapDecoyID]; ok {
+		smapDecoy := s.pol.Decoys[smapIdx]
+		if smapDecoy.ObserveOnly != nil && *smapDecoy.ObserveOnly && smapDecoy.StatusCode != nil && *smapDecoy.StatusCode >= http.StatusBadRequest {
+			return "errgate:canary"
+		}
+	}
+	return "canary"
+}
+
+func (s *Server) decoyPrefixTemplate(normPath string) string {
+	if s == nil || normPath == "" {
+		return ""
+	}
+	for _, pfx := range s.autoindexPrefixes {
+		if normPath == pfx || strings.HasPrefix(normPath, pfx+"/") {
+			return pfx + "/*"
+		}
+	}
+	if s.gitObjectPrefixDecoyIdx >= 0 && s.gitObjectPrefix != "" &&
+		(normPath == s.gitObjectPrefix || strings.HasPrefix(normPath, s.gitObjectPrefix+"/")) {
+		return s.gitObjectPrefix + "/*"
+	}
+	return ""
+}
+
+func (s *Server) isKnownDecoyPath(normPath string) bool {
+	if s == nil || normPath == "" {
+		return false
+	}
+	if _, ok := s.allDecoyPaths[normPath]; ok {
+		return true
+	}
+	return s.decoyPrefixTemplate(normPath) != ""
+}
+
 // UseResponseStage appends a custom response-header stage during startup (not concurrency-safe after Serve).
 func (s *Server) UseResponseStage(st ResponseHeaderStage) {
 	s.responseStages = append(s.responseStages, st)
@@ -1097,11 +1137,15 @@ func (s *Server) indexPolicy() {
 			s.allDecoyPaths[norm] = struct{}{}
 		}
 		if d.Type == "paginated_labyrinth" {
-			effHops := defaultWasterHopPaths
-			if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
-				effHops = d.Labyrinth.HopPaths
+			if d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+				for _, p := range d.Paths {
+					norm, _ := normalizePath(p)
+					if norm != "/" {
+						s.autoindexPrefixes = append(s.autoindexPrefixes, norm)
+					}
+				}
 			}
-			for _, hp := range effHops {
+			for _, hp := range d.labyrinthHopPaths() {
 				norm, _ := normalizePath(hp)
 				s.allDecoyPaths[norm] = struct{}{}
 			}
@@ -1110,9 +1154,14 @@ func (s *Server) indexPolicy() {
 		case "text_template":
 			s.decoyIndexByID[d.ID] = i
 			s.canaryTemplates[i] = []byte(d.Body)
+			isGitObj := bytes.Equal(bytes.TrimSpace([]byte(d.Body)), gitLooseObjectPlaceholder)
 			for _, p := range d.Paths {
 				norm, _ := normalizePath(p)
 				s.canaryByPath[norm] = i
+				if isGitObj && s.gitObjectPrefixDecoyIdx < 0 && norm != "/" {
+					s.gitObjectPrefix = norm
+					s.gitObjectPrefixDecoyIdx = i
+				}
 			}
 		case "json_template":
 			s.decoyIndexByID[d.ID] = i
@@ -1335,6 +1384,14 @@ func (s *Server) indexPolicy() {
 				s.persistFields = fields
 			}
 		}
+	}
+	if len(s.autoindexPrefixes) > 1 {
+		slices.SortFunc(s.autoindexPrefixes, func(a, b string) int {
+			if len(a) != len(b) {
+				return cmp.Compare(len(b), len(a))
+			}
+			return cmp.Compare(a, b)
+		})
 	}
 	if len(s.shadowPaths) > 0 || len(s.pol.Routing.ProtectedWrites) > 0 {
 		if s.shadowTrackedHeaders == nil {

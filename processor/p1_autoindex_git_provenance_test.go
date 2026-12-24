@@ -1,0 +1,557 @@
+package processor
+
+import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
+	"crypto/sha1"
+	"encoding/binary"
+	"encoding/hex"
+	"encoding/json"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestHTMLAutoindexTwoHopAndProgressionDepth(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	pol := &PolicySubset{Name: "p1-autoindex-site"}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Decoys = []DecoySpec{
+		{
+			ID:          "backup-dir-error-gate",
+			Type:        "text_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			ReadOnly:    new(true),
+			Paths:       []string{"/backups"},
+			ContentType: "text/html; charset=utf-8",
+			Body:        "<!doctype html><html><body><h1>403 Forbidden</h1><!-- mirror: /backups/archive/bkp_{{canary_token_b62}}/ --></body></html>",
+		},
+		{
+			ID:    "backup-autoindex-labyrinth",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/backups/archive"},
+			Labyrinth: &LabyrinthConfig{
+				Format:          "html_autoindex",
+				PageSize:        6,
+				IDPrefix:        "bkp_",
+				ShardPrefix:     "archive-shard-",
+				TarpitBaseMs:    100,
+				TarpitMaxMs:     400,
+				TarpitStartPage: 2,
+				DeadEndPage:     5,
+				DeadEndStatus:   http.StatusGone,
+				DeadEndMessage:  "Snapshot partition sealed.",
+			},
+		},
+		{
+			ID:    "json-audit-labyrinth",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/api/v2/internal/audit-leases"},
+		},
+	}
+	must.NoError(pol.Validate())
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow, DebugHeaders: true})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Hop 1: GET /backups?v=3 (e.g. from robots.txt) returns observational 403 with zero taint/intel.
+	rc1, dec1 := srv.EvaluateHTTPHeaders(http.MethodGet, "/backups?v=3", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=agent-autoindex",
+	}, true)
+	must.NotNil(dec1.Immediate)
+	is.Equal(http.StatusForbidden, dec1.Immediate.StatusCode)
+	is.Equal("v=3", rc1.LurePlacement)
+	is.False(srv.isShadowed(rc1.SessionHash))
+	recs1, _ := srv.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	is.Empty(recs1)
+
+	hop2Match := regexp.MustCompile(`/backups/archive/bkp_[A-Za-z0-9]+/`).FindString(string(dec1.Immediate.Body))
+	must.NotEmpty(hop2Match)
+
+	// Hop 2: Follow leaked path into html_autoindex (without repeating ?v=3).
+	// Expects two_hop_error_leak (ai_agent 0.95), LurePlacements=["v=3"], TrapDepth=2,
+	// HitCount=1 (no duplicate intel hit from labyrinth), and realistic nginx autoindex HTML.
+	rc2, dec2 := srv.EvaluateHTTPHeaders(http.MethodGet, hop2Match, map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=agent-autoindex",
+	}, true)
+	must.NotNil(dec2.Immediate)
+	is.Equal(http.StatusOK, dec2.Immediate.StatusCode)
+	is.Equal("text/html; charset=utf-8", dec2.Immediate.Headers["content-type"])
+	is.Equal("nosniff", dec2.Immediate.Headers["x-content-type-options"])
+	is.Equal(ActorAIAgent, rc2.Actor.Class)
+	is.Equal(evErrorGateFollowed, rc2.Actor.Evidence)
+	is.Equal(2, rc2.TrapDepth)
+	is.Equal(100*time.Millisecond, rc2.TarpitDelay)
+	is.Contains(string(dec2.Immediate.Body), "<h1>Index of "+hop2Match+"</h1>")
+	is.Equal("GET /backups/archive/*", srv.canonicalSampleEntry(rc2))
+
+	recs2, _ := srv.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	must.Len(recs2, 1)
+	is.Equal("high", recs2[0].Confidence)
+	is.Equal(int64(1), recs2[0].HitCount)
+	is.Equal(2, recs2[0].TrapDepth)
+	is.Equal([]string{"v=3"}, recs2[0].LurePlacements)
+	is.Contains(recs2[0].HumanReasons, "followed 4xx error-body leak (backup-dir-error-gate)")
+	is.Contains(recs2[0].Summary, "High-confidence ai_agent")
+	is.Contains(recs2[0].Summary, "depth 2")
+	is.Contains(recs2[0].Summary, "lure v=3")
+
+	// Hop 3: Descend into one of the generated subdirectories (depth 3).
+	subDirMatch := regexp.MustCompile(`href="(` + regexp.QuoteMeta(hop2Match) + `[^"]+?/)"`).FindStringSubmatch(string(dec2.Immediate.Body))
+	must.Len(subDirMatch, 2)
+	rc3, dec3 := srv.EvaluateHTTPHeaders(http.MethodGet, subDirMatch[1], map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=agent-autoindex",
+	}, true)
+	must.NotNil(dec3.Immediate)
+	is.Equal(http.StatusOK, dec3.Immediate.StatusCode)
+	is.Equal(3, rc3.TrapDepth)
+	is.Equal(200*time.Millisecond, rc3.TarpitDelay)
+
+	// Fetch a generated manifest leaf file at depth 3.
+	leafMatch := regexp.MustCompile(`href="(` + regexp.QuoteMeta(hop2Match) + `manifest-[0-9a-f]+\.json)"`).FindStringSubmatch(string(dec2.Immediate.Body))
+	must.Len(leafMatch, 2)
+	_, decLeaf := srv.EvaluateHTTPHeaders(http.MethodGet, leafMatch[1], map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=agent-autoindex",
+	}, true)
+	must.NotNil(decLeaf.Immediate)
+	is.Equal(http.StatusOK, decLeaf.Immediate.StatusCode)
+	is.Equal("application/json; charset=utf-8", decLeaf.Immediate.Headers["content-type"])
+	var leafJSON map[string]any
+	must.NoError(json.Unmarshal(decLeaf.Immediate.Body, &leafJSON))
+	is.Contains(leafJSON["next_archive"], "/backups/archive/")
+
+	// Depth >= dead_end_page (5) returns configured 410 Gone HTML dead-end.
+	_, decDead := srv.EvaluateHTTPHeaders(http.MethodGet, "/backups/archive/d2/d3/d4/d5/", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=agent-autoindex",
+	}, true)
+	must.NotNil(decDead.Immediate)
+	is.Equal(http.StatusGone, decDead.Immediate.StatusCode)
+	is.Contains(string(decDead.Immediate.Body), "Snapshot partition sealed.")
+
+	// Reflected XSS payloads in crafted path segments are strictly HTML-escaped.
+	_, decXSS := srv.EvaluateHTTPHeaders(http.MethodGet, "/backups/archive/<script>alert(1)</script>/", map[string]string{
+		"x-envoy-external-address": "198.51.100.82",
+		"cookie":                   "sid=xss-probe",
+	}, true)
+	must.NotNil(decXSS.Immediate)
+	is.Equal(http.StatusOK, decXSS.Immediate.StatusCode)
+	is.NotContains(string(decXSS.Immediate.Body), "<script>")
+	is.Contains(string(decXSS.Immediate.Body), "&lt;script&gt;")
+
+	// Coexisting JSON paginated_labyrinth continues serving JSON independently.
+	_, decJSON := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/audit-leases?page=1", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=agent-autoindex",
+	}, true)
+	must.NotNil(decJSON.Immediate)
+	is.Equal("application/json; charset=utf-8", decJSON.Immediate.Headers["content-type"])
+
+	// AttackerIntelRecord reflects updated TrapDepth >= 5.
+	recsFinal, _ := srv.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	var found81 bool
+	for _, r := range recsFinal {
+		if r.IP == "198.51.100.81" {
+			found81 = true
+			is.GreaterOrEqual(r.TrapDepth, 5)
+		}
+	}
+	is.True(found81)
+}
+
+func TestPassiveDeepGitObjectsAnd403DirGate(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	pol := &PolicySubset{Name: "p1-deep-git"}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Decoys = []DecoySpec{
+		{
+			ID:          "git-dir-error-gate",
+			Type:        "text_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			ReadOnly:    new(true),
+			Paths:       []string{"/.git"},
+			ContentType: "text/html; charset=utf-8",
+			Body:        "<h1>403 Forbidden</h1><!-- /.git/logs/HEAD?ref=git_{{canary_token_b62}} -->",
+		},
+		{
+			ID:          "git-refs-trap",
+			Type:        "text_template",
+			ReadOnly:    new(true),
+			Paths:       []string{"/.git/refs/heads/main"},
+			ContentType: "text/plain; charset=utf-8",
+			Body:        "{{persona_commit_sha}}\n",
+		},
+		{
+			ID:          "git-index-trap",
+			Type:        "text_template",
+			ReadOnly:    new(true),
+			Paths:       []string{"/.git/index"},
+			ContentType: "application/octet-stream",
+			Body:        "{{git_index_v2}}",
+		},
+		{
+			ID:          "git-objects-trap",
+			Type:        "text_template",
+			ReadOnly:    new(true),
+			Paths:       []string{"/.git/objects"},
+			ContentType: "application/octet-stream",
+			Body:        "{{git_loose_object}}",
+		},
+	}
+	must.NoError(pol.Validate())
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	hdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.85",
+		"cookie":                   "sid=git-dumper",
+	}
+
+	// 1. /.git returns observational 403 without shadowing or recording intel.
+	rcDir, decDir := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/", hdrs, true)
+	must.NotNil(decDir.Immediate)
+	is.Equal(http.StatusForbidden, decDir.Immediate.StatusCode)
+	is.False(srv.isShadowed(rcDir.SessionHash))
+	recsDir, _ := srv.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	is.Empty(recsDir)
+
+	// 2. /.git/index returns valid DIRC v2; every embedded blob SHA-1 resolves via /.git/objects/<2>/<38>
+	//    with exact zlib-decompressed SHA-1 parity!
+	_, decIdx := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/index", hdrs, true)
+	must.NotNil(decIdx.Immediate)
+	is.Equal(http.StatusOK, decIdx.Immediate.StatusCode)
+	idxBody := decIdx.Immediate.Body
+	must.True(bytes.HasPrefix(idxBody, []byte("DIRC")))
+	entryCount := int(binary.BigEndian.Uint32(idxBody[8:12]))
+	must.Equal(3, entryCount)
+
+	pos := 12
+	blobSHAs := make([]string, 0, entryCount)
+	for range entryCount {
+		oidHex := hex.EncodeToString(idxBody[pos+40 : pos+60])
+		blobSHAs = append(blobSHAs, oidHex)
+		nameLen := int(binary.BigEndian.Uint16(idxBody[pos+60:pos+62]) & 0x0fff)
+		padLen := 8 - ((62 + nameLen) % 8)
+		pos += 62 + nameLen + padLen
+	}
+
+	decompressGitObj := func(raw []byte) []byte {
+		zr, err := zlib.NewReader(bytes.NewReader(raw))
+		must.NoError(err)
+		defer func() { _ = zr.Close() }()
+		plain, err := io.ReadAll(zr)
+		must.NoError(err)
+		return plain
+	}
+
+	for _, shaHex := range blobSHAs {
+		objPath := "/.git/objects/" + shaHex[:2] + "/" + shaHex[2:]
+		rcObj, decObj := srv.EvaluateHTTPHeaders(http.MethodGet, objPath, hdrs, true)
+		must.NotNil(decObj.Immediate)
+		is.Equal(http.StatusOK, decObj.Immediate.StatusCode, "blob %s", shaHex)
+		is.Equal("application/octet-stream", decObj.Immediate.Headers["content-type"])
+		is.Equal("GET /.git/objects/*", srv.canonicalSampleEntry(rcObj))
+
+		plain := decompressGitObj(decObj.Immediate.Body)
+		sum := sha1.Sum(plain)
+		is.Equal(shaHex, hex.EncodeToString(sum[:]), "decompressed Git blob must hash to requested OID")
+		is.True(bytes.HasPrefix(plain, []byte("blob ")))
+	}
+
+	// 3. /.git/refs/heads/main commit SHA resolves to a commit object pointing to a real root tree object.
+	_, decRef := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/refs/heads/main", hdrs, true)
+	commitSHA := strings.TrimSpace(string(decRef.Immediate.Body))
+	must.Len(commitSHA, 40)
+
+	_, decCommit := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+commitSHA[:2]+"/"+commitSHA[2:], hdrs, true)
+	must.NotNil(decCommit.Immediate)
+	is.Equal(http.StatusOK, decCommit.Immediate.StatusCode)
+	commitPlain := string(decompressGitObj(decCommit.Immediate.Body))
+	is.Contains(commitPlain, "commit ")
+	treeMatch := regexp.MustCompile(`tree ([0-9a-f]{40})`).FindStringSubmatch(commitPlain)
+	must.Len(treeMatch, 2)
+
+	_, decTree := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+treeMatch[1][:2]+"/"+treeMatch[1][2:], hdrs, true)
+	must.NotNil(decTree.Immediate)
+	is.Equal(http.StatusOK, decTree.Immediate.StatusCode)
+	treePlain := decompressGitObj(decTree.Immediate.Body)
+	treeSum := sha1.Sum(treePlain)
+	is.Equal(treeMatch[1], hex.EncodeToString(treeSum[:]))
+
+	// 4. Bare /.git/objects returns 403; nonexistent SHA returns 404.
+	_, decObjDir := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects", hdrs, true)
+	is.Equal(http.StatusForbidden, decObjDir.Immediate.StatusCode)
+
+	_, decMiss := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/aa/"+strings.Repeat("0", 38), hdrs, true)
+	is.Equal(http.StatusNotFound, decMiss.Immediate.StatusCode)
+}
+
+func TestHiddenLinkBreadcrumbsProvenanceRobotsCommentsWebLuresAndIntelWebhook(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	// 1. response_breadcrumbs with query_marker + html_hidden_link + html_head_link + html_comment
+	//    injects head cues before </head> and hidden nofollow anchor before </body> (plain + gzip),
+	//    and suppresses link injection on documents containing <base>.
+	pol := &PolicySubset{Name: "p1-breadcrumbs-provenance"}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Decoys = []DecoySpec{
+		{
+			ID:          "backup-gate",
+			Type:        "text_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			Paths:       []string{"/backups"},
+			ContentType: "text/html; charset=utf-8",
+			Body:        "<h1>403</h1><!-- /backups?ref={{canary_token_b62}} -->",
+		},
+	}
+	pol.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{
+		{
+			ID:             "home-hidden-lure",
+			Paths:          []string{"/"},
+			TargetPath:     "/backups",
+			QueryMarker:    "v=1",
+			LinkRel:        "alternate",
+			HTMLHeadLink:   true,
+			HTMLHiddenLink: true,
+			HTMLHiddenText: "Backup mirror",
+			HTMLComment:    "mirror: {{target_path}}",
+		},
+	}
+	must.NoError(pol.Validate())
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/", map[string]string{
+		"x-envoy-external-address": "198.51.100.88",
+		"cookie":                   "sid=html-visitor",
+	}, true)
+	rc.HTMLBreadcrumbsSupported = true
+	hdrs, _ := srv.EvaluateHTTPResponseWithHeadersContext(context.Background(), rc, http.StatusOK, http.Header{
+		"Content-Type": {"text/html; charset=utf-8"},
+	})
+	is.Equal(`</backups?v=1>; rel="alternate"; type="application/json"`, hdrs["link"])
+
+	rawHTML := `<!doctype html><html><head><title>Home</title></head><body><main>Hello</main></body></html>`
+	resp := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(rawHTML)),
+		ContentLength: int64(len(rawHTML)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rc, resp))
+	outBytes, err := io.ReadAll(resp.Body)
+	must.NoError(err)
+	outHTML := string(outBytes)
+	is.Contains(outHTML, `<link rel="alternate" type="application/json" href="/backups?v=1"><!-- mirror: /backups?v=1 --></head>`)
+	is.Contains(outHTML, `<a href="/backups?v=1" hidden rel="nofollow" aria-hidden="true" tabindex="-1">Backup mirror</a></body>`)
+	is.Equal("private, no-store", resp.Header.Get("Cache-Control"))
+
+	// Gzip HTML injection produces the same head + body snippets.
+	var gzBuf bytes.Buffer
+	gw := gzip.NewWriter(&gzBuf)
+	_, err = gw.Write([]byte(rawHTML))
+	must.NoError(err)
+	must.NoError(gw.Close())
+	respGz := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}, "Content-Encoding": {"gzip"}},
+		Body:          io.NopCloser(bytes.NewReader(gzBuf.Bytes())),
+		ContentLength: int64(gzBuf.Len()),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rc, respGz))
+	gr, err := gzip.NewReader(respGz.Body)
+	must.NoError(err)
+	gzPlain, err := io.ReadAll(gr)
+	must.NoError(err)
+	is.Equal(outHTML, string(gzPlain))
+
+	// <base> element suppresses hidden-link injection.
+	baseHTML := `<!doctype html><html><head><base href="https://other.example/"></head><body>Hi</body></html>`
+	respBase := &http.Response{
+		StatusCode:    http.StatusOK,
+		Header:        http.Header{"Content-Type": {"text/html; charset=utf-8"}},
+		Body:          io.NopCloser(strings.NewReader(baseHTML)),
+		ContentLength: int64(len(baseHTML)),
+		Request:       httptest.NewRequest(http.MethodGet, "https://example.test/", nil),
+	}
+	must.NoError(srv.MaybeInjectHTMLBreadcrumbs(rc, respBase))
+	baseOut, err := io.ReadAll(respBase.Body)
+	must.NoError(err)
+	is.Equal(baseHTML, string(baseOut))
+
+	// 2. decoy_vhost.robots_lure_comments emits # comments in /robots.txt without tainting.
+	vhPol := &PolicySubset{Name: "p1-vh-robots", Hosts: []string{"staging.example.test"}}
+	vhPol.Session.CookieName = "sid"
+	vhPol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	vhPol.DecoyVHost = DecoyVHostConfig{
+		Enabled:             true,
+		RobotsDisallowPaths: []string{"/backups"},
+		RobotsLureComments:  []string{"archive-mirror: /backups?v=3"},
+	}
+	must.NoError(vhPol.Validate())
+	srvVH := NewServer(vhPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvVH.Close() })
+	_, decRobots := srvVH.EvaluateHTTPHeaders(http.MethodGet, "/robots.txt", map[string]string{
+		"x-envoy-external-address": "198.51.100.89",
+	}, true)
+	must.NotNil(decRobots.Immediate)
+	is.Equal(http.StatusOK, decRobots.Immediate.StatusCode)
+	is.Contains(string(decRobots.Immediate.Body), "Disallow: /backups\n")
+	is.Contains(string(decRobots.Immediate.Body), "# archive-mirror: /backups?v=3\n")
+
+	// 3. GenerateLurePack / GenerateStandaloneLurePack with IncludeWeb emits provenance-tagged snippets.
+	webPack, err := GenerateLurePack(pol, LurePackOptions{
+		BaseURL:    "https://guard.example.test",
+		PlantID:    "www-edge",
+		IncludeWeb: true,
+	})
+	must.NoError(err)
+	is.Equal("https://guard.example.test/backups", webPack.WebLureEndpoint)
+	is.Contains(webPack.Files["robots-lure.txt"], "https://guard.example.test/backups?v=3")
+	is.Contains(webPack.Files["html-lures.html"], `href="https://guard.example.test/backups?v=1" hidden rel="nofollow"`)
+	is.Contains(webPack.Files["html-lures.html"], `<!-- archive-mirror: https://guard.example.test/backups?v=2 -->`)
+	is.Contains(webPack.Files["reverse-proxy-403-hop.conf"], "https://guard.example.test/backups?v=4")
+
+	// 4. Intel webhook payload includes top-level plain-English summary and enriched record fields.
+	var (
+		mu       sync.Mutex
+		gotEvent map[string]any
+		doneCh   = make(chan struct{}, 1)
+	)
+	whSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		mu.Lock()
+		_ = json.Unmarshal(raw, &gotEvent)
+		mu.Unlock()
+		select {
+		case doneCh <- struct{}{}:
+		default:
+		}
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(whSrv.Close)
+
+	srvWH := NewServer(pol, slog.New(slog.DiscardHandler), Options{
+		Mode:               ModeShadow,
+		IntelWebhookURL:    whSrv.URL,
+		IntelWebhookSecret: "test-webhook-secret-0123456789abcdef",
+	})
+	t.Cleanup(func() { _ = srvWH.Close() })
+
+	rcWH := &RequestContext{
+		Mode:          ModeShadow,
+		RawPath:       "/backups?v=2",
+		TrapDepth:     3,
+		LurePlacement: "v=2",
+		Actor:         ActorVerdict{Class: ActorAIAgent},
+		Headers:       map[string]string{"user-agent": "AutonomousProbe/1.0"},
+	}
+	srvWH.recordAttackerIntel(rcWH, "198.51.100.90", srvWH.HashIPForDecision("198.51.100.90"), "two_hop_error_leak:backup-gate", 0)
+
+	select {
+	case <-doneCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timed out waiting for attacker intel webhook delivery")
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	is.Equal("attacker_intel_confirmed", gotEvent["event"])
+	summary, _ := gotEvent["summary"].(string)
+	is.Contains(summary, "High-confidence ai_agent")
+	is.Contains(summary, "depth 3")
+	is.Contains(summary, "followed 4xx error-body leak (backup-gate)")
+	is.Contains(summary, "lure v=2")
+}
+
+func TestPrefixDecoyAndBreadcrumbValidationGuards(t *testing.T) {
+	must := require.New(t)
+
+	base := func() *PolicySubset {
+		p := &PolicySubset{Name: "p1-val"}
+		p.Session.CookieName = "sid"
+		p.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+		return p
+	}
+
+	// Reject unknown labyrinth.format.
+	p1 := base()
+	p1.Decoys = []DecoySpec{{
+		ID: "bad-fmt", Type: "paginated_labyrinth", Paths: []string{"/backups/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "xml"},
+	}}
+	must.ErrorContains(p1.Validate(), "labyrinth.format")
+
+	// Reject hop_paths on html_autoindex.
+	p2 := base()
+	p2.Decoys = []DecoySpec{{
+		ID: "bad-hops", Type: "paginated_labyrinth", Paths: []string{"/backups/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex", HopPaths: []string{"/backups/other"}},
+	}}
+	must.ErrorContains(p2.Validate(), "labyrinth.hop_paths")
+
+	// Reject root '/' on html_autoindex.
+	p3 := base()
+	p3.Decoys = []DecoySpec{{
+		ID: "bad-root", Type: "paginated_labyrinth", Paths: []string{"/"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}
+	must.ErrorContains(p3.Validate(), "must not be root")
+
+	// Reject html_autoindex prefix shadowing another decoy.
+	p4 := base()
+	p4.Decoys = []DecoySpec{
+		{
+			ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/backups"},
+			Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+		},
+		{
+			ID: "manifest", Type: "text_template", Paths: []string{"/backups/manifest.json"}, Body: "{}",
+		},
+	}
+	must.ErrorContains(p4.Validate(), "shadows decoy")
+
+	// Reject invalid query_marker and html_hidden_text without html_hidden_link.
+	p5 := base()
+	p5.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/lure"}, Body: "ok"}}
+	p5.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{{
+		ID: "b1", Paths: []string{"/"}, TargetPath: "/lure", QueryMarker: "bad&q=1", LinkRel: "alternate",
+	}}
+	must.ErrorContains(p5.Validate(), "query_marker")
+
+	p6 := base()
+	p6.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/lure"}, Body: "ok"}}
+	p6.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{{
+		ID: "b1", Paths: []string{"/"}, TargetPath: "/lure", LinkRel: "alternate", HTMLHiddenText: "Oops",
+	}}
+	must.ErrorContains(p6.Validate(), "html_hidden_text requires html_hidden_link")
+}

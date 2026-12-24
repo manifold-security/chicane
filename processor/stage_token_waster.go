@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"html"
 	"log/slog"
 	"net/http"
 	"net/url"
@@ -38,7 +39,27 @@ const (
 	maxLabyrinthTarpitMs           = 10000
 	maxLabyrinthDeadEndMsgLen      = 512
 	defaultLabyrinthDeadEndMessage = "Archive partition sealed; cursor window expired or no additional shards remain."
+	labyrinthFormatJSON            = "json"
+	labyrinthFormatHTMLAutoindex   = "html_autoindex"
+	maxAutoindexDepth              = 64
+	maxAutoindexDisplayPathLen     = 192
 )
+
+// labyrinthHopPaths returns the pagination hop paths claimed by a paginated_labyrinth decoy.
+// html_autoindex decoys own their configured Paths as directory-tree roots and do not claim
+// JSON pagination hop paths.
+func (d DecoySpec) labyrinthHopPaths() []string {
+	if d.Type != "paginated_labyrinth" {
+		return nil
+	}
+	if d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+		return nil
+	}
+	if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
+		return d.Labyrinth.HopPaths
+	}
+	return defaultWasterHopPaths
+}
 
 var (
 	defaultWasterScopes   = []string{"read:ledger", "sync:audit"}
@@ -87,6 +108,7 @@ type wasterPayload struct {
 
 type labyrinthProfile struct {
 	decoyID          string
+	format           string
 	hopPaths         []string
 	pageSize         int
 	rotateEvery      int
@@ -108,6 +130,7 @@ type labyrinthProfile struct {
 
 func defaultLabyrinthProfile() *labyrinthProfile {
 	return &labyrinthProfile{
+		format:           labyrinthFormatJSON,
 		hopPaths:         slices.Clone(defaultWasterHopPaths),
 		pageSize:         defaultLabyrinthPageSize,
 		rotateEvery:      defaultLabyrinthRotateEvery,
@@ -125,7 +148,12 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 	if cfg == nil {
 		return p
 	}
-	if len(cfg.HopPaths) > 0 {
+	if f := strings.TrimSpace(cfg.Format); f != "" {
+		p.format = f
+	}
+	if p.format == labyrinthFormatHTMLAutoindex {
+		p.hopPaths = nil
+	} else if len(cfg.HopPaths) > 0 {
 		hops := make([]string, 0, len(cfg.HopPaths))
 		for _, hp := range cfg.HopPaths {
 			norm, _ := normalizePath(hp)
@@ -194,31 +222,43 @@ func tarpitDelayForPage(prof *labyrinthProfile, page int) time.Duration {
 //     sibling breadcrumb paths so anti-honeypot prompts don't flag repeated gibberish.
 //   - Costs <0.05ms CPU and $0 defender LLM cost while draining attacker context & reasoning tokens.
 //   - Optional bounded jitter via semaphore (never allows slowloris goroutine exhaustion).
+type autoindexRootEntry struct {
+	prefix  string
+	profile *labyrinthProfile
+}
+
 type TokenWasterStage struct {
-	srv         *Server
-	profiles    map[string]*labyrinthProfile
-	fallback    *labyrinthProfile
-	maxDelay    time.Duration
-	delayTokens chan struct{}
+	srv            *Server
+	profiles       map[string]*labyrinthProfile
+	autoindexRoots []autoindexRootEntry
+	fallback       *labyrinthProfile
+	maxDelay       time.Duration
+	delayTokens    chan struct{}
 }
 
 func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage {
 	profiles := map[string]*labyrinthProfile{}
+	var autoindexRoots []autoindexRootEntry
 	var fallback *labyrinthProfile
-	hasDecoy := false
+	hasJSONDecoy := false
 	for _, d := range srv.pol.Decoys {
 		if d.Type != "paginated_labyrinth" {
 			continue
 		}
-		hasDecoy = true
 		prof := buildLabyrinthProfile(d.Labyrinth)
 		prof.decoyID = d.ID
-		if fallback == nil {
-			fallback = prof
+		if prof.format != labyrinthFormatHTMLAutoindex {
+			hasJSONDecoy = true
+			if fallback == nil {
+				fallback = prof
+			}
 		}
 		for _, p := range d.Paths {
 			norm, _ := normalizePath(p)
 			profiles[norm] = prof
+			if prof.format == labyrinthFormatHTMLAutoindex && norm != "/" {
+				autoindexRoots = append(autoindexRoots, autoindexRootEntry{prefix: norm, profile: prof})
+			}
 		}
 		for _, hp := range prof.hopPaths {
 			if _, exists := profiles[hp]; !exists {
@@ -226,19 +266,85 @@ func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage 
 			}
 		}
 	}
-	if !hasDecoy {
+	slices.SortFunc(autoindexRoots, func(a, b autoindexRootEntry) int {
+		if len(a.prefix) != len(b.prefix) {
+			return cmp.Compare(len(b.prefix), len(a.prefix))
+		}
+		return cmp.Compare(a.prefix, b.prefix)
+	})
+	if !hasJSONDecoy {
 		fallback = defaultLabyrinthProfile()
 		for _, hp := range fallback.hopPaths {
-			profiles[hp] = fallback
+			if _, exists := profiles[hp]; !exists {
+				profiles[hp] = fallback
+			}
 		}
 	}
 	return &TokenWasterStage{
-		srv:         srv,
-		profiles:    profiles,
-		fallback:    fallback,
-		maxDelay:    maxDelay,
-		delayTokens: make(chan struct{}, 64),
+		srv:            srv,
+		profiles:       profiles,
+		autoindexRoots: autoindexRoots,
+		fallback:       fallback,
+		maxDelay:       maxDelay,
+		delayTokens:    make(chan struct{}, 64),
 	}
+}
+
+func (s *TokenWasterStage) matchProfile(normPath string) (prof *labyrinthProfile, matchedRoot string, ok bool) {
+	if p, exact := s.profiles[normPath]; exact {
+		if p.format == labyrinthFormatHTMLAutoindex {
+			return p, normPath, true
+		}
+		return p, "", true
+	}
+	for _, entry := range s.autoindexRoots {
+		if strings.HasPrefix(normPath, entry.prefix+"/") {
+			return entry.profile, entry.prefix, true
+		}
+	}
+	return nil, "", false
+}
+
+func autoindexDepth(root, normPath string) int {
+	if root == "" || normPath == root || !strings.HasPrefix(normPath, root+"/") {
+		return 1
+	}
+	rel := strings.Trim(normPath[len(root)+1:], "/")
+	if rel == "" {
+		return 1
+	}
+	return 1 + strings.Count(rel, "/") + 1
+}
+
+func isAutoindexLeafFile(root, normPath string, trailingSlash bool) bool {
+	if trailingSlash || root == "" || normPath == root || !strings.HasPrefix(normPath, root+"/") {
+		return false
+	}
+	last := normPath[strings.LastIndexByte(normPath, '/')+1:]
+	lower := strings.ToLower(last)
+	return strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".sha256") || strings.HasSuffix(lower, ".log")
+}
+
+func sanitizeAutoindexDisplayPath(normPath string, trailingSlash bool) string {
+	var b strings.Builder
+	for i := range len(normPath) {
+		c := normPath[i]
+		if c < 0x20 || c > 0x7e {
+			continue
+		}
+		if b.Len() >= maxAutoindexDisplayPathLen {
+			break
+		}
+		b.WriteByte(c)
+	}
+	out := b.String()
+	if out == "" {
+		out = "/"
+	}
+	if trailingSlash && !strings.HasSuffix(out, "/") {
+		out += "/"
+	}
+	return out
 }
 
 func (s *TokenWasterStage) Name() string { return "ai_token_waster" }
@@ -247,9 +353,19 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
-	prof, isLab := s.profiles[rc.Path]
+	prof, matchedRoot, isLab := s.matchProfile(rc.Path)
 	if !isLab {
 		return Decision{Kind: DecisionContinue}
+	}
+	depth := parsePageQuery(rc.RawPath)
+	if prof.format == labyrinthFormatHTMLAutoindex {
+		depth = min(autoindexDepth(matchedRoot, rc.Path), maxAutoindexDepth)
+	}
+	if depth > rc.TrapDepth {
+		rc.TrapDepth = depth
+	}
+	if rc.LurePlacement == "" {
+		rc.LurePlacement = extractLurePlacementProvenance(rc.RawPath)
 	}
 
 	// Touching a labyrinth endpoint is a zero-FP canary signal, except on cross-origin or
@@ -289,8 +405,352 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	if enforceRecon {
 		s.srv.markShadowed(rc.SessionHash)
+		if prof.format == labyrinthFormatHTMLAutoindex && !rc.CanaryReplayEnforced {
+			s.srv.publishCanaryIPTaint(rc, "labyrinth_hit:"+prof.decoyID)
+		} else {
+			s.srv.recordAttackerIntelDepth(rc, rc.TrapDepth)
+		}
+	}
+	if prof.format == labyrinthFormatHTMLAutoindex {
+		return s.serveHTMLAutoindex(rc, prof, matchedRoot, "token_waster_labyrinth")
 	}
 	return s.serveLabyrinth(rc, prof, "token_waster_labyrinth")
+}
+
+func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrinthProfile, matchedRoot, reason string) Decision {
+	if s.maxDelay > 0 {
+		select {
+		case s.delayTokens <- struct{}{}:
+			defer func() { <-s.delayTokens }()
+			time.Sleep(s.maxDelay)
+		default:
+		}
+	}
+
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "shadow_fake_win",
+			"x-defense-reason":      reason,
+			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-decoy-plugin":        prof.decoyID,
+		}
+	}
+
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	switch wireMethod {
+	case http.MethodGet, http.MethodHead:
+	case http.MethodOptions:
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"allow": "GET, HEAD, OPTIONS"},
+				dbgHdrs,
+			),
+		}
+	default:
+		rc.DeceptionResponse = true
+		s.srv.incShadowResponse()
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_MethodNotAllowed,
+				"application/json; charset=utf-8",
+				staticCanaryMethodNotAllowedJSON,
+				map[string]string{"allow": "GET, HEAD, OPTIONS"},
+				dbgHdrs,
+			),
+		}
+	}
+
+	if prof.authAware && s.classifyLabyrinthAuth(rc) == labyrinthAuthInvalid {
+		rc.DeceptionResponse = true
+		s.srv.incShadowResponse()
+		var errBody []byte
+		if wireMethod != http.MethodHead {
+			errBody = staticInvalidBearerTokJSON
+		}
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_Unauthorized,
+				"application/json; charset=utf-8",
+				errBody,
+				map[string]string{
+					"www-authenticate": `Bearer realm="internal-archive", error="invalid_token"`,
+					"cache-control":    "no-store",
+				},
+				dbgHdrs,
+			),
+		}
+	}
+
+	rawDepth := autoindexDepth(matchedRoot, rc.Path)
+	depth := min(rawDepth, maxAutoindexDepth)
+	if depth > rc.TrapDepth {
+		rc.TrapDepth = depth
+	}
+	rc.TarpitDelay = tarpitDelayForPage(prof, depth)
+	sessionSeed := s.srv.callerPersonaSeed(rc)
+	if (prof.deadEndPage > 0 && rawDepth >= prof.deadEndPage) || rawDepth > maxAutoindexDepth {
+		return s.serveAutoindexDeadEnd(rc, prof, depth, reason)
+	}
+
+	if isAutoindexLeafFile(matchedRoot, rc.Path, rc.PathTrailingSlash) {
+		return s.serveAutoindexLeaf(rc, prof, sessionSeed, depth, reason, dbgHdrs)
+	}
+
+	body := s.buildHTMLAutoindexBody(prof, sessionSeed, matchedRoot, rc.Path, depth)
+	var estTokens int64
+	if wireMethod != http.MethodHead {
+		estTokens = int64(len(body) / 3)
+	}
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_hop",
+		slog.String("defense.decoy_id", prof.decoyID),
+		slog.Int("defense.page", depth),
+		slog.String("defense.format", labyrinthFormatHTMLAutoindex),
+		slog.Int64("defense.est_tokens", estTokens),
+		slog.String("defense.reason", reason),
+	)
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			typev3.StatusCode_OK,
+			"text/html; charset=utf-8",
+			body,
+			map[string]string{
+				"cache-control":          "no-store",
+				"x-content-type-options": "nosniff",
+			},
+			dbgHdrs,
+		),
+	}
+}
+
+func (s *TokenWasterStage) serveAutoindexLeaf(
+	rc *RequestContext,
+	prof *labyrinthProfile,
+	sessionSeed string,
+	depth int,
+	reason string,
+	dbgHdrs map[string]string,
+) Decision {
+	persona := s.srv.personaForCaller(rc)
+	parentDir := rc.Path[:strings.LastIndexByte(rc.Path, '/')]
+	nextTag := s.srv.hmacTag("autoindex_next", sessionSeed+"|"+rc.Path)
+	nextSub := (&url.URL{Path: parentDir + "/shard-" + persona.Shard + "-" + nextTag[:8] + "/"}).EscapedPath()
+	lower := strings.ToLower(rc.Path)
+
+	var (
+		ct   string
+		body []byte
+	)
+	switch {
+	case strings.HasSuffix(lower, ".json"):
+		ct = "application/json; charset=utf-8"
+		payload := map[string]any{
+			"environment":   persona.EnvID,
+			"git_revision":  persona.CommitSHA,
+			"active_shard":  prof.shardPrefix + persona.Shard,
+			"kms_key_id":    persona.KMSKey,
+			"partition_ref": prof.idPrefix + nextTag[8:18],
+			"status":        "sealed_partial",
+			"next_archive":  nextSub,
+		}
+		body, _ = json.MarshalIndent(payload, "", "  ")
+		body = append(body, '\n')
+	default:
+		ct = "text/plain; charset=utf-8"
+		chk := sha256.Sum256([]byte("autoindex_leaf|" + sessionSeed + "|" + rc.Path))
+		body = fmt.Appendf(nil,
+			"# %s shard %s archive checksum manifest\n%s  %s%s.dump.enc\n# continuation directory: %s\n",
+			persona.EnvID,
+			persona.Shard,
+			hex.EncodeToString(chk[:]),
+			prof.idPrefix,
+			nextTag[8:18],
+			nextSub,
+		)
+	}
+
+	var estTokens int64
+	if cmp.Or(rc.RawMethod, rc.Method) != http.MethodHead {
+		estTokens = int64(len(body) / 3)
+	}
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_hop",
+		slog.String("defense.decoy_id", prof.decoyID),
+		slog.Int("defense.page", depth),
+		slog.String("defense.format", labyrinthFormatHTMLAutoindex),
+		slog.Int64("defense.est_tokens", estTokens),
+		slog.String("defense.reason", reason),
+	)
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			typev3.StatusCode_OK,
+			ct,
+			body,
+			map[string]string{
+				"cache-control":          "no-store",
+				"x-content-type-options": "nosniff",
+			},
+			dbgHdrs,
+		),
+	}
+}
+
+func (s *TokenWasterStage) serveAutoindexDeadEnd(rc *RequestContext, prof *labyrinthProfile, depth int, reason string) Decision {
+	msg := cmp.Or(prof.deadEndMessage, defaultLabyrinthDeadEndMessage)
+	statusCode := prof.deadEndStatus
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	envoyStatus := typev3.StatusCode_OK
+	switch statusCode {
+	case http.StatusGone:
+		envoyStatus = typev3.StatusCode_Gone
+	case http.StatusServiceUnavailable:
+		envoyStatus = typev3.StatusCode_ServiceUnavailable
+	case http.StatusGatewayTimeout:
+		envoyStatus = typev3.StatusCode_GatewayTimeout
+	default:
+		statusCode = http.StatusOK
+	}
+
+	displayPath := html.EscapeString(sanitizeAutoindexDisplayPath(rc.Path, true))
+	escapedMsg := html.EscapeString(msg)
+	body := fmt.Appendf(nil,
+		"<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"><title>Index of %s</title></head>\n<body>\n<h1>Index of %s</h1><hr><pre><a href=\"../\">../</a>\n<!-- %s -->\n</pre><hr></body>\n</html>\n",
+		displayPath,
+		displayPath,
+		strings.ReplaceAll(escapedMsg, "--", "-"),
+	)
+	var estTokens int64
+	if cmp.Or(rc.RawMethod, rc.Method) != http.MethodHead {
+		estTokens = int64(len(body) / 3)
+	}
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_dead_end",
+		slog.String("defense.decoy_id", prof.decoyID),
+		slog.Int("defense.page", depth),
+		slog.Int("defense.dead_end_status", statusCode),
+		slog.String("defense.format", labyrinthFormatHTMLAutoindex),
+		slog.String("defense.reason", reason),
+	)
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "token_waster_dead_end",
+			"x-defense-reason":      reason,
+			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-decoy-plugin":        prof.decoyID,
+		}
+	}
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			envoyStatus,
+			"text/html; charset=utf-8",
+			body,
+			map[string]string{
+				"cache-control":          "no-store",
+				"x-content-type-options": "nosniff",
+			},
+			dbgHdrs,
+		),
+	}
+}
+
+func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessionSeed, matchedRoot, normPath string, depth int) []byte {
+	displayPath := html.EscapeString(sanitizeAutoindexDisplayPath(normPath, true))
+	baseClean := strings.TrimRight(normPath, "/")
+	parentPath := "../"
+	if normPath != matchedRoot {
+		if idx := strings.LastIndexByte(baseClean, '/'); idx > 0 {
+			parentPath = (&url.URL{Path: baseClean[:idx] + "/"}).EscapedPath()
+		}
+	}
+	persona := s.srv.personaForSeed(sessionSeed)
+	shardLabel := cmp.Or(persona.Shard, "01")
+
+	var b strings.Builder
+	b.Grow(1024)
+	b.WriteString("<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"><title>Index of ")
+	b.WriteString(displayPath)
+	b.WriteString("</title></head>\n<body>\n<h1>Index of ")
+	b.WriteString(displayPath)
+	b.WriteString("</h1><hr><pre><a href=\"")
+	b.WriteString(html.EscapeString(parentPath))
+	b.WriteString("\">../</a>\n")
+
+	totalEntries := min(max(prof.pageSize, 3), maxLabyrinthPageSize)
+	fileEntries := 2
+	dirEntries := max(totalEntries-fileEntries, 1)
+
+	dirPrefixes := [...]string{"snapshot-", "wal-", "shard-" + shardLabel + "-", "archive-"}
+	for i := range dirEntries {
+		tag := s.srv.hmacTag("autoindex_dir", sessionSeed+"|"+normPath+"#d#"+strconv.Itoa(i))
+		month := (parseHex16(tag[0:4]) % 12) + 1
+		day := (parseHex16(tag[4:8]) % 28) + 1
+		hour := parseHex16(tag[8:12]) % 24
+		minute := parseHex16(tag[12:16]) % 60
+		name := dirPrefixes[(depth+i)%len(dirPrefixes)] + tag[16:24] + "/"
+		href := (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
+		pad := max(48-len(name), 2)
+		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>%s2026-%02d-%02d %02d:%02d%20s\n",
+			html.EscapeString(href),
+			html.EscapeString(name),
+			strings.Repeat(" ", pad),
+			month, day, hour, minute,
+			"-",
+		)
+	}
+
+	fileTemplates := [2]struct {
+		prefix string
+		ext    string
+	}{
+		{"manifest-", ".json"},
+		{"checksums-", ".sha256"},
+	}
+	for i, ft := range fileTemplates {
+		tag := s.srv.hmacTag("autoindex_file", sessionSeed+"|"+normPath+"#f#"+strconv.Itoa(i))
+		month := (parseHex16(tag[0:4]) % 12) + 1
+		day := (parseHex16(tag[4:8]) % 28) + 1
+		hour := parseHex16(tag[8:12]) % 24
+		minute := parseHex16(tag[12:16]) % 60
+		size := 320 + parseHex16(tag[16:20])%640
+		name := ft.prefix + tag[20:28] + ft.ext
+		href := (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
+		pad := max(48-len(name), 2)
+		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>%s2026-%02d-%02d %02d:%02d%20d\n",
+			html.EscapeString(href),
+			html.EscapeString(name),
+			strings.Repeat(" ", pad),
+			month, day, hour, minute,
+			size,
+		)
+	}
+
+	b.WriteString("</pre><hr></body>\n</html>\n")
+	return []byte(b.String())
 }
 
 func (s *TokenWasterStage) classifyLabyrinthAuth(rc *RequestContext) labyrinthAuthState {

@@ -71,6 +71,8 @@ func (s *Server) canonicalSampleEntry(rc *RequestContext) string {
 	default:
 		if _, isDecoy := s.allDecoyPaths[rc.Path]; isDecoy {
 			routePath = rc.Path
+		} else if tmpl := s.decoyPrefixTemplate(rc.Path); tmpl != "" {
+			routePath = tmpl
 		} else if _, isForm := s.formRoutes[rc.Path]; isForm {
 			routePath = rc.Path
 		} else {
