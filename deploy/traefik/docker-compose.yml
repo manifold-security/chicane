@@ -35,7 +35,7 @@ services:
       retries: 10
 
   traefik:
-    image: traefik:v3.6@sha256:31267173a15b4944e797a76ffd9c419707c8d8b32fe5b610f80cd0cfa05f372d
+    image: traefik:v3.8@sha256:1b619d8d1a5b81c0669c88bb131d09e8fbf578f5105e6d4bc516121ef7db0a09
     command:
       - "--entrypoints.web.address=:8080"
       # Chicane answers only the auth subrequest, so Traefik has to drop header names with "_",
