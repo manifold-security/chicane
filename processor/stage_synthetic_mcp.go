@@ -226,7 +226,7 @@ func (s *SyntheticMCPTrapStage) recordTrapHit(rc *RequestContext, mcp syntheticM
 		hitReason = "synthetic_mcp_trap_observed:" + mcp.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
-	if rc.Mode == ModeShadow && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
+	if rc.Mode == ModeShadow && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
 		s.srv.syntheticAuthStage.enforceSyntheticJWT(rc, "canary_jwt_mcp_use:"+mcp.decoyID)
 	}
 	hitAttrs := []slog.Attr{

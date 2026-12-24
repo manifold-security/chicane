@@ -132,6 +132,9 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 	} else if mode != ModeObserve && len(p.Session.HashSalt) < minActiveSaltLen {
 		return fmt.Errorf("EXTPROC_HASH_SALT must be at least %d characters in %s mode", minActiveSaltLen, mode)
 	}
+	if err := validateWeakSigningSecretAgainstSalt(p); err != nil {
+		return err
+	}
 
 	globalKeys := map[string]string{}
 	if rawKYA := strings.TrimSpace(os.Getenv("EXTPROC_KYA_KEYS")); rawKYA != "" {

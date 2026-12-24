@@ -498,9 +498,6 @@ func (p *PolicySubset) Validate() error {
 				if ws != strings.TrimSpace(ws) || len(ws) < minSyntheticAuthWeakSecretLen || len(ws) > maxSyntheticAuthWeakSecretLen || hasHTTPControlByte(ws) || !isPrintableASCIISecret(ws) {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret must be %d..%d printable ASCII chars without leading/trailing whitespace", i, d.ID, minSyntheticAuthWeakSecretLen, maxSyntheticAuthWeakSecretLen)
 				}
-				if p.Session.HashSalt != "" && ws == p.Session.HashSalt {
-					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret must not equal session.hash_salt", i, d.ID)
-				}
 				if prevID, dup := seenWeakSecrets[ws]; dup {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret duplicates decoy %q (use a distinct secret per synthetic_auth_trap)", i, d.ID, prevID)
 				}

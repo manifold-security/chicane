@@ -114,6 +114,11 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 	if err := ValidatePolicySet(policies); err != nil {
 		return nil, err
 	}
+	for _, pol := range policies {
+		if err := validateWeakSigningSecretAgainstSalt(pol); err != nil {
+			return nil, fmt.Errorf("invalid policy %q: %w", pol.Name, err)
+		}
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}

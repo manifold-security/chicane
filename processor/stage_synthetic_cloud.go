@@ -592,7 +592,7 @@ func (s *SyntheticCloudTrapStage) recordTrapHit(rc *RequestContext, cloud synthe
 		hitReason = "synthetic_cloud_trap_observed:" + cloud.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
-	if rc.Mode == ModeShadow && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
+	if rc.Mode == ModeShadow && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
 		s.srv.syntheticAuthStage.enforceSyntheticJWT(rc, "canary_jwt_cloud_use:"+cloud.decoyID)
 	}
 	hitAttrs := []slog.Attr{

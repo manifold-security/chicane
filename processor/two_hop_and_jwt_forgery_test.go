@@ -289,8 +289,8 @@ func TestSyntheticAuthWeakKeyJWTForgeryTrap(t *testing.T) {
 	}}
 	must.ErrorContains(badLeak.Validate(), "leak_on_unauthorized requires synthetic_auth.weak_signing_secret")
 
-	// Too-short, whitespace-padded, or hash_salt-equal secrets must fail.
-	for _, badSecret := range []string{"short", " leading", "trailing ", "bad\nline", strings.Repeat("a", 65), basePol.Session.HashSalt} {
+	// Too-short, whitespace-padded, or control-byte secrets must fail Validate().
+	for _, badSecret := range []string{"short", " leading", "trailing ", "bad\nline", strings.Repeat("a", 65)} {
 		badSec := *basePol
 		badSec.Decoys = []DecoySpec{{
 			ID:    "jwt-bad-sec",
@@ -303,6 +303,26 @@ func TestSyntheticAuthWeakKeyJWTForgeryTrap(t *testing.T) {
 		}}
 		must.ErrorContains(badSec.Validate(), "weak_signing_secret", "secret=%q", badSecret)
 	}
+
+	// Effective-salt reuse is rejected after salt resolution (ApplyEnvSecrets / NewRouter), while
+	// overriding an inline salt via EXTPROC_HASH_SALT succeeds cleanly.
+	sameSaltPol := *basePol
+	sameSaltPol.Decoys = []DecoySpec{{
+		ID:    "jwt-same-salt",
+		Type:  "synthetic_auth_trap",
+		Paths: []string{"/api/internal/account/token"},
+		SyntheticAuth: &SyntheticAuthConfig{
+			WeakSigningSecret:  basePol.Session.HashSalt,
+			ProtectedReadPaths: []string{"/api/internal/account"},
+		},
+	}}
+	must.NoError(sameSaltPol.Validate(), "pre-env Validate must allow EXTPROC_HASH_SALT to override inline salt")
+	_, errSameRouter := NewRouter([]*PolicySubset{&sameSaltPol}, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	must.ErrorContains(errSameRouter, "weak_signing_secret must not equal effective session.hash_salt")
+	t.Setenv("EXTPROC_HASH_SALT", basePol.Session.HashSalt)
+	must.ErrorContains(ApplyEnvSecrets(&sameSaltPol, ModeShadow, slog.New(slog.DiscardHandler)), "weak_signing_secret must not equal effective session.hash_salt")
+	t.Setenv("EXTPROC_HASH_SALT", "distinct-runtime-hash-salt-0123456789abcdef")
+	must.NoError(ApplyEnvSecrets(&sameSaltPol, ModeShadow, slog.New(slog.DiscardHandler)))
 
 	// Duplicate weak_signing_secret across two traps in the same policy must fail.
 	dupSec := *basePol
@@ -555,12 +575,14 @@ decoys:
 	is.False(rcObsForge.HasEnforcedCanaryIPTaint())
 	is.Contains(srvObs.PrometheusMetrics(), `extproc_signals_total{policy="jwt-forgery-test",signal="jwt_forgery"} 1`)
 
-	// 2h. Sibling trap verifySyntheticJWT & hasRegisteredCanaryToken accept weak-key JWTs.
+	// 2h. Sibling trap verifySyntheticJWT accepts verbatim weak-key JWTs but rejects forged ones
+	//     so downstream traps keep credential validity separate from forgery detection.
 	_, okVerify := srv.syntheticAuthStage.verifySyntheticJWT("account-jwt-canary", leakedJWT, baseNow)
 	is.True(okVerify)
 	_, okVerifyForged := srv.syntheticAuthStage.verifySyntheticJWT("account-jwt-canary", forgedScratch, baseNow)
-	is.True(okVerifyForged)
-	is.True(srv.hasRegisteredCanaryToken(forgedScratch, baseNow, true, ""))
+	is.False(okVerifyForged)
+	is.True(srv.hasRegisteredCanaryToken(leakedJWT, baseNow, true, ""))
+	is.False(srv.hasRegisteredCanaryToken(forgedScratch, baseNow, true, ""))
 }
 
 func TestErrorGateDecoysPackLoadsCleanly(t *testing.T) {
@@ -809,4 +831,65 @@ func TestTwoHopAndJWTForgeryOCRRegressions(t *testing.T) {
 	is.Equal(http.StatusOK, decSibling.Immediate.StatusCode)
 	is.NotEqual(evJWTForged, rcSibling.Actor.Evidence, "genuine unmodified weak JWT from sibling policy sharing pack must not be misclassified as forged")
 	is.Contains(srvB.PrometheusMetrics(), `extproc_signals_total{policy="sibling-policy-b",signal="jwt_forgery"} 0`)
+
+	// 8. observe_only param_probe decoy mints distinct tokens for 200 vs 400 responses so a token
+	//    from a 200 response never fires two_hop_error_leak.
+	ppPol := &PolicySubset{Name: "param-probe-scope"}
+	ppPol.Session.CookieName = "sid"
+	ppPol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	ppPol.Decoys = []DecoySpec{{
+		ID:          "pp-gate",
+		Type:        "json_template",
+		ObserveOnly: new(true),
+		Paths:       []string{"/api/items"},
+		JSON:        map[string]any{"ok": true, "ref": "ok_{{canary_token_b62}}"},
+		ParamProbe: &ParamProbeConfig{
+			Param:         "sort",
+			BenignPattern: "^created_at$",
+			Responses: []ParamProbeResponse{{
+				StatusCode: new(http.StatusBadRequest),
+				JSON:       map[string]any{"error": "bad_sort", "ref": "err_{{canary_token_b62}}"},
+			}},
+		},
+	}}
+	must.NoError(ppPol.Validate())
+	srvPP := NewServer(ppPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvPP.Close() })
+
+	_, dec200 := srvPP.EvaluateHTTPHeaders(http.MethodGet, "/api/items?sort=created_at", map[string]string{
+		"x-envoy-external-address": "198.51.100.76",
+		"cookie":                   "sid=pp-sess",
+	}, true)
+	_, dec400 := srvPP.EvaluateHTTPHeaders(http.MethodGet, "/api/items?sort=id'", map[string]string{
+		"x-envoy-external-address": "198.51.100.76",
+		"cookie":                   "sid=pp-sess",
+	}, true)
+	tok200 := regexp.MustCompile(`ok_[A-Za-z0-9]+`).FindString(string(dec200.Immediate.Body))
+	tok400 := regexp.MustCompile(`err_[A-Za-z0-9]+`).FindString(string(dec400.Immediate.Body))
+	must.NotEmpty(tok200)
+	must.NotEmpty(tok400)
+	is.NotEqual(strings.TrimPrefix(tok200, "ok_"), strings.TrimPrefix(tok400, "err_"), "200 and 400 param_probe responses must mint distinct tokens")
+
+	rc200Replay, _ := srvPP.EvaluateHTTPHeaders(http.MethodGet, "/contact", map[string]string{
+		"x-envoy-external-address": "198.51.100.76",
+		"cookie":                   "sid=pp-sess",
+		"authorization":            "Bearer " + tok200,
+	}, true)
+	is.NotEqual(evErrorGateFollowed, rc200Replay.Actor.Evidence, "200 response token must not trigger two_hop_error_leak")
+	is.Contains(srvPP.PrometheusMetrics(), `extproc_signals_total{policy="param-probe-scope",signal="two_hop_error_leak"} 0`)
+
+	// 9. Overflow rejection omits x-defense-actor-class even when DebugHeaders is enabled.
+	rcOverflow := &RequestContext{
+		Mode:                        ModeShadow,
+		Method:                      http.MethodGet,
+		Path:                        "/contact",
+		SessionHash:                 "ov-sess",
+		SyntheticAuthHeaderOverflow: true,
+		Headers:                     map[string]string{"authorization": "Bearer " + forgedA},
+	}
+	decOv := srv.syntheticAuthStage.checkSyntheticJWTReplay(rcOverflow)
+	must.Equal(DecisionImmediate, decOv.Kind)
+	for _, h := range decOv.ImmediateResponse.GetImmediateResponse().GetHeaders().GetSetHeaders() {
+		is.NotEqual("x-defense-actor-class", strings.ToLower(h.GetHeader().GetKey()))
+	}
 }

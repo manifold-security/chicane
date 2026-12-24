@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -71,6 +72,20 @@ func isPrintableASCIISecret(s string) bool {
 		}
 	}
 	return true
+}
+
+func validateWeakSigningSecretAgainstSalt(p *PolicySubset) error {
+	if p == nil || p.Session.HashSalt == "" {
+		return nil
+	}
+	for i, d := range p.Decoys {
+		if d.Type == "synthetic_auth_trap" && d.SyntheticAuth != nil && d.SyntheticAuth.WeakSigningSecret != "" {
+			if d.SyntheticAuth.WeakSigningSecret == p.Session.HashSalt {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret must not equal effective session.hash_salt", i, d.ID)
+			}
+		}
+	}
+	return nil
 }
 
 type syntheticJWTHeader struct {
@@ -633,7 +648,7 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 		containAuth, containClaims, containKind = anyAuth, anyClaims, anyKind
 	}
 
-	if containKind == syntheticJWTVerified {
+	if containKind == syntheticJWTVerified && containAuth.decoyID == auth.decoyID {
 		s.recordTrapHit(rc, auth)
 		if rc.Mode == ModeObserve {
 			return Decision{Kind: DecisionContinue}
@@ -788,9 +803,10 @@ func (s *SyntheticAuthTrapStage) overflowRejectDecision(rc *RequestContext, deco
 	}
 	var dbg map[string]string
 	if s.srv.debugHeaders {
+		// Omit x-defense-actor-class so overflow rejections remain header-identical regardless
+		// of whether a retained candidate triggered replay or forgery containment.
 		dbg = map[string]string{
-			"x-defense-action":      "synthetic_auth_header_overflow",
-			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-defense-action": "synthetic_auth_header_overflow",
 		}
 		if decoyID != "" {
 			dbg["x-decoy-plugin"] = decoyID
@@ -984,7 +1000,9 @@ func (s *SyntheticAuthTrapStage) handleVerifiedJWTContainment(
 		s.srv.incJWTForgery()
 		if enforce {
 			s.enforceSyntheticJWTWithForgery(rc, enforcedReason, true)
-			s.srv.recordActorClass(rc.Actor.Class)
+			if onProtectedRead {
+				s.srv.recordActorClass(rc.Actor.Class)
+			}
 		} else {
 			s.srv.publishCanaryIPTaint(rc, observedReason)
 		}
@@ -1316,17 +1334,21 @@ func (s *SyntheticAuthTrapStage) verifySyntheticJWTForTrap(auth syntheticAuthRun
 	return claims, syntheticJWTVerified
 }
 
+// verifySyntheticJWT reports whether rawJWT is a valid, non-expired server-minted synthetic
+// JWT (strong-key or verbatim weak-key). Forged weak-key tokens are intentionally excluded here
+// so downstream traps do not treat unverified/expired forged payloads as valid decoy credentials;
+// forgery containment runs through verifySyntheticJWTForTrap.
 func (s *SyntheticAuthTrapStage) verifySyntheticJWT(decoyID, rawJWT string, now time.Time) (syntheticJWTClaims, bool) {
 	if s.srv != nil {
 		for _, auth := range s.srv.syntheticAuthTraps {
 			if auth.decoyID == decoyID {
 				claims, kind := s.verifySyntheticJWTForTrap(auth, rawJWT, now)
-				return claims, kind != syntheticJWTNone
+				return claims, kind == syntheticJWTVerified || kind == syntheticJWTWeakReplay
 			}
 		}
 	}
 	claims, kind := s.verifySyntheticJWTForTrap(syntheticAuthRuntime{decoyID: decoyID}, rawJWT, now)
-	return claims, kind != syntheticJWTNone
+	return claims, kind == syntheticJWTVerified || kind == syntheticJWTWeakReplay
 }
 
 func isCompactSyntheticJWTShape(tok string) bool {

@@ -637,11 +637,16 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 						tokenKey = whiteboxSourceMapKeyScope
 						originLabel = whiteboxSourceMapKeyScope
 					}
-					// Include decoy ID so distinct CEL action:decoy rules firing on the same normalized
-					// path never collide or overwrite each other's token attribution.
-					tok := s.srv.resolveCanaryTokenForScope(rc, seed, domainTag, tokenKey, d.ID, headOnly)
+					// Include decoy ID (and a distinct error-gate domain tag when issued in an
+					// observe_only 4xx error body) so 200 OK responses and error-body responses
+					// from the same decoy (e.g. param_probe) never share a token.
+					effDomain := domainTag
+					if fromErrorGate {
+						effDomain = "errgate:" + domainTag
+					}
+					tok := s.srv.resolveCanaryTokenForScope(rc, seed, effDomain, tokenKey, d.ID, headOnly)
 					if !headOnly {
-						tok = s.srv.recordIssuedCanaryTokenScopedWithGate(rc, d.ID, domainTag, tok, tokenKey, originLabel, fromErrorGate)
+						tok = s.srv.recordIssuedCanaryTokenScopedWithGate(rc, d.ID, effDomain, tok, tokenKey, originLabel, fromErrorGate)
 					}
 					return tok
 				}
