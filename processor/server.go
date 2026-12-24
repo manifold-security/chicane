@@ -132,7 +132,7 @@ func ApplyEnvSecrets(p *PolicySubset, mode Mode, logger *slog.Logger) error {
 	} else if mode != ModeObserve && len(p.Session.HashSalt) < minActiveSaltLen {
 		return fmt.Errorf("EXTPROC_HASH_SALT must be at least %d characters in %s mode", minActiveSaltLen, mode)
 	}
-	if err := validateWeakSigningSecretAgainstSalt(p); err != nil {
+	if err := ValidateWeakSigningSecretAgainstSalt(p, p.Session.HashSalt); err != nil {
 		return err
 	}
 
@@ -1164,6 +1164,9 @@ func (s *Server) indexPolicy() {
 				s.nearMissGateByPath[norm] = rt
 			}
 		case "synthetic_auth_trap":
+			if d.SyntheticAuth != nil && d.SyntheticAuth.WeakSigningSecret != "" && s.hashSaltStr != "" && d.SyntheticAuth.WeakSigningSecret == s.hashSaltStr {
+				panic(fmt.Sprintf("policy %q decoy %q synthetic_auth.weak_signing_secret must not equal effective session.hash_salt", s.pol.Name, d.ID))
+			}
 			rt := buildSyntheticAuthRuntime(i, d, s.personaDomain())
 			s.syntheticAuthTraps = append(s.syntheticAuthTraps, rt)
 			for _, p := range rt.tokenPaths {

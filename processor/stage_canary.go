@@ -619,7 +619,14 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	var bodyBytes []byte
 	if len(tmpl) > 0 {
 		if bytes.Equal(bytes.TrimSpace(tmpl), gitIndexV2Placeholder) {
-			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), "canary", whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+			smapDomain := "canary"
+			if smapIdx, ok := s.srv.decoyIndexByID[whiteboxSourceMapDecoyID]; ok {
+				smapDecoy := s.srv.pol.Decoys[smapIdx]
+				if smapDecoy.ObserveOnly != nil && *smapDecoy.ObserveOnly && smapDecoy.StatusCode != nil && *smapDecoy.StatusCode >= http.StatusBadRequest {
+					smapDomain = "errgate:canary"
+				}
+			}
+			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
 			bodyBytes = buildPersonaGitIndexV2ForTrap(s.srv.personaForCaller(rc), smapTok, false, "")
 		} else {
 			hasUpper := bytes.Contains(tmpl, canaryTokenPlaceholder)

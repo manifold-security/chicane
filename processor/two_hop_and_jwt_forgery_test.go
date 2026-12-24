@@ -878,18 +878,95 @@ func TestTwoHopAndJWTForgeryOCRRegressions(t *testing.T) {
 	is.NotEqual(evErrorGateFollowed, rc200Replay.Actor.Evidence, "200 response token must not trigger two_hop_error_leak")
 	is.Contains(srvPP.PrometheusMetrics(), `extproc_signals_total{policy="param-probe-scope",signal="two_hop_error_leak"} 0`)
 
-	// 9. Overflow rejection omits x-defense-actor-class even when DebugHeaders is enabled.
+	// 9. Overflow rejection omits x-defense-actor-class even when DebugHeaders is enabled
+	//    and still records the ai_agent actor-class metric.
+	ovPol := &PolicySubset{Name: "overflow-actor-metric"}
+	ovPol.Session.CookieName = "sid"
+	ovPol.Session.HashSalt = pol.Session.HashSalt
+	ovPol.Decoys = []DecoySpec{{
+		ID:    "trap-a",
+		Type:  "synthetic_auth_trap",
+		Paths: []string{"/api/a/token"},
+		SyntheticAuth: &SyntheticAuthConfig{
+			Audience:           "api-a",
+			TokenPrefix:        "jwa_",
+			TTLSeconds:         3600,
+			WeakSigningSecret:  "weak-secret-alpha",
+			LeakOnUnauthorized: true,
+			ProtectedReadPaths: []string{"/api/a/me"},
+		},
+	}}
+	must.NoError(ovPol.Validate())
+	srvOv := NewServer(ovPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow, DebugHeaders: true})
+	t.Cleanup(func() { _ = srvOv.Close() })
+	srvOv.syntheticAuthStage.nowFn = func() time.Time { return baseNow }
+
 	rcOverflow := &RequestContext{
 		Mode:                        ModeShadow,
 		Method:                      http.MethodGet,
 		Path:                        "/contact",
 		SessionHash:                 "ov-sess",
+		Telemetry:                   &SessionTelemetry{},
 		SyntheticAuthHeaderOverflow: true,
 		Headers:                     map[string]string{"authorization": "Bearer " + forgedA},
 	}
-	decOv := srv.syntheticAuthStage.checkSyntheticJWTReplay(rcOverflow)
+	decOv := srvOv.syntheticAuthStage.checkSyntheticJWTReplay(rcOverflow)
 	must.Equal(DecisionImmediate, decOv.Kind)
 	for _, h := range decOv.ImmediateResponse.GetImmediateResponse().GetHeaders().GetSetHeaders() {
 		is.NotEqual("x-defense-actor-class", strings.ToLower(h.GetHeader().GetKey()))
 	}
+	is.Contains(srvOv.PrometheusMetrics(), `extproc_actor_class_total{class="ai_agent",policy="overflow-actor-metric"} 1`)
+
+	// 10. NewServer enforces the weak_signing_secret != effective hash_salt invariant directly.
+	collisionPol := &PolicySubset{Name: "direct-newserver-collision"}
+	collisionPol.Session.CookieName = "sid"
+	collisionPol.Session.HashSalt = "weak-secret-alpha"
+	collisionPol.Decoys = []DecoySpec{{
+		ID:    "trap-a",
+		Type:  "synthetic_auth_trap",
+		Paths: []string{"/api/a/token"},
+		SyntheticAuth: &SyntheticAuthConfig{
+			Audience:          "api-a",
+			TokenPrefix:       "jwa_",
+			TTLSeconds:        3600,
+			WeakSigningSecret: "weak-secret-alpha",
+		},
+	}}
+	is.Panics(func() {
+		_ = NewServer(collisionPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	})
+
+	// 11. /.git/index sourcemap placeholder derives errgate:canary when sourcemap-whitebox-trap is an observe_only 4xx gate.
+	gitPol := &PolicySubset{Name: "git-index-errgate"}
+	gitPol.Session.CookieName = "sid"
+	gitPol.Session.HashSalt = pol.Session.HashSalt
+	gitPol.Decoys = []DecoySpec{
+		{
+			ID:          whiteboxSourceMapDecoyID,
+			Type:        "json_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			Paths:       []string{"/static/app.js.map"},
+			JSON:        map[string]any{"error": "forbidden", "ref": "{{canary_token_lower}}"},
+		},
+		{
+			ID:    "git-index-decoy",
+			Type:  "text_template",
+			Paths: []string{"/.git/index"},
+			Body:  string(gitIndexV2Placeholder),
+		},
+	}
+	must.NoError(gitPol.Validate())
+	srvGit := NewServer(gitPol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvGit.Close() })
+
+	rcGit, decGit := srvGit.EvaluateHTTPHeaders(http.MethodGet, "/.git/index", map[string]string{
+		"x-envoy-external-address": "198.51.100.77",
+		"cookie":                   "sid=git-sess",
+	}, true)
+	must.NotNil(decGit.Immediate)
+	is.Equal(http.StatusOK, decGit.Immediate.StatusCode)
+	expectedErrGateTok := strings.ToLower(srvGit.resolveCanaryTokenForScope(rcGit, srvGit.callerPersonaSeed(rcGit), "errgate:canary", whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+	expectedGitBody := buildPersonaGitIndexV2ForTrap(srvGit.personaForCaller(rcGit), expectedErrGateTok, false, "")
+	is.Equal(expectedGitBody, decGit.Immediate.Body)
 }

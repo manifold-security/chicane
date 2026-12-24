@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/manifold-security/chicane/config"
+	"github.com/manifold-security/chicane/processor"
 )
 
 type validatePolicyCmd struct {
@@ -89,7 +90,15 @@ func (c *validatePolicyCmd) Run(opts *Options) error {
 	if err != nil {
 		return err
 	}
+	envSalt := strings.TrimSpace(os.Getenv("EXTPROC_HASH_SALT"))
 	for _, pol := range policies {
+		effSalt := pol.Session.HashSalt
+		if envSalt != "" {
+			effSalt = envSalt
+		}
+		if err := processor.ValidateWeakSigningSecretAgainstSalt(pol, effSalt); err != nil {
+			return fmt.Errorf("policy %q: %w", pol.Name, err)
+		}
 		_, _ = fmt.Fprintf(eff.Stdout, "OK: policy %q (%d hosts, %d protected writes, %d decoys)\n",
 			pol.Name, len(pol.Hosts), len(pol.Routing.ProtectedWrites), len(pol.Decoys))
 	}

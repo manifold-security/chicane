@@ -74,13 +74,15 @@ func isPrintableASCIISecret(s string) bool {
 	return true
 }
 
-func validateWeakSigningSecretAgainstSalt(p *PolicySubset) error {
-	if p == nil || p.Session.HashSalt == "" {
+// ValidateWeakSigningSecretAgainstSalt rejects any synthetic_auth_trap whose deliberately weak
+// signing secret matches the policy's effective HMAC salt.
+func ValidateWeakSigningSecretAgainstSalt(p *PolicySubset, effectiveSalt string) error {
+	if p == nil || effectiveSalt == "" {
 		return nil
 	}
 	for i, d := range p.Decoys {
 		if d.Type == "synthetic_auth_trap" && d.SyntheticAuth != nil && d.SyntheticAuth.WeakSigningSecret != "" {
-			if d.SyntheticAuth.WeakSigningSecret == p.Session.HashSalt {
+			if d.SyntheticAuth.WeakSigningSecret == effectiveSalt {
 				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret must not equal effective session.hash_salt", i, d.ID)
 			}
 		}
@@ -801,6 +803,7 @@ func (s *SyntheticAuthTrapStage) overflowRejectDecision(rc *RequestContext, deco
 	if rc.Mode == ModeObserve {
 		return Decision{Kind: DecisionContinue}
 	}
+	s.srv.recordActorClass(rc.Actor.Class)
 	var dbg map[string]string
 	if s.srv.debugHeaders {
 		// Omit x-defense-actor-class so overflow rejections remain header-identical regardless
@@ -1000,7 +1003,7 @@ func (s *SyntheticAuthTrapStage) handleVerifiedJWTContainment(
 		s.srv.incJWTForgery()
 		if enforce {
 			s.enforceSyntheticJWTWithForgery(rc, enforcedReason, true)
-			if onProtectedRead {
+			if onProtectedRead && !rc.SyntheticAuthHeaderOverflow {
 				s.srv.recordActorClass(rc.Actor.Class)
 			}
 		} else {
@@ -1023,7 +1026,7 @@ func (s *SyntheticAuthTrapStage) handleVerifiedJWTContainment(
 
 	if enforce {
 		s.enforceSyntheticJWT(rc, enforcedReason)
-		if onProtectedRead {
+		if onProtectedRead && !rc.SyntheticAuthHeaderOverflow {
 			s.srv.recordActorClass(rc.Actor.Class)
 		}
 	} else {
