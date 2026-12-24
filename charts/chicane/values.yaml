@@ -72,7 +72,7 @@ forwardAuth:
 
 # Defense runtime settings (defaults to safe observe-only mode).
 extproc:
-  # observe | challenge | shadow
+  # observe | challenge | decoy_alert | block | shadow
   mode: observe
   # Optional cluster-level override for entity_graph.hold_action across loaded policies
   # ("" preserves each policy YAML's configured hold_action; accepts observe | header | shadow | block).

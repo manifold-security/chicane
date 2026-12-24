@@ -1032,7 +1032,7 @@ func isolatedSurrogateControlValue(values []string) string {
 }
 
 func (s *Server) isBreadcrumbBaseRouteCandidate(rc *RequestContext) bool {
-	if s == nil || rc == nil || len(s.breadcrumbs) == 0 || rc.Mode == ModeObserve {
+	if s == nil || rc == nil || len(s.breadcrumbs) == 0 || !rc.Mode.DecoysEnabled() {
 		return false
 	}
 	if rc.SuspiciousPath || rc.StaticFastPath {
@@ -1061,7 +1061,7 @@ func (s *Server) markHTMLBreadcrumbEligibility(rc *RequestContext) {
 	}
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if (len(b.htmlHeadLink) == 0 && len(b.htmlHeadComment) == 0 && len(b.htmlBodySnippet) == 0) || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
+		if (len(b.htmlHeadLink) == 0 && len(b.htmlHeadComment) == 0 && len(b.htmlBodySnippet) == 0) || (b.labyrinthOnly && !rc.Mode.labyrinthsEnabled()) || !b.matchesStatus(http.StatusOK) {
 			continue
 		}
 		if b.matchesPath(rc.Path, rc.PathTrailingSlash) {
@@ -1114,7 +1114,7 @@ func (s *ResponseBreadcrumbStage) OnResponseHeaders(rc *RequestContext) map[stri
 	)
 	for i := range s.srv.breadcrumbs {
 		b := &s.srv.breadcrumbs[i]
-		if b.labyrinthOnly && rc.Mode != ModeShadow {
+		if b.labyrinthOnly && !rc.Mode.labyrinthsEnabled() {
 			continue
 		}
 		if !b.matchesStatus(rc.ResponseStatusCode) {
@@ -1756,7 +1756,7 @@ func (s *Server) MaybeInjectHTMLBreadcrumbs(rc *RequestContext, resp *http.Respo
 	)
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if (len(b.htmlHeadLink) == 0 && len(b.htmlHeadComment) == 0 && len(b.htmlBodySnippet) == 0) || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
+		if (len(b.htmlHeadLink) == 0 && len(b.htmlHeadComment) == 0 && len(b.htmlBodySnippet) == 0) || (b.labyrinthOnly && !rc.Mode.labyrinthsEnabled()) || !b.matchesStatus(http.StatusOK) {
 			continue
 		}
 		if !b.matchesPath(rc.Path, rc.PathTrailingSlash) || !b.matchesContentType("text/html") {

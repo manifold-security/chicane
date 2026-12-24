@@ -631,7 +631,7 @@ func (s *Server) applyAttackWaveTaintToSessionUntil(sessionHash string, now, exp
 // marker BEFORE recording the current response so the threshold-crossing 404 always stays real
 // while subsequent lure 404s on any sibling replica promote immediately.
 func (s *Server) lookupRemoteAttackWaveTaintIfEligible(rc *RequestContext, statusCode int, allowLabyrinthReplace bool) bool {
-	if !allowLabyrinthReplace || rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound {
+	if !allowLabyrinthReplace || rc == nil || !rc.Mode.labyrinthsEnabled() || statusCode != http.StatusNotFound {
 		return false
 	}
 	if !rc.SessionCookieBound || rc.SessionHash == "" || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
@@ -868,11 +868,11 @@ func (s *Server) isLabyrinth404TargetEligible(p string) bool {
 }
 
 // maybeBuild404LabyrinthResponse replaces an upstream 404 response with a path-coherent labyrinth
-// decoy ONLY when the policy runs in ModeShadow, the upstream already returned 404 on a safe
+// decoy ONLY when the policy runs in ModeShadow or ModeDecoyAlert, the upstream already returned 404 on a safe
 // GET/HEAD request, and the caller's session was ALREADY flagged before this response. Because
 // real non-404 routes and untainted visitors never match, genuine application traffic is untouched.
 func (s *Server) maybeBuild404LabyrinthResponse(rc *RequestContext, statusCode int, wasAlreadyFlagged bool) *extprocv3.ProcessingResponse {
-	if rc == nil || rc.Mode != ModeShadow || statusCode != http.StatusNotFound || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || rc.ScannerAllowlisted {
+	if rc == nil || !rc.Mode.labyrinthsEnabled() || statusCode != http.StatusNotFound || rc.IsProtected || rc.BypassFurther || rc.KYAVerified || rc.ScannerAllowlisted {
 		return nil
 	}
 	if rc.Method != http.MethodGet && rc.Method != http.MethodHead {

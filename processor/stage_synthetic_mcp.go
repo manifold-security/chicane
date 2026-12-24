@@ -59,7 +59,7 @@ func (s *SyntheticMCPTrapStage) now() time.Time {
 }
 
 func (s *SyntheticMCPTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || rc.KYAVerified || rc.ScannerAllowlisted || !s.srv.handlesSyntheticMCP(rc) {
+	if rc == nil || rc.Mode == ModeBlock || rc.KYAVerified || rc.ScannerAllowlisted || !s.srv.handlesSyntheticMCP(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	mcp := s.srv.syntheticMCPByPath[rc.Path]
@@ -147,7 +147,7 @@ func (s *SyntheticMCPTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 }
 
 func (s *SyntheticMCPTrapStage) OnRequestBody(rc *RequestContext) Decision {
-	if rc == nil || !rc.SyntheticMCPPending || rc.Mode == ModeObserve {
+	if rc == nil || !rc.SyntheticMCPPending || !rc.Mode.DecoysEnabled() {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.SyntheticMCPPending = false
@@ -201,7 +201,7 @@ func (s *SyntheticMCPTrapStage) recordTrapHit(rc *RequestContext, mcp syntheticM
 
 	s.srv.incCanaryIntercept()
 	s.srv.recordDecoyHit(mcp.decoyID)
-	if enforceRecon && rc.Mode == ModeShadow {
+	if enforceRecon && rc.Mode.labyrinthsEnabled() {
 		if rc.Telemetry != nil {
 			sh := rc.Shard
 			if sh == nil {
@@ -219,19 +219,21 @@ func (s *SyntheticMCPTrapStage) recordTrapHit(rc *RequestContext, mcp syntheticM
 			}
 			sh.mu.Unlock()
 		}
-		s.srv.markShadowed(rc.SessionHash)
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
 	}
 	hitReason := "synthetic_mcp_trap:" + mcp.decoyID
 	if !enforceRecon || rc.Mode == ModeObserve {
 		hitReason = "synthetic_mcp_trap_observed:" + mcp.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
-	if rc.Mode == ModeShadow && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
+	if rc.Mode.labyrinthsEnabled() && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
 		s.srv.syntheticAuthStage.enforceSyntheticJWT(rc, "canary_jwt_mcp_use:"+mcp.decoyID)
 	}
 	hitAttrs := []slog.Attr{
 		slog.String("defense.decoy_id", mcp.decoyID),
-		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode == ModeShadow),
+		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode.labyrinthsEnabled()),
 	}
 	if verifiedPlant, _, ok := s.srv.verifyLureTokenInHeaders(rc); ok {
 		hitAttrs = append(hitAttrs,
@@ -286,9 +288,9 @@ func (s *SyntheticMCPTrapStage) resolveLinks(mode Mode, mcp syntheticMCPRuntime)
 		unlockEndpoint = s.srv.primaryBackupNearMissGatePath()
 	}
 
-	// TokenWasterStage only serves paginated_labyrinth responses in ModeShadow; omit labyrinth links
-	// in ModeChallenge so clients are never referred to a route that falls through to origin.
-	if mode == ModeShadow {
+	// TokenWasterStage only serves paginated_labyrinth responses in ModeShadow and ModeDecoyAlert;
+	// omit labyrinth links in ModeChallenge so clients are never referred to a route that falls through to origin.
+	if mode.labyrinthsEnabled() {
 		if mcp.nextURL != "" {
 			pathOnly, _, _ := strings.Cut(mcp.nextURL, "?")
 			pathOnly, _, _ = strings.Cut(pathOnly, "#")

@@ -158,6 +158,12 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 	}
 
+	// This host has no backend, so the request must not go on to one: refuse it.
+	if rc.Mode == ModeBlock {
+		s.srv.recordActorClass(rc.Actor.Class)
+		return s.srv.blockDecision(rc, "", "decoy_vhost")
+	}
+
 	// If an opt-in catch-all intent_probe decoy is configured on this zero-upstream decoy vhost,
 	// serve its Stage-1 bait for every unmatched path/method (while keeping /robots.txt, OPTIONS,
 	// and KYA/monitor bypasses cleanly handled above).
@@ -174,7 +180,7 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 	s.srv.incShadowResponse()
 	rc.DeceptionResponse = true
 
-	if enforceRecon && rc.Mode == ModeShadow {
+	if enforceRecon && rc.Mode.labyrinthsEnabled() {
 		if rc.Telemetry != nil {
 			sh := rc.Shard
 			if sh == nil {
@@ -192,7 +198,9 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 			}
 			sh.mu.Unlock()
 		}
-		s.srv.markShadowed(rc.SessionHash)
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
 	}
 
 	// Keep generic decoy_vhost landing/login/404 fallbacks observational for IP taint and WAF

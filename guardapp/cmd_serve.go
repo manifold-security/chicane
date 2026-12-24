@@ -9,7 +9,6 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/manifold-security/chicane/config"
 	"github.com/manifold-security/chicane/observability"
-	"github.com/manifold-security/chicane/processor"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -60,7 +59,7 @@ func runServe(cfg *config.Config, logger *slog.Logger, opts Options) error {
 	if err = router.ValidateScannerServeCompatibility(cfg.ScannerGatewayStrip); err != nil {
 		return err
 	}
-	if mode != processor.ModeObserve {
+	if mode.DecoysEnabled() {
 		if htmlPols := router.HTMLBreadcrumbPolicies(); len(htmlPols) > 0 {
 			logger.Warn(
 				"policies configure HTML body breadcrumbs (html_head_link/html_comment); Envoy ext_proc serve mode streams response bodies unbuffered and emits HTTP header breadcrumbs only (use chicane proxy for HTML body injection)",

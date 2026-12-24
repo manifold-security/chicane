@@ -15,7 +15,7 @@
       "properties": {
         "mode": {
           "type": "string",
-          "enum": ["observe", "challenge", "shadow"]
+          "enum": ["observe", "challenge", "decoy_alert", "block", "shadow"]
         },
         "entityHoldAction": {
           "type": "string",

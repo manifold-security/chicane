@@ -193,7 +193,7 @@ type RequestContext struct {
 	EntityHoldAction            EntityHoldAction
 	EntityHoldReason            string
 	EntityHoldBlocked           bool
-	// urlOverLimit marks a request whose URL is over max_url_length in shadow mode: no rule
+	// urlOverLimit marks a request whose URL is over max_url_length in shadow or block mode: no rule
 	// read it, and urlLimitStage refuses it unless a trap stage answers first.
 	urlOverLimit bool
 }
@@ -267,9 +267,9 @@ func (rc *RequestContext) HasPendingBodyTrap() bool {
 		rc.KYABodySHA256 != ""
 }
 
-// HasEnforcingActiveDecision reports whether rc matched a non-observe DecisionBus verdict in ModeShadow.
+// HasEnforcingActiveDecision reports whether rc matched a non-observe DecisionBus verdict in ModeShadow or ModeBlock.
 func (rc *RequestContext) HasEnforcingActiveDecision() bool {
-	return rc != nil && rc.Mode == ModeShadow && rc.ActiveDecision != nil && rc.ActiveDecision.Action != ActionObserve
+	return rc != nil && rc.Mode.keepsFromOrigin() && rc.ActiveDecision != nil && rc.ActiveDecision.Action != ActionObserve
 }
 
 // IsScannerDeceptionExempt reports whether rc matched scanner_allowlist without an enforcing

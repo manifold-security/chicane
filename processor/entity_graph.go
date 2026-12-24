@@ -50,7 +50,7 @@ var (
 )
 
 // EntityHoldAction defines how Envoy ext_proc / HTTP proxy responds when a Cedar hold policy matches.
-// Server ModeObserve always forces non-blocking observe behavior regardless of hold_action.
+// Server ModeObserve and ModeDecoyAlert always force non-blocking observe behavior regardless of hold_action.
 type EntityHoldAction string
 
 const (

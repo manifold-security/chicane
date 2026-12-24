@@ -733,7 +733,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 			return false
 		}
 	}
-	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute && rc.Mode == ModeShadow && s.srv.isShadowed(rc.SessionHash) {
+	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute && rc.Mode.keepsFromOrigin() && s.srv.isShadowed(rc.SessionHash) {
 		return false
 	}
 	return true
@@ -761,7 +761,7 @@ func (s *CELRuleStage) overURLLimit(rc *RequestContext) bool {
 		return false
 	}
 
-	// Counted and logged in every mode, so observe mode shows what shadow mode would keep
+	// Counted and logged in every mode, so observe mode shows what shadow and block mode would keep
 	// from the rules. The line adds the two lengths, not the URL.
 	s.srv.incURLTooLong()
 	s.srv.logTelemetry(
@@ -771,9 +771,9 @@ func (s *CELRuleStage) overURLLimit(rc *RequestContext) bool {
 		slog.Int("defense.max_url_length", s.maxURLLen),
 	)
 
-	// Only shadow mode alters a response, and an allowlisted scanner always sees the origin:
-	// for both the rules run as before.
-	if rc.Mode != ModeShadow || rc.ScannerAllowlisted {
+	// Only shadow and block mode act on a rule for a real route, and an allowlisted scanner
+	// always sees the origin: otherwise the rules run as before.
+	if !rc.Mode.keepsFromOrigin() || rc.ScannerAllowlisted {
 		return false
 	}
 
@@ -787,7 +787,7 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if s == nil || len(s.rules) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
-	// Checked first: in shadow mode no rule reads a URL over the limit.
+	// Checked first: in shadow and block mode no rule reads a URL over the limit.
 	if s.overURLLimit(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
@@ -836,8 +836,11 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	case CELActionObserve:
 		return Decision{Kind: DecisionContinue}
 	case CELActionLabyrinth:
-		if rc.Mode != ModeShadow || rc.ScannerAllowlisted {
+		if (!rc.Mode.labyrinthsEnabled() && rc.Mode != ModeBlock) || rc.ScannerAllowlisted {
 			return Decision{Kind: DecisionContinue}
+		}
+		if rc.Mode == ModeBlock {
+			return s.blockLabyrinthMatch(rc, r.spec.ID)
 		}
 		if !rc.IsProtected && s.waster != nil {
 			if s.waster.isRegisteredPath(rc.Path) {
@@ -860,8 +863,12 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 		return Decision{Kind: DecisionContinue}
 	case CELActionDecoy:
-		if rc.Mode != ModeShadow || rc.ScannerAllowlisted || !s.decoyEligible(rc) {
+		if (!rc.Mode.labyrinthsEnabled() && rc.Mode != ModeBlock) || rc.ScannerAllowlisted || !s.decoyEligible(rc) {
 			return Decision{Kind: DecisionContinue}
+		}
+		if rc.Mode == ModeBlock {
+			s.srv.recordActorClass(rc.Actor.Class)
+			return s.srv.blockDecision(rc, r.spec.ID, "cel_rule_decoy")
 		}
 		decoyIdx, ok := s.srv.decoyIndexByID[r.spec.DecoyID]
 		if !ok {
@@ -887,12 +894,25 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	return Decision{Kind: DecisionContinue}
 }
 
+// blockLabyrinthMatch refuses, in ModeBlock, what a labyrinth rule matched. ShadowRouterStage
+// refuses protected and shadow routes itself, and the CDN proof endpoint stays reachable.
+func (s *CELRuleStage) blockLabyrinthMatch(rc *RequestContext, ruleID string) Decision {
+	_, isShadowRoute := s.srv.shadowPaths[rc.Path]
+	isProofMint := s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath
+	if rc.IsProtected || isShadowRoute || isProofMint {
+		return Decision{Kind: DecisionContinue}
+	}
+	s.srv.recordActorClass(rc.Actor.Class)
+
+	return s.srv.blockDecision(rc, ruleID, "cel_rule_labyrinth")
+}
+
 // quarantine marks the session shadowed when a quarantining rule fires, as the detection
 // stages do. Without it only the matching request is diverted, and a retry with a variant
 // the rule misses reaches the origin.
 func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
 	// MatchedCELAction is cleared for allowlisted scanners; observe mode never enforces.
-	if spec.Quarantine != CELQuarantineSession || rc.Mode != ModeShadow || rc.MatchedCELAction != CELActionShadow {
+	if spec.Quarantine != CELQuarantineSession || !rc.Mode.keepsFromOrigin() || rc.MatchedCELAction != CELActionShadow {
 		return
 	}
 	// A signed partner write goes to the origin whatever the rule says.

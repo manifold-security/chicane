@@ -36,14 +36,14 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	// Oversized (>64KB) protected write payloads:
-	// - ModeObserve: passive counter + log only (never mutates session telemetry).
-	// - ModeChallenge / ModeShadow: fail closed with 413 Payload Too Large so padding past
+	// - ModeObserve / ModeDecoyAlert: passive counter + log only (never mutates session telemetry).
+	// - ModeChallenge / ModeBlock / ModeShadow: fail closed with 413 Payload Too Large so padding past
 	//   the JSON decode cap cannot disable watermark detection, without silently shadowing
 	//   a legitimate large payload for 30+ sliding minutes.
 	if rc.BodyOversized {
 		s.srv.incOversizedBody()
 		s.srv.logTelemetry(rc, "oversized_protected_body")
-		if rc.Mode == ModeObserve {
+		if !rc.Mode.enforcesRoutes() {
 			return Decision{Kind: DecisionContinue}
 		}
 		var dbgHdrs map[string]string
@@ -61,7 +61,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 	if rc.BodyTooManyKeys {
 		s.srv.logTelemetry(rc, "too_many_body_fields")
-		if rc.Mode == ModeObserve {
+		if !rc.Mode.enforcesRoutes() {
 			return Decision{Kind: DecisionContinue}
 		}
 		var dbgHdrs map[string]string
@@ -83,7 +83,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 			action = "json_depth_exceeded"
 		}
 		s.srv.logTelemetry(rc, action)
-		if rc.Mode == ModeObserve {
+		if !rc.Mode.enforcesRoutes() {
 			return Decision{Kind: DecisionContinue}
 		}
 		var dbgHdrs map[string]string
@@ -111,7 +111,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 	if res.paddingFlood {
 		s.srv.incWatermarkCollision()
-		if rc.Mode != ModeObserve && rc.SessionHash != "" {
+		if rc.Mode.enforcesRoutes() && rc.SessionHash != "" {
 			sh := rc.Shard
 			if sh == nil {
 				sh = s.srv.shardFor(rc.SessionHash)
@@ -135,6 +135,9 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 				Kind:              DecisionImmediate,
 				ImmediateResponse: s.srv.shadowWriteResponseForRequest(rc, rc.BodyMap, "watermark_alias_padding_flood"),
 			}
+		case ModeBlock:
+			s.srv.markShadowed(rc.SessionHash)
+			return s.srv.blockDecision(rc, "watermark_alias_padding_flood", "watermark_alias_padding_flood")
 		case ModeChallenge:
 			var dbgHdrs map[string]string
 			if s.srv.debugHeaders {
@@ -167,13 +170,16 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 					ImmediateResponse: s.srv.shadowWriteResponseForRequest(rc, rc.BodyMap, "watermark_unidentified_alias:"+res.leakedAlias),
 				}
 			}
+			if rc.Mode == ModeBlock {
+				return s.srv.blockDecision(rc, "watermark_unidentified_alias", "watermark_unidentified_alias:"+res.leakedAlias)
+			}
 			if rc.BodyMalformedForm {
 				return s.rejectMalformedForm(rc)
 			}
 			return Decision{Kind: DecisionContinue}
 		}
 		s.srv.incWatermarkCollision()
-		if rc.Mode != ModeObserve {
+		if rc.Mode.enforcesRoutes() {
 			sh := rc.Shard
 			if sh == nil {
 				sh = s.srv.shardFor(rc.SessionHash)
@@ -195,7 +201,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 		}
 		s.srv.logTelemetry(rc, "watermark_collision", slog.String("defense.leaked_alias", res.leakedAlias))
 
-		if rc.Mode == ModeShadow {
+		if rc.Mode.keepsFromOrigin() {
 			// Settlement reads session decisions, not edge shadow flags. Both sessions
 			// are identified (rc.SessionHash != ""); omit the alias from the decision.
 			s.srv.PublishDecision(ActiveDecision{
@@ -205,6 +211,9 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 				Reason: "watermark_collision",
 				Source: "extproc",
 			})
+			if rc.Mode == ModeBlock {
+				return s.srv.blockDecision(rc, "watermark_collision", "watermark_collision:"+res.leakedAlias)
+			}
 			s.srv.incShadowResponse()
 			return Decision{
 				Kind:              DecisionImmediate,
@@ -220,7 +229,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.BodyMalformedForm {
 		return s.rejectMalformedForm(rc)
 	}
-	if rc.Mode == ModeObserve || !res.rewritten {
+	if !rc.Mode.enforcesRoutes() || !res.rewritten {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.BodyMap = res.normalized
@@ -237,7 +246,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 
 func (s *WatermarkStage) rejectMalformedForm(rc *RequestContext) Decision {
 	s.srv.logTelemetry(rc, "malformed_form_encoding")
-	if rc.Mode == ModeObserve {
+	if !rc.Mode.enforcesRoutes() {
 		return Decision{Kind: DecisionContinue}
 	}
 	var dbgHdrs map[string]string
@@ -255,7 +264,7 @@ func (s *WatermarkStage) rejectMalformedForm(rc *RequestContext) Decision {
 }
 
 func (s *WatermarkStage) OnResponseHeaders(rc *RequestContext) map[string]string {
-	if !s.srv.emitSchemaContractHeader || !rc.IsFormRoute || rc.SessionHash == "" || rc.Mode == ModeObserve {
+	if !s.srv.emitSchemaContractHeader || !rc.IsFormRoute || rc.SessionHash == "" || !rc.Mode.enforcesRoutes() {
 		return nil
 	}
 	contract := s.srv.mintContract(rc.SessionHash, s.srv.persistFields)

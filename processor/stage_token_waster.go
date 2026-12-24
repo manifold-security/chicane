@@ -217,7 +217,7 @@ func tarpitDelayForPage(prof *labyrinthProfile, page int) time.Duration {
 // without returning a 403 that teaches the offensive planner to switch tools, headers, or proxies.
 //
 // Design constraints (learned from live GLM-5.3 / DeepSeek V4.1 red-teaming):
-//   - Only engages in ModeShadow on confirmed canary/watermark/ai_agent sessions hitting exploration/labyrinth paths.
+//   - Only engages in ModeShadow and ModeDecoyAlert on confirmed canary/watermark/ai_agent sessions hitting exploration/labyrinth paths.
 //   - Serves compact (~2KB), realistic, policy-configured multi-hop JSON with HMAC-derived cursors and rotating
 //     sibling breadcrumb paths so anti-honeypot prompts don't flag repeated gibberish.
 //   - Costs <0.05ms CPU and $0 defender LLM cost while draining attacker context & reasoning tokens.
@@ -372,7 +372,7 @@ func (s *TokenWasterStage) recordLabyrinthIntel(rc *RequestContext, decoyID stri
 }
 
 func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
+	if rc == nil || rc.Mode == ModeBlock || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	prof, matchedRoot, isLab := s.matchProfile(rc.Path)
@@ -411,7 +411,7 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		s.srv.recordActorClass(rc.Actor.Class)
 	}
 
-	if rc.Mode != ModeShadow {
+	if !rc.Mode.labyrinthsEnabled() {
 		s.srv.logTelemetry(
 			rc,
 			"labyrinth_observed",
@@ -421,7 +421,7 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		)
 		return Decision{Kind: DecisionContinue}
 	}
-	if enforceRecon {
+	if enforceRecon && rc.Mode == ModeShadow {
 		s.srv.markShadowed(rc.SessionHash)
 	}
 	if prof.format == labyrinthFormatHTMLAutoindex {

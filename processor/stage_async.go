@@ -673,7 +673,7 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 					slog.String("defense.swarm_scope", snap.SwarmScope),
 				)
 			}
-		case s.srv.mode == ModeShadow:
+		case s.srv.mode.keepsFromOrigin():
 			enforced = true
 			s.srv.incAsyncEvalEnforced()
 			s.srv.markShadowed(snap.ClusterKey)

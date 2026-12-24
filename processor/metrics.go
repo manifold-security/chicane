@@ -110,6 +110,7 @@ var (
 		{source: "entity_graph", outcome: "eval_error"},
 		{source: "entity_graph", outcome: "missing_account"},
 		{source: "patient_zero", outcome: "voided"},
+		{source: "block", outcome: "enforced"},
 	}
 	knownAsyncEvalEvents = []string{
 		"enforced",
