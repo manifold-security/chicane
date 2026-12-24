@@ -91,6 +91,12 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if rc.RequestArrivedAt.IsZero() {
 		rc.RequestArrivedAt = time.Now()
 	}
+	if rc.LurePlacement == "" {
+		if lp := s.extractLurePlacementForRequest(rc); lp != "" {
+			rc.LurePlacement = lp
+			rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		}
+	}
 	sh := s.shardFor(rc.SessionHash)
 	rc.Shard = sh
 

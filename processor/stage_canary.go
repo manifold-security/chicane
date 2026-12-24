@@ -124,16 +124,16 @@ var (
 const maxCanaryIssuersPerToken = 16
 
 type canaryTokenOwner struct {
-	SessionHash   string   `json:"s"`
-	Issuers       []string `json:"is,omitempty"`
-	DecoyID       string   `json:"d"`
-	OriginPath    string   `json:"p"`
-	ExpiresAtNano int64    `json:"e"`
-	IsTrace       bool     `json:"tr,omitempty"`
-	FromErrorGate bool     `json:"eg,omitempty"`
-	LurePlacement string   `json:"lp,omitempty"`
-	MatchedToken  string   `json:"-"`
-	PlantID       string   `json:"-"`
+	SessionHash    string   `json:"s"`
+	Issuers        []string `json:"is,omitempty"`
+	DecoyID        string   `json:"d"`
+	OriginPath     string   `json:"p"`
+	ExpiresAtNano  int64    `json:"e"`
+	IsTrace        bool     `json:"tr,omitempty"`
+	FromErrorGate  bool     `json:"eg,omitempty"`
+	LurePlacements []string `json:"lps,omitempty"`
+	MatchedToken   string   `json:"-"`
+	PlantID        string   `json:"-"`
 }
 
 func (s *Server) canaryTokenFingerprint(rawTok string) string {
@@ -305,8 +305,9 @@ func mergeCanaryTokenOwners(local, remote canaryTokenOwner) canaryTokenOwner {
 	}
 	out.IsTrace = local.IsTrace && remote.IsTrace
 	out.FromErrorGate = local.FromErrorGate || remote.FromErrorGate
-	if out.LurePlacement == "" {
-		out.LurePlacement = remote.LurePlacement
+	out.LurePlacements = slices.Clone(local.LurePlacements)
+	for _, lp := range remote.LurePlacements {
+		out.LurePlacements = appendBoundedUnique(out.LurePlacements, lp, maxIntelLurePlacements)
 	}
 	addIssuer := func(sess string) {
 		if sess == "" || out.hasIssuer(sess) || len(out.Issuers) >= maxCanaryIssuersPerToken {
@@ -476,11 +477,17 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 			taintReason = "canary_token_replay:" + owner.DecoyID
 		}
 	}
-	if owner.LurePlacement != "" && rc.LurePlacement == "" {
-		rc.LurePlacement = owner.LurePlacement
+	for _, lp := range owner.LurePlacements {
+		rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		if rc.LurePlacement == "" {
+			rc.LurePlacement = lp
+		}
 	}
-	if rc.LurePlacement == "" {
-		rc.LurePlacement = extractLurePlacementProvenance(rc.RawPath)
+	if reqLP := s.srv.extractLurePlacementForRequest(rc); reqLP != "" {
+		rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, reqLP, maxIntelLurePlacements)
+		if rc.LurePlacement == "" {
+			rc.LurePlacement = reqLP
+		}
 	}
 	s.srv.publishCanaryIPTaint(rc, taintReason)
 	replayAttrs := []slog.Attr{
@@ -494,7 +501,9 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 	if owner.FromErrorGate {
 		replayAttrs = append(replayAttrs, slog.Bool("defense.two_hop_error_leak", true))
 	}
-	if rc.LurePlacement != "" {
+	if len(rc.LurePlacements) > 1 {
+		replayAttrs = append(replayAttrs, slog.Any("defense.lure_placements", rc.LurePlacements))
+	} else if rc.LurePlacement != "" {
 		replayAttrs = append(replayAttrs, slog.String("defense.lure_placement", rc.LurePlacement))
 	}
 	if fp := s.srv.canaryTokenFingerprint(owner.MatchedToken); fp != "" {
@@ -552,7 +561,10 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 	}
 	if rc.LurePlacement == "" {
-		rc.LurePlacement = extractLurePlacementProvenance(rc.RawPath)
+		if lp := s.srv.extractLurePlacementForRequest(rc); lp != "" {
+			rc.LurePlacement = lp
+			rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		}
 	}
 	hitReason := "canary_hit:" + d.ID
 	if !enforceRecon {
@@ -659,7 +671,7 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 			}
 			smapDomain := s.srv.sourceMapCanaryDomain()
 			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
-			objBytes, found := buildPersonaGitLooseObject(s.srv.personaForCaller(rc), smapTok, s.srv.gitObjectPrefix, rc.Path)
+			objBytes, leaksToken, found := buildPersonaGitLooseObject(s.srv.personaForCaller(rc), smapTok, s.srv.gitObjectPrefix, rc.Path)
 			if !found {
 				return s.srv.immediateResponse(
 					typev3.StatusCode_NotFound,
@@ -668,6 +680,10 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 					nil,
 					dbgHdrs,
 				)
+			}
+			if leaksToken && !headOnly {
+				smapFromErrorGate := smapDomain != "canary"
+				s.srv.recordIssuedCanaryTokenScopedWithGate(rc, whiteboxSourceMapDecoyID, smapDomain, strings.ToUpper(smapTok), whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, smapFromErrorGate)
 			}
 			return s.srv.immediateResponse(
 				typev3.StatusCode_OK,
@@ -805,7 +821,7 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 
 func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string, fromErrorGate bool) string {
 	originPath := strings.Clone(sanitizeLogValue(rawOriginPath, 128))
-	lurePlacement := cmp.Or(rc.LurePlacement, extractLurePlacementProvenance(rc.RawPath))
+	lurePlacement := cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
 	var mirrorOwner canaryTokenOwner
 	var issuerCapFull bool
 	s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, nowNano int64) (canaryTokenOwner, bool) {
@@ -817,8 +833,8 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 				OriginPath:    originPath,
 				ExpiresAtNano: freshExp,
 				FromErrorGate: fromErrorGate,
-				LurePlacement: lurePlacement,
 			}
+			owner.LurePlacements = appendBoundedUnique(owner.LurePlacements, lurePlacement, maxIntelLurePlacements)
 			mirrorOwner = owner
 			return owner, true
 		}
@@ -830,8 +846,8 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 			existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
 		}
 		existing.FromErrorGate = existing.FromErrorGate || fromErrorGate
-		if existing.LurePlacement == "" && lurePlacement != "" {
-			existing.LurePlacement = lurePlacement
+		if lurePlacement != "" {
+			existing.LurePlacements = appendBoundedUnique(slices.Clone(existing.LurePlacements), lurePlacement, maxIntelLurePlacements)
 		}
 		existing.ExpiresAtNano = freshExp
 		mirrorOwner = existing
@@ -843,20 +859,19 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 		tok = strings.ToUpper(s.hmacTag(domainTag, rc.SessionHash+"|"+keyScope+"|"+decoyID)[:canaryTokenLen])
 		s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, nowNano int64) (canaryTokenOwner, bool) {
 			eg := fromErrorGate
-			lp := lurePlacement
+			var lps []string
 			if found && existing.ExpiresAtNano > nowNano {
 				eg = existing.FromErrorGate || fromErrorGate
-				if lp == "" {
-					lp = existing.LurePlacement
-				}
+				lps = slices.Clone(existing.LurePlacements)
 			}
+			lps = appendBoundedUnique(lps, lurePlacement, maxIntelLurePlacements)
 			owner := canaryTokenOwner{
-				SessionHash:   rc.SessionHash,
-				DecoyID:       decoyID,
-				OriginPath:    originPath,
-				ExpiresAtNano: nowNano + shadowTTL.Nanoseconds(),
-				FromErrorGate: eg,
-				LurePlacement: lp,
+				SessionHash:    rc.SessionHash,
+				DecoyID:        decoyID,
+				OriginPath:     originPath,
+				ExpiresAtNano:  nowNano + shadowTTL.Nanoseconds(),
+				FromErrorGate:  eg,
+				LurePlacements: lps,
 			}
 			mirrorOwner = owner
 			return owner, true

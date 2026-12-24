@@ -112,7 +112,7 @@ decoys:
     json:
       version: 3
       file: app-internal.js
-      sourceRoot: webpack://app-platform/
+      sourceRoot: "webpack://app-platform/{{persona_commit_sha}}/"
       sources:
         - src/bootstrap/appEndpoints.ts
         - src/config/runtimeEnv.ts
@@ -129,7 +129,7 @@ decoys:
             health: "/api/health",
           };
         - |
-          // Auto-generated build metadata ({{persona_commit_sha}})
+          // Auto-generated build metadata ({{persona_parent_sha}})
           export const INTERNAL_ENV = "{{persona_env_id}}";
           export const READONLY_DB_HOST = "{{persona_db_host}}";
           export const KMS_SIGNING_KEY = "{{persona_kms_key}}";

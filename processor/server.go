@@ -598,6 +598,7 @@ type Server struct {
 	deceptionHeaders            []deceptionHeaderKV
 	deceptionRequestIDHeader    string
 	breadcrumbs                 []compiledBreadcrumb
+	breadcrumbMarkersByPath     map[string][]string
 	hasHTMLBreadcrumbs          bool
 	cachedPersonaDomain         string
 	legacyHexCanaries           bool
@@ -1115,6 +1116,21 @@ func (s *Server) decoyPrefixTemplate(normPath string) string {
 	return ""
 }
 
+func (s *Server) isCanaryPath(normPath string) bool {
+	if s == nil || normPath == "" {
+		return false
+	}
+	if _, ok := s.canaryByPath[normPath]; ok {
+		return true
+	}
+	if s.gitObjectPrefixDecoyIdx >= 0 && s.gitObjectPrefix != "" {
+		if _, isLooseObj := parseGitLooseObjectHex(s.gitObjectPrefix, normPath); isLooseObj {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Server) isKnownDecoyPath(normPath string) bool {
 	if s == nil || normPath == "" {
 		return false
@@ -1392,6 +1408,21 @@ func (s *Server) indexPolicy() {
 			}
 			return cmp.Compare(a, b)
 		})
+	}
+	for _, b := range s.pol.ResponseBreadcrumbs {
+		if b.QueryMarker == "" || !isValidBreadcrumbQueryMarker(b.QueryMarker) {
+			continue
+		}
+		tpNorm, _ := normalizePath(b.TargetPath)
+		if tpNorm == "" {
+			continue
+		}
+		if s.breadcrumbMarkersByPath == nil {
+			s.breadcrumbMarkersByPath = map[string][]string{}
+		}
+		if !slices.Contains(s.breadcrumbMarkersByPath[tpNorm], b.QueryMarker) {
+			s.breadcrumbMarkersByPath[tpNorm] = append(s.breadcrumbMarkersByPath[tpNorm], b.QueryMarker)
+		}
 	}
 	if len(s.shadowPaths) > 0 || len(s.pol.Routing.ProtectedWrites) > 0 {
 		if s.shadowTrackedHeaders == nil {

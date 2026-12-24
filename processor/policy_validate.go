@@ -1173,7 +1173,7 @@ func (p *PolicySubset) Validate() error {
 			break
 		}
 	}
-	if err := validatePrefixDecoys(p, decoyPathOwner); err != nil {
+	if err := validatePrefixDecoys(p, decoyPathOwner, hasLabyrinthDecoy); err != nil {
 		return err
 	}
 	if err := validateResponseBreadcrumbs(p, decoyPathOwner, entryDecoyTypeByPath, secondaryDecoyPaths, intentProbeCallbacks, hasLabyrinthDecoy); err != nil {
@@ -1771,7 +1771,41 @@ func isValidGraphQLFieldIdentifier(s string) bool {
 	return true
 }
 
-func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string) error {
+func templateCanOverlapPrefix(tmplNorm, prefix string) bool {
+	if !isTemplatePath(tmplNorm) {
+		return false
+	}
+	tmplSegs, err := parseTemplateSegments(tmplNorm)
+	if err != nil || len(tmplSegs) == 0 {
+		return false
+	}
+	pfxSegs := strings.Split(strings.TrimPrefix(prefix, "/"), "/")
+	if len(tmplSegs) < len(pfxSegs) {
+		return false
+	}
+	for i, ps := range pfxSegs {
+		ts := tmplSegs[i]
+		if ts != "*" && ts != ps {
+			return false
+		}
+	}
+	return true
+}
+
+func rawPrefixOverlapsDecoyPrefix(rawPref, decoyPrefix string) bool {
+	if rawPref == "" {
+		return false
+	}
+	if rawPref == "/" {
+		return true
+	}
+	// Runtime checks strings.HasPrefix(path, rawPref) for paths equal to decoyPrefix or decoyPrefix+"/*".
+	return strings.HasPrefix(decoyPrefix, rawPref) ||
+		strings.HasPrefix(decoyPrefix+"/", rawPref) ||
+		strings.HasPrefix(rawPref, decoyPrefix+"/")
+}
+
+func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string, hasJSONLabyrinth bool) error {
 	type prefixSpec struct {
 		decoyIdx int
 		decoyID  string
@@ -1823,15 +1857,23 @@ func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string) err
 				return fmt.Errorf("decoys[%d] (%q) %s prefix %q shadows decoy %q path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, owner, path)
 			}
 		}
+		if !hasJSONLabyrinth {
+			for _, hp := range defaultWasterHopPaths {
+				hpNorm, _ := normalizePath(hp)
+				if underPrefix(a.prefix, hpNorm) {
+					return fmt.Errorf("decoys[%d] (%q) %s prefix %q overlaps with implicit default labyrinth hop %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, hpNorm)
+				}
+			}
+		}
 		for _, pw := range p.Routing.ProtectedWrites {
 			pwNorm, _ := normalizePath(pw.Path)
-			if underPrefix(a.prefix, pwNorm) {
+			if underPrefix(a.prefix, pwNorm) || templateCanOverlapPrefix(pwNorm, a.prefix) {
 				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.protected_writes path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, pw.Path)
 			}
 		}
 		for _, ta := range p.Routing.TrackedActions {
 			taNorm, _ := normalizePath(ta.Path)
-			if underPrefix(a.prefix, taNorm) {
+			if underPrefix(a.prefix, taNorm) || templateCanOverlapPrefix(taNorm, a.prefix) {
 				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.tracked_actions path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, ta.Path)
 			}
 		}
@@ -1842,14 +1884,12 @@ func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string) err
 			}
 		}
 		for _, fp := range p.Routing.FormRenderPrefixes {
-			fpTrim := strings.TrimRight(fp, "/")
-			if fpTrim != "" && (underPrefix(a.prefix, fpTrim) || underPrefix(fpTrim, a.prefix)) {
+			if rawPrefixOverlapsDecoyPrefix(fp, a.prefix) {
 				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.form_render_prefixes entry %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, fp)
 			}
 		}
 		for _, sp := range p.Routing.StaticPrefixes {
-			spTrim := strings.TrimRight(sp, "/")
-			if spTrim != "" && (underPrefix(a.prefix, spTrim) || underPrefix(spTrim, a.prefix)) {
+			if rawPrefixOverlapsDecoyPrefix(sp, a.prefix) {
 				return fmt.Errorf("decoys[%d] (%q) %s prefix %q collides with routing.static_prefixes entry %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, sp)
 			}
 		}
@@ -1870,6 +1910,11 @@ func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string) err
 				bpNorm, _ := normalizePath(bp)
 				if underPrefix(a.prefix, bpNorm) {
 					return fmt.Errorf("decoys[%d] (%q) %s prefix %q shadows response_breadcrumbs %q path %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, b.ID, bp)
+				}
+			}
+			for _, bpp := range b.PathPrefixes {
+				if rawPrefixOverlapsDecoyPrefix(bpp, a.prefix) {
+					return fmt.Errorf("decoys[%d] (%q) %s prefix %q overlaps response_breadcrumbs %q path_prefixes %q", a.decoyIdx, a.decoyID, a.kind, a.prefix, b.ID, bpp)
 				}
 			}
 		}

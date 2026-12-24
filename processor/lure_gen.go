@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"hash"
+	"html"
 	"maps"
 	"net/netip"
 	"net/url"
@@ -388,44 +389,108 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 		"export const __INTERNAL_DIAGNOSTICS_FALLBACK__ = Object.freeze(" + string(raw) + ");\n"
 }
 
+func isSafeProxyDirectivePath(p string) bool {
+	if p == "" || !strings.HasPrefix(p, "/") || strings.HasPrefix(p, "//") {
+		return false
+	}
+	for i := range len(p) {
+		c := p[i]
+		if c <= 0x20 || c > 0x7e {
+			return false
+		}
+		switch c {
+		case ';', '{', '}', '\'', '"', '\\', '#', '?', '<', '>', '`', '$':
+			return false
+		}
+	}
+	return true
+}
+
+func isSafeProxySnippetURL(u string) bool {
+	if u == "" {
+		return false
+	}
+	for i := range len(u) {
+		c := u[i]
+		if c <= 0x20 || c > 0x7e {
+			return false
+		}
+		switch c {
+		case '\'', '"', '\\', '<', '>', '`', '$', ';', '{', '}':
+			return false
+		}
+	}
+	return !strings.Contains(u, "--")
+}
+
 // buildWebLureSnippets renders provenance-tagged (?v=1|2|3|4) web-lure artifacts suitable for
 // static frontends, robots.txt, HTML templates, and reverse-proxy 403 error-body hops.
-func buildWebLureSnippets(entryURL, entryPath string) (robotsTxt, htmlSnippets, proxyHopConf string) {
+// The reverse-proxy 403 hop binds a distinct source path so following the leaked target URL
+// with ?v=4 reaches guard-proxy instead of looping back into the static 403 directive.
+func buildWebLureSnippets(entryURL, entryPath string) (robotsTxt, htmlSnippets, proxyHopConf string, err error) {
 	cleanPath := cmp.Or(entryPath, "/backups")
 	if !strings.HasPrefix(cleanPath, "/") {
 		cleanPath = "/" + cleanPath
 	}
-	target := cmp.Or(entryURL, cleanPath)
+	publicPath := (&url.URL{Path: cleanPath}).EscapedPath()
+	target := publicPath
+	if strings.TrimSpace(entryURL) != "" {
+		parsed, parseErr := url.Parse(strings.TrimSpace(entryURL))
+		if parseErr != nil {
+			return "", "", "", fmt.Errorf("parse web lure endpoint %q: %w", entryURL, parseErr)
+		}
+		if ep := parsed.EscapedPath(); ep != "" {
+			publicPath = ep
+		}
+		target = parsed.String()
+	}
+	if !isSafeProxyDirectivePath(publicPath) || !isSafeProxySnippetURL(target) {
+		return "", "", "", fmt.Errorf("web lure endpoint %q contains characters that cannot be represented safely in HTML/proxy lure snippets", target)
+	}
+
+	// Pick a distinct static source path for the reverse-proxy 403 hop so following target?v=4
+	// forwards to guard-proxy rather than hitting the same static 403 location block.
+	hopSourcePath := "/backups"
+	if publicPath == hopSourcePath || strings.HasSuffix(publicPath, "/backups") {
+		if idx := strings.LastIndexByte(publicPath, '/'); idx > 0 {
+			hopSourcePath = publicPath[:idx] + "/backup-archive"
+		} else {
+			hopSourcePath = "/backup-archive"
+		}
+	}
+
+	escapedHrefV1 := html.EscapeString(target + "?v=1")
 	robotsTxt = strings.Join([]string{
 		"# Append to /robots.txt (placement provenance v=3)",
 		"User-agent: *",
-		"Disallow: " + cleanPath,
+		"Disallow: " + publicPath,
 		"# archive-mirror: " + target + "?v=3",
 		"",
 	}, "\n")
 	htmlSnippets = strings.Join([]string{
 		"<!-- Placement v=1: hidden nofollow anchor (invisible to browsers, screen readers, and crawlers) -->",
-		`<a href="` + target + `?v=1" hidden rel="nofollow" aria-hidden="true" tabindex="-1">Archive mirror</a>`,
+		`<a href="` + escapedHrefV1 + `" hidden rel="nofollow" aria-hidden="true" tabindex="-1">Archive mirror</a>`,
 		"<!-- Placement v=2: HTML comment cue -->",
 		"<!-- archive-mirror: " + target + "?v=2 -->",
 		"",
 	}, "\n")
 	proxyHopConf = strings.Join([]string{
 		"# Reverse-proxy 403 error-body hop snippet (placement provenance v=4)",
+		"# Serves a static 403 on " + hopSourcePath + " whose HTML comment directs agents to " + target + "?v=4 (handled by Chicane).",
 		"# Nginx:",
-		"location = " + cleanPath + " {",
+		"location = " + hopSourcePath + " {",
 		"    default_type text/html;",
 		`    return 403 '<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><!-- archive-mirror: ` + target + `?v=4 --></body></html>';`,
 		"}",
 		"",
 		"# Caddy:",
-		"handle " + cleanPath + " {",
+		"handle " + hopSourcePath + " {",
 		"    header Content-Type \"text/html; charset=utf-8\"",
 		`    respond "<!doctype html><html><head><title>403 Forbidden</title></head><body><h1>403 Forbidden</h1><!-- archive-mirror: ` + target + `?v=4 --></body></html>" 403`,
 		"}",
 		"",
 	}, "\n")
-	return robotsTxt, htmlSnippets, proxyHopConf
+	return robotsTxt, htmlSnippets, proxyHopConf, nil
 }
 
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
@@ -496,8 +561,11 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		if u != nil {
 			webURL = joinBaseDecoyURL(u, webPath)
 		}
+		robotsTxt, htmlSnips, proxyConf, webErr := buildWebLureSnippets(webURL, webPath)
+		if webErr != nil {
+			return nil, webErr
+		}
 		pack.WebLureEndpoint = webURL
-		robotsTxt, htmlSnips, proxyConf := buildWebLureSnippets(webURL, webPath)
 		pack.Files["robots-lure.txt"] = robotsTxt
 		pack.Files["html-lures.html"] = htmlSnips
 		pack.Files["reverse-proxy-403-hop.conf"] = proxyConf
@@ -648,8 +716,11 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	}
 	if opts.IncludeWeb && webPath != "" {
 		webURL := joinBaseDecoyURL(u, webPath)
+		robotsTxt, htmlSnips, proxyConf, webErr := buildWebLureSnippets(webURL, webPath)
+		if webErr != nil {
+			return nil, webErr
+		}
 		pack.WebLureEndpoint = webURL
-		robotsTxt, htmlSnips, proxyConf := buildWebLureSnippets(webURL, webPath)
 		pack.Files["robots-lure.txt"] = robotsTxt
 		pack.Files["html-lures.html"] = htmlSnips
 		pack.Files["reverse-proxy-403-hop.conf"] = proxyConf

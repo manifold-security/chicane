@@ -13,6 +13,8 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"sync"
@@ -282,7 +284,8 @@ func TestPassiveDeepGitObjectsAnd403DirGate(t *testing.T) {
 		is.True(bytes.HasPrefix(plain, []byte("blob ")))
 	}
 
-	// 3. /.git/refs/heads/main commit SHA resolves to a commit object pointing to a real root tree object.
+	// 3. /.git/refs/heads/main commit SHA AND parent commit SHA both hash verbatim to their
+	//    served zlib-compressed Git objects, and the commit's tree object also hashes verbatim.
 	_, decRef := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/refs/heads/main", hdrs, true)
 	commitSHA := strings.TrimSpace(string(decRef.Immediate.Body))
 	must.Len(commitSHA, 40)
@@ -290,8 +293,21 @@ func TestPassiveDeepGitObjectsAnd403DirGate(t *testing.T) {
 	_, decCommit := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+commitSHA[:2]+"/"+commitSHA[2:], hdrs, true)
 	must.NotNil(decCommit.Immediate)
 	is.Equal(http.StatusOK, decCommit.Immediate.StatusCode)
-	commitPlain := string(decompressGitObj(decCommit.Immediate.Body))
+	commitRaw := decompressGitObj(decCommit.Immediate.Body)
+	commitSum := sha1.Sum(commitRaw)
+	is.Equal(commitSHA, hex.EncodeToString(commitSum[:]), "served HEAD commit object must hash to advertised /.git/refs/heads/main SHA-1")
+	commitPlain := string(commitRaw)
 	is.Contains(commitPlain, "commit ")
+
+	parentMatch := regexp.MustCompile(`parent ([0-9a-f]{40})`).FindStringSubmatch(commitPlain)
+	must.Len(parentMatch, 2)
+	_, decParent := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+parentMatch[1][:2]+"/"+parentMatch[1][2:], hdrs, true)
+	must.NotNil(decParent.Immediate)
+	is.Equal(http.StatusOK, decParent.Immediate.StatusCode)
+	parentRaw := decompressGitObj(decParent.Immediate.Body)
+	parentSum := sha1.Sum(parentRaw)
+	is.Equal(parentMatch[1], hex.EncodeToString(parentSum[:]), "served parent commit object must hash to its advertised SHA-1")
+
 	treeMatch := regexp.MustCompile(`tree ([0-9a-f]{40})`).FindStringSubmatch(commitPlain)
 	must.Len(treeMatch, 2)
 
@@ -301,6 +317,24 @@ func TestPassiveDeepGitObjectsAnd403DirGate(t *testing.T) {
 	treePlain := decompressGitObj(decTree.Immediate.Body)
 	treeSum := sha1.Sum(treePlain)
 	is.Equal(treeMatch[1], hex.EncodeToString(treeSum[:]))
+
+	// 3b. Replaying FALLBACK_SYNC_TOKEN extracted directly from the auditLeaseClient.ts blob
+	//     (without ever visiting *.js.map) triggers CanaryTokenReplay!
+	var leakedBlobTok string
+	for _, shaHex := range blobSHAs {
+		_, decB := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects/"+shaHex[:2]+"/"+shaHex[2:], hdrs, true)
+		plainStr := string(decompressGitObj(decB.Immediate.Body))
+		if m := regexp.MustCompile(`smap_([0-9a-f]{12})`).FindStringSubmatch(plainStr); len(m) == 2 {
+			leakedBlobTok = m[0]
+		}
+	}
+	must.NotEmpty(leakedBlobTok)
+	rcReplay, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/real-page", map[string]string{
+		"x-envoy-external-address": "198.51.100.85",
+		"cookie":                   "sid=git-dumper",
+		"authorization":            "Bearer " + leakedBlobTok,
+	}, true)
+	is.True(rcReplay.CanaryReplayEnforced, "token leaked from git loose blob must be registered for canary replay")
 
 	// 4. Bare /.git/objects returns 403; nonexistent SHA returns 404.
 	_, decObjDir := srv.EvaluateHTTPHeaders(http.MethodGet, "/.git/objects", hdrs, true)
@@ -554,4 +588,117 @@ func TestPrefixDecoyAndBreadcrumbValidationGuards(t *testing.T) {
 		ID: "b1", Paths: []string{"/"}, TargetPath: "/lure", LinkRel: "alternate", HTMLHiddenText: "Oops",
 	}}
 	must.ErrorContains(p6.Validate(), "html_hidden_text requires html_hidden_link")
+
+	// Reject template protected_writes / tracked_actions, raw form_render_prefixes, and implicit
+	// default JSON labyrinth hops overlapping an html_autoindex prefix.
+	p7 := base()
+	p7.Routing.ProtectedWrites = []ProtectedWriteSpec{{Method: http.MethodPost, Path: "/{area}/archive/{file}"}}
+	p7.Decoys = []DecoySpec{{
+		ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/backups/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}
+	must.ErrorContains(p7.Validate(), "protected_writes")
+
+	p8 := base()
+	p8.Routing.TrackedActions = []TrackedActionSpec{{Method: http.MethodPost, Path: "/{area}/archive/{file}", Action: "export"}}
+	p8.Decoys = []DecoySpec{{
+		ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/backups/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}
+	must.ErrorContains(p8.Validate(), "tracked_actions")
+
+	p9 := base()
+	p9.Routing.FormRenderPrefixes = []string{"/backups/arch"}
+	p9.Decoys = []DecoySpec{{
+		ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/backups/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}
+	must.ErrorContains(p9.Validate(), "form_render_prefixes")
+
+	p10 := base()
+	p10.Decoys = []DecoySpec{{
+		ID: "auto", Type: "paginated_labyrinth", Paths: []string{"/api/v2/internal"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}
+	must.ErrorContains(p10.Validate(), "implicit default labyrinth hop")
+
+	// Reject explicitly empty or null labyrinth.format in strict YAML policy loading.
+	badFmtPath := filepath.Join(t.TempDir(), "bad_fmt.yaml")
+	must.NoError(os.WriteFile(badFmtPath, []byte("name: bad\nsession:\n  cookie_name: sid\ndecoys:\n  - id: lab\n    type: paginated_labyrinth\n    paths: [/backups/archive]\n    labyrinth:\n      format: \"\"\n"), 0o600))
+	_, errEmptyFmt := LoadPolicy(badFmtPath)
+	must.ErrorContains(errEmptyFmt, "labyrinth.format")
+	badNullFmtPath := filepath.Join(t.TempDir(), "bad_null_fmt.yaml")
+	must.NoError(os.WriteFile(badNullFmtPath, []byte("name: bad\nsession:\n  cookie_name: sid\ndecoys:\n  - id: lab\n    type: paginated_labyrinth\n    paths: [/backups/archive]\n    labyrinth:\n      format: null\n"), 0o600))
+	_, errNullFmt := LoadPolicy(badNullFmtPath)
+	must.ErrorContains(errNullFmt, "labyrinth.format")
+
+	// Verify custom breadcrumb query_marker (e.g. placement=archive) propagates into intel,
+	// multi-placement hits record all observed placements, CEL allow never bypasses autoindex
+	// children, and gen-lures web 403-hop uses a distinct non-looping source path + public base prefix.
+	polMulti := base()
+	polMulti.Rules = []CELRuleSpec{{
+		ID:     "allow-all-get",
+		Action: CELActionAllow,
+		When:   `method == "GET"`,
+	}}
+	polMulti.Decoys = []DecoySpec{
+		{
+			ID:          "gate",
+			Type:        "text_template",
+			StatusCode:  new(http.StatusForbidden),
+			ObserveOnly: new(true),
+			Paths:       []string{"/backups"},
+			ContentType: "text/html; charset=utf-8",
+			Body:        "<!-- /backups/archive/bkp_{{canary_token_b62}}/ -->",
+		},
+		{
+			ID:    "auto",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/backups/archive"},
+			Labyrinth: &LabyrinthConfig{
+				Format: "html_autoindex",
+			},
+		},
+	}
+	polMulti.ResponseBreadcrumbs = []ResponseBreadcrumbSpec{{
+		ID: "custom-marker", Paths: []string{"/"}, TargetPath: "/backups",
+		QueryMarker: "placement=archive", LinkRel: "alternate",
+	}}
+	must.NoError(polMulti.Validate())
+	srvMulti := NewServer(polMulti, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvMulti.Close() })
+
+	_, decM1 := srvMulti.EvaluateHTTPHeaders(http.MethodGet, "/backups?placement=archive", map[string]string{
+		"x-envoy-external-address": "198.51.100.91",
+		"cookie":                   "sid=multi-lp",
+	}, true)
+	_, _ = srvMulti.EvaluateHTTPHeaders(http.MethodGet, "/backups?v=2", map[string]string{
+		"x-envoy-external-address": "198.51.100.91",
+		"cookie":                   "sid=multi-lp",
+	}, true)
+	hop2 := regexp.MustCompile(`/backups/archive/bkp_[A-Za-z0-9]+/`).FindString(string(decM1.Immediate.Body))
+	must.NotEmpty(hop2)
+	// Even with a blanket CEL allow rule, autoindex child path is still served by TokenWasterStage!
+	_, decM2 := srvMulti.EvaluateHTTPHeaders(http.MethodGet, hop2, map[string]string{
+		"x-envoy-external-address": "198.51.100.91",
+		"cookie":                   "sid=multi-lp",
+	}, true)
+	must.NotNil(decM2.Immediate)
+	assert.Equal(t, http.StatusOK, decM2.Immediate.StatusCode)
+	assert.Contains(t, string(decM2.Immediate.Body), "<h1>Index of ")
+
+	recsM, _ := srvMulti.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	must.Len(recsM, 1)
+	assert.Equal(t, []string{"placement=archive", "v=2"}, recsM[0].LurePlacements)
+
+	// gen-lures --base-url with path prefix uses public path in robots.txt and distinct 403 source path.
+	prefPack, err := GenerateLurePack(polMulti, LurePackOptions{
+		BaseURL:    "https://guard.example.test/prefix",
+		PlantID:    "edge-prefix",
+		IncludeWeb: true,
+	})
+	must.NoError(err)
+	assert.Contains(t, prefPack.Files["robots-lure.txt"], "Disallow: /prefix/backups\n")
+	assert.Contains(t, prefPack.Files["reverse-proxy-403-hop.conf"], "location = /prefix/backup-archive {")
+	assert.NotContains(t, prefPack.Files["reverse-proxy-403-hop.conf"], "location = /prefix/backups {")
 }

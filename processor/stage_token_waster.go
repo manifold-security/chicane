@@ -290,6 +290,14 @@ func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage 
 	}
 }
 
+func (s *TokenWasterStage) isRegisteredPath(normPath string) bool {
+	if s == nil || normPath == "" {
+		return false
+	}
+	_, _, ok := s.matchProfile(normPath)
+	return ok
+}
+
 func (s *TokenWasterStage) matchProfile(normPath string) (prof *labyrinthProfile, matchedRoot string, ok bool) {
 	if p, exact := s.profiles[normPath]; exact {
 		if p.format == labyrinthFormatHTMLAutoindex {
@@ -365,7 +373,10 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 		rc.TrapDepth = depth
 	}
 	if rc.LurePlacement == "" {
-		rc.LurePlacement = extractLurePlacementProvenance(rc.RawPath)
+		if lp := s.srv.extractLurePlacementForRequest(rc); lp != "" {
+			rc.LurePlacement = lp
+			rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		}
 	}
 
 	// Touching a labyrinth endpoint is a zero-FP canary signal, except on cross-origin or
@@ -405,7 +416,7 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	if enforceRecon {
 		s.srv.markShadowed(rc.SessionHash)
-		if prof.format == labyrinthFormatHTMLAutoindex && !rc.CanaryReplayEnforced {
+		if !rc.CanaryReplayEnforced {
 			s.srv.publishCanaryIPTaint(rc, "labyrinth_hit:"+prof.decoyID)
 		} else {
 			s.srv.recordAttackerIntelDepth(rc, rc.TrapDepth)

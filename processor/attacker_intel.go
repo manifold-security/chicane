@@ -312,10 +312,11 @@ func appendBoundedUnique(dst []string, val string, maxItems int) []string {
 	return append(dst, val)
 }
 
-// extractLurePlacementProvenance scans rawPath's query string without allocating a url.Values map
-// and returns a normalized placement provenance tag ("v=<val>" or "lure=<val>") when a short safe
-// marker is present.
-func extractLurePlacementProvenance(rawPath string) string {
+// extractLurePlacementProvenance scans rawPath's query string without allocating a url.Values map.
+// When configuredMarkers is non-empty (exact key=value pairs configured on response_breadcrumbs
+// targeting this destination path), any matching configured marker is returned first; otherwise
+// standard lure placement keys ("v=<val>" or "lure=<val>", value 1..32 safe chars) are matched.
+func extractLurePlacementProvenance(rawPath string, configuredMarkers ...string) string {
 	_, query, ok := strings.Cut(rawPath, "?")
 	if !ok || query == "" {
 		return ""
@@ -323,9 +324,16 @@ func extractLurePlacementProvenance(rawPath string) string {
 	if len(query) > maxLabyrinthQueryLen {
 		query = query[:maxLabyrinthQueryLen]
 	}
+	var stdMatch string
 	for part := range strings.SplitSeq(query, "&") {
+		if len(configuredMarkers) > 0 && slices.Contains(configuredMarkers, part) {
+			return part
+		}
+		if stdMatch != "" {
+			continue
+		}
 		k, v, hasEq := strings.Cut(part, "=")
-		if !hasEq || (k != "v" && k != "lure") || len(v) == 0 || len(v) > 24 {
+		if !hasEq || (k != "v" && k != "lure") || len(v) == 0 || len(v) > 32 {
 			continue
 		}
 		valid := true
@@ -337,10 +345,22 @@ func extractLurePlacementProvenance(rawPath string) string {
 			}
 		}
 		if valid {
-			return k + "=" + v
+			stdMatch = k + "=" + v
 		}
 	}
-	return ""
+	return stdMatch
+}
+
+func (s *Server) extractLurePlacementForRequest(rc *RequestContext) string {
+	if rc == nil || rc.RawPath == "" {
+		return ""
+	}
+	if s != nil && len(s.breadcrumbMarkersByPath) > 0 {
+		if markers := s.breadcrumbMarkersByPath[rc.Path]; len(markers) > 0 {
+			return extractLurePlacementProvenance(rc.RawPath, markers...)
+		}
+	}
+	return extractLurePlacementProvenance(rc.RawPath)
 }
 
 func formatHumanIntelReason(reason string) string {
@@ -440,7 +460,7 @@ func (s *Server) recordAttackerIntelDepth(rc *RequestContext, depth int) {
 	if ipHash == "" {
 		return
 	}
-	lurePlacement := cmp.Or(rc.LurePlacement, extractLurePlacementProvenance(rc.RawPath))
+	lurePlacement := cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
 	st := s.attackerIntel
 	st.mu.Lock()
 	now := time.Now().UTC()
@@ -449,6 +469,13 @@ func (s *Server) recordAttackerIntelDepth(rc *RequestContext, depth int) {
 		if depth > entry.record.TrapDepth {
 			entry.record.TrapDepth = depth
 			changed = true
+		}
+		for _, lp := range rc.LurePlacements {
+			before := len(entry.record.LurePlacements)
+			entry.record.LurePlacements = appendBoundedUnique(entry.record.LurePlacements, lp, maxIntelLurePlacements)
+			if len(entry.record.LurePlacements) != before {
+				changed = true
+			}
 		}
 		if lurePlacement != "" {
 			before := len(entry.record.LurePlacements)
@@ -461,7 +488,13 @@ func (s *Server) recordAttackerIntelDepth(rc *RequestContext, depth int) {
 			if now.After(entry.record.LastSeen) {
 				entry.record.LastSeen = now
 			}
+			// Extend ExpiresAt to a fresh window so Valkey's expMs >= prevScore guard accepts
+			// the updated depth/placement metadata across replicas without incrementing hits.
+			if refreshed := now.Add(st.ttl); refreshed.After(entry.record.ExpiresAt) {
+				entry.record.ExpiresAt = refreshed
+			}
 			enrichIntelRecordSummary(&entry.record)
+			st.entries.Add(ipHash, entry)
 			if st.mirror != nil {
 				st.mirror.DeferWrite(intelMirrorWriteOp{
 					record:   cloneIntelRecord(entry.record),
@@ -512,7 +545,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 			plantID = pid
 		}
 		trapDepth = rc.TrapDepth
-		lurePlacement = cmp.Or(rc.LurePlacement, extractLurePlacementProvenance(rc.RawPath))
+		lurePlacement = cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
 	}
 
 	st := s.attackerIntel
@@ -540,6 +573,11 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		}
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		if rc != nil {
+			for _, lp := range rc.LurePlacements {
+				rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lp, maxIntelLurePlacements)
+			}
+		}
 		rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lurePlacement, maxIntelLurePlacements)
 		enrichIntelRecordSummary(&rec)
 		entry = &attackerIntelEntry{record: rec, localHits: 1}
@@ -560,6 +598,11 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		rec.Reasons = appendBoundedUnique(rec.Reasons, cleanReason, maxIntelReasonsPerEntry)
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		if rc != nil {
+			for _, lp := range rc.LurePlacements {
+				rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lp, maxIntelLurePlacements)
+			}
+		}
 		rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lurePlacement, maxIntelLurePlacements)
 		if rec.JA4 == "" && ja4 != "" {
 			rec.JA4 = ja4
