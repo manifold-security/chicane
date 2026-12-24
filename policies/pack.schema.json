@@ -147,7 +147,11 @@
           "content_type": { "type": "string" },
           "status_code": {
             "type": "integer",
-            "enum": [200, 400, 404, 405, 422]
+            "enum": [200, 400, 401, 403, 404, 405, 422]
+          },
+          "observe_only": {
+            "type": "boolean",
+            "default": false
           },
           "read_only": {
             "type": "boolean",
@@ -354,8 +358,26 @@
                 "maxLength": 256,
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
               },
-              "require_minted_credential": { "type": "boolean", "default": false }
-            }
+              "require_minted_credential": { "type": "boolean", "default": false },
+              "weak_signing_secret": {
+                "type": "string",
+                "minLength": 6,
+                "maxLength": 64,
+                "pattern": "^[!-~](?:[ -~]{4,62}[!-~])$"
+              },
+              "leak_on_unauthorized": { "type": "boolean", "default": false }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "leak_on_unauthorized": { "const": true } },
+                  "required": ["leak_on_unauthorized"]
+                },
+                "then": {
+                  "required": ["weak_signing_secret"]
+                }
+              }
+            ]
           },
           "synthetic_graphql": {
             "type": "object",
@@ -597,9 +619,22 @@
               "not": {
                 "anyOf": [
                   { "required": ["status_code"] },
+                  { "required": ["observe_only"] },
                   { "required": ["read_only"] }
                 ]
               }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status_code": { "enum": [401, 403] }
+              },
+              "required": ["status_code"]
+            },
+            "then": {
+              "properties": { "observe_only": { "const": true } },
+              "required": ["observe_only"]
             }
           },
           {

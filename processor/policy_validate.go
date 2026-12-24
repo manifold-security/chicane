@@ -410,6 +410,7 @@ func (p *PolicySubset) Validate() error {
 		}
 	}
 	seenDecoyIDs := make(map[string]struct{}, len(p.Decoys))
+	seenWeakSecrets := make(map[string]string)
 	templateDecoyIDs := make(map[string]struct{}, len(p.Decoys))
 	decoyPathOwner := make(map[string]string)
 	entryDecoyTypeByPath := make(map[string]string)
@@ -491,6 +492,19 @@ func (p *PolicySubset) Validate() error {
 			}
 			if len(d.SyntheticAuth.ProtectedReadPaths) > maxSyntheticAuthReadPaths {
 				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths count %d exceeds maximum of %d", i, d.ID, len(d.SyntheticAuth.ProtectedReadPaths), maxSyntheticAuthReadPaths)
+			}
+			if d.SyntheticAuth.WeakSigningSecret != "" {
+				ws := d.SyntheticAuth.WeakSigningSecret
+				if ws != strings.TrimSpace(ws) || len(ws) < minSyntheticAuthWeakSecretLen || len(ws) > maxSyntheticAuthWeakSecretLen || hasHTTPControlByte(ws) || !isPrintableASCIISecret(ws) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret must be %d..%d printable ASCII chars without leading/trailing whitespace", i, d.ID, minSyntheticAuthWeakSecretLen, maxSyntheticAuthWeakSecretLen)
+				}
+				if prevID, dup := seenWeakSecrets[ws]; dup {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret duplicates decoy %q (use a distinct secret per synthetic_auth_trap)", i, d.ID, prevID)
+				}
+				seenWeakSecrets[ws] = d.ID
+			}
+			if d.SyntheticAuth.LeakOnUnauthorized && d.SyntheticAuth.WeakSigningSecret == "" {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.leak_on_unauthorized requires synthetic_auth.weak_signing_secret", i, d.ID)
 			}
 		}
 		if d.SyntheticGraphQL != nil {
@@ -721,14 +735,21 @@ func (p *PolicySubset) Validate() error {
 		default:
 			return fmt.Errorf("decoys[%d] (%q) success_status %d must be 200, 201, or 202", i, d.ID, d.SuccessStatus)
 		}
+		if d.ObserveOnly != nil && d.Type != "text_template" && d.Type != "json_template" {
+			return fmt.Errorf("decoys[%d] (%q) observe_only is only valid for text_template or json_template decoys", i, d.ID)
+		}
 		if d.StatusCode != nil {
 			if d.Type != "text_template" && d.Type != "json_template" {
 				return fmt.Errorf("decoys[%d] (%q) status_code is only valid for text_template or json_template decoys", i, d.ID)
 			}
 			switch *d.StatusCode {
 			case http.StatusOK, http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed, http.StatusUnprocessableEntity:
+			case http.StatusUnauthorized, http.StatusForbidden:
+				if d.ObserveOnly == nil || !*d.ObserveOnly {
+					return fmt.Errorf("decoys[%d] (%q) status_code %d requires observe_only: true so unverified first-hop error probes do not taint scanners", i, d.ID, *d.StatusCode)
+				}
 			default:
-				return fmt.Errorf("decoys[%d] (%q) status_code %d must be 200, 400, 404, 405, or 422 (avoid 401/403/429)", i, d.ID, *d.StatusCode)
+				return fmt.Errorf("decoys[%d] (%q) status_code %d must be 200, 400, 401, 403, 404, 405, or 422 (401/403 require observe_only: true)", i, d.ID, *d.StatusCode)
 			}
 		}
 		if d.ReadOnly != nil {

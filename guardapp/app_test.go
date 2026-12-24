@@ -483,6 +483,42 @@ func TestRunVersionAndKongSubcommands(t *testing.T) {
 		is.Positive(seenStructured[0])
 		is.Positive(seenStructured[1])
 	})
+
+	t.Run("validate-policy rejects EXTPROC_HASH_SALT matching synthetic_auth.weak_signing_secret", func(t *testing.T) {
+		must := require.New(t)
+		is := assert.New(t)
+
+		polPath := filepath.Join(t.TempDir(), "weak-jwt-salt-collision.yaml")
+		must.NoError(os.WriteFile(polPath, []byte(`
+name: weak-jwt-salt-collision
+hosts:
+  - example.test
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+decoys:
+  - id: weak-jwt-trap
+    type: synthetic_auth_trap
+    paths: ["/api/token"]
+    synthetic_auth:
+      audience: api.example.test
+      token_prefix: jw_
+      ttl_seconds: 3600
+      weak_signing_secret: collide-with-env-salt-secret-0123
+      protected_read_paths: ["/api/account"]
+`), 0o600))
+
+		t.Setenv("EXTPROC_HASH_SALT", "collide-with-env-salt-secret-0123")
+		var out bytes.Buffer
+		err := Run([]string{"validate-policy", polPath}, &out, Options{})
+		must.Error(err)
+		is.Contains(err.Error(), "weak_signing_secret")
+
+		t.Setenv("EXTPROC_HASH_SALT", "distinct-strong-env-salt-0123456789abcdef")
+		out.Reset()
+		must.NoError(Run([]string{"validate-policy", polPath}, &out, Options{}))
+		is.Contains(out.String(), `OK: policy "weak-jwt-salt-collision"`)
+	})
 }
 
 type stubPolicyRubricEval struct {

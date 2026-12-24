@@ -53,6 +53,10 @@ type NearMissGateConfig struct {
 // SyntheticAuthConfig configures a synthetic_auth_trap decoy that mints structurally valid,
 // watermarked HS256 JWTs on POST and serves persona-coherent fake admin read endpoints when
 // those JWTs are presented (while catching replays on any real route as CanaryTokenReplay).
+// When WeakSigningSecret is set, tokens are signed with that deliberately crackable HS256 key
+// while embedding a strong-HMAC origin tag in the JWT kid header so verbatim replays (medium
+// confidence) and cracked/forged tokens (high confidence, deterministic ai_agent) are
+// distinguished statelessly across replicas.
 type SyntheticAuthConfig struct {
 	Issuer                  string   `json:"issuer"`
 	Audience                string   `json:"audience"`
@@ -61,6 +65,8 @@ type SyntheticAuthConfig struct {
 	ProtectedReadPaths      []string `json:"protected_read_paths"`
 	NextURL                 string   `json:"next_url"`
 	RequireMintedCredential bool     `json:"require_minted_credential,omitempty"`
+	WeakSigningSecret       string   `json:"weak_signing_secret,omitempty"`
+	LeakOnUnauthorized      bool     `json:"leak_on_unauthorized,omitempty"`
 }
 
 // SyntheticGraphQLConfig configures a synthetic_graphql_trap decoy that serves realistic GraphQL
@@ -140,6 +146,7 @@ type DecoySpec struct {
 	Paths                []string                `json:"paths"`
 	ContentType          string                  `json:"content_type"`
 	StatusCode           *int                    `json:"status_code"`
+	ObserveOnly          *bool                   `json:"observe_only,omitempty"`
 	ReadOnly             *bool                   `json:"read_only,omitempty"`
 	Body                 string                  `json:"body"`
 	JSON                 map[string]any          `json:"json"`

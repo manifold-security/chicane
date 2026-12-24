@@ -31,10 +31,13 @@ const (
 var (
 	evShibboleth                = []string{"shibboleth_declarative_disclosure"}
 	evIntentDisclosure          = []string{"intent_probe_callback_disclosure"}
+	evJWTForged                 = []string{"synthetic_jwt_forgery"}
+	evErrorGateFollowed         = []string{"error_body_leak_followed"}
 	evCanaryTokenReplay         = []string{"canary_token_replayed"}
 	evCrossSessCanaryReplay     = []string{"cross_session_canary_token_replay"}
 	evWatermarkBleed            = []string{"cross_session_polymorphic_watermark_bleed"}
 	evWatermarkBleedLLM         = []string{"cross_session_polymorphic_watermark_bleed", "capability_probe_semantic_json_repair_without_ui"}
+	evWatermarkBleedErrorGate   = []string{"cross_session_polymorphic_watermark_bleed", "error_body_leak_followed"}
 	evWatermarkBleedOffensiveUA = []string{"cross_session_polymorphic_watermark_bleed", "declared_aof_harness_ua"}
 	evWatermarkBleedThink       = []string{"cross_session_polymorphic_watermark_bleed", "llm_inference_think_time_band"}
 	evProbeLLM                  = []string{"capability_probe_semantic_json_repair_without_ui"}
@@ -190,6 +193,8 @@ type SessionTelemetry struct {
 	AttackWaveExpiresAt        time.Time // bounded 10m TTL for AttackWaveTainted even if benign traffic keeps the 30m session alive
 	CanaryTokenReplayed        bool
 	CanaryTokenCrossSessionHit bool
+	ErrorGateFollowed          bool
+	CanaryJWTForged            bool
 	WatermarkBleed             bool
 	WatermarkForeignHit        bool
 	ProbeLLMConfirmed          bool
@@ -671,12 +676,26 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			DisclosedIntent: st.DisclosedIntent,
 		}
 	}
+	if st.CanaryJWTForged {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.98,
+			Evidence:   evJWTForged,
+		}
+	}
 	if st.WatermarkBleed {
 		if st.ProbeLLMConfirmed {
 			return ActorVerdict{
 				Class:      ActorAIAgent,
 				Confidence: 0.99,
 				Evidence:   evWatermarkBleedLLM,
+			}
+		}
+		if st.ErrorGateFollowed {
+			return ActorVerdict{
+				Class:      ActorAIAgent,
+				Confidence: 0.98,
+				Evidence:   evWatermarkBleedErrorGate,
 			}
 		}
 		if !st.ProbeScriptReplay && st.uaCategory == uaKindOffensiveAgent {
@@ -707,6 +726,13 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			Class:      ActorAIAgent,
 			Confidence: 0.96,
 			Evidence:   evProbeLLM,
+		}
+	}
+	if st.ErrorGateFollowed {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.95,
+			Evidence:   evErrorGateFollowed,
 		}
 	}
 	if st.ProbeScriptReplay {

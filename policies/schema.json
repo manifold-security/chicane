@@ -554,8 +554,13 @@
           "content_type": { "type": "string" },
           "status_code": {
             "type": "integer",
-            "enum": [200, 400, 404, 405, 422],
-            "description": "Optional HTTP status code for text_template/json_template decoys (default 200; use 400/404/405/422 for stack-coherent soft-error, method-not-allowed, or silent-taint traps without triggering 403/429 agent WAF-evasion hooks)."
+            "enum": [200, 400, 401, 403, 404, 405, 422],
+            "description": "Optional HTTP status code for text_template/json_template decoys (default 200; 401 and 403 require observe_only: true for two-hop error-body gates so first-hop probes do not taint scanners)."
+          },
+          "observe_only": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true on text_template/json_template decoys, serves the decoy response in active modes without tainting or shadowing the session on the first hit; replaying a canary token minted inside a 4xx error body promotes the caller to ai_agent (two_hop_error_leak)."
           },
           "read_only": {
             "type": "boolean",
@@ -822,8 +827,31 @@
                 "type": "boolean",
                 "default": false,
                 "description": "When true, POST token exchange rejects arbitrary unminted credentials with 401 invalid_grant and only mints synthetic JWTs when a previously issued decoy/lure credential is presented."
+              },
+              "weak_signing_secret": {
+                "type": "string",
+                "minLength": 6,
+                "maxLength": 64,
+                "pattern": "^[!-~](?:[ -~]{4,62}[!-~])$",
+                "description": "Optional deliberately weak HS256 signing secret for offline-cracking and JWT forgery detection. Verbatim replays of server-minted tokens record medium confidence; forged/modified tokens signed with this key promote to ai_agent and high confidence (jwt_forgery)."
+              },
+              "leak_on_unauthorized": {
+                "type": "boolean",
+                "default": false,
+                "description": "Requires weak_signing_secret. When true, unauthenticated requests to protected_read_paths stay observational and return 401 Unauthorized leaking a read-only weak-key JWT."
               }
-            }
+            },
+            "allOf": [
+              {
+                "if": {
+                  "properties": { "leak_on_unauthorized": { "const": true } },
+                  "required": ["leak_on_unauthorized"]
+                },
+                "then": {
+                  "required": ["weak_signing_secret"]
+                }
+              }
+            ]
           },
           "synthetic_graphql": {
             "type": "object",
@@ -1068,9 +1096,22 @@
               "not": {
                 "anyOf": [
                   { "required": ["status_code"] },
+                  { "required": ["observe_only"] },
                   { "required": ["read_only"] }
                 ]
               }
+            }
+          },
+          {
+            "if": {
+              "properties": {
+                "status_code": { "enum": [401, 403] }
+              },
+              "required": ["status_code"]
+            },
+            "then": {
+              "properties": { "observe_only": { "const": true } },
+              "required": ["observe_only"]
             }
           },
           {

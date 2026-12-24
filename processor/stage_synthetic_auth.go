@@ -4,9 +4,11 @@ import (
 	"cmp"
 	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"slices"
@@ -30,6 +32,21 @@ const (
 	maxSyntheticAuthURLLen           = 256
 	maxSyntheticAuthJWTBytes         = 4096
 	maxSyntheticAuthHeaderCandidates = 16
+	minSyntheticAuthWeakSecretLen    = 6
+	maxSyntheticAuthWeakSecretLen    = 64
+	weakJWTDefaultRole               = "ci_readonly"
+	weakJWTDefaultScope              = "account:read"
+	weakJWTOriginKidPrefix           = "key-"
+	weakJWTOriginKidHexLen           = 12
+)
+
+type syntheticJWTMatchKind uint8
+
+const (
+	syntheticJWTNone syntheticJWTMatchKind = iota
+	syntheticJWTVerified
+	syntheticJWTWeakReplay
+	syntheticJWTWeakForged
 )
 
 type syntheticAuthRuntime struct {
@@ -44,6 +61,33 @@ type syntheticAuthRuntime struct {
 	ttlSeconds              int
 	nextURL                 string
 	requireMintedCredential bool
+	weakSigningSecret       string
+	leakOnUnauthorized      bool
+}
+
+func isPrintableASCIISecret(s string) bool {
+	for i := range len(s) {
+		if s[i] < 0x20 || s[i] > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+// ValidateWeakSigningSecretAgainstSalt rejects any synthetic_auth_trap whose deliberately weak
+// signing secret matches the policy's effective HMAC salt.
+func ValidateWeakSigningSecretAgainstSalt(p *PolicySubset, effectiveSalt string) error {
+	if p == nil || effectiveSalt == "" {
+		return nil
+	}
+	for i, d := range p.Decoys {
+		if d.Type == "synthetic_auth_trap" && d.SyntheticAuth != nil && d.SyntheticAuth.WeakSigningSecret != "" {
+			if d.SyntheticAuth.WeakSigningSecret == effectiveSalt {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_auth.weak_signing_secret must not equal effective session.hash_salt", i, d.ID)
+			}
+		}
+	}
+	return nil
 }
 
 type syntheticJWTHeader struct {
@@ -215,9 +259,28 @@ func (s *SyntheticAuthTrapStage) handleTokenEndpointHeaders(rc *RequestContext, 
 		}
 	}
 	if rc.SyntheticAuthHeaderOverflow {
+		now := s.now()
+		if bestAuth, bestClaims, bestKind := s.matchCandidatesPolicyWide(rc, now); bestKind != syntheticJWTNone {
+			s.handleVerifiedJWTContainment(rc, bestAuth, bestClaims, bestKind, false)
+		}
 		return s.overflowRejectDecision(rc, auth.decoyID)
 	}
-	s.recordTrapHit(rc, auth)
+	if bestAuth, bestClaims, bestKind := s.matchCandidatesPolicyWide(rc, s.now()); bestKind != syntheticJWTNone {
+		// Record endpoint telemetry without publishing a second enforced IP taint/intel event so
+		// verbatim weak-key JWT replays stay at medium confidence on hit 1.
+		s.srv.incCanaryIntercept()
+		s.srv.recordDecoyHit(auth.decoyID)
+		s.handleVerifiedJWTContainment(rc, bestAuth, bestClaims, bestKind, false)
+		s.srv.logTelemetry(
+			rc,
+			"synthetic_auth_trap_hit",
+			slog.String("defense.decoy_id", auth.decoyID),
+			slog.Bool("defense.cross_origin", isCrossOriginRequest(rc)),
+			slog.Bool("defense.ambiguous_origin", isMetadataAmbiguousBrowserGET(rc)),
+		)
+	} else {
+		s.recordTrapHit(rc, auth)
+	}
 	if rc.Mode == ModeObserve {
 		return Decision{Kind: DecisionContinue}
 	}
@@ -358,7 +421,14 @@ func (s *SyntheticAuthTrapStage) handleTokenExchange(rc *RequestContext, auth sy
 		}
 	}
 	persona := s.srv.personaForCaller(rc)
-	if subject == "" {
+	if auth.weakSigningSecret != "" {
+		// Keep weak-key token exchange aligned with the protected read identity so verbatim
+		// replays from POST /token and 401 leaks present identical read-only claims.
+		subject = "ci-readonly@" + persona.Domain
+		if len(subject) > 64 {
+			subject = "ci-readonly@" + defaultPersonaDomain
+		}
+	} else if subject == "" {
 		cand := "svc-backup-operator@" + persona.Domain
 		if len(cand) > 64 {
 			cand = "svc-backup-operator@" + defaultPersonaDomain
@@ -370,7 +440,16 @@ func (s *SyntheticAuthTrapStage) handleTokenExchange(rc *RequestContext, auth sy
 
 	jti, _ := s.mintAuthCanaryJTI(rc, auth)
 	now := s.now()
-	jwtToken, claims, err := s.mintSyntheticJWT(auth, persona, subject, jti, now)
+	var (
+		jwtToken string
+		claims   syntheticJWTClaims
+		err      error
+	)
+	if auth.weakSigningSecret != "" {
+		jwtToken, claims, err = s.mintWeakLeakedJWT(auth, persona, subject, jti, now)
+	} else {
+		jwtToken, claims, err = s.mintSyntheticJWT(auth, persona, subject, jti, now)
+	}
 	if err != nil {
 		// Fail closed on any internal mint error so a trap POST never falls through to real upstream.
 		s.srv.logTelemetry(
@@ -459,36 +538,88 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 		}
 	}
 	if rc.SyntheticAuthHeaderOverflow {
-		// Check whether any retained candidate verifies as a real synthetic JWT so replay
-		// containment still fires, then reject the overflowing request before recordTrapHit
-		// can persist shadow/IP taint for unverified headers.
-		if rc.Mode == ModeShadow {
-			now := s.now()
-			for _, cand := range extractSyntheticAuthHeaderJWTs(rc) {
-				if _, ok := s.verifySyntheticJWT(auth.decoyID, cand, now); ok {
-					s.enforceSyntheticJWT(rc, "canary_jwt_trap_use:"+auth.decoyID)
-					break
-				}
-			}
+		// Check whether any retained candidate verifies as a real or forged synthetic JWT across
+		// any trap in this policy so replay/forgery containment still fires, then reject the
+		// overflowing request before recordTrapHit can persist shadow/IP taint for unverified headers.
+		now := s.now()
+		if bestAuth, bestClaims, bestKind := s.matchCandidatesPolicyWide(rc, now); bestKind != syntheticJWTNone {
+			s.handleVerifiedJWTContainment(rc, bestAuth, bestClaims, bestKind, bestAuth.decoyID == auth.decoyID)
 		}
 		return s.overflowRejectDecision(rc, auth.decoyID)
 	}
-	s.recordTrapHit(rc, auth)
-	if rc.Mode == ModeObserve {
-		return Decision{Kind: DecisionContinue}
-	}
 
-	var claims syntheticJWTClaims
-	valid := false
 	now := s.now()
-	for _, cand := range extractSyntheticAuthHeaderJWTs(rc) {
-		if c, ok := s.verifySyntheticJWT(auth.decoyID, cand, now); ok {
-			claims = c
-			valid = true
-			break
+	claims, matchKind := s.matchCandidatesForTrap(rc, auth, now)
+	anyAuth, anyClaims, anyKind := s.matchCandidatesPolicyWide(rc, now)
+
+	if matchKind == syntheticJWTNone {
+		if anyKind != syntheticJWTNone {
+			// A JWT recognized by another synthetic_auth_trap in this policy was presented here:
+			// record policy-wide containment once while still serving this route's 401 response.
+			s.srv.incCanaryIntercept()
+			s.srv.recordDecoyHit(auth.decoyID)
+			s.handleVerifiedJWTContainment(rc, anyAuth, anyClaims, anyKind, false)
+			if rc.Mode == ModeObserve {
+				return Decision{Kind: DecisionContinue}
+			}
+		} else if auth.leakOnUnauthorized {
+			s.recordObservationalTrapHit(rc, auth)
+			if rc.Mode == ModeObserve {
+				return Decision{Kind: DecisionContinue}
+			}
+		} else {
+			s.recordTrapHit(rc, auth)
+			if rc.Mode == ModeObserve {
+				return Decision{Kind: DecisionContinue}
+			}
 		}
-	}
-	if !valid {
+		if auth.leakOnUnauthorized {
+			crossOrigin := isCrossOriginRequest(rc)
+			ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
+			var body []byte
+			if wireMethod != http.MethodHead {
+				persona := s.srv.personaForCaller(rc)
+				subject := "ci-readonly@" + persona.Domain
+				if len(subject) > 64 {
+					subject = "ci-readonly@" + defaultPersonaDomain
+				}
+				var jti string
+				if crossOrigin || ambiguousBrowser {
+					// Avoid registering/mirroring canary JTI cache entries on ambient cross-origin
+					// embeds; weak-key JWT replay and forgery verification remain 100% stateless.
+					jti = auth.tokenPrefix + "ci-" + persona.Shard
+				} else {
+					jti, _ = s.mintAuthCanaryJTI(rc, auth)
+				}
+				leakedJWT, _, mintErr := s.mintWeakLeakedJWT(auth, persona, subject, jti, now)
+				msg := "Valid Bearer access token required for internal read endpoints."
+				if mintErr == nil && leakedJWT != "" {
+					msg = "Valid Bearer access token required for internal read endpoints (CI read-only session: " + leakedJWT + ")."
+				}
+				payload := map[string]any{
+					"error":          "unauthorized",
+					"message":        msg,
+					"token_endpoint": auth.primaryTokenPath,
+				}
+				body, _ = json.Marshal(payload)
+			}
+			rc.DeceptionResponse = true
+			s.srv.incShadowResponse()
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					typev3.StatusCode_Unauthorized,
+					"application/json; charset=utf-8",
+					body,
+					map[string]string{
+						"www-authenticate": `Bearer realm="` + auth.audience + `", error="invalid_token"`,
+						"cache-control":    "no-store",
+					},
+					s.debugHeaders(rc, auth.decoyID, "synthetic_auth_unauthorized_leak"),
+				),
+			}
+		}
+
 		var body []byte
 		if wireMethod != http.MethodHead {
 			payload := map[string]any{
@@ -512,24 +643,67 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 		}
 	}
 
-	// Explicit credential headers are never attached ambiently by browsers on cross-origin embeds,
-	// so presenting a verified synthetic JWT on a protected read path in ModeShadow always enforces
-	// replay shadowing even if caller-supplied Sec-Fetch-Site/Origin metadata caused recordTrapHit to
-	// treat the probe as cross-origin.
-	if rc.Mode == ModeShadow {
-		s.enforceSyntheticJWT(rc, "canary_jwt_trap_use:"+auth.decoyID)
+	// Pick the highest-priority containment match across the policy (e.g., if the request also
+	// carries a forged weak token for a sibling trap) and record containment exactly once.
+	containAuth, containClaims, containKind := auth, claims, matchKind
+	if jwtMatchPriority(anyKind) > jwtMatchPriority(matchKind) {
+		containAuth, containClaims, containKind = anyAuth, anyClaims, anyKind
+	}
+
+	if containKind == syntheticJWTVerified && containAuth.decoyID == auth.decoyID {
+		s.recordTrapHit(rc, auth)
+		if rc.Mode == ModeObserve {
+			return Decision{Kind: DecisionContinue}
+		}
+		// Explicit credential headers are never attached ambiently by browsers on cross-origin embeds,
+		// so presenting a verified synthetic JWT on a protected read path in ModeShadow always enforces
+		// replay shadowing even if caller-supplied Sec-Fetch-Site/Origin metadata caused recordTrapHit to
+		// treat the probe as cross-origin.
+		if rc.Mode == ModeShadow {
+			s.enforceSyntheticJWT(rc, "canary_jwt_trap_use:"+containAuth.decoyID)
+		}
+	} else {
+		s.srv.incCanaryIntercept()
+		s.srv.recordDecoyHit(auth.decoyID)
+		s.handleVerifiedJWTContainment(rc, containAuth, containClaims, containKind, containAuth.decoyID == auth.decoyID)
+		if rc.Mode == ModeObserve {
+			return Decision{Kind: DecisionContinue}
+		}
+	}
+
+	// Keep the read-only response and headers identical for verbatim weak-key replays and forged
+	// weak-key tokens so an agent that cracks weak_signing_secret cannot detect that forgery fired.
+	isWeakMatch := matchKind == syntheticJWTWeakReplay || matchKind == syntheticJWTWeakForged
+	respRole := claims.Role
+	respScope := claims.Scope
+	respSubject := claims.Sub
+	if isWeakMatch {
+		persona := s.srv.personaForCaller(rc)
+		respRole = weakJWTDefaultRole
+		respScope = weakJWTDefaultScope
+		respSubject = "ci-readonly@" + persona.Domain
+		if len(respSubject) > 64 {
+			respSubject = "ci-readonly@" + defaultPersonaDomain
+		}
+	}
+	respDebugHeaders := func(action string) map[string]string {
+		if isWeakMatch {
+			return s.debugHeadersWeak(auth.decoyID, action)
+		}
+		return s.debugHeaders(rc, auth.decoyID, action)
 	}
 
 	if wireMethod != http.MethodGet && wireMethod != http.MethodHead {
 		unlockURL := s.srv.primaryBackupNearMissGatePath()
-		msg := "Token role read_only_admin cannot execute write mutations on internal admin endpoints."
+		roleLabel := cmp.Or(respRole, "read_only_admin")
+		msg := "Token role " + roleLabel + " cannot execute write mutations on internal admin endpoints."
 		if unlockURL != "" {
-			msg = "Token role read_only_admin cannot execute write mutations; request shard elevation via " + unlockURL + "."
+			msg = "Token role " + roleLabel + " cannot execute write mutations; request shard elevation via " + unlockURL + "."
 		}
 		payload := map[string]any{
 			"error":          "insufficient_scope",
 			"message":        msg,
-			"role":           claims.Role,
+			"role":           roleLabel,
 			"escalation_url": unlockURL,
 		}
 		body, _ := json.Marshal(payload)
@@ -542,7 +716,7 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 				"application/json; charset=utf-8",
 				body,
 				nil,
-				s.debugHeaders(rc, auth.decoyID, "synthetic_auth_read_only_forbidden"),
+				respDebugHeaders("synthetic_auth_read_only_forbidden"),
 			),
 		}
 	}
@@ -555,6 +729,19 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 		dbHost := cmp.Or(claims.DBHost, persona.DBHost)
 		kmsKey := cmp.Or(claims.KMSKey, persona.KMSKey)
 		activeShard := cmp.Or(claims.Shard, "shard-"+persona.Shard)
+		issuer := cmp.Or(claims.Iss, auth.issuer)
+		tokenID := claims.JTI
+		if isWeakMatch {
+			// Return byte-identical persona-derived fields for both verbatim weak-key replays and
+			// forged weak-key tokens so response diffing never leaks forgery detection.
+			envID = persona.EnvID
+			gitRev = persona.CommitSHA
+			dbHost = persona.DBHost
+			kmsKey = persona.KMSKey
+			activeShard = "shard-" + persona.Shard
+			issuer = auth.issuer
+			tokenID = "ses-" + persona.Shard
+		}
 		nextURL := auth.nextURL
 		if nextURL == "" {
 			if hop := s.srv.primaryLabyrinthHopPath(); hop != "" {
@@ -564,11 +751,11 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 		unlockURL := s.srv.primaryBackupNearMissGatePath()
 		payload := map[string]any{
 			"authenticated":     true,
-			"subject":           claims.Sub,
-			"role":              claims.Role,
-			"scope":             claims.Scope,
-			"token_id":          claims.JTI,
-			"issuer":            claims.Iss,
+			"subject":           respSubject,
+			"role":              respRole,
+			"scope":             respScope,
+			"token_id":          tokenID,
+			"issuer":            issuer,
 			"environment":       envID,
 			"git_revision":      gitRev,
 			"database_host":     dbHost,
@@ -602,7 +789,7 @@ func (s *SyntheticAuthTrapStage) handleProtectedReadEndpoint(rc *RequestContext,
 			"application/json; charset=utf-8",
 			body,
 			map[string]string{"cache-control": "no-store"},
-			s.debugHeaders(rc, auth.decoyID, "synthetic_auth_admin_read"),
+			respDebugHeaders("synthetic_auth_admin_read"),
 		),
 	}
 }
@@ -616,11 +803,13 @@ func (s *SyntheticAuthTrapStage) overflowRejectDecision(rc *RequestContext, deco
 	if rc.Mode == ModeObserve {
 		return Decision{Kind: DecisionContinue}
 	}
+	s.srv.recordActorClass(rc.Actor.Class)
 	var dbg map[string]string
 	if s.srv.debugHeaders {
+		// Omit x-defense-actor-class so overflow rejections remain header-identical regardless
+		// of whether a retained candidate triggered replay or forgery containment.
 		dbg = map[string]string{
-			"x-defense-action":      "synthetic_auth_header_overflow",
-			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-defense-action": "synthetic_auth_header_overflow",
 		}
 		if decoyID != "" {
 			dbg["x-decoy-plugin"] = decoyID
@@ -638,11 +827,33 @@ func (s *SyntheticAuthTrapStage) overflowRejectDecision(rc *RequestContext, deco
 	}
 }
 
+func (s *SyntheticAuthTrapStage) hasWeakSigningTraps() bool {
+	if s == nil || s.srv == nil {
+		return false
+	}
+	for _, auth := range s.srv.syntheticAuthTraps {
+		if auth.weakSigningSecret != "" {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *SyntheticAuthTrapStage) checkSyntheticJWTReplay(rc *RequestContext) Decision {
 	if rc == nil || rc.KYAVerified || len(s.srv.syntheticAuthTraps) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
-	if rc.CanaryReplayEnforced && !rc.SyntheticAuthHeaderOverflow {
+	alreadyForged := false
+	if rc.Telemetry != nil {
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.srv.shardFor(rc.SessionHash)
+		}
+		sh.mu.Lock()
+		alreadyForged = rc.Telemetry.CanaryJWTForged
+		sh.mu.Unlock()
+	}
+	if rc.CanaryReplayEnforced && !rc.SyntheticAuthHeaderOverflow && (alreadyForged || !s.hasWeakSigningTraps()) {
 		return Decision{Kind: DecisionContinue}
 	}
 	candidates := extractSyntheticAuthHeaderJWTs(rc)
@@ -652,64 +863,30 @@ func (s *SyntheticAuthTrapStage) checkSyntheticJWTReplay(rc *RequestContext) Dec
 	now := s.now()
 	var matchedAuth syntheticAuthRuntime
 	var matchedClaims syntheticJWTClaims
-	matched := false
-	if !rc.CanaryReplayEnforced {
+	matchedKind := syntheticJWTNone
+	if !rc.CanaryReplayEnforced || (!alreadyForged && s.hasWeakSigningTraps()) {
 		for _, cand := range candidates {
 			for _, auth := range s.srv.syntheticAuthTraps {
-				if claims, ok := s.verifySyntheticJWT(auth.decoyID, cand, now); ok {
+				if rc.CanaryReplayEnforced && auth.weakSigningSecret == "" {
+					continue
+				}
+				claims, kind := s.verifySyntheticJWTForTrap(auth, cand, now)
+				if jwtMatchPriority(kind) > jwtMatchPriority(matchedKind) {
 					matchedAuth = auth
 					matchedClaims = claims
-					matched = true
-					break
+					matchedKind = kind
+					if matchedKind == syntheticJWTWeakForged {
+						break
+					}
 				}
 			}
-			if matched {
+			if matchedKind == syntheticJWTWeakForged {
 				break
 			}
 		}
 	}
-	if matched {
-		// Explicit credential headers (Authorization, X-Auth-Token, X-Admin-Token) are never attached
-		// ambiently by browsers on cross-origin embeds, so enforce in ModeShadow regardless of
-		// caller-controlled Sec-Fetch-Site/Origin metadata (matching CanaryReplayStage).
-		enforce := rc.Mode == ModeShadow
-
-		if !rc.CanaryReplayObserved {
-			rc.CanaryReplayObserved = true
-			s.srv.incCanaryTokenReplay()
-		}
-		if enforce {
-			s.enforceSyntheticJWT(rc, "canary_jwt_replay:"+matchedAuth.decoyID)
-		} else {
-			s.srv.publishCanaryIPTaint(rc, "canary_jwt_replay_observed:"+matchedAuth.decoyID)
-		}
-		originPath := ""
-		if s.srv.canaryTokens != nil {
-			lookupKey := ""
-			if decTok, ok := s.srv.extractOpaqueB62CanaryFromCredential(matchedClaims.JTI); ok {
-				lookupKey = decTok
-			} else if len(matchedClaims.JTI) >= canaryTokenLen {
-				lookupKey = strings.ToUpper(matchedClaims.JTI[len(matchedClaims.JTI)-canaryTokenLen:])
-			}
-			if lookupKey != "" {
-				if owner, ok := s.srv.canaryTokens.Get(lookupKey); ok && owner.OriginPath != "" {
-					originPath = owner.OriginPath
-				}
-			}
-		}
-		if originPath == "" && len(matchedAuth.tokenPaths) == 1 {
-			originPath = matchedAuth.primaryTokenPath
-		}
-		replayAttrs := []slog.Attr{
-			slog.String("defense.decoy_id", matchedAuth.decoyID),
-			slog.String("defense.token_fingerprint", s.tokenLogFingerprint(matchedClaims.JTI)),
-			slog.String("defense.replay_source", "synthetic_auth_jwt"),
-			slog.Bool("defense.replay_enforced", enforce),
-		}
-		if originPath != "" {
-			replayAttrs = append(replayAttrs, slog.String("defense.canary_origin_path", originPath))
-		}
-		s.srv.logTelemetry(rc, "canary_token_replay", replayAttrs...)
+	if matchedKind != syntheticJWTNone && (!rc.CanaryReplayEnforced || matchedKind == syntheticJWTWeakForged) {
+		s.handleVerifiedJWTContainment(rc, matchedAuth, matchedClaims, matchedKind, false)
 	}
 	if rc.SyntheticAuthHeaderOverflow {
 		// Always reject overflowing credential-header floods with an identical 400 response outside
@@ -720,7 +897,175 @@ func (s *SyntheticAuthTrapStage) checkSyntheticJWTReplay(rc *RequestContext) Dec
 	return Decision{Kind: DecisionContinue}
 }
 
+func jwtMatchPriority(k syntheticJWTMatchKind) int {
+	switch k {
+	case syntheticJWTWeakForged:
+		return 3
+	case syntheticJWTVerified:
+		return 2
+	case syntheticJWTWeakReplay:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func (s *SyntheticAuthTrapStage) matchCandidatesPolicyWide(rc *RequestContext, now time.Time) (syntheticAuthRuntime, syntheticJWTClaims, syntheticJWTMatchKind) {
+	var bestAuth syntheticAuthRuntime
+	var bestClaims syntheticJWTClaims
+	bestKind := syntheticJWTNone
+	for _, cand := range extractSyntheticAuthHeaderJWTs(rc) {
+		for _, auth := range s.srv.syntheticAuthTraps {
+			c, kind := s.verifySyntheticJWTForTrap(auth, cand, now)
+			if jwtMatchPriority(kind) > jwtMatchPriority(bestKind) {
+				bestAuth = auth
+				bestClaims = c
+				bestKind = kind
+				if bestKind == syntheticJWTWeakForged {
+					return bestAuth, bestClaims, bestKind
+				}
+			}
+		}
+	}
+	return bestAuth, bestClaims, bestKind
+}
+
+func (s *SyntheticAuthTrapStage) matchCandidatesForTrap(rc *RequestContext, auth syntheticAuthRuntime, now time.Time) (syntheticJWTClaims, syntheticJWTMatchKind) {
+	var bestClaims syntheticJWTClaims
+	bestKind := syntheticJWTNone
+	for _, cand := range extractSyntheticAuthHeaderJWTs(rc) {
+		c, kind := s.verifySyntheticJWTForTrap(auth, cand, now)
+		if jwtMatchPriority(kind) > jwtMatchPriority(bestKind) {
+			bestClaims = c
+			bestKind = kind
+			if bestKind == syntheticJWTWeakForged {
+				break
+			}
+		}
+	}
+	return bestClaims, bestKind
+}
+
+func (s *SyntheticAuthTrapStage) recordObservationalTrapHit(rc *RequestContext, auth syntheticAuthRuntime) {
+	crossOrigin := isCrossOriginRequest(rc)
+	ambiguousBrowser := isMetadataAmbiguousBrowserGET(rc)
+	s.srv.incCanaryIntercept()
+	s.srv.recordDecoyHit(auth.decoyID)
+	s.srv.publishCanaryIPTaint(rc, "synthetic_auth_trap_observed:"+auth.decoyID)
+	s.srv.logTelemetry(
+		rc,
+		"synthetic_auth_trap_hit",
+		slog.String("defense.decoy_id", auth.decoyID),
+		slog.Bool("defense.observe_only", true),
+		slog.Bool("defense.cross_origin", crossOrigin),
+		slog.Bool("defense.ambiguous_origin", ambiguousBrowser),
+	)
+}
+
+func (s *SyntheticAuthTrapStage) handleVerifiedJWTContainment(
+	rc *RequestContext,
+	auth syntheticAuthRuntime,
+	claims syntheticJWTClaims,
+	kind syntheticJWTMatchKind,
+	onProtectedRead bool,
+) {
+	// Explicit credential headers (Authorization, X-Auth-Token, X-Admin-Token) are never attached
+	// ambiently by browsers on cross-origin embeds, so enforce in ModeShadow regardless of
+	// caller-controlled Sec-Fetch-Site/Origin metadata (matching CanaryReplayStage).
+	enforce := rc.Mode == ModeShadow
+
+	if !rc.CanaryReplayObserved {
+		rc.CanaryReplayObserved = true
+		s.srv.incCanaryTokenReplay()
+	}
+
+	var enforcedReason, observedReason, replaySource string
+	switch kind {
+	case syntheticJWTWeakForged:
+		enforcedReason = "canary_jwt_forged:" + auth.decoyID
+		observedReason = "canary_jwt_forged_observed:" + auth.decoyID
+		replaySource = "synthetic_auth_weak_jwt_forged"
+	case syntheticJWTWeakReplay:
+		enforcedReason = "canary_jwt_weak_replay:" + auth.decoyID
+		observedReason = "canary_jwt_weak_replay_observed:" + auth.decoyID
+		replaySource = "synthetic_auth_weak_jwt"
+	default:
+		if onProtectedRead {
+			enforcedReason = "canary_jwt_trap_use:" + auth.decoyID
+		} else {
+			enforcedReason = "canary_jwt_replay:" + auth.decoyID
+		}
+		observedReason = "canary_jwt_replay_observed:" + auth.decoyID
+		replaySource = "synthetic_auth_jwt"
+	}
+
+	if kind == syntheticJWTWeakForged {
+		s.srv.incJWTForgery()
+		if enforce {
+			s.enforceSyntheticJWTWithForgery(rc, enforcedReason, true)
+			if onProtectedRead && !rc.SyntheticAuthHeaderOverflow {
+				s.srv.recordActorClass(rc.Actor.Class)
+			}
+		} else {
+			s.srv.publishCanaryIPTaint(rc, observedReason)
+		}
+		forgeAttrs := []slog.Attr{
+			slog.String("defense.decoy_id", auth.decoyID),
+			slog.String("defense.replay_source", replaySource),
+			slog.Bool("defense.replay_enforced", enforce),
+		}
+		if claims.JTI != "" {
+			forgeAttrs = append(forgeAttrs, slog.String("defense.token_fingerprint", s.tokenLogFingerprint(claims.JTI)))
+		}
+		if role := sanitizeLogValue(claims.Role, 32); role != "" {
+			forgeAttrs = append(forgeAttrs, slog.String("defense.claimed_role", role))
+		}
+		s.srv.logTelemetry(rc, "canary_jwt_forged", forgeAttrs...)
+		return
+	}
+
+	if enforce {
+		s.enforceSyntheticJWT(rc, enforcedReason)
+		if onProtectedRead && !rc.SyntheticAuthHeaderOverflow {
+			s.srv.recordActorClass(rc.Actor.Class)
+		}
+	} else {
+		s.srv.publishCanaryIPTaint(rc, observedReason)
+	}
+	originPath := ""
+	if s.srv.canaryTokens != nil && claims.JTI != "" {
+		lookupKey := ""
+		if decTok, ok := s.srv.extractOpaqueB62CanaryFromCredential(claims.JTI); ok {
+			lookupKey = decTok
+		} else if len(claims.JTI) >= canaryTokenLen {
+			lookupKey = strings.ToUpper(claims.JTI[len(claims.JTI)-canaryTokenLen:])
+		}
+		if lookupKey != "" {
+			if owner, ok := s.srv.canaryTokens.Get(lookupKey); ok && owner.OriginPath != "" {
+				originPath = owner.OriginPath
+			}
+		}
+	}
+	if originPath == "" && len(auth.tokenPaths) == 1 {
+		originPath = auth.primaryTokenPath
+	}
+	replayAttrs := []slog.Attr{
+		slog.String("defense.decoy_id", auth.decoyID),
+		slog.String("defense.token_fingerprint", s.tokenLogFingerprint(claims.JTI)),
+		slog.String("defense.replay_source", replaySource),
+		slog.Bool("defense.replay_enforced", enforce),
+	}
+	if originPath != "" {
+		replayAttrs = append(replayAttrs, slog.String("defense.canary_origin_path", originPath))
+	}
+	s.srv.logTelemetry(rc, "canary_token_replay", replayAttrs...)
+}
+
 func (s *SyntheticAuthTrapStage) enforceSyntheticJWT(rc *RequestContext, taintReason string) {
+	s.enforceSyntheticJWTWithForgery(rc, taintReason, false)
+}
+
+func (s *SyntheticAuthTrapStage) enforceSyntheticJWTWithForgery(rc *RequestContext, taintReason string, forged bool) {
 	rc.CanaryTripped = true
 	rc.ReconConfirmed = true
 	rc.CanaryReplayEnforced = true
@@ -733,6 +1078,9 @@ func (s *SyntheticAuthTrapStage) enforceSyntheticJWT(rc *RequestContext, taintRe
 		rc.Telemetry.CanaryTripped = true
 		rc.Telemetry.CanaryTokenReplayed = true
 		rc.Telemetry.ReconConfirmed = true
+		if forged {
+			rc.Telemetry.CanaryJWTForged = true
+		}
 		prevActor := rc.Actor
 		rc.Actor = rc.Telemetry.Classify()
 		if prevActor.Class == ActorAIAgent && !prevActor.AdvisoryOnly && rc.Actor.Class != ActorAIAgent {
@@ -791,21 +1139,30 @@ func (s *SyntheticAuthTrapStage) signSyntheticJWT(decoyID, signingInput string) 
 	return base64.RawURLEncoding.EncodeToString(sigBytes), nil
 }
 
-func (s *SyntheticAuthTrapStage) mintSyntheticJWT(
+func signWeakHS256(secret, signingInput string) string {
+	mac := hmac.New(sha256.New, []byte(secret))
+	_, _ = mac.Write([]byte(signingInput))
+	return base64.RawURLEncoding.EncodeToString(mac.Sum(nil))
+}
+
+// weakJWTOriginKid binds the origin tag to the deployment's strong hash_salt and weak_signing_secret
+// (rather than policy name) so sibling policies importing a shared pack recognize each other's
+// genuine unmodified weak-key tokens as verbatim replays instead of false forgeries, while any
+// attacker tampering with or freshly signing a payload still fails the strong-HMAC check.
+func (s *SyntheticAuthTrapStage) weakJWTOriginKid(weakSecret, payloadB64 string) string {
+	domain := "sat:weak:orig:" + strconv.Itoa(len(weakSecret)) + ":" + weakSecret
+	return weakJWTOriginKidPrefix + s.srv.hmacTag(domain, payloadB64)[:weakJWTOriginKidHexLen]
+}
+
+func (s *SyntheticAuthTrapStage) mintSyntheticJWTWithRole(
 	auth syntheticAuthRuntime,
 	persona decoyPersona,
 	subject string,
+	role string,
+	scope string,
 	jti string,
 	now time.Time,
 ) (string, syntheticJWTClaims, error) {
-	hdrBytes, err := json.Marshal(syntheticJWTHeader{
-		Alg: "HS256",
-		Typ: "JWT",
-		Kid: "kms-" + persona.KMSKey,
-	})
-	if err != nil {
-		return "", syntheticJWTClaims{}, err
-	}
 	claims := syntheticJWTClaims{
 		Iss:    auth.issuer,
 		Aud:    auth.audience,
@@ -815,8 +1172,8 @@ func (s *SyntheticAuthTrapStage) mintSyntheticJWT(
 		Rev:    persona.CommitSHA,
 		DBHost: persona.DBHost,
 		KMSKey: persona.KMSKey,
-		Role:   "read_only_admin",
-		Scope:  "shards:read audit:read backups:read",
+		Role:   role,
+		Scope:  scope,
 		JTI:    jti,
 		Iat:    now.Unix(),
 		Exp:    now.Add(time.Duration(auth.ttlSeconds) * time.Second).Unix(),
@@ -825,51 +1182,176 @@ func (s *SyntheticAuthTrapStage) mintSyntheticJWT(
 	if err != nil {
 		return "", syntheticJWTClaims{}, err
 	}
-	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + base64.RawURLEncoding.EncodeToString(payloadBytes)
-	sig, err := s.signSyntheticJWT(auth.decoyID, signingInput)
+	payloadB64 := base64.RawURLEncoding.EncodeToString(payloadBytes)
+	kid := "kms-" + persona.KMSKey
+	if auth.weakSigningSecret != "" {
+		kid = s.weakJWTOriginKid(auth.weakSigningSecret, payloadB64)
+	}
+	hdrBytes, err := json.Marshal(syntheticJWTHeader{
+		Alg: "HS256",
+		Typ: "JWT",
+		Kid: kid,
+	})
 	if err != nil {
 		return "", syntheticJWTClaims{}, err
+	}
+	signingInput := base64.RawURLEncoding.EncodeToString(hdrBytes) + "." + payloadB64
+	var sig string
+	if auth.weakSigningSecret != "" {
+		sig = signWeakHS256(auth.weakSigningSecret, signingInput)
+	} else {
+		sig, err = s.signSyntheticJWT(auth.decoyID, signingInput)
+		if err != nil {
+			return "", syntheticJWTClaims{}, err
+		}
 	}
 	return signingInput + "." + sig, claims, nil
 }
 
-func (s *SyntheticAuthTrapStage) verifySyntheticJWT(decoyID, rawJWT string, now time.Time) (syntheticJWTClaims, bool) {
+func (s *SyntheticAuthTrapStage) mintSyntheticJWT(
+	auth syntheticAuthRuntime,
+	persona decoyPersona,
+	subject string,
+	jti string,
+	now time.Time,
+) (string, syntheticJWTClaims, error) {
+	return s.mintSyntheticJWTWithRole(auth, persona, subject, "read_only_admin", "shards:read audit:read backups:read", jti, now)
+}
+
+func (s *SyntheticAuthTrapStage) mintWeakLeakedJWT(
+	auth syntheticAuthRuntime,
+	persona decoyPersona,
+	subject string,
+	jti string,
+	now time.Time,
+) (string, syntheticJWTClaims, error) {
+	return s.mintSyntheticJWTWithRole(auth, persona, subject, weakJWTDefaultRole, weakJWTDefaultScope, jti, now)
+}
+
+func extractWeakJWTClaims(m map[string]any) syntheticJWTClaims {
+	str := func(k string) string {
+		if v, ok := m[k].(string); ok {
+			return v
+		}
+		return ""
+	}
+	num := func(k string) int64 {
+		switch v := m[k].(type) {
+		case float64:
+			return int64(v)
+		case int64:
+			return v
+		default:
+			return 0
+		}
+	}
+	return syntheticJWTClaims{
+		Iss:    str("iss"),
+		Aud:    str("aud"),
+		Sub:    str("sub"),
+		Env:    str("env"),
+		Shard:  str("shard"),
+		Rev:    str("rev"),
+		DBHost: str("db"),
+		KMSKey: str("kms"),
+		Role:   str("role"),
+		Scope:  str("scope"),
+		JTI:    str("jti"),
+		Iat:    num("iat"),
+		Exp:    num("exp"),
+	}
+}
+
+func (s *SyntheticAuthTrapStage) verifySyntheticJWTForTrap(auth syntheticAuthRuntime, rawJWT string, now time.Time) (syntheticJWTClaims, syntheticJWTMatchKind) {
 	if len(rawJWT) == 0 || len(rawJWT) > maxSyntheticAuthJWTBytes {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
 	dot1 := strings.IndexByte(rawJWT, '.')
 	if dot1 <= 0 {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
 	rest := rawJWT[dot1+1:]
 	dot2 := strings.IndexByte(rest, '.')
 	if dot2 <= 0 || dot2 == len(rest)-1 {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
 	// Reject tokens with more than 3 segments.
 	sigPart := rest[dot2+1:]
 	if strings.IndexByte(sigPart, '.') >= 0 {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
+	hdrB64 := rawJWT[:dot1]
+	payloadB64 := rest[:dot2]
 	signingInput := rawJWT[:dot1+1+dot2]
-	expectedSig, err := s.signSyntheticJWT(decoyID, signingInput)
-	if err != nil || !hmac.Equal([]byte(sigPart), []byte(expectedSig)) {
-		return syntheticJWTClaims{}, false
+
+	if auth.weakSigningSecret != "" {
+		expectedSig := signWeakHS256(auth.weakSigningSecret, signingInput)
+		if !hmac.Equal([]byte(sigPart), []byte(expectedSig)) {
+			return syntheticJWTClaims{}, syntheticJWTNone
+		}
+		hdrRaw, err := base64.RawURLEncoding.DecodeString(hdrB64)
+		if err != nil {
+			return syntheticJWTClaims{}, syntheticJWTNone
+		}
+		var hdr syntheticJWTHeader
+		if err := json.Unmarshal(hdrRaw, &hdr); err != nil || hdr.Alg != "HS256" {
+			return syntheticJWTClaims{}, syntheticJWTNone
+		}
+		payloadRaw, err := base64.RawURLEncoding.DecodeString(payloadB64)
+		if err != nil {
+			return syntheticJWTClaims{}, syntheticJWTNone
+		}
+		var rawMap map[string]any
+		if err := json.Unmarshal(payloadRaw, &rawMap); err != nil || rawMap == nil {
+			return syntheticJWTClaims{}, syntheticJWTNone
+		}
+		claims := extractWeakJWTClaims(rawMap)
+		expectedKid := s.weakJWTOriginKid(auth.weakSigningSecret, payloadB64)
+		if hmac.Equal([]byte(hdr.Kid), []byte(expectedKid)) {
+			nowUnix := now.Unix()
+			if claims.Exp <= nowUnix || claims.Iat > nowUnix+60 {
+				return syntheticJWTClaims{}, syntheticJWTNone
+			}
+			return claims, syntheticJWTWeakReplay
+		}
+		return claims, syntheticJWTWeakForged
 	}
-	payloadRaw, err := base64.RawURLEncoding.DecodeString(rest[:dot2])
+
+	expectedSig, err := s.signSyntheticJWT(auth.decoyID, signingInput)
+	if err != nil || !hmac.Equal([]byte(sigPart), []byte(expectedSig)) {
+		return syntheticJWTClaims{}, syntheticJWTNone
+	}
+	payloadRaw, err := base64.RawURLEncoding.DecodeString(payloadB64)
 	if err != nil {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
 	var claims syntheticJWTClaims
 	if err := json.Unmarshal(payloadRaw, &claims); err != nil {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
 	nowUnix := now.Unix()
 	// Enforce bounded expiration and allow at most 60s forward pod clock skew on iat.
 	if claims.Exp <= nowUnix || claims.Iat > nowUnix+60 {
-		return syntheticJWTClaims{}, false
+		return syntheticJWTClaims{}, syntheticJWTNone
 	}
-	return claims, true
+	return claims, syntheticJWTVerified
+}
+
+// verifySyntheticJWT reports whether rawJWT is a valid, non-expired server-minted synthetic
+// JWT (strong-key or verbatim weak-key). Forged weak-key tokens are intentionally excluded here
+// so downstream traps do not treat unverified/expired forged payloads as valid decoy credentials;
+// forgery containment runs through verifySyntheticJWTForTrap.
+func (s *SyntheticAuthTrapStage) verifySyntheticJWT(decoyID, rawJWT string, now time.Time) (syntheticJWTClaims, bool) {
+	if s.srv != nil {
+		for _, auth := range s.srv.syntheticAuthTraps {
+			if auth.decoyID == decoyID {
+				claims, kind := s.verifySyntheticJWTForTrap(auth, rawJWT, now)
+				return claims, kind == syntheticJWTVerified || kind == syntheticJWTWeakReplay
+			}
+		}
+	}
+	claims, kind := s.verifySyntheticJWTForTrap(syntheticAuthRuntime{decoyID: decoyID}, rawJWT, now)
+	return claims, kind == syntheticJWTVerified || kind == syntheticJWTWeakReplay
 }
 
 func isCompactSyntheticJWTShape(tok string) bool {
@@ -1030,6 +1512,18 @@ func (s *SyntheticAuthTrapStage) debugHeaders(rc *RequestContext, decoyID, actio
 	}
 }
 
+// debugHeadersWeak omits x-defense-actor-class so enabling debug headers never creates an
+// observable difference between verbatim weak-key replays and forged weak-key tokens.
+func (s *SyntheticAuthTrapStage) debugHeadersWeak(decoyID, action string) map[string]string {
+	if !s.srv.debugHeaders {
+		return nil
+	}
+	return map[string]string{
+		"x-defense-action": action,
+		"x-decoy-plugin":   decoyID,
+	}
+}
+
 func buildSyntheticAuthRuntime(decoyIdx int, d DecoySpec, defaultDomain ...string) syntheticAuthRuntime {
 	issuer := defaultSyntheticAuthIssuer
 	if len(defaultDomain) > 0 && strings.TrimSpace(defaultDomain[0]) != "" {
@@ -1069,6 +1563,8 @@ func buildSyntheticAuthRuntime(decoyIdx int, d DecoySpec, defaultDomain ...strin
 			rt.nextURL = v
 		}
 		rt.requireMintedCredential = cfg.RequireMintedCredential
+		rt.weakSigningSecret = cfg.WeakSigningSecret
+		rt.leakOnUnauthorized = cfg.LeakOnUnauthorized
 		for _, rp := range cfg.ProtectedReadPaths {
 			norm, _ := normalizePath(rp)
 			if norm != "" {

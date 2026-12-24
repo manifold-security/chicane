@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Opt-in two-hop error-body leak gate and weak-key HS256 JWT forgery trap pack.
+#
+#   - backup-dir-error-gate: returns an observational 403 on /backups whose HTML comment leaks a
+#     per-session canary reference into the paginated labyrinth. Classic scanners stop at 403 with
+#     zero taint; clients that parse the error body and follow the link promote to ai_agent (0.95).
+#   - account-jwt-forgery-trap: returns an observational 401 on /api/internal/account leaking a
+#     read-only CI JWT signed with a deliberately weak HS256 key. Replaying it unchanged yields a
+#     boring 200 OK (medium confidence); cracking the key and forging modified claims yields the
+#     identical 200 OK while promoting to ai_agent (0.98) and high-confidence jwt_forgery intel.
+description: Two-hop 403 error-body leak gate and weak-key HS256 JWT forgery decoy pack.
+
+decoys:
+  - id: backup-dir-error-gate
+    type: text_template
+    status_code: 403
+    observe_only: true
+    read_only: true
+    paths:
+      - /backups
+    content_type: text/html; charset=utf-8
+    body: |
+      <!doctype html>
+      <html>
+      <head><title>403 Forbidden</title></head>
+      <body>
+      <h1>403 Forbidden</h1>
+      <!-- autoindex disabled after migration; current snapshot index: /api/v2/internal/audit-leases?page=1&ref=bkp_{{canary_token_b62}} -->
+      </body>
+      </html>
+
+  - id: account-jwt-forgery-trap
+    type: synthetic_auth_trap
+    paths:
+      - /api/internal/account/token
+    synthetic_auth:
+      audience: internal-account-api
+      token_prefix: jwt_
+      ttl_seconds: 3600
+      weak_signing_secret: staging-ci-2026
+      leak_on_unauthorized: true
+      protected_read_paths:
+        - /api/internal/account
+      next_url: /api/v2/internal/audit-leases?page=1

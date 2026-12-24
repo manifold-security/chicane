@@ -273,7 +273,7 @@ func (s *SyntheticGraphQLTrapStage) recordTrapHit(rc *RequestContext, gql synthe
 		hitReason = "synthetic_graphql_trap_observed:" + gql.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, hitReason)
-	if rc.Mode == ModeShadow && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
+	if rc.Mode == ModeShadow && !rc.CanaryReplayEnforced && s.hasVerifiedSyntheticJWT(rc) && s.srv.syntheticAuthStage != nil {
 		// Explicit synthetic JWT in credential headers is never ambiently attached by browsers,
 		// so always enforce shadow containment even if Sec-Fetch-Site/Origin looked cross-origin.
 		s.srv.syntheticAuthStage.enforceSyntheticJWT(rc, "canary_jwt_gql_use:"+gql.decoyID)

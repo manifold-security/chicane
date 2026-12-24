@@ -114,6 +114,11 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 	if err := ValidatePolicySet(policies); err != nil {
 		return nil, err
 	}
+	for _, pol := range policies {
+		if err := ValidateWeakSigningSecretAgainstSalt(pol, pol.Session.HashSalt); err != nil {
+			return nil, fmt.Errorf("invalid policy %q: %w", pol.Name, err)
+		}
+	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
@@ -444,6 +449,11 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 		}
 		if len(srv.intentProbeByPath) > 0 || len(srv.intentProbeCallbackByPath) > 0 {
 			return fmt.Errorf("policy %q declares intent_probe decoys, which require returning 200 OK bait and disruption bodies unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+		}
+		for _, d := range srv.pol.Decoys {
+			if d.ObserveOnly != nil && *d.ObserveOnly {
+				return fmt.Errorf("policy %q declares observe_only decoy %q, which requires serving error-body responses unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name, d.ID)
+			}
 		}
 		if srv.pol.DecoyVHost.Enabled {
 			return fmt.Errorf("policy %q enables decoy_vhost zero-upstream serving, which is incompatible with forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
