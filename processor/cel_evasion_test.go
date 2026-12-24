@@ -250,6 +250,12 @@ func TestCELRepeatedHeaderKeepsStrongestVerdict(t *testing.T) {
 			wantRule: "plain-text-note",
 		},
 		{
+			name:     "of two observe rules, the one the last line satisfies fires",
+			path:     "/api/payout",
+			sent:     http.Header{"Content-Type": {"text/plain"}, "User-Agent": {"sqlmap/1.8", "Mozilla/5.0"}},
+			wantRule: "plain-text-note",
+		},
+		{
 			name:     "a human label on a single line",
 			path:     "/api/other",
 			sent:     http.Header{"Content-Type": {"application/x-www-form-urlencoded"}},
@@ -334,6 +340,20 @@ rules:
   - id: notes-route
     action: observe
     when: 'path == "/api/notes"'
+  - id: known-tier
+    action: allow
+    when: 'header(headers, "x-tier") in ["internal", "staff", "trial"]'
+  - id: internal-tier
+    action: observe
+    actor_type: ai_agent
+    when: 'header(headers, "x-tier") == "internal"'
+  - id: staff-tier
+    action: observe
+    actor_type: human
+    when: 'header(headers, "x-tier") == "staff"'
+  - id: trial-tier
+    action: observe
+    when: 'header(headers, "x-tier") == "trial"'
 decoys:
   - id: shadow-writes
     type: stateful_shadow_crud
@@ -429,6 +449,49 @@ func TestCELRepeatedHeaderLabels(t *testing.T) {
 			wantLabel:  ActorAIAgent,
 		},
 		{
+			name:       "an allow another line withholds sets its own label rather than an observe rule's",
+			path:       "/search",
+			sent:       http.Header{"X-Agent": {"none", "ours"}, "X-Tier": {"public", "trial"}},
+			wantRule:   "own-agent",
+			wantAction: CELActionObserve,
+			wantLabel:  ActorAIAgent,
+		},
+		{
+			name:       "an allow every line earns keeps observe rules out",
+			path:       "/search",
+			sent:       http.Header{"X-Tier": {"internal"}},
+			wantRule:   "known-tier",
+			wantAction: CELActionAllow,
+		},
+		{
+			name:       "an allow another line withholds leaves the observe rule's label",
+			path:       "/search",
+			sent:       http.Header{"X-Tier": {"public", "internal"}},
+			wantRule:   "internal-tier",
+			wantAction: CELActionObserve,
+			wantLabel:  ActorAIAgent,
+		},
+		{
+			name:       "an allow another line withholds leaves the observe rule's record",
+			path:       "/search",
+			sent:       http.Header{"X-Tier": {"public", "trial"}},
+			wantRule:   "trial-tier",
+			wantAction: CELActionObserve,
+		},
+		{
+			name: "an allow another line withholds leaves no vouching label",
+			path: "/search",
+			sent: http.Header{"X-Tier": {"public", "staff"}},
+		},
+		{
+			name:       "an allow another line withholds leaves the label to a rule matched off the last line",
+			path:       "/search",
+			sent:       http.Header{"X-Tier": {"internal"}, "X-Debug-Token": {"admin-token", "none"}},
+			wantRule:   "debug-shadow",
+			wantAction: CELActionShadow,
+			wantLabel:  ActorAIAgent,
+		},
+		{
 			name:      "a restrictive label on a request without repeated headers",
 			path:      "/api/export",
 			wantRule:  "script-route",
@@ -463,23 +526,24 @@ func TestCELRepeatedHeaderUnconfirmedLeniency(t *testing.T) {
 	t.Parallel()
 	longUserAgent := strings.Repeat("x", 20_000)
 
-	for name, lenient := range map[string]string{
-		"allow":          "action: allow",
-		"vouching label": "action: observe\n    actor_type: human",
+	// The costly rules run before the lenient one: only a rule that acts runs before an allow.
+	for name, tc := range map[string]struct{ costly, lenient string }{
+		"allow":          {"action: labyrinth", "action: allow"},
+		"vouching label": {"action: observe", "action: observe\n    actor_type: human"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			// Four rules that each hit their cost cap on a long User-Agent, then the lenient rule:
+			// Four rules that are costly on a long User-Agent, then the lenient rule:
 			// the last-line pass just fits the request budget, a second reading does not.
 			var policy strings.Builder
 			policy.WriteString("name: cel-unconfirmed\nsession:\n  cookie_name: sid\n  hash_salt: 0123456789abcdef0123456789abcdef\nrules:\n")
 			for i := range 4 {
-				fmt.Fprintf(&policy, "  - id: costly-%d\n    action: observe\n    when: >-\n", i)
-				policy.WriteString(`      user_agent.lowerAscii().contains("sqlmap") || user_agent.lowerAscii().contains("nikto") ||
-      user_agent.lowerAscii().contains("nuclei") || user_agent.lowerAscii().contains("wpscan") ||
-      user_agent.lowerAscii().contains("zgrab") || user_agent.lowerAscii().contains("masscan")
+				fmt.Fprintf(&policy, "  - id: costly-%d\n    %s\n    when: >-\n", i, tc.costly)
+				policy.WriteString(`      header(headers, "user-agent").lowerAscii().contains("sqlmap") || header(headers, "user-agent").lowerAscii().contains("nikto") ||
+      header(headers, "user-agent").lowerAscii().contains("nuclei") || header(headers, "user-agent").lowerAscii().contains("wpscan") ||
+      header(headers, "user-agent").lowerAscii().contains("zgrab") || header(headers, "user-agent").lowerAscii().contains("masscan")
 `)
 			}
-			fmt.Fprintf(&policy, "  - id: trusted-partner\n    %s\n    when: 'header(headers, \"x-partner\") == \"gold\"'\n", lenient)
+			fmt.Fprintf(&policy, "  - id: trusted-partner\n    %s\n    when: 'header(headers, \"x-partner\") == \"gold\"'\n", tc.lenient)
 			srv := newEvasionServer(t, policy.String())
 
 			confirmed := evalHeaderLines(srv, http.MethodGet, "/search", http.Header{
@@ -488,11 +552,14 @@ func TestCELRepeatedHeaderUnconfirmedLeniency(t *testing.T) {
 			})
 			assert.Equal(t, "trusted-partner", confirmed.MatchedCELRuleID, "premise: the last-line pass fits the budget")
 
-			unconfirmed := evalHeaderLines(srv, http.MethodGet, "/search", http.Header{
-				"User-Agent": {longUserAgent},
-				"X-Partner":  {"basic", "gold"},
-			})
-			assert.Empty(t, unconfirmed.MatchedCELRuleID)
+			for _, repeated := range []http.Header{
+				{"X-Partner": {"basic", "gold"}},
+				{"X-Partner": {"gold"}, "X-Junk": {"1", "2"}},
+			} {
+				repeated.Set("User-Agent", longUserAgent)
+				unconfirmed := evalHeaderLines(srv, http.MethodGet, "/search", repeated)
+				assert.Empty(t, unconfirmed.MatchedCELRuleID)
+			}
 		})
 	}
 }

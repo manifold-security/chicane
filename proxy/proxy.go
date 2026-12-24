@@ -202,8 +202,11 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// A rule on "x-debug-token" does not match "x_debug_token", so the origin must not
 			// get that spelling either. Rules still see it and can match it by its own name.
-			dropFoldableNames(pr.Out.Header)
-			dropFoldableNames(pr.Out.Trailer)
+			dropped := append(dropFoldableNames(pr.Out.Header), dropFoldableNames(pr.Out.Trailer)...)
+			if len(dropped) > 0 {
+				// Names only: a value may be a credential.
+				logger.Debug("standalone proxy dropped headers", "method", pr.In.Method, "path", pr.In.URL.Path, "names", dropped)
+			}
 
 			// httputil.ReverseProxy strips Forwarded / X-Forwarded-* from pr.Out before Rewrite.
 			// When TrustedProxy is enabled, restore X-Forwarded-For before SetXForwarded() so
@@ -620,14 +623,19 @@ func isPlainHeaderName(name string) bool {
 	return true
 }
 
-// dropFoldableNames deletes the headers an origin may read under another name. NGINX drops
-// the same names by default.
-func dropFoldableNames(hdrs http.Header) {
+// dropFoldableNames deletes the headers an origin may read under another name, and returns
+// their names, sorted. NGINX drops the same names by default.
+func dropFoldableNames(hdrs http.Header) []string {
+	var dropped []string
 	for name := range hdrs {
 		if !isPlainHeaderName(name) {
 			delete(hdrs, name)
+			dropped = append(dropped, name)
 		}
 	}
+	slices.Sort(dropped)
+
+	return dropped
 }
 
 // isProxyMetadataHeader reports headers only a trusted fronting proxy may set (client address, scheme, TLS fingerprint, viewer ASN).

@@ -69,8 +69,16 @@ func startReplicaWithValkey(t *testing.T, redisAddr string) (extprocv3.ExternalP
 	return extprocv3.NewExternalProcessorClient(conn), srv
 }
 
+// integrationRedisOpTimeout replaces the 5ms hot-path budget, which a busy test
+// machine overruns. The mirror then fails open and replicas look unshared.
+const integrationRedisOpTimeout = time.Second
+
+// waitForValkeyReady relaxes the mirror's op timeout and waits for Valkey to
+// answer. Call it for every replica under test.
 func waitForValkeyReady(t *testing.T, rm *RedisMirror, timeout time.Duration) {
 	t.Helper()
+	rm.setOpTimeout(integrationRedisOpTimeout)
+
 	require.Eventually(t, func() bool {
 		ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 		defer cancel()

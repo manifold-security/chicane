@@ -83,7 +83,7 @@ type compiledCELRule struct {
 	spec             CELRuleSpec
 	prg              cel.Program
 	usesFormRendered bool
-	usesHeaders      bool
+	headerVars       []string // the variables it reads that hold headers
 	usesDecodedQuery bool
 }
 
@@ -254,7 +254,8 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
 		}
-		usesFormRendered, usesHeaders, usesDecodedQuery := false, false, false
+		usesFormRendered, usesDecodedQuery := false, false
+		var headerVars []string
 		for _, refInfo := range ast.NativeRep().ReferenceMap() {
 			if refInfo == nil {
 				continue
@@ -265,14 +266,14 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			case celVarDecodedQuery:
 				usesDecodedQuery = true
 			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite:
-				usesHeaders = true
+				headerVars = append(headerVars, refInfo.Name)
 			}
 		}
 		out = append(out, compiledCELRule{
 			spec:             spec,
 			prg:              prg,
 			usesFormRendered: usesFormRendered,
-			usesHeaders:      usesHeaders,
+			headerVars:       headerVars,
 			usesDecodedQuery: usesDecodedQuery,
 		})
 	}
@@ -293,13 +294,20 @@ type CELRuleStage struct {
 	maxURLLen        int
 }
 
-// evalOrder ranks the rule for evaluation: 0 for a rule that acts, 1 for one that only records or labels.
-func (r compiledCELRule) evalOrder() int {
+// celOrder ranks rules for evaluation.
+type celOrder int
+
+const (
+	celOrderAct     celOrder = iota // the rule acts on the request
+	celOrderObserve                 // the rule only records or labels it
+)
+
+func (r compiledCELRule) evalOrder() celOrder {
 	if r.spec.Action == CELActionObserve {
-		return 1
+		return celOrderObserve
 	}
 
-	return 0
+	return celOrderAct
 }
 
 func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbolethStage, rules []compiledCELRule) *CELRuleStage {
@@ -459,46 +467,70 @@ func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool
 	if s == nil || len(s.rules) == 0 || rc == nil {
 		return compiledCELRule{}, false
 	}
-	vars := s.buildVars(rc)
 	current := rc.Actor.Class
-	var spentCost uint64
+	matches := s.matchReadings(rc)
+	baseIdx, best := matches[0], s.strictest(matches, current)
 
-	// The adapters' reading runs first and in full, exactly as it does for a request without
-	// repeated headers, so the other readings never cost a rule its turn in the budget.
-	best, exhausted := s.firstMatch(rc, vars, celNothingSettled, &spentCost)
-	if exhausted {
-		return compiledCELRule{}, false
-	}
-	baseIdx, noMatch := best, len(s.rules)
-
-	// Origins differ on which line of a repeated header they act on, so the request gets the
-	// most restrictive verdict among its readings: an allow or a vouching label holds only if
-	// every reading ends in one. An enforcing verdict cannot be tightened.
-	for _, reading := range repeatedHeaderVars(rc, vars) {
-		if s.verdict(best, current) == celVerdictEnforce {
-			break
-		}
-
-		idx, exhausted := s.firstMatch(rc, reading, baseIdx, &spentCost)
-		if exhausted {
-			// A lenient verdict that could not be confirmed on every reading does not stand.
-			if s.verdict(best, current) < celVerdictNone {
-				best = noMatch
-			}
-			break
-		}
-		if s.verdict(idx, current) > s.verdict(best, current) {
-			best = idx
-		}
-	}
-
-	if best == noMatch {
+	if best == len(s.rules) {
 		return s.withheld(baseIdx, current)
 	}
 	if best == baseIdx {
 		return s.rules[best], true
 	}
 	return s.relabeled(best, baseIdx, current), true
+}
+
+// matchReadings returns the index of the first rule that matches each reading of the request,
+// the adapters' reading first. len(s.rules) stands for no match, also for a reading the budget
+// does not reach: a lenient verdict that could not be confirmed on every reading does not stand.
+func (s *CELRuleStage) matchReadings(rc *RequestContext) []int {
+	vars := s.buildVars(rc)
+	readings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
+	current, noMatch := rc.Actor.Class, len(s.rules)
+	matches := slices.Repeat([]int{noMatch}, len(readings))
+	var spentCost uint64
+
+	// Rules that act get every reading before an observe rule can use up the budget. They run on
+	// the adapters' reading first, so the other readings never cost one its turn there.
+	for i := range readings {
+		if s.firstMatch(rc, readings, matches, i, celOrderAct, &spentCost) {
+			return matches
+		}
+		// An enforcing verdict cannot be tightened. The adapters' reading may still label it.
+		if s.verdict(matches[i], current) == celVerdictEnforce {
+			readings = readings[:1]
+			break
+		}
+	}
+
+	// An allow that another reading denies no longer keeps observe rules from the adapters'
+	// reading, unless it left a label of its own.
+	acted := matches[0]
+	if _, labeled := s.withheld(acted, current); !labeled && s.strictest(matches, current) != acted {
+		matches[0] = noMatch
+	}
+
+	for i := range readings {
+		if matches[i] == noMatch && s.firstMatch(rc, readings, matches, i, celOrderObserve, &spentCost) {
+			return matches
+		}
+	}
+
+	// No observe rule took the allow's place.
+	if matches[0] == noMatch {
+		matches[0] = acted
+	}
+
+	return matches
+}
+
+// strictest returns the match with the most restrictive verdict, the earliest among equals.
+// Origins differ on which line of a repeated header they act on, so an allow or a vouching
+// label holds only if every reading ends in one.
+func (s *CELRuleStage) strictest(matches []int, current ActorClass) int {
+	return slices.MaxFunc(matches, func(a, b int) int {
+		return cmp.Compare(s.verdict(a, current), s.verdict(b, current))
+	})
 }
 
 // vouches reports whether the rule's label would relax this client's class, which spares it
@@ -577,36 +609,48 @@ func (s *CELRuleStage) verdict(idx int, current ActorClass) celVerdict {
 	return celVerdictEnforce
 }
 
-// celNothingSettled is the baseIdx of the adapters' own reading: every rule is run.
-const celNothingSettled = -1
+// readsSame reports whether the rule reads the same values in both readings of a request, e.g.
+// one on user_agent when only X-Role is repeated.
+func (r compiledCELRule) readsSame(a, b map[string]any) bool {
+	return !slices.ContainsFunc(r.headerVars, func(name string) bool {
+		return name == celVarHeaders || a[name] != b[name]
+	})
+}
 
-// firstMatch returns the index of the first rule that matches vars, or len(s.rules).
-// For another reading of a repeated header, baseIdx is what the adapters' reading matched:
-// a rule that reads no header keeps its verdict from that pass and is not run again.
-func (s *CELRuleStage) firstMatch(rc *RequestContext, vars map[string]any, baseIdx int, spentCost *uint64) (idx int, exhausted bool) {
-	for i, r := range s.rules {
+// firstMatch runs the rules of one order against readings[i] and stores the index of the first
+// that matches in matches[i]. A rule that reads the same values in the adapters' reading, which
+// comes first, keeps its verdict from there and is not run again.
+func (s *CELRuleStage) firstMatch(rc *RequestContext, readings []map[string]any, matches []int, i int, order celOrder, spentCost *uint64) (exhausted bool) {
+	for idx, r := range s.rules {
+		if r.evalOrder() != order {
+			continue
+		}
 		// Skip ineligible decoy rules before evaluating/matching so protected writes or dedicated
 		// decoy/gate routes still reach subsequent site rules (e.g. shadow-unattested-mutations).
 		if r.spec.Action == CELActionDecoy && !s.decoyEligible(rc) {
 			continue
 		}
-		if !r.usesHeaders && i < baseIdx {
+
+		settled := i > 0 && idx <= matches[0] && r.readsSame(readings[i], readings[0])
+		if settled && idx < matches[0] {
 			continue
 		}
-		if !r.usesHeaders && i == baseIdx {
-			return i, false
+		if settled {
+			matches[i] = idx
+			return false
 		}
 
-		matched, exhausted := s.evalRule(r, vars, spentCost)
+		matched, exhausted := s.evalRule(r, readings[i], spentCost)
 		if exhausted {
-			return len(s.rules), true
+			return true
 		}
 		if matched {
-			return i, false
+			matches[i] = idx
+			return false
 		}
 	}
 
-	return len(s.rules), false
+	return false
 }
 
 // evalRule runs one rule against one reading of the request and charges its cost to the

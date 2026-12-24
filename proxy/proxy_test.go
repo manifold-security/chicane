@@ -1148,7 +1148,8 @@ func TestStandaloneProxyDropsFoldableHeaderNames(t *testing.T) {
 
 	upURL, err := url.Parse(upstream.URL)
 	must.NoError(err)
-	h, err := NewHandler(router, upURL, slog.New(slog.DiscardHandler))
+	var logs bytes.Buffer
+	h, err := NewHandler(router, upURL, slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})))
 	must.NoError(err)
 	proxySrv := httptest.NewServer(h)
 	defer proxySrv.Close()
@@ -1188,4 +1189,11 @@ func TestStandaloneProxyDropsFoldableHeaderNames(t *testing.T) {
 			is.Equal("kept", seenLateToken.Load(), path)
 		}
 	}
+
+	// The log names what was dropped, as net/http capitalizes it, and never shows a value.
+	proxySrv.Close()
+	const droppedNames = `names="[X.debug.token X_admin X_debug_token X~odd X.late.token X_late_token]"`
+	is.Equal(2, strings.Count(logs.String(), droppedNames), "one line per request:\n%s", logs.String())
+	is.NotContains(logs.String(), "=dropped")
+	is.NotContains(logs.String(), "[dropped")
 }
