@@ -46,9 +46,11 @@ const (
 )
 
 // intelUpsertScript atomically prunes a bounded slice of expired entries, resets stale per-IP
-// counters if the target IP's previous expiry has passed, preserves newer payloads when a delayed
-// write carries an older expiry, caps cardinality at maxEntries (oldest expiry evicted first),
-// refreshes key TTLs, and returns the updated cluster-wide hit count in one RTT with zero KEYS/SCAN.
+// counters if the target IP's previous expiry has passed, enforces optimistic CAS against the
+// currently stored AEAD record so concurrent replicas decrypt-and-merge TrapDepth, LurePlacements,
+// and Reasons without clobbering richer state or double-counting hitDelta, caps cardinality at
+// maxEntries (oldest expiry evicted first), refreshes key TTLs, and returns {1, totalHits} on
+// commit or {0, currentBlob} when a CAS merge retry is required.
 //
 // KEYS[1] = intel:<gen>:idx  (ZSET: member=ipHash, score=expiresAtUnixMs)
 // KEYS[2] = intel:<gen>:rec  (HASH: field=ipHash, value=AEAD(json))
@@ -61,6 +63,7 @@ const (
 // ARGV[6] = maxEntries
 // ARGV[7] = keyTTLMs
 // ARGV[8] = maxPrune
+// ARGV[9] = expectedPrevBlob ("" when writing a fresh/unmerged record)
 var intelUpsertScript = redis.NewScript(`
 local idxKey = KEYS[1]
 local recKey = KEYS[2]
@@ -73,6 +76,7 @@ local hitDelta = tonumber(ARGV[5])
 local maxEntries = tonumber(ARGV[6])
 local keyTTLMs = tonumber(ARGV[7])
 local maxPrune = tonumber(ARGV[8])
+local expectedPrev = ARGV[9] or ""
 
 local expired = redis.call("ZRANGEBYSCORE", idxKey, "-inf", nowMs, "LIMIT", 0, maxPrune)
 if #expired > 0 then
@@ -84,6 +88,11 @@ end
 local prevScore = tonumber(redis.call("ZSCORE", idxKey, ipHash))
 local totalHits = 0
 if prevScore == nil or prevScore <= nowMs then
+	if expectedPrev ~= "" then
+		-- The previously observed record expired or was evicted; signal empty conflict so the
+		-- caller retries with its fresh unmerged record rather than resurrecting stale intel.
+		return {0, ""}
+	end
 	redis.call("ZADD", idxKey, expMs, ipHash)
 	redis.call("HSET", recKey, ipHash, encBlob)
 	if hitDelta > 0 then
@@ -93,10 +102,16 @@ if prevScore == nil or prevScore <= nowMs then
 		redis.call("HDEL", hitsKey, ipHash)
 	end
 else
-	if expMs >= prevScore then
-		redis.call("ZADD", idxKey, expMs, ipHash)
-		redis.call("HSET", recKey, ipHash, encBlob)
+	local curBlob = redis.call("HGET", recKey, ipHash) or ""
+	if curBlob ~= "" and curBlob ~= expectedPrev then
+		return {0, curBlob}
 	end
+	local finalExp = expMs
+	if prevScore > finalExp then
+		finalExp = prevScore
+	end
+	redis.call("ZADD", idxKey, finalExp, ipHash)
+	redis.call("HSET", recKey, ipHash, encBlob)
 	if hitDelta > 0 then
 		totalHits = tonumber(redis.call("HINCRBY", hitsKey, ipHash, hitDelta)) or hitDelta
 	else
@@ -121,7 +136,7 @@ end
 redis.call("PEXPIRE", idxKey, keyTTLMs)
 redis.call("PEXPIRE", recKey, keyTTLMs)
 redis.call("PEXPIRE", hitsKey, keyTTLMs)
-return totalHits
+return {1, totalHits}
 `)
 
 // intelWebhookClaimScript distinguishes an already-completed delivery ("done" -> 2), an active
@@ -304,9 +319,13 @@ func (m *valkeyIntelMirror) EnqueueWrite(op intelMirrorWriteOp) bool {
 		return false
 	}
 	combined := op
-	_, hadDeferred := m.deferred[op.record.IPHash]
+	prev, hadDeferred := m.deferred[op.record.IPHash]
 	if hadDeferred {
-		combined.hitDelta += m.deferred[op.record.IPHash].hitDelta
+		combined.hitDelta += prev.hitDelta
+		combined.record = mergeIntelRecords(prev.record, combined.record)
+		if combined.onApplied == nil {
+			combined.onApplied = prev.onApplied
+		}
 	}
 	accepted := false
 	select {
@@ -323,7 +342,8 @@ func (m *valkeyIntelMirror) EnqueueWrite(op intelMirrorWriteOp) bool {
 }
 
 // DeferWrite coalesces rapid repeat hits for the same IP into a bounded trailing-edge flush so
-// the final hit count and extended expiry always reach Valkey even if no further traffic arrives.
+// the final hit count, merged depth/placements, pending callback, and extended expiry always
+// reach Valkey even if no further traffic arrives.
 func (m *valkeyIntelMirror) DeferWrite(op intelMirrorWriteOp) bool {
 	if m == nil || op.record.IPHash == "" {
 		return false
@@ -335,6 +355,10 @@ func (m *valkeyIntelMirror) DeferWrite(op intelMirrorWriteOp) bool {
 	}
 	if prev, exists := m.deferred[op.record.IPHash]; exists {
 		op.hitDelta += prev.hitDelta
+		op.record = mergeIntelRecords(prev.record, op.record)
+		if op.onApplied == nil {
+			op.onApplied = prev.onApplied
+		}
 		m.deferred[op.record.IPHash] = op
 	} else if len(m.deferred) < maxTrackedAttackerIntel {
 		m.deferred[op.record.IPHash] = op
@@ -414,61 +438,104 @@ func (m *valkeyIntelMirror) flushOne(op intelMirrorWriteOp) {
 		}
 		return
 	}
-	enc, err := m.seal(op.record)
-	if err != nil {
-		m.drops.Add(1)
-		m.logger.Warn("attacker intel valkey encrypt failed", "err", err)
-		if op.onApplied != nil {
-			op.onApplied(op.hitDelta, 0, false)
-		}
-		return
-	}
 	keyTTL := op.ttl
 	if keyTTL <= 0 {
 		keyTTL = defaultAttackerIntelTTL
 	}
-	nowMs := time.Now().UTC().UnixMilli()
-	expMs := op.record.ExpiresAt.UTC().UnixMilli()
-	if expMs <= nowMs {
-		if op.onApplied != nil {
-			op.onApplied(op.hitDelta, 0, false)
-		}
-		return
-	}
+	rec := op.record
+	expectedPrev := ""
+	const maxCASAttempts = 4
 
 	ctx, cancel := context.WithTimeout(m.writeCtx, m.workerTimeout())
 	defer cancel()
-	start := time.Now()
-	clusterHits, err := intelUpsertScript.Run(
-		ctx,
-		m.redis.client,
-		[]string{m.idxKey, m.recKey, m.hitsKey},
-		op.record.IPHash,
-		expMs,
-		nowMs,
-		string(enc),
-		op.hitDelta,
-		maxTrackedAttackerIntel,
-		keyTTL.Milliseconds(),
-		intelMirrorMaxPrunePerWrite,
-	).Int64()
-	if errors.Is(err, context.Canceled) && m.writeCtx.Err() != nil {
-		if op.onApplied != nil {
-			op.onApplied(op.hitDelta, 0, false)
+
+	for range maxCASAttempts {
+		now := time.Now().UTC()
+		nowMs := now.UnixMilli()
+		expMs := rec.ExpiresAt.UTC().UnixMilli()
+		if expMs <= nowMs {
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, 0, false)
+			}
+			return
 		}
-		return
-	}
-	m.redis.metrics.observe("intel_write", start, err)
-	if err != nil {
-		m.drops.Add(1)
-		m.redis.recordErr("intel_write", err)
-		if op.onApplied != nil {
-			op.onApplied(op.hitDelta, 0, false)
+		enc, err := m.seal(rec)
+		if err != nil {
+			m.drops.Add(1)
+			m.logger.Warn("attacker intel valkey encrypt failed", "err", err)
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, 0, false)
+			}
+			return
 		}
-		return
+		start := time.Now()
+		res, err := intelUpsertScript.Run(
+			ctx,
+			m.redis.client,
+			[]string{m.idxKey, m.recKey, m.hitsKey},
+			rec.IPHash,
+			expMs,
+			nowMs,
+			string(enc),
+			op.hitDelta,
+			maxTrackedAttackerIntel,
+			keyTTL.Milliseconds(),
+			intelMirrorMaxPrunePerWrite,
+			expectedPrev,
+		).Slice()
+		if errors.Is(err, context.Canceled) && m.writeCtx.Err() != nil {
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, 0, false)
+			}
+			return
+		}
+		m.redis.metrics.observe("intel_write", start, err)
+		if err != nil {
+			m.drops.Add(1)
+			m.redis.recordErr("intel_write", err)
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, 0, false)
+			}
+			return
+		}
+		if len(res) < 2 {
+			m.drops.Add(1)
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, 0, false)
+			}
+			return
+		}
+		status, okStatus := res[0].(int64)
+		if !okStatus {
+			m.drops.Add(1)
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, 0, false)
+			}
+			return
+		}
+		if status == 1 {
+			clusterHits, _ := res[1].(int64)
+			if op.onApplied != nil {
+				op.onApplied(op.hitDelta, clusterHits, true)
+			}
+			return
+		}
+		// status == 0: CAS mismatch (concurrent active record or entry expired mid-retry).
+		// Always rebuild from the original op.record so expired state is never carried forward.
+		curBlob, _ := res[1].(string)
+		rec = op.record
+		if curBlob != "" {
+			if remoteRec, okOpen := m.open(op.record.IPHash, []byte(curBlob)); okOpen && remoteRec.ExpiresAt.After(now) {
+				rec = mergeIntelRecords(remoteRec, op.record)
+			}
+		}
+		expectedPrev = curBlob
 	}
+	// Retry exhaustion: never clobber another replica's concurrent commit; report failure so
+	// onApplied rolls back queuedHits and future traffic retries cleanly.
+	m.drops.Add(1)
 	if op.onApplied != nil {
-		op.onApplied(op.hitDelta, clusterHits, true)
+		op.onApplied(op.hitDelta, 0, false)
 	}
 }
 
@@ -574,6 +641,7 @@ func (m *valkeyIntelMirror) FetchActive(parent context.Context) (records []Attac
 			if rec.HitCount >= 2 {
 				rec.Confidence = intelConfidenceHigh
 			}
+			enrichIntelRecordSummary(&rec)
 			out = append(out, rec)
 		}
 	}

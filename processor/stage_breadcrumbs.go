@@ -23,6 +23,9 @@ const (
 	maxResponseBreadcrumbs      = 64
 	maxBreadcrumbPaths          = 32
 	maxBreadcrumbTargetPathLen  = 256
+	maxBreadcrumbQueryMarkerLen = 49
+	maxBreadcrumbHiddenTextLen  = 64
+	defaultBreadcrumbHiddenText = "Archive index"
 	maxBreadcrumbHeaders        = 8
 	maxBreadcrumbContentTypes   = 8
 	maxBreadcrumbHTMLCommentLen = 256
@@ -42,16 +45,19 @@ var targetedCDNCacheHeaders = []string{
 // standalone HTTP proxy modes when upstream response headers are supplied; browser-inert HTML cues
 // (html_head_link and html_comment) run on text/html responses in standalone HTTP proxy mode.
 type ResponseBreadcrumbSpec struct {
-	ID           string            `json:"id"`
-	Paths        []string          `json:"paths,omitempty"`
-	PathPrefixes []string          `json:"path_prefixes,omitempty"`
-	TargetPath   string            `json:"target_path"`
-	ContentTypes []string          `json:"content_types,omitempty"`
-	StatusCodes  []int             `json:"status_codes,omitempty"`
-	LinkRel      string            `json:"link_rel,omitempty"`
-	Headers      map[string]string `json:"headers,omitempty"`
-	HTMLHeadLink bool              `json:"html_head_link,omitempty"`
-	HTMLComment  string            `json:"html_comment,omitempty"`
+	ID             string            `json:"id"`
+	Paths          []string          `json:"paths,omitempty"`
+	PathPrefixes   []string          `json:"path_prefixes,omitempty"`
+	TargetPath     string            `json:"target_path"`
+	QueryMarker    string            `json:"query_marker,omitempty"`
+	ContentTypes   []string          `json:"content_types,omitempty"`
+	StatusCodes    []int             `json:"status_codes,omitempty"`
+	LinkRel        string            `json:"link_rel,omitempty"`
+	Headers        map[string]string `json:"headers,omitempty"`
+	HTMLHeadLink   bool              `json:"html_head_link,omitempty"`
+	HTMLHiddenLink bool              `json:"html_hidden_link,omitempty"`
+	HTMLHiddenText string            `json:"html_hidden_text,omitempty"`
+	HTMLComment    string            `json:"html_comment,omitempty"`
 }
 
 type breadcrumbPrefix struct {
@@ -65,14 +71,15 @@ type compiledBreadcrumb struct {
 	exactPaths      map[string]struct{}
 	prefixes        []breadcrumbPrefix
 	targetPath      string // normalized lookup key
-	wireTargetPath  string // RFC 3986 percent-encoded origin-relative URI path
+	wireTargetPath  string // RFC 3986 percent-encoded origin-relative URI path (+ optional ?query_marker)
 	labyrinthOnly   bool
 	contentTypes    map[string]struct{} // nil uses defaultBreadcrumbContentTypes
 	statusCodes     map[int]struct{}    // nil defaults strictly to 200 OK
 	linkValue       string
 	headers         []deceptionHeaderKV
-	htmlSnippet     []byte
-	htmlCommentOnly bool
+	htmlHeadLink    []byte
+	htmlHeadComment []byte
+	htmlBodySnippet []byte
 }
 
 var defaultBreadcrumbContentTypes = map[string]struct{}{
@@ -167,6 +174,45 @@ func canonicalWireTargetPath(tpNorm string) (string, bool) {
 		return "", false
 	}
 	return escaped, true
+}
+
+func isValidBreadcrumbQueryMarker(q string) bool {
+	if len(q) < 3 || len(q) > maxBreadcrumbQueryMarkerLen {
+		return false
+	}
+	k, v, ok := strings.Cut(q, "=")
+	if !ok || len(k) == 0 || len(k) > 16 || len(v) == 0 || len(v) > 32 {
+		return false
+	}
+	if k[0] < 'a' || k[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(k); i++ {
+		c := k[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	for i := range len(v) {
+		c := v[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && (c < '0' || c > '9') && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidBreadcrumbHiddenText(s string) bool {
+	if s == "" || s != strings.TrimSpace(s) || utf8.RuneCountInString(s) > maxBreadcrumbHiddenTextLen {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c < 0x20 || c > 0x7e || c == '<' || c == '>' || c == '&' || c == '"' || c == '\'' {
+			return false
+		}
+	}
+	return true
 }
 
 func isValidBreadcrumbComment(s string) bool {
@@ -337,6 +383,12 @@ func validateResponseBreadcrumbs(
 		if !wireOK {
 			return fmt.Errorf("response_breadcrumbs[%d] (%q) target_path %q exceeds %d bytes or contains unsafe characters when URL-escaped", i, b.ID, b.TargetPath, maxBreadcrumbTargetPathLen)
 		}
+		if b.QueryMarker != "" {
+			if !isValidBreadcrumbQueryMarker(b.QueryMarker) {
+				return fmt.Errorf("response_breadcrumbs[%d] (%q) query_marker %q must match ^[a-z][a-z0-9_-]{0,15}=[A-Za-z0-9_-]{1,32}$", i, b.ID, b.QueryMarker)
+			}
+			wireTarget += "?" + b.QueryMarker
+		}
 		if _, shadowedByImplicit := implicitLabyrinthHops[tpNorm]; shadowedByImplicit {
 			return fmt.Errorf("response_breadcrumbs[%d] (%q) target_path %q is shadowed by implicit paginated_labyrinth hop path in shadow mode", i, b.ID, b.TargetPath)
 		}
@@ -354,9 +406,17 @@ func validateResponseBreadcrumbs(
 		}
 
 		hasHeaderCue := b.LinkRel != "" || len(b.Headers) > 0
-		hasHTMLCue := b.HTMLHeadLink || b.HTMLComment != ""
+		hasHTMLCue := b.HTMLHeadLink || b.HTMLHiddenLink || b.HTMLComment != ""
 		if !hasHeaderCue && !hasHTMLCue {
-			return fmt.Errorf("response_breadcrumbs[%d] (%q) must enable at least one cue: link_rel, headers, html_head_link, or html_comment", i, b.ID)
+			return fmt.Errorf("response_breadcrumbs[%d] (%q) must enable at least one cue: link_rel, headers, html_head_link, html_hidden_link, or html_comment", i, b.ID)
+		}
+		if b.HTMLHiddenText != "" {
+			if !b.HTMLHiddenLink {
+				return fmt.Errorf("response_breadcrumbs[%d] (%q) html_hidden_text requires html_hidden_link: true", i, b.ID)
+			}
+			if !isValidBreadcrumbHiddenText(b.HTMLHiddenText) {
+				return fmt.Errorf("response_breadcrumbs[%d] (%q) html_hidden_text must be 1..%d trimmed printable ASCII chars without HTML special characters", i, b.ID, maxBreadcrumbHiddenTextLen)
+			}
 		}
 
 		if b.LinkRel != "" && !isAllowedBreadcrumbLinkRel(b.LinkRel) {
@@ -474,16 +534,18 @@ func validateResponseBreadcrumbsYAMLValue(raw any) error {
 		if !isMap {
 			return fmt.Errorf("response_breadcrumbs[%d] must be an object", i)
 		}
-		for _, strKey := range []string{"id", "target_path", "link_rel", "html_comment"} {
+		for _, strKey := range []string{"id", "target_path", "query_marker", "link_rel", "html_hidden_text", "html_comment"} {
 			if v, exists := m[strKey]; exists {
 				if _, isStr := v.(string); !isStr {
 					return fmt.Errorf("response_breadcrumbs[%d].%s must be a string", i, strKey)
 				}
 			}
 		}
-		if v, exists := m["html_head_link"]; exists {
-			if _, isBool := v.(bool); !isBool {
-				return fmt.Errorf("response_breadcrumbs[%d].html_head_link must be a boolean", i)
+		for _, boolKey := range []string{"html_head_link", "html_hidden_link"} {
+			if v, exists := m[boolKey]; exists {
+				if _, isBool := v.(bool); !isBool {
+					return fmt.Errorf("response_breadcrumbs[%d].%s must be a boolean", i, boolKey)
+				}
 			}
 		}
 		for _, listKey := range []string{"paths", "path_prefixes", "content_types"} {
@@ -606,11 +668,7 @@ func compileResponseBreadcrumbs(pol *PolicySubset) ([]compiledBreadcrumb, bool) 
 			labyrinthOnlyByPath[norm] = isLab
 		}
 		if isLab {
-			effHops := defaultWasterHopPaths
-			if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
-				effHops = d.Labyrinth.HopPaths
-			}
-			for _, hp := range effHops {
+			for _, hp := range d.labyrinthHopPaths() {
 				norm, _ := normalizePath(hp)
 				if _, exists := labyrinthOnlyByPath[norm]; !exists {
 					labyrinthOnlyByPath[norm] = true
@@ -626,6 +684,9 @@ func compileResponseBreadcrumbs(pol *PolicySubset) ([]compiledBreadcrumb, bool) 
 		wireTarget, wireOK := canonicalWireTargetPath(tpNorm)
 		if !wireOK {
 			continue
+		}
+		if b.QueryMarker != "" && isValidBreadcrumbQueryMarker(b.QueryMarker) {
+			wireTarget += "?" + b.QueryMarker
 		}
 		cb := compiledBreadcrumb{
 			id:             b.ID,
@@ -681,29 +742,38 @@ func compileResponseBreadcrumbs(pol *PolicySubset) ([]compiledBreadcrumb, bool) 
 			})
 		}
 
-		var snippet strings.Builder
 		if b.HTMLHeadLink {
 			htmlRel := cmp.Or(b.LinkRel, "alternate")
 			if isAllowedBreadcrumbLinkRel(htmlRel) {
-				snippet.WriteString(`<link rel="`)
-				snippet.WriteString(html.EscapeString(htmlRel))
-				snippet.WriteString(`" type="application/json" href="`)
-				snippet.WriteString(html.EscapeString(wireTarget))
-				snippet.WriteString(`">`)
+				var linkSnip strings.Builder
+				linkSnip.WriteString(`<link rel="`)
+				linkSnip.WriteString(html.EscapeString(htmlRel))
+				linkSnip.WriteString(`" type="application/json" href="`)
+				linkSnip.WriteString(html.EscapeString(wireTarget))
+				linkSnip.WriteString(`">`)
+				cb.htmlHeadLink = []byte(linkSnip.String())
+				anyHTML = true
 			}
 		}
 		if b.HTMLComment != "" && isValidBreadcrumbComment(b.HTMLComment) {
 			renderedCmt := strings.ReplaceAll(b.HTMLComment, "{{target_path}}", wireTarget)
 			if len(renderedCmt) <= maxBreadcrumbRenderedCmtLen && !strings.Contains(renderedCmt, "--") && !strings.ContainsAny(renderedCmt, "<>") {
-				snippet.WriteString("<!-- ")
-				snippet.WriteString(renderedCmt)
-				snippet.WriteString(" -->")
+				cb.htmlHeadComment = []byte("<!-- " + renderedCmt + " -->")
+				anyHTML = true
 			}
 		}
-		if snippet.Len() > 0 {
-			cb.htmlSnippet = []byte(snippet.String())
-			cb.htmlCommentOnly = !b.HTMLHeadLink
-			anyHTML = true
+		if b.HTMLHiddenLink {
+			linkText := cmp.Or(b.HTMLHiddenText, defaultBreadcrumbHiddenText)
+			if isValidBreadcrumbHiddenText(linkText) {
+				var bodySnip strings.Builder
+				bodySnip.WriteString(`<a href="`)
+				bodySnip.WriteString(html.EscapeString(wireTarget))
+				bodySnip.WriteString(`" hidden rel="nofollow" aria-hidden="true" tabindex="-1">`)
+				bodySnip.WriteString(html.EscapeString(linkText))
+				bodySnip.WriteString(`</a>`)
+				cb.htmlBodySnippet = []byte(bodySnip.String())
+				anyHTML = true
+			}
 		}
 		out = append(out, cb)
 	}
@@ -991,7 +1061,7 @@ func (s *Server) markHTMLBreadcrumbEligibility(rc *RequestContext) {
 	}
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
+		if (len(b.htmlHeadLink) == 0 && len(b.htmlHeadComment) == 0 && len(b.htmlBodySnippet) == 0) || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
 			continue
 		}
 		if b.matchesPath(rc.Path, rc.PathTrailingSlash) {
@@ -1051,7 +1121,7 @@ func (s *ResponseBreadcrumbStage) OnResponseHeaders(rc *RequestContext) map[stri
 			continue
 		}
 		hasHeaderSurface := b.linkValue != "" || len(b.headers) > 0
-		hasHTMLSurface := rc.ResponseStatusCode == http.StatusOK && rc.HTMLBreadcrumbsSupported && len(b.htmlSnippet) > 0 && mediaType == "text/html" && !ccSummary.noTransform
+		hasHTMLSurface := rc.ResponseStatusCode == http.StatusOK && rc.HTMLBreadcrumbsSupported && (len(b.htmlHeadLink) > 0 || len(b.htmlHeadComment) > 0 || len(b.htmlBodySnippet) > 0) && mediaType == "text/html" && !ccSummary.noTransform
 		if !hasHeaderSurface && !hasHTMLSurface {
 			continue
 		}
@@ -1350,14 +1420,28 @@ func scanRawTextClose(buf []byte, pos int, lowerTag string) (int, bool) {
 	return -1, false
 }
 
-// scanSafeHTMLInsertionPoint tokenizes an entire HTML5 document (comments, declarations, quoted
-// attributes on standard and dotted custom elements, and rawtext/RCDATA/script elements) so literal
-// "</head>" strings never trigger mis-insertion, and suppresses link injection whenever any <base>
-// element appears anywhere in <head> or <body>.
-func scanSafeHTMLInsertionPoint(buf []byte, hasHeadLink bool, allowBodyFallback bool) (insertIdx int, disallowedBase bool) {
-	headCloseIdx := -1
-	bodyCloseIdx := -1
+func isHTMLHeadMetadataTag(lowerName string) bool {
+	switch lowerName {
+	case "html", "head", "title", "base", "link", "meta", "style", "script", "noscript", "template", "frameset":
+		return true
+	default:
+		return false
+	}
+}
+
+// scanSafeHTMLInsertionPoints tokenizes an entire HTML5 document (comments, CDATA sections,
+// declarations, quoted attributes on standard and dotted custom elements, and rawtext/RCDATA/script
+// elements) so literal "</head>" or "</body>" strings never trigger mis-insertion. It reports
+// whether any <base> element appears so link injection can be suppressed independently of comments,
+// and falls back to an unambiguous </html> closing tag when optional </body> (and/or <body> /
+// </head>) is omitted (excluding <frameset> documents).
+func scanSafeHTMLInsertionPoints(buf []byte, checkBase bool) (headCloseIdx, bodyCloseIdx int, hasBase bool) {
+	headCloseIdx = -1
+	bodyCloseIdx = -1
+	htmlCloseIdx := -1
 	sawBodyOpen := false
+	sawBodyContent := false
+	sawFrameset := false
 
 	i := 0
 	for i < len(buf) {
@@ -1381,27 +1465,35 @@ func scanSafeHTMLInsertionPoint(buf []byte, hasHeadLink bool, allowBodyFallback 
 			}
 			end := bytes.Index(buf[i+4:], []byte("-->"))
 			if end < 0 {
-				return -1, false
+				return -1, -1, false
 			}
 			i += 4 + end + 3
+			continue
+		}
+		if bytes.HasPrefix(buf[i:], []byte("<![CDATA[")) {
+			end := bytes.Index(buf[i+9:], []byte("]]>"))
+			if end < 0 {
+				return -1, -1, false
+			}
+			i += 9 + end + 3
 			continue
 		}
 		if next == '!' || next == '?' {
 			end := bytes.IndexByte(buf[i+2:], '>')
 			if end < 0 {
-				return -1, false
+				return -1, -1, false
 			}
 			i += 2 + end + 1
 			continue
 		}
 		if next == '/' {
 			if i+2 >= len(buf) {
-				return -1, false
+				return -1, -1, false
 			}
 			if !isASCIIAlpha(buf[i+2]) {
 				end := bytes.IndexByte(buf[i+2:], '>')
 				if end < 0 {
-					return -1, false
+					return -1, -1, false
 				}
 				i += 2 + end + 1
 				continue
@@ -1412,11 +1504,11 @@ func scanSafeHTMLInsertionPoint(buf []byte, hasHeadLink bool, allowBodyFallback 
 				nameEnd++
 			}
 			if nameEnd >= len(buf) {
-				return -1, false
+				return -1, -1, false
 			}
 			closeGt, ok := scanEndTagClose(buf, nameEnd)
 			if !ok {
-				return -1, false
+				return -1, -1, false
 			}
 			tagName := string(bytes.ToLower(buf[nameStart:nameEnd]))
 			switch tagName {
@@ -1426,11 +1518,10 @@ func scanSafeHTMLInsertionPoint(buf []byte, hasHeadLink bool, allowBodyFallback 
 				}
 			case "body":
 				bodyCloseIdx = i
+			case "html":
+				htmlCloseIdx = i
 			}
 			i = closeGt + 1
-			if headCloseIdx >= 0 && !hasHeadLink {
-				return headCloseIdx, false
-			}
 			continue
 		}
 		if !isASCIIAlpha(next) {
@@ -1443,36 +1534,119 @@ func scanSafeHTMLInsertionPoint(buf []byte, hasHeadLink bool, allowBodyFallback 
 			nameEnd++
 		}
 		if nameEnd >= len(buf) {
-			return -1, false
+			return -1, -1, false
 		}
 		tagName := string(bytes.ToLower(buf[nameStart:nameEnd]))
 		closeGt, ok := scanStartTagEnd(buf, nameEnd)
 		if !ok {
-			return -1, false
+			return -1, -1, false
 		}
-		if hasHeadLink && tagName == "base" {
-			return -1, true
+		if checkBase && tagName == "base" {
+			hasBase = true
 		}
-		if tagName == "body" {
+		switch tagName {
+		case "body":
 			sawBodyOpen = true
+		case "frameset":
+			sawFrameset = true
+		default:
+			if !isHTMLHeadMetadataTag(tagName) {
+				sawBodyContent = true
+			}
 		}
 		i = closeGt + 1
 		if isRawTextOrRCDATATag(tagName) {
 			nextPos, closed := scanRawTextClose(buf, i, tagName)
 			if !closed {
-				return -1, false
+				return -1, -1, false
 			}
 			i = nextPos
 		}
 	}
 
-	if headCloseIdx >= 0 {
-		return headCloseIdx, false
+	if !sawFrameset && bodyCloseIdx < 0 && htmlCloseIdx >= 0 &&
+		(sawBodyOpen || sawBodyContent || (headCloseIdx >= 0 && htmlCloseIdx > headCloseIdx)) {
+		bodyCloseIdx = htmlCloseIdx
 	}
-	if allowBodyFallback && bodyCloseIdx >= 0 {
-		return bodyCloseIdx, false
+	return headCloseIdx, bodyCloseIdx, hasBase
+}
+
+func applyHTMLBreadcrumbSnippets(buf, headLinkSnippet, headCommentSnippet, bodySnippet []byte) ([]byte, bool) {
+	checkBase := len(headLinkSnippet) > 0 || len(bodySnippet) > 0
+	headIdx, bodyIdx, hasBase := scanSafeHTMLInsertionPoints(buf, checkBase)
+	if hasBase {
+		// Suppress URL-bearing link snippets when <base> is present while preserving independent comments.
+		headLinkSnippet = nil
+		bodySnippet = nil
 	}
-	return -1, false
+
+	var headSnippet []byte
+	switch {
+	case len(headLinkSnippet) > 0 && len(headCommentSnippet) > 0:
+		headSnippet = make([]byte, 0, len(headLinkSnippet)+len(headCommentSnippet))
+		headSnippet = append(headSnippet, headLinkSnippet...)
+		headSnippet = append(headSnippet, headCommentSnippet...)
+	case len(headLinkSnippet) > 0:
+		headSnippet = headLinkSnippet
+	case len(headCommentSnippet) > 0:
+		headSnippet = headCommentSnippet
+	}
+	allComments := len(headLinkSnippet) == 0
+
+	effHeadIdx := -1
+	if len(headSnippet) > 0 {
+		if headIdx >= 0 {
+			effHeadIdx = headIdx
+		} else if allComments && bodyIdx >= 0 {
+			effHeadIdx = bodyIdx
+		}
+	}
+	effBodyIdx := -1
+	if len(bodySnippet) > 0 && bodyIdx >= 0 {
+		effBodyIdx = bodyIdx
+	}
+
+	if effHeadIdx < 0 && effBodyIdx < 0 {
+		return nil, false
+	}
+	if effHeadIdx >= 0 && effBodyIdx >= 0 && effHeadIdx == effBodyIdx {
+		mutated := make([]byte, 0, len(buf)+len(headSnippet)+len(bodySnippet))
+		mutated = append(mutated, buf[:effHeadIdx]...)
+		mutated = append(mutated, headSnippet...)
+		mutated = append(mutated, bodySnippet...)
+		mutated = append(mutated, buf[effHeadIdx:]...)
+		return mutated, true
+	}
+	if effHeadIdx >= 0 && effBodyIdx > effHeadIdx {
+		mutated := make([]byte, 0, len(buf)+len(headSnippet)+len(bodySnippet))
+		mutated = append(mutated, buf[:effHeadIdx]...)
+		mutated = append(mutated, headSnippet...)
+		mutated = append(mutated, buf[effHeadIdx:effBodyIdx]...)
+		mutated = append(mutated, bodySnippet...)
+		mutated = append(mutated, buf[effBodyIdx:]...)
+		return mutated, true
+	}
+	if effBodyIdx >= 0 && effHeadIdx > effBodyIdx {
+		mutated := make([]byte, 0, len(buf)+len(headSnippet)+len(bodySnippet))
+		mutated = append(mutated, buf[:effBodyIdx]...)
+		mutated = append(mutated, bodySnippet...)
+		mutated = append(mutated, buf[effBodyIdx:effHeadIdx]...)
+		mutated = append(mutated, headSnippet...)
+		mutated = append(mutated, buf[effHeadIdx:]...)
+		return mutated, true
+	}
+	if effHeadIdx >= 0 {
+		mutated := make([]byte, 0, len(buf)+len(headSnippet))
+		mutated = append(mutated, buf[:effHeadIdx]...)
+		mutated = append(mutated, headSnippet...)
+		mutated = append(mutated, buf[effHeadIdx:]...)
+		return mutated, true
+	}
+	mutated := make([]byte, 0, len(buf)+len(bodySnippet))
+	mutated = append(mutated, buf[:effBodyIdx]...)
+	mutated = append(mutated, bodySnippet...)
+	mutated = append(mutated, buf[effBodyIdx:]...)
+	return mutated, true
 }
 
 func firstHeaderValueFold(h http.Header, name string) string {
@@ -1576,36 +1750,48 @@ func (s *Server) MaybeInjectHTMLBreadcrumbs(rc *RequestContext, resp *http.Respo
 	}
 
 	var (
-		combined    bytes.Buffer
-		allComments = true
+		combinedHeadWithLink bytes.Buffer
+		combinedHeadComments bytes.Buffer
+		combinedBody         bytes.Buffer
 	)
 	for i := range s.breadcrumbs {
 		b := &s.breadcrumbs[i]
-		if len(b.htmlSnippet) == 0 || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
+		if (len(b.htmlHeadLink) == 0 && len(b.htmlHeadComment) == 0 && len(b.htmlBodySnippet) == 0) || (b.labyrinthOnly && rc.Mode != ModeShadow) || !b.matchesStatus(http.StatusOK) {
 			continue
 		}
 		if !b.matchesPath(rc.Path, rc.PathTrailingSlash) || !b.matchesContentType("text/html") {
 			continue
 		}
-		if !b.htmlCommentOnly {
-			allComments = false
+		if len(b.htmlHeadLink) > 0 {
+			// Keep a breadcrumb's head comment coupled to its own head link so <base> suppresses
+			// that breadcrumb's head cue atomically (preserving legacy safety-guard semantics),
+			// while comment-only breadcrumbs (including those paired with html_hidden_link) survive.
+			combinedHeadWithLink.Write(b.htmlHeadLink)
+			if len(b.htmlHeadComment) > 0 {
+				combinedHeadWithLink.Write(b.htmlHeadComment)
+			}
+		} else if len(b.htmlHeadComment) > 0 {
+			combinedHeadComments.Write(b.htmlHeadComment)
 		}
-		combined.Write(b.htmlSnippet)
+		if len(b.htmlBodySnippet) > 0 {
+			combinedBody.Write(b.htmlBodySnippet)
+		}
 	}
-	if combined.Len() == 0 {
+	if combinedHeadWithLink.Len() == 0 && combinedHeadComments.Len() == 0 && combinedBody.Len() == 0 {
 		return nil
 	}
-	snippetBytes := combined.Bytes()
-	hasHeadLink := !allComments
+	headLinkBytes := combinedHeadWithLink.Bytes()
+	headCommentBytes := combinedHeadComments.Bytes()
+	bodyBytes := combinedBody.Bytes()
 
 	if resp.Header == nil {
 		resp.Header = make(http.Header, 2)
 	}
 
 	if ce == "gzip" {
-		return s.injectGzipHTMLBreadcrumbs(resp, snippetBytes, hasHeadLink, allComments)
+		return s.injectGzipHTMLBreadcrumbs(resp, headLinkBytes, headCommentBytes, bodyBytes)
 	}
-	return s.injectKnownLengthHTMLBreadcrumbs(resp, snippetBytes, hasHeadLink, allComments)
+	return s.injectKnownLengthHTMLBreadcrumbs(resp, headLinkBytes, headCommentBytes, bodyBytes)
 }
 
 func closeAndDetachBodyOnError(resp *http.Response, body io.Closer) {
@@ -1613,7 +1799,7 @@ func closeAndDetachBodyOnError(resp *http.Response, body io.Closer) {
 	resp.Body = http.NoBody
 }
 
-func (s *Server) injectKnownLengthHTMLBreadcrumbs(resp *http.Response, snippetBytes []byte, hasHeadLink, allComments bool) error {
+func (s *Server) injectKnownLengthHTMLBreadcrumbs(resp *http.Response, headLinkSnippet, headCommentSnippet, bodySnippet []byte) error {
 	origBody := resp.Body
 	buf, err := io.ReadAll(io.LimitReader(origBody, maxBreadcrumbHTMLBytes+1))
 	if err != nil {
@@ -1630,16 +1816,11 @@ func (s *Server) injectKnownLengthHTMLBreadcrumbs(resp *http.Response, snippetBy
 		resp.Body = io.NopCloser(bytes.NewReader(buf))
 		return nil
 	}
-	insertIdx, disallowedBase := scanSafeHTMLInsertionPoint(buf, hasHeadLink, allComments)
-	if insertIdx < 0 || disallowedBase {
+	mutated, ok := applyHTMLBreadcrumbSnippets(buf, headLinkSnippet, headCommentSnippet, bodySnippet)
+	if !ok {
 		resp.Body = io.NopCloser(bytes.NewReader(buf))
 		return nil
 	}
-
-	mutated := make([]byte, 0, len(buf)+len(snippetBytes))
-	mutated = append(mutated, buf[:insertIdx]...)
-	mutated = append(mutated, snippetBytes...)
-	mutated = append(mutated, buf[insertIdx:]...)
 
 	resp.Body = io.NopCloser(bytes.NewReader(mutated))
 	resp.ContentLength = int64(len(mutated))
@@ -1650,7 +1831,7 @@ func (s *Server) injectKnownLengthHTMLBreadcrumbs(resp *http.Response, snippetBy
 	return nil
 }
 
-func tryRewriteGzipHTML(rawCompressed, snippetBytes []byte, hasHeadLink, allComments bool) ([]byte, bool) {
+func tryRewriteGzipHTML(rawCompressed, headLinkSnippet, headCommentSnippet, bodySnippet []byte) ([]byte, bool) {
 	gzReader, err := gzip.NewReader(bytes.NewReader(rawCompressed))
 	if err != nil {
 		return nil, false
@@ -1661,15 +1842,10 @@ func tryRewriteGzipHTML(rawCompressed, snippetBytes []byte, hasHeadLink, allComm
 		return nil, false
 	}
 
-	insertIdx, disallowedBase := scanSafeHTMLInsertionPoint(plainBuf, hasHeadLink, allComments)
-	if insertIdx < 0 || disallowedBase {
+	mutatedPlain, ok := applyHTMLBreadcrumbSnippets(plainBuf, headLinkSnippet, headCommentSnippet, bodySnippet)
+	if !ok {
 		return nil, false
 	}
-
-	mutatedPlain := make([]byte, 0, len(plainBuf)+len(snippetBytes))
-	mutatedPlain = append(mutatedPlain, plainBuf[:insertIdx]...)
-	mutatedPlain = append(mutatedPlain, snippetBytes...)
-	mutatedPlain = append(mutatedPlain, plainBuf[insertIdx:]...)
 
 	var reGz bytes.Buffer
 	gzWriter := gzip.NewWriter(&reGz)
@@ -1682,7 +1858,7 @@ func tryRewriteGzipHTML(rawCompressed, snippetBytes []byte, hasHeadLink, allComm
 	return reGz.Bytes(), true
 }
 
-func (s *Server) injectGzipHTMLBreadcrumbs(resp *http.Response, snippetBytes []byte, hasHeadLink, allComments bool) error {
+func (s *Server) injectGzipHTMLBreadcrumbs(resp *http.Response, headLinkSnippet, headCommentSnippet, bodySnippet []byte) error {
 	origBody := resp.Body
 	rawCompressed, err := io.ReadAll(io.LimitReader(origBody, maxBreadcrumbHTMLBytes+1))
 	if err != nil {
@@ -1699,7 +1875,7 @@ func (s *Server) injectGzipHTMLBreadcrumbs(resp *http.Response, snippetBytes []b
 		return nil
 	}
 
-	rewrittenGz, ok := tryRewriteGzipHTML(rawCompressed, snippetBytes, hasHeadLink, allComments)
+	rewrittenGz, ok := tryRewriteGzipHTML(rawCompressed, headLinkSnippet, headCommentSnippet, bodySnippet)
 	if !ok {
 		resp.Body = io.NopCloser(bytes.NewReader(rawCompressed))
 		return nil

@@ -444,11 +444,11 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 		return false
 	}
 	if s.waster != nil {
-		if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
+		if s.waster.isRegisteredPath(rc.Path) {
 			return false
 		}
 	}
-	if _, isCanary := s.srv.canaryByPath[rc.Path]; isCanary {
+	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
 	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
@@ -722,14 +722,14 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 	if s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath {
 		return false
 	}
-	if _, isCanary := s.srv.canaryByPath[rc.Path]; isCanary {
+	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
 	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
 		return false
 	}
 	if s.waster != nil {
-		if _, isLabyrinthHop := s.waster.profiles[rc.Path]; isLabyrinthHop {
+		if s.waster.isRegisteredPath(rc.Path) {
 			return false
 		}
 	}
@@ -840,10 +840,10 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			return Decision{Kind: DecisionContinue}
 		}
 		if !rc.IsProtected && s.waster != nil {
-			if _, isConfiguredLab := s.waster.profiles[rc.Path]; isConfiguredLab {
+			if s.waster.isRegisteredPath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
-			if _, isCanary := s.srv.canaryByPath[rc.Path]; isCanary {
+			if s.srv.isCanaryPath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
 			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {

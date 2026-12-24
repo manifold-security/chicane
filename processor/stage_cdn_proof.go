@@ -183,7 +183,7 @@ func (s *Server) canMintCDNFormProof(rc *RequestContext) bool {
 		if s.isStaticPath(refPath) {
 			return false
 		}
-		if _, isDecoy := s.allDecoyPaths[refPath]; isDecoy {
+		if s.isKnownDecoyPath(refPath) {
 			return false
 		}
 		return true

@@ -22,6 +22,7 @@ const (
 
 // LabyrinthConfig configures a domain-authentic paginated_labyrinth token-waster decoy.
 type LabyrinthConfig struct {
+	Format           string   `json:"format,omitempty"`
 	HopPaths         []string `json:"hop_paths"`
 	PageSize         int      `json:"page_size"`
 	RotateEvery      int      `json:"rotate_every"`

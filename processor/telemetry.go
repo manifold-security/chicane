@@ -502,6 +502,18 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	if rc.IPIntelSpoofedAIUA {
 		attrs = append(attrs, slog.Bool("defense.ip_intel.spoofed_ai_ua", true))
 	}
+	if rc.LurePlacement != "" {
+		hasLP := false
+		for _, a := range extra {
+			if a.Key == "defense.lure_placement" {
+				hasLP = true
+				break
+			}
+		}
+		if !hasLP {
+			attrs = append(attrs, slog.String("defense.lure_placement", rc.LurePlacement))
+		}
+	}
 	attrs = appendDimensionLogAttrs(attrs, dims)
 	attrs = append(attrs, extra...)
 	s.logger.LogAttrs(context.Background(), level, "ext_proc defense decision", attrs...)

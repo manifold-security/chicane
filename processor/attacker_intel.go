@@ -31,6 +31,7 @@ const (
 	maxIntelReasonsPerEntry      = 8
 	maxIntelUAsPerEntry          = 4
 	maxIntelPlantsPerEntry       = 4
+	maxIntelLurePlacements       = 4
 	intelWebhookQueueCap         = 256
 	intelWebhookHTTPTimeout      = 3 * time.Second
 	intelWebhookCloseDrainCap    = 2 * time.Second
@@ -60,7 +61,11 @@ type AttackerIntelRecord struct {
 	Policy           string    `json:"policy"`
 	Confidence       string    `json:"confidence"`
 	HitCount         int64     `json:"hit_count"`
+	TrapDepth        int       `json:"trap_depth,omitempty"`
 	Reasons          []string  `json:"reasons"`
+	HumanReasons     []string  `json:"human_reasons,omitempty"`
+	Summary          string    `json:"summary,omitempty"`
+	LurePlacements   []string  `json:"lure_placements,omitempty"`
 	UserAgents       []string  `json:"user_agents,omitempty"`
 	JA4              string    `json:"ja4,omitempty"`
 	ASN              string    `json:"asn,omitempty"`
@@ -307,6 +312,198 @@ func appendBoundedUnique(dst []string, val string, maxItems int) []string {
 	return append(dst, val)
 }
 
+func isBuiltinWebLureMarker(part string) bool {
+	switch part {
+	case "v=1", "v=2", "v=3", "v=4":
+		return true
+	default:
+		return false
+	}
+}
+
+// extractLurePlacementProvenance scans rawPath's query string without allocating a url.Values map.
+// Configured exact key=value markers targeting the request path are checked first; built-in
+// gen-lures web placement markers ("v=1".."v=4") are accepted only when allowBuiltin is true
+// (i.e. on known decoy paths or decoy vhosts) so ordinary application query params are never logged.
+func extractLurePlacementProvenance(rawPath string, allowBuiltin bool, configuredMarkers ...string) string {
+	_, query, ok := strings.Cut(rawPath, "?")
+	if !ok || query == "" {
+		return ""
+	}
+	if len(query) > maxLabyrinthQueryLen {
+		query = query[:maxLabyrinthQueryLen]
+	}
+	var stdMatch string
+	for part := range strings.SplitSeq(query, "&") {
+		if len(configuredMarkers) > 0 && slices.Contains(configuredMarkers, part) {
+			return part
+		}
+		if allowBuiltin && stdMatch == "" && isBuiltinWebLureMarker(part) {
+			stdMatch = part
+		}
+	}
+	return stdMatch
+}
+
+func (s *Server) extractLurePlacementForRequest(rc *RequestContext) string {
+	if s == nil || rc == nil || rc.RawPath == "" {
+		return ""
+	}
+	var configured []string
+	if len(s.breadcrumbMarkersByPath) > 0 {
+		configured = s.breadcrumbMarkersByPath[rc.Path]
+	}
+	allowBuiltin := s.isKnownDecoyPath(rc.Path) || s.pol.DecoyVHost.Enabled
+	if len(configured) == 0 && !allowBuiltin {
+		return ""
+	}
+	return extractLurePlacementProvenance(rc.RawPath, allowBuiltin, configured...)
+}
+
+func formatHumanIntelReason(reason string) string {
+	prefix, detail, hasColon := strings.Cut(reason, ":")
+	suffix := ""
+	if hasColon && detail != "" {
+		suffix = " (" + detail + ")"
+	}
+	switch prefix {
+	case "two_hop_error_leak":
+		return "followed 4xx error-body leak" + suffix
+	case "canary_jwt_forged":
+		return "forged weak-key HS256 JWT" + suffix
+	case "canary_jwt_weak_replay":
+		return "replayed leaked weak-key JWT" + suffix
+	case "canary_jwt_trap_use":
+		return "used synthetic JWT on decoy read endpoint" + suffix
+	case "canary_jwt_replay":
+		return "replayed synthetic JWT across routes" + suffix
+	case "canary_token_replay":
+		return "replayed decoy canary credential" + suffix
+	case "synthetic_auth_trap":
+		return "probed synthetic auth trap" + suffix
+	case "synthetic_graphql_trap":
+		return "probed synthetic GraphQL trap" + suffix
+	case "synthetic_mcp_trap":
+		return "probed synthetic MCP trap" + suffix
+	case "synthetic_cloud_trap":
+		return "probed synthetic cloud credentials trap" + suffix
+	case "intent_probe":
+		return "disclosed agent intent via callback probe" + suffix
+	case "near_miss_gate":
+		return "iterated near-miss verification gate" + suffix
+	case "decoy_vhost_auth", "decoy_vhost":
+		return "probed zero-upstream decoy subdomain" + suffix
+	case "labyrinth_hit":
+		return "crawled paginated/autoindex labyrinth" + suffix
+	case "canary_hit":
+		return "probed decoy endpoint" + suffix
+	default:
+		return reason
+	}
+}
+
+func enrichIntelRecordSummary(rec *AttackerIntelRecord) {
+	if rec == nil {
+		return
+	}
+	human := make([]string, 0, len(rec.Reasons))
+	for _, r := range rec.Reasons {
+		human = appendBoundedUnique(human, formatHumanIntelReason(r), maxIntelReasonsPerEntry)
+	}
+	rec.HumanReasons = human
+
+	confLabel := "Medium-confidence"
+	if rec.Confidence == intelConfidenceHigh {
+		confLabel = "High-confidence"
+	}
+	actorLabel := cmp.Or(rec.ActorClass, "attacker")
+	var meta []string
+	hitWord := "hits"
+	if rec.HitCount == 1 {
+		hitWord = "hit"
+	}
+	meta = append(meta, fmt.Sprintf("%d %s", rec.HitCount, hitWord))
+	if rec.TrapDepth > 0 {
+		meta = append(meta, fmt.Sprintf("depth %d", rec.TrapDepth))
+	}
+	if !rec.FirstSeen.IsZero() && rec.LastSeen.After(rec.FirstSeen) {
+		dur := rec.LastSeen.Sub(rec.FirstSeen).Round(time.Second)
+		if dur > 0 {
+			meta = append(meta, "active "+dur.String())
+		}
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "%s %s (%s)", confLabel, actorLabel, strings.Join(meta, ", "))
+	if len(human) > 0 {
+		b.WriteString(": ")
+		b.WriteString(strings.Join(human, "; "))
+	}
+	if len(rec.LurePlacements) > 0 {
+		b.WriteString("; lure ")
+		b.WriteString(strings.Join(rec.LurePlacements, ", "))
+	}
+	rec.Summary = b.String()
+}
+
+func (s *Server) recordAttackerIntelDepth(rc *RequestContext, depth int) {
+	if s == nil || s.attackerIntel == nil || rc == nil || s.mode == ModeObserve || rc.Mode == ModeObserve || depth <= 0 {
+		return
+	}
+	rawIP := s.clientIPForContext(rc)
+	if rawIP == "" {
+		return
+	}
+	ipHash := s.HashIPForDecision(rawIP)
+	if ipHash == "" {
+		return
+	}
+	lurePlacement := cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
+	st := s.attackerIntel
+	st.mu.Lock()
+	now := time.Now().UTC()
+	if entry, ok := st.entries.Get(ipHash); ok && entry != nil && !now.After(entry.record.ExpiresAt) {
+		changed := false
+		if depth > entry.record.TrapDepth {
+			entry.record.TrapDepth = depth
+			changed = true
+		}
+		for _, lp := range rc.LurePlacements {
+			before := len(entry.record.LurePlacements)
+			entry.record.LurePlacements = appendBoundedUnique(entry.record.LurePlacements, lp, maxIntelLurePlacements)
+			if len(entry.record.LurePlacements) != before {
+				changed = true
+			}
+		}
+		if lurePlacement != "" {
+			before := len(entry.record.LurePlacements)
+			entry.record.LurePlacements = appendBoundedUnique(entry.record.LurePlacements, lurePlacement, maxIntelLurePlacements)
+			if len(entry.record.LurePlacements) != before {
+				changed = true
+			}
+		}
+		if changed {
+			if now.After(entry.record.LastSeen) {
+				entry.record.LastSeen = now
+			}
+			// Refresh ExpiresAt while active depth increases; Valkey flush merges TrapDepth and
+			// LurePlacements via CAS-merge so shallower hits on other replicas never regress them.
+			if refreshed := now.Add(st.ttl); refreshed.After(entry.record.ExpiresAt) {
+				entry.record.ExpiresAt = refreshed
+			}
+			enrichIntelRecordSummary(&entry.record)
+			st.entries.Add(ipHash, entry)
+			if st.mirror != nil {
+				st.mirror.DeferWrite(intelMirrorWriteOp{
+					record:   cloneIntelRecord(entry.record),
+					hitDelta: 0,
+					ttl:      st.ttl,
+				})
+			}
+		}
+	}
+	st.mu.Unlock()
+}
+
 func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason string, ttl time.Duration) {
 	if s == nil || s.attackerIntel == nil || ipHash == "" || s.mode == ModeObserve {
 		return
@@ -324,7 +521,8 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 	}
 	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
 
-	var ua, ja4, asn, actorClass, model, harness, plantID string
+	var ua, ja4, asn, actorClass, model, harness, plantID, lurePlacement string
+	trapDepth := 0
 	if rc != nil {
 		if rawUA := strings.TrimSpace(rc.Headers["user-agent"]); rawUA != "" {
 			ua = sanitizeLogValue(rawUA, 160)
@@ -343,6 +541,8 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		} else if pid, _, verified := s.verifyLureTokenInHeaders(rc); verified {
 			plantID = pid
 		}
+		trapDepth = rc.TrapDepth
+		lurePlacement = cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
 	}
 
 	st := s.attackerIntel
@@ -357,6 +557,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 			Policy:           s.pol.Name,
 			Confidence:       classifyIntelConfidence(cleanReason, 1),
 			HitCount:         1,
+			TrapDepth:        trapDepth,
 			Reasons:          []string{cleanReason},
 			JA4:              ja4,
 			ASN:              asn,
@@ -369,12 +570,22 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		}
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		if rc != nil {
+			for _, lp := range rc.LurePlacements {
+				rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lp, maxIntelLurePlacements)
+			}
+		}
+		rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lurePlacement, maxIntelLurePlacements)
+		enrichIntelRecordSummary(&rec)
 		entry = &attackerIntelEntry{record: rec, localHits: 1}
 		st.entries.Add(ipHash, entry)
 	} else {
 		rec := &entry.record
 		entry.localHits++
 		rec.HitCount = max(entry.localHits, entry.clusterHits)
+		if trapDepth > rec.TrapDepth {
+			rec.TrapDepth = trapDepth
+		}
 		if now.After(rec.LastSeen) {
 			rec.LastSeen = now
 		}
@@ -384,6 +595,12 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		rec.Reasons = appendBoundedUnique(rec.Reasons, cleanReason, maxIntelReasonsPerEntry)
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		if rc != nil {
+			for _, lp := range rc.LurePlacements {
+				rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lp, maxIntelLurePlacements)
+			}
+		}
+		rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lurePlacement, maxIntelLurePlacements)
 		if rec.JA4 == "" && ja4 != "" {
 			rec.JA4 = ja4
 		}
@@ -402,6 +619,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		if classifyIntelConfidence(cleanReason, rec.HitCount) == intelConfidenceHigh {
 			rec.Confidence = intelConfidenceHigh
 		}
+		enrichIntelRecordSummary(rec)
 		// Refresh the backing ttlCache entry so continuously active attackers do not vanish
 		// before their extended ExpiresAt deadline.
 		st.entries.Add(ipHash, entry)
@@ -437,7 +655,10 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 					targetEntry.record.HitCount = max(targetEntry.localHits, targetEntry.clusterHits)
 					if targetEntry.record.HitCount >= 2 && targetEntry.record.Confidence != intelConfidenceHigh {
 						targetEntry.record.Confidence = intelConfidenceHigh
+						enrichIntelRecordSummary(&targetEntry.record)
 						enqueueIntelWebhookLocked(st, targetEntry, appliedAt)
+					} else {
+						enrichIntelRecordSummary(&targetEntry.record)
 					}
 				},
 			}
@@ -525,6 +746,8 @@ func enqueueIntelWebhookLocked(st *attackerIntelStore, entry *attackerIntelEntry
 func cloneIntelRecord(in AttackerIntelRecord) AttackerIntelRecord {
 	out := in
 	out.Reasons = slices.Clone(in.Reasons)
+	out.HumanReasons = slices.Clone(in.HumanReasons)
+	out.LurePlacements = slices.Clone(in.LurePlacements)
 	out.UserAgents = slices.Clone(in.UserAgents)
 	out.PlantIDs = slices.Clone(in.PlantIDs)
 	return out
@@ -542,11 +765,17 @@ func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
 	if remote.HitCount > out.HitCount {
 		out.HitCount = remote.HitCount
 	}
+	if remote.TrapDepth > out.TrapDepth {
+		out.TrapDepth = remote.TrapDepth
+	}
 	if remote.Confidence == intelConfidenceHigh || out.HitCount >= 2 {
 		out.Confidence = intelConfidenceHigh
 	}
 	for _, r := range remote.Reasons {
 		out.Reasons = appendBoundedUnique(out.Reasons, r, maxIntelReasonsPerEntry)
+	}
+	for _, lp := range remote.LurePlacements {
+		out.LurePlacements = appendBoundedUnique(out.LurePlacements, lp, maxIntelLurePlacements)
 	}
 	for _, ua := range remote.UserAgents {
 		out.UserAgents = appendBoundedUnique(out.UserAgents, ua, maxIntelUAsPerEntry)
@@ -578,6 +807,7 @@ func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
 	if remote.ExpiresAt.After(out.ExpiresAt) {
 		out.ExpiresAt = remote.ExpiresAt
 	}
+	enrichIntelRecordSummary(&out)
 	return out
 }
 
@@ -640,6 +870,7 @@ func (s *Server) snapshotAttackerIntel(ctx context.Context, q AttackerIntelQuery
 			rec.IP = ""
 			rec.CIDR = ""
 		}
+		enrichIntelRecordSummary(&rec)
 		out = append(out, rec)
 	}
 	return out, complete
@@ -1292,9 +1523,11 @@ func generateWebhookDeliveryID() string {
 }
 
 func (p *intelWebhookPusher) deliver(rec AttackerIntelRecord, deliveryID string) bool {
+	enrichIntelRecordSummary(&rec)
 	payload, err := json.Marshal(map[string]any{
-		"event":  "attacker_intel_confirmed",
-		"record": rec,
+		"event":   "attacker_intel_confirmed",
+		"summary": rec.Summary,
+		"record":  rec,
 	})
 	if err != nil {
 		p.dropped.Add(1)

@@ -124,15 +124,16 @@ var (
 const maxCanaryIssuersPerToken = 16
 
 type canaryTokenOwner struct {
-	SessionHash   string   `json:"s"`
-	Issuers       []string `json:"is,omitempty"`
-	DecoyID       string   `json:"d"`
-	OriginPath    string   `json:"p"`
-	ExpiresAtNano int64    `json:"e"`
-	IsTrace       bool     `json:"tr,omitempty"`
-	FromErrorGate bool     `json:"eg,omitempty"`
-	MatchedToken  string   `json:"-"`
-	PlantID       string   `json:"-"`
+	SessionHash    string   `json:"s"`
+	Issuers        []string `json:"is,omitempty"`
+	DecoyID        string   `json:"d"`
+	OriginPath     string   `json:"p"`
+	ExpiresAtNano  int64    `json:"e"`
+	IsTrace        bool     `json:"tr,omitempty"`
+	FromErrorGate  bool     `json:"eg,omitempty"`
+	LurePlacements []string `json:"lps,omitempty"`
+	MatchedToken   string   `json:"-"`
+	PlantID        string   `json:"-"`
 }
 
 func (s *Server) canaryTokenFingerprint(rawTok string) string {
@@ -304,6 +305,10 @@ func mergeCanaryTokenOwners(local, remote canaryTokenOwner) canaryTokenOwner {
 	}
 	out.IsTrace = local.IsTrace && remote.IsTrace
 	out.FromErrorGate = local.FromErrorGate || remote.FromErrorGate
+	out.LurePlacements = slices.Clone(local.LurePlacements)
+	for _, lp := range remote.LurePlacements {
+		out.LurePlacements = appendBoundedUnique(out.LurePlacements, lp, maxIntelLurePlacements)
+	}
 	addIssuer := func(sess string) {
 		if sess == "" || out.hasIssuer(sess) || len(out.Issuers) >= maxCanaryIssuersPerToken {
 			return
@@ -472,6 +477,18 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 			taintReason = "canary_token_replay:" + owner.DecoyID
 		}
 	}
+	for _, lp := range owner.LurePlacements {
+		rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		if rc.LurePlacement == "" {
+			rc.LurePlacement = lp
+		}
+	}
+	if reqLP := s.srv.extractLurePlacementForRequest(rc); reqLP != "" {
+		rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, reqLP, maxIntelLurePlacements)
+		if rc.LurePlacement == "" {
+			rc.LurePlacement = reqLP
+		}
+	}
 	s.srv.publishCanaryIPTaint(rc, taintReason)
 	replayAttrs := []slog.Attr{
 		slog.String("defense.canary_decoy", owner.DecoyID),
@@ -483,6 +500,11 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 	}
 	if owner.FromErrorGate {
 		replayAttrs = append(replayAttrs, slog.Bool("defense.two_hop_error_leak", true))
+	}
+	if len(rc.LurePlacements) > 1 {
+		replayAttrs = append(replayAttrs, slog.Any("defense.lure_placements", rc.LurePlacements))
+	} else if rc.LurePlacement != "" {
+		replayAttrs = append(replayAttrs, slog.String("defense.lure_placement", rc.LurePlacement))
 	}
 	if fp := s.srv.canaryTokenFingerprint(owner.MatchedToken); fp != "" {
 		replayAttrs = append(replayAttrs, slog.String("defense.token_fingerprint", fp))
@@ -507,6 +529,12 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	idx, hit := s.srv.canaryByPath[rc.Path]
+	if !hit && s.srv.gitObjectPrefixDecoyIdx >= 0 {
+		if _, isLooseObj := parseGitLooseObjectHex(s.srv.gitObjectPrefix, rc.Path); isLooseObj {
+			idx = s.srv.gitObjectPrefixDecoyIdx
+			hit = true
+		}
+	}
 	if !hit {
 		return Decision{Kind: DecisionContinue}
 	}
@@ -532,6 +560,12 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 			s.srv.markShadowed(rc.SessionHash)
 		}
 	}
+	if rc.LurePlacement == "" {
+		if lp := s.srv.extractLurePlacementForRequest(rc); lp != "" {
+			rc.LurePlacement = lp
+			rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		}
+	}
 	hitReason := "canary_hit:" + d.ID
 	if !enforceRecon {
 		hitReason = "canary_hit_observed:" + d.ID
@@ -549,6 +583,9 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	if isObserveOnly {
 		hitAttrs = append(hitAttrs, slog.Bool("defense.observe_only", true))
+	}
+	if rc.LurePlacement != "" {
+		hitAttrs = append(hitAttrs, slog.String("defense.lure_placement", rc.LurePlacement))
 	}
 	s.srv.logTelemetry(rc, "canary_hit", hitAttrs...)
 
@@ -619,15 +656,45 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	var bodyBytes []byte
 	if len(tmpl) > 0 {
 		if bytes.Equal(bytes.TrimSpace(tmpl), gitIndexV2Placeholder) {
-			smapDomain := "canary"
-			if smapIdx, ok := s.srv.decoyIndexByID[whiteboxSourceMapDecoyID]; ok {
-				smapDecoy := s.srv.pol.Decoys[smapIdx]
-				if smapDecoy.ObserveOnly != nil && *smapDecoy.ObserveOnly && smapDecoy.StatusCode != nil && *smapDecoy.StatusCode >= http.StatusBadRequest {
-					smapDomain = "errgate:canary"
-				}
-			}
-			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, true))
+			smapDomain := s.srv.sourceMapCanaryDomain()
+			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
 			bodyBytes = buildPersonaGitIndexV2ForTrap(s.srv.personaForCaller(rc), smapTok, false, "")
+		} else if bytes.Equal(bytes.TrimSpace(tmpl), gitLooseObjectPlaceholder) {
+			if rc.Path == s.srv.gitObjectPrefix {
+				return s.srv.immediateResponse(
+					typev3.StatusCode_Forbidden,
+					"text/plain; charset=utf-8",
+					[]byte("Directory index unavailable.\n"),
+					nil,
+					dbgHdrs,
+				)
+			}
+			smapDomain := s.srv.sourceMapCanaryDomain()
+			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
+			objBytes, leaksToken, found := buildPersonaGitLooseObject(s.srv.personaForCaller(rc), smapTok, s.srv.gitObjectPrefix, rc.Path)
+			if !found {
+				return s.srv.immediateResponse(
+					typev3.StatusCode_NotFound,
+					"text/plain; charset=utf-8",
+					[]byte("404 page not found\n"),
+					nil,
+					dbgHdrs,
+				)
+			}
+			if leaksToken && !headOnly {
+				// Served in a 200 OK Git blob: pass fromErrorGate=false so a replay is never
+				// falsely labeled two_hop_error_leak unless a genuine 4xx error gate also issued it,
+				// and allowSessionFallback=false so the reader is always registered for the exact
+				// stable persona token embedded in the served Git blob.
+				s.srv.recordIssuedCanaryTokenScopedWithOptions(rc, whiteboxSourceMapDecoyID, smapDomain, strings.ToUpper(smapTok), whiteboxSourceMapKeyScope, whiteboxSourceMapKeyScope, false, false)
+			}
+			return s.srv.immediateResponse(
+				typev3.StatusCode_OK,
+				"application/octet-stream",
+				objBytes,
+				map[string]string{"cache-control": "no-store"},
+				dbgHdrs,
+			)
 		} else {
 			hasUpper := bytes.Contains(tmpl, canaryTokenPlaceholder)
 			hasLower := bytes.Contains(tmpl, canaryTokenLowerPlaceholder)
@@ -756,7 +823,12 @@ func (s *Server) recordIssuedCanaryTokenScoped(rc *RequestContext, decoyID, doma
 }
 
 func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string, fromErrorGate bool) string {
+	return s.recordIssuedCanaryTokenScopedWithOptions(rc, decoyID, domainTag, tok, keyScope, rawOriginPath, fromErrorGate, true)
+}
+
+func (s *Server) recordIssuedCanaryTokenScopedWithOptions(rc *RequestContext, decoyID, domainTag, tok, keyScope, rawOriginPath string, fromErrorGate, allowSessionFallback bool) string {
 	originPath := strings.Clone(sanitizeLogValue(rawOriginPath, 128))
+	lurePlacement := cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
 	var mirrorOwner canaryTokenOwner
 	var issuerCapFull bool
 	s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, nowNano int64) (canaryTokenOwner, bool) {
@@ -769,17 +841,31 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 				ExpiresAtNano: freshExp,
 				FromErrorGate: fromErrorGate,
 			}
+			owner.LurePlacements = appendBoundedUnique(owner.LurePlacements, lurePlacement, maxIntelLurePlacements)
 			mirrorOwner = owner
 			return owner, true
 		}
 		if rc.SessionHash != "" && !existing.hasIssuer(rc.SessionHash) {
 			if len(existing.Issuers) >= maxCanaryIssuersPerToken {
-				issuerCapFull = true
-				return existing, false
+				if allowSessionFallback {
+					issuerCapFull = true
+					return existing, false
+				}
+				// Fixed-byte artifact (e.g. Git loose blob): keep the issuer slice bounded at
+				// maxCanaryIssuersPerToken via FIFO rotation while registering the current reader
+				// for the exact token served.
+				rotated := make([]string, 0, maxCanaryIssuersPerToken)
+				rotated = append(rotated, existing.Issuers[1:]...)
+				rotated = append(rotated, rc.SessionHash)
+				existing.Issuers = rotated
+			} else {
+				existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
 			}
-			existing.Issuers = append(slices.Clone(existing.Issuers), rc.SessionHash)
 		}
 		existing.FromErrorGate = existing.FromErrorGate || fromErrorGate
+		if lurePlacement != "" {
+			existing.LurePlacements = appendBoundedUnique(slices.Clone(existing.LurePlacements), lurePlacement, maxIntelLurePlacements)
+		}
 		existing.ExpiresAtNano = freshExp
 		mirrorOwner = existing
 		return existing, true
@@ -790,15 +876,19 @@ func (s *Server) recordIssuedCanaryTokenScopedWithGate(rc *RequestContext, decoy
 		tok = strings.ToUpper(s.hmacTag(domainTag, rc.SessionHash+"|"+keyScope+"|"+decoyID)[:canaryTokenLen])
 		s.canaryTokens.Update(tok, func(existing canaryTokenOwner, found bool, nowNano int64) (canaryTokenOwner, bool) {
 			eg := fromErrorGate
+			var lps []string
 			if found && existing.ExpiresAtNano > nowNano {
 				eg = existing.FromErrorGate || fromErrorGate
+				lps = slices.Clone(existing.LurePlacements)
 			}
+			lps = appendBoundedUnique(lps, lurePlacement, maxIntelLurePlacements)
 			owner := canaryTokenOwner{
-				SessionHash:   rc.SessionHash,
-				DecoyID:       decoyID,
-				OriginPath:    originPath,
-				ExpiresAtNano: nowNano + shadowTTL.Nanoseconds(),
-				FromErrorGate: eg,
+				SessionHash:    rc.SessionHash,
+				DecoyID:        decoyID,
+				OriginPath:     originPath,
+				ExpiresAtNano:  nowNano + shadowTTL.Nanoseconds(),
+				FromErrorGate:  eg,
+				LurePlacements: lps,
 			}
 			mirrorOwner = owner
 			return owner, true
@@ -1514,6 +1604,11 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 					}
 				}
 			}
+		}
+		// Scan URL path segments AFTER query parameters so ordinary hex path IDs never consume
+		// bounded Valkey lookup slots ahead of query-embedded canary tokens.
+		if rc.Path != "" && rc.Path != "/" {
+			scanRaw(rc.Path, canarySourceQuery)
 		}
 	}
 	if remoteCapped {

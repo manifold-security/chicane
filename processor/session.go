@@ -71,6 +71,8 @@ func (s *Server) canonicalSampleEntry(rc *RequestContext) string {
 	default:
 		if _, isDecoy := s.allDecoyPaths[rc.Path]; isDecoy {
 			routePath = rc.Path
+		} else if tmpl := s.decoyPrefixTemplate(rc.Path); tmpl != "" {
+			routePath = tmpl
 		} else if _, isForm := s.formRoutes[rc.Path]; isForm {
 			routePath = rc.Path
 		} else {
@@ -88,6 +90,12 @@ func (s *Server) canonicalSampleEntry(rc *RequestContext) string {
 func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if rc.RequestArrivedAt.IsZero() {
 		rc.RequestArrivedAt = time.Now()
+	}
+	if rc.LurePlacement == "" {
+		if lp := s.extractLurePlacementForRequest(rc); lp != "" {
+			rc.LurePlacement = lp
+			rc.LurePlacements = appendBoundedUnique(rc.LurePlacements, lp, maxIntelLurePlacements)
+		}
 	}
 	sh := s.shardFor(rc.SessionHash)
 	rc.Shard = sh

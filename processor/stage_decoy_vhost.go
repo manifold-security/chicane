@@ -15,14 +15,16 @@ import (
 )
 
 const (
-	defaultDecoyVHostSiteName  = "Internal Staging Portal"
-	defaultDecoyVHostTaintTTL  = 1800
-	minDecoyVHostTaintTTL      = 60
-	maxDecoyVHostTaintTTL      = 86400
-	maxDecoyVHostSiteNameLen   = 80
-	maxDecoyVHostLandingBytes  = 64 * 1024
-	maxDecoyVHostTaintTargets  = 32
-	maxDecoyVHostRobotsEntries = 16
+	defaultDecoyVHostSiteName         = "Internal Staging Portal"
+	defaultDecoyVHostTaintTTL         = 1800
+	minDecoyVHostTaintTTL             = 60
+	maxDecoyVHostTaintTTL             = 86400
+	maxDecoyVHostSiteNameLen          = 80
+	maxDecoyVHostLandingBytes         = 64 * 1024
+	maxDecoyVHostTaintTargets         = 32
+	maxDecoyVHostRobotsEntries        = 16
+	maxDecoyVHostRobotsLureComments   = 8
+	maxDecoyVHostRobotsLureCommentLen = 160
 )
 
 // DecoyVHostConfig turns a policy into a zero-upstream dedicated decoy subdomain (e.g.,
@@ -35,6 +37,7 @@ type DecoyVHostConfig struct {
 	SiteName            string   `json:"site_name,omitempty"`
 	RobotsDisallowAll   *bool    `json:"robots_disallow_all,omitempty"`
 	RobotsDisallowPaths []string `json:"robots_disallow_paths,omitempty"`
+	RobotsLureComments  []string `json:"robots_lure_comments,omitempty"`
 	LandingHTML         string   `json:"landing_html,omitempty"`
 	CrossPolicyTaint    bool     `json:"cross_policy_taint,omitempty"`
 	TaintTargets        []string `json:"taint_targets,omitempty"`
@@ -55,6 +58,14 @@ func (c DecoyVHostConfig) renderRobotsTxt() []byte {
 	if c.robotsDisallowAll() {
 		b.WriteString("Disallow: /\n")
 	}
+	for _, cmt := range c.RobotsLureComments {
+		trimmed := strings.TrimSpace(cmt)
+		if trimmed != "" {
+			b.WriteString("# ")
+			b.WriteString(trimmed)
+			b.WriteByte('\n')
+		}
+	}
 	return []byte(b.String())
 }
 
@@ -66,7 +77,7 @@ func (c DecoyVHostConfig) robotsDisallowAll() bool {
 }
 
 func (c DecoyVHostConfig) servesRobotsTxt() bool {
-	return c.robotsDisallowAll() || len(c.RobotsDisallowPaths) > 0
+	return c.robotsDisallowAll() || len(c.RobotsDisallowPaths) > 0 || len(c.RobotsLureComments) > 0
 }
 
 func (c DecoyVHostConfig) effectiveSiteName() string {

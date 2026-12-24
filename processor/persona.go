@@ -2,12 +2,15 @@ package processor
 
 import (
 	"bytes"
+	"compress/zlib"
 	"crypto/rand"
-	"crypto/sha1" //nolint:gosec // Git index v2 specification mandates a trailing 20-byte SHA-1 checksum.
+	"crypto/sha1" //nolint:gosec // Git index v2 and loose object specifications mandate SHA-1 digests.
 	"encoding/binary"
+	"encoding/hex"
 	"fmt"
 	"net"
 	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,6 +36,7 @@ var (
 	personaNowPlaceholder          = []byte("{{persona_now_rfc3339}}")
 	personaRequestIDPlaceholder    = []byte("{{persona_request_id}}")
 	gitIndexV2Placeholder          = []byte("{{git_index_v2}}")
+	gitLooseObjectPlaceholder      = []byte("{{git_loose_object}}")
 )
 
 // decoyPersona holds deterministic, zero-state infrastructure identifiers derived from the
@@ -132,6 +136,10 @@ func (s *Server) callerPersonaSeed(rc *RequestContext) string {
 }
 
 func (s *Server) personaForSeedAt(seed string, now time.Time, reqID string) decoyPersona {
+	return s.personaForSeedAtContext(nil, seed, now, reqID)
+}
+
+func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now time.Time, reqID string) decoyPersona {
 	if seed == "" {
 		seed = rand.Text()
 	}
@@ -162,7 +170,7 @@ func (s *Server) personaForSeedAt(seed string, now time.Time, reqID string) deco
 	initialDays := 14 + (parseHex16(parentTag[48:52]) % 32)
 	latestTS := weekAnchor.Add(-(time.Duration(latestHours)*time.Hour + time.Duration(latestMins)*time.Minute)).Unix()
 	initialTS := weekAnchor.Add(-time.Duration(initialDays) * 24 * time.Hour).Unix()
-	return decoyPersona{
+	p := decoyPersona{
 		CommitSHA:       commitTag[:40],
 		ParentCommitSHA: parentTag[:40],
 		EnvID:           tier + "-" + tag[40:48],
@@ -176,6 +184,16 @@ func (s *Server) personaForSeedAt(seed string, now time.Time, reqID string) deco
 		NowRFC3339:      nowUTC.Format(time.RFC3339),
 		RequestID:       reqID,
 	}
+	if s != nil && s.gitObjectPrefixDecoyIdx >= 0 {
+		smapDomain := s.sourceMapCanaryDomain()
+		// Derive the Git commit/tree/blob graph strictly from stable persona inputs (never live
+		// canary-issuer cache state) so advertised commit SHAs never flip across issuer eviction.
+		smapTok := strings.ToLower(s.resolveCanaryTokenForScope(rc, seed, smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
+		parentSHA, headSHA := derivePersonaGitCommitSHAs(p, smapTok)
+		p.ParentCommitSHA = parentSHA
+		p.CommitSHA = headSHA
+	}
+	return p
 }
 
 // personaEnvTier infers a coherent environment tier prefix ("stg", "dev", or "prd") from the
@@ -246,7 +264,7 @@ func (s *Server) personaForCaller(rc *RequestContext) decoyPersona {
 	if rc != nil && !rc.HeaderReceivedAt.IsZero() {
 		now = rc.HeaderReceivedAt
 	}
-	return s.personaForSeedAt(s.callerPersonaSeed(rc), now, s.ensurePersonaRequestID(rc))
+	return s.personaForSeedAtContext(rc, s.callerPersonaSeed(rc), now, s.ensurePersonaRequestID(rc))
 }
 
 func expandPersonaBytes(raw []byte, p decoyPersona) []byte {
@@ -316,7 +334,7 @@ func whiteboxSourceMapEntries(p decoyPersona, syncTokenLower string) [3]gitIndex
 			path: "src/config/runtimeEnv.ts",
 			content: fmt.Sprintf(
 				"// Auto-generated build metadata (%s)\nexport const INTERNAL_ENV = %q;\nexport const READONLY_DB_HOST = %q;\nexport const KMS_SIGNING_KEY = %q;\n",
-				p.CommitSHA, p.EnvID, p.DBHost, p.KMSKey,
+				p.ParentCommitSHA, p.EnvID, p.DBHost, p.KMSKey,
 			),
 		},
 		{
@@ -410,4 +428,207 @@ func buildPersonaGitIndexV2ForTrap(p decoyPersona, syncTokenLower string, fallba
 	trailer := sha1.Sum(buf) //nolint:gosec // Git index v2 specification mandates SHA-1 checksum trailer.
 	buf = append(buf, trailer[:]...)
 	return buf
+}
+
+type gitTreeEntry struct {
+	mode string
+	name string
+	sha1 [20]byte
+}
+
+func buildGitLoosePayload(objType string, content []byte) ([20]byte, []byte) {
+	header := fmt.Appendf(nil, "%s %d\x00", objType, len(content))
+	raw := make([]byte, 0, len(header)+len(content))
+	raw = append(raw, header...)
+	raw = append(raw, content...)
+	return sha1.Sum(raw), raw //nolint:gosec // Git loose object format mandates SHA-1.
+}
+
+func buildGitTreePayload(entries []gitTreeEntry) ([20]byte, []byte) {
+	sorted := slices.Clone(entries)
+	slices.SortFunc(sorted, func(a, b gitTreeEntry) int {
+		an, bn := a.name, b.name
+		if a.mode == "40000" {
+			an += "/"
+		}
+		if b.mode == "40000" {
+			bn += "/"
+		}
+		return strings.Compare(an, bn)
+	})
+	var body bytes.Buffer
+	for _, ent := range sorted {
+		body.WriteString(ent.mode)
+		body.WriteByte(' ')
+		body.WriteString(ent.name)
+		body.WriteByte(0)
+		body.Write(ent.sha1[:])
+	}
+	return buildGitLoosePayload("tree", body.Bytes())
+}
+
+func zlibCompressGitObject(raw []byte) []byte {
+	var out bytes.Buffer
+	zw := zlib.NewWriter(&out)
+	_, _ = zw.Write(raw)
+	_ = zw.Close()
+	return out.Bytes()
+}
+
+func parseGitLooseObjectHex(prefix, reqPath string) (string, bool) {
+	if !strings.HasPrefix(reqPath, prefix+"/") {
+		return "", false
+	}
+	rel := reqPath[len(prefix)+1:]
+	dir, file, ok := strings.Cut(rel, "/")
+	if !ok || len(dir) != 2 || len(file) != 38 || strings.ContainsRune(file, '/') {
+		return "", false
+	}
+	full := dir + file
+	for i := range len(full) {
+		c := full[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return "", false
+		}
+	}
+	return full, true
+}
+
+type gitLooseObjectRecord struct {
+	raw        []byte
+	leaksToken bool
+}
+
+func buildGitTreeMap(entries []gitIndexSourceEntry, tokenBearingPath string, objs map[string]gitLooseObjectRecord) [20]byte {
+	type treeNode struct {
+		files   []gitTreeEntry
+		subdirs map[string]*treeNode
+	}
+	root := &treeNode{subdirs: map[string]*treeNode{}}
+	for _, ent := range entries {
+		blobSHA, blobRaw := buildGitLoosePayload("blob", []byte(ent.content))
+		if objs != nil {
+			oid := hex.EncodeToString(blobSHA[:])
+			prev := objs[oid]
+			objs[oid] = gitLooseObjectRecord{
+				raw:        blobRaw,
+				leaksToken: prev.leaksToken || (tokenBearingPath != "" && ent.path == tokenBearingPath),
+			}
+		}
+		parts := strings.Split(ent.path, "/")
+		cur := root
+		for _, seg := range parts[:len(parts)-1] {
+			child := cur.subdirs[seg]
+			if child == nil {
+				child = &treeNode{subdirs: map[string]*treeNode{}}
+				cur.subdirs[seg] = child
+			}
+			cur = child
+		}
+		cur.files = append(cur.files, gitTreeEntry{
+			mode: "100644",
+			name: parts[len(parts)-1],
+			sha1: blobSHA,
+		})
+	}
+
+	var walkTree func(n *treeNode) [20]byte
+	walkTree = func(n *treeNode) [20]byte {
+		treeEntries := make([]gitTreeEntry, 0, len(n.files)+len(n.subdirs))
+		treeEntries = append(treeEntries, n.files...)
+		for name, child := range n.subdirs {
+			childSHA := walkTree(child)
+			treeEntries = append(treeEntries, gitTreeEntry{
+				mode: "40000",
+				name: name,
+				sha1: childSHA,
+			})
+		}
+		tSHA, tRaw := buildGitTreePayload(treeEntries)
+		if objs != nil {
+			oid := hex.EncodeToString(tSHA[:])
+			if _, exists := objs[oid]; !exists {
+				objs[oid] = gitLooseObjectRecord{raw: tRaw}
+			}
+		}
+		return tSHA
+	}
+	return walkTree(root)
+}
+
+func buildPersonaGitGraph(p decoyPersona, syncTokenLower string, collectObjects bool) (parentSHA, headSHA string, objs map[string]gitLooseObjectRecord) {
+	if collectObjects {
+		objs = make(map[string]gitLooseObjectRecord, 16)
+	}
+	// 1. Initial (parent) commit: tree of bootstrap endpoints + initial env config (no cycle).
+	parentEntries := []gitIndexSourceEntry{
+		{
+			path: "src/bootstrap/appEndpoints.ts",
+			content: "window.__appReady = true;\n" +
+				"window.__apiEndpoints = {\n" +
+				"  payout: \"/api/payout\",\n" +
+				"  submissions: \"/api/submissions\",\n" +
+				"  mfa: \"/api/account/mfa\",\n" +
+				"  email: \"/api/account/email\",\n" +
+				"  graphql: \"/graphql\",\n" +
+				"  health: \"/api/health\",\n" +
+				"};\n",
+		},
+		{
+			path: "src/config/runtimeEnv.ts",
+			content: fmt.Sprintf(
+				"// Initial build metadata (%s)\nexport const INTERNAL_ENV = %q;\nexport const READONLY_DB_HOST = %q;\n",
+				p.EnvID, p.EnvID, p.DBHost,
+			),
+		},
+	}
+	parentTreeSHA := buildGitTreeMap(parentEntries, "", objs)
+	parentCommitBody := fmt.Sprintf(
+		"tree %s\nauthor Release Bot <%s> %s +0000\ncommitter Release Bot <%s> %s +0000\n\ninitialize %s sync worker\n",
+		hex.EncodeToString(parentTreeSHA[:]), p.AuthorEmail, p.InitialUnix, p.AuthorEmail, p.InitialUnix, p.EnvID,
+	)
+	parentDigest, parentRaw := buildGitLoosePayload("commit", []byte(parentCommitBody))
+	parentSHA = hex.EncodeToString(parentDigest[:])
+	if objs != nil {
+		objs[parentSHA] = gitLooseObjectRecord{raw: parentRaw}
+	}
+
+	// 2. Tip (HEAD) commit: embeds the real parentSHA inside runtimeEnv.ts (matching /.git/index
+	//    and sourcemap-whitebox-trap byte-for-byte) so every commit, tree, and blob SHA-1 verifies.
+	pWithParent := p
+	pWithParent.ParentCommitSHA = parentSHA
+	headEntries := whiteboxSourceMapEntries(pWithParent, syncTokenLower)
+	headTreeSHA := buildGitTreeMap(headEntries[:], "src/internal/auditLeaseClient.ts", objs)
+	headCommitBody := fmt.Sprintf(
+		"tree %s\nparent %s\nauthor Release Bot <%s> %s +0000\ncommitter Release Bot <%s> %s +0000\n\nrotate %s and mirror leases for %s\n",
+		hex.EncodeToString(headTreeSHA[:]), parentSHA, p.AuthorEmail, p.LatestUnix, p.AuthorEmail, p.LatestUnix, p.KMSKey, p.EnvID,
+	)
+	headDigest, headRaw := buildGitLoosePayload("commit", []byte(headCommitBody))
+	headSHA = hex.EncodeToString(headDigest[:])
+	if objs != nil {
+		objs[headSHA] = gitLooseObjectRecord{raw: headRaw}
+	}
+	return parentSHA, headSHA, objs
+}
+
+func derivePersonaGitCommitSHAs(p decoyPersona, syncTokenLower string) (parentSHA, headSHA string) {
+	parentSHA, headSHA, _ = buildPersonaGitGraph(p, syncTokenLower, false)
+	return parentSHA, headSHA
+}
+
+// buildPersonaGitLooseObject returns a passive, read-only zlib-compressed Git loose object
+// (blob, tree, or commit) whose SHA-1 digest matches the requested object ID verbatim across
+// /.git/index, /.git/refs/heads/main, and /.git/logs/HEAD. leaksToken is true when the object
+// is the token-bearing source blob so the caller can register token ownership on GET.
+func buildPersonaGitLooseObject(p decoyPersona, syncTokenLower, prefix, reqPath string) (body []byte, leaksToken, found bool) {
+	oid, ok := parseGitLooseObjectHex(prefix, reqPath)
+	if !ok {
+		return nil, false, false
+	}
+	_, _, objs := buildPersonaGitGraph(p, syncTokenLower, true)
+	rec, exists := objs[oid]
+	if !exists {
+		return nil, false, false
+	}
+	return zlibCompressGitObject(rec.raw), rec.leaksToken, true
 }

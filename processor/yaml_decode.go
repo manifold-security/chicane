@@ -79,6 +79,7 @@ var (
 		"token_prefix":    {},
 	}
 	allowedLabyrinthKeys = map[string]struct{}{
+		"format":             {},
 		"hop_paths":          {},
 		"page_size":          {},
 		"rotate_every":       {},
@@ -103,16 +104,19 @@ var (
 		"require_both":       {},
 	}
 	allowedResponseBreadcrumbKeys = map[string]struct{}{
-		"id":             {},
-		"paths":          {},
-		"path_prefixes":  {},
-		"target_path":    {},
-		"content_types":  {},
-		"status_codes":   {},
-		"link_rel":       {},
-		"headers":        {},
-		"html_head_link": {},
-		"html_comment":   {},
+		"id":               {},
+		"paths":            {},
+		"path_prefixes":    {},
+		"target_path":      {},
+		"query_marker":     {},
+		"content_types":    {},
+		"status_codes":     {},
+		"link_rel":         {},
+		"headers":          {},
+		"html_head_link":   {},
+		"html_hidden_link": {},
+		"html_hidden_text": {},
+		"html_comment":     {},
 	}
 	allowedSyntheticAuthKeys = map[string]struct{}{
 		"issuer":                    {},
@@ -174,6 +178,7 @@ var (
 		"site_name":             {},
 		"robots_disallow_all":   {},
 		"robots_disallow_paths": {},
+		"robots_lure_comments":  {},
 		"landing_html":          {},
 		"cross_policy_taint":    {},
 		"taint_targets":         {},
@@ -391,14 +396,16 @@ func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
 		}
 		if rawVH, hasVH := m["decoy_vhost"]; hasVH {
 			if vhMap, isMap := rawVH.(map[string]any); isMap {
-				if rawRP, hasRP := vhMap["robots_disallow_paths"]; hasRP {
-					seq, isSeq := rawRP.([]any)
-					if !isSeq {
-						return nil, errors.New("site policy decoy_vhost.robots_disallow_paths must be a list of strings")
-					}
-					for i, el := range seq {
-						if _, isStr := el.(string); !isStr {
-							return nil, fmt.Errorf("site policy decoy_vhost.robots_disallow_paths[%d] must be a string", i)
+				for _, listKey := range []string{"robots_disallow_paths", "robots_lure_comments"} {
+					if rawRP, hasRP := vhMap[listKey]; hasRP {
+						seq, isSeq := rawRP.([]any)
+						if !isSeq {
+							return nil, fmt.Errorf("site policy decoy_vhost.%s must be a list of strings", listKey)
+						}
+						for i, el := range seq {
+							if _, isStr := el.(string); !isStr {
+								return nil, fmt.Errorf("site policy decoy_vhost.%s[%d] must be a string", listKey, i)
+							}
 						}
 					}
 				}
@@ -835,14 +842,14 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				if trimmed == "null" {
 					return fmt.Errorf("site policy decoy_vhost.%s must not be null", k)
 				}
-				if k == "robots_disallow_paths" {
+				if k == "robots_disallow_paths" || k == "robots_lure_comments" {
 					var rpElems []json.RawMessage
 					if decErr := json.Unmarshal(v, &rpElems); decErr != nil {
-						return fmt.Errorf("decode site policy decoy_vhost.robots_disallow_paths: %w", decErr)
+						return fmt.Errorf("decode site policy decoy_vhost.%s: %w", k, decErr)
 					}
 					for i, el := range rpElems {
 						if string(bytes.TrimSpace(el)) == "null" {
-							return fmt.Errorf("site policy decoy_vhost.robots_disallow_paths[%d] must be a string, not null", i)
+							return fmt.Errorf("site policy decoy_vhost.%s[%d] must be a string, not null", k, i)
 						}
 					}
 				}
@@ -1154,6 +1161,14 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				for lk, rawLabVal := range labFields {
 					trimmedLabVal := string(bytes.TrimSpace(rawLabVal))
 					switch lk {
+					case "format":
+						if trimmedLabVal == "null" {
+							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\" or \"html_autoindex\", not null", scope, i)
+						}
+						var fmtVal string
+						if decErr := json.Unmarshal(rawLabVal, &fmtVal); decErr != nil || (fmtVal != labyrinthFormatJSON && fmtVal != labyrinthFormatHTMLAutoindex) {
+							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\" or \"html_autoindex\" (omit to default to \"json\")", scope, i)
+						}
 					case "omit_cursor_header", "auth_aware":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
