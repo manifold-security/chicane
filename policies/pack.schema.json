@@ -88,7 +88,12 @@
           "quarantine": {
             "type": "string",
             "enum": ["session"],
-            "description": "Keep the matching session shadowed after a shadow rule fires, so follow-up requests that no longer match the rule are still diverted."
+            "description": "Keep the matching cookie-bound session shadowed (and recon-tainted on decoy/labyrinth rules) after the rule fires, so follow-up requests that no longer match the rule are still diverted."
+          },
+          "taint_ip": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true on shadow, decoy, or labyrinth rules, publish origin-verified caller IP taint and attacker intelligence when the rule fires."
           },
           "when": {
             "type": "string",
@@ -99,7 +104,11 @@
         "allOf": [
           {
             "if": { "required": ["quarantine"] },
-            "then": { "properties": { "action": { "const": "shadow" } } }
+            "then": { "properties": { "action": { "enum": ["shadow", "decoy", "labyrinth"] } } }
+          },
+          {
+            "if": { "properties": { "taint_ip": { "const": true } }, "required": ["taint_ip"] },
+            "then": { "properties": { "action": { "enum": ["shadow", "decoy", "labyrinth"] } } }
           },
           {
             "if": {
@@ -154,6 +163,10 @@
             "default": false
           },
           "read_only": {
+            "type": "boolean",
+            "default": false
+          },
+          "case_insensitive": {
             "type": "boolean",
             "default": false
           },

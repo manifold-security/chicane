@@ -495,7 +495,12 @@
           "quarantine": {
             "type": "string",
             "enum": ["session"],
-            "description": "Keep the matching session shadowed after a shadow rule fires, so follow-up requests that no longer match the rule are still diverted."
+            "description": "Keep the matching cookie-bound session shadowed (and recon-tainted on decoy/labyrinth rules) after the rule fires, so follow-up requests that no longer match the rule are still diverted."
+          },
+          "taint_ip": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true on shadow, decoy, or labyrinth rules, publish origin-verified caller IP taint and attacker intelligence when the rule fires."
           },
           "when": {
             "type": "string",
@@ -506,7 +511,11 @@
         "allOf": [
           {
             "if": { "required": ["quarantine"] },
-            "then": { "properties": { "action": { "const": "shadow" } } }
+            "then": { "properties": { "action": { "enum": ["shadow", "decoy", "labyrinth"] } } }
+          },
+          {
+            "if": { "properties": { "taint_ip": { "const": true } }, "required": ["taint_ip"] },
+            "then": { "properties": { "action": { "enum": ["shadow", "decoy", "labyrinth"] } } }
           },
           {
             "if": {
@@ -566,6 +575,11 @@
             "type": "boolean",
             "default": false,
             "description": "When true on 200-status text_template/json_template decoys, restrict secret body disclosure to GET/HEAD (serving 204 on OPTIONS and 405 on write verbs while still recording canary intercepts and IP taint)."
+          },
+          "case_insensitive": {
+            "type": "boolean",
+            "default": false,
+            "description": "When true on text_template/json_template decoys, also match case variants and IIS/Spring trailing path-parameter/whitespace tricks (e.g. /WEB.CONFIG, /web.config;, /appsettings.production.json)."
           },
           "body": { "type": "string" },
           "json": { "type": "object" },

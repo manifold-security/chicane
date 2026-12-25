@@ -87,6 +87,9 @@ type RequestContext struct {
 	BodyTooDeep                 bool
 	BodyMalformedForm           bool
 	BodyEvaluated               bool
+	UploadFilenames             []string
+	UploadSuspicious            bool
+	UploadReason                string
 	DisallowBodyHeaderMutation  bool // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool
@@ -249,7 +252,9 @@ func isObservedOnlyIPTaint(reason string) bool {
 		strings.HasPrefix(reason, "intent_probe_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_bait_observed:") ||
 		strings.HasPrefix(reason, "decoy_vhost_observed:") ||
-		strings.HasPrefix(reason, "attack_wave_observed:")
+		strings.HasPrefix(reason, "attack_wave_observed:") ||
+		strings.HasPrefix(reason, "cel_rule_observed:") ||
+		strings.HasPrefix(reason, "upload_probe_observed:")
 }
 
 // HasPendingBodyTrap reports whether an interactive trap or KYA stage requires body buffering

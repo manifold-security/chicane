@@ -47,7 +47,9 @@ var (
 
 	suspiciousScannerExtensions = map[string]struct{}{
 		"php": {}, "php3": {}, "php4": {}, "php5": {}, "phtml": {},
-		"jsp": {}, "jspx": {}, "asp": {}, "aspx": {}, "cgi": {}, "cfm": {},
+		"jsp": {}, "jspx": {}, "asp": {}, "aspx": {}, "ashx": {}, "asmx": {},
+		"asax": {}, "ascx": {}, "svc": {}, "cshtml": {}, "soap": {},
+		"cgi": {}, "cfm": {},
 		"env": {}, "bak": {}, "sql": {}, "dump": {}, "old": {}, "orig": {}, "swp": {},
 		"save": {}, "enc": {}, "pem": {}, "key": {}, "pfx": {}, "p12": {},
 		"sqlite": {}, "sqlite3": {}, "db": {}, "map": {}, "conf": {}, "ini": {}, "cfg": {},
@@ -63,6 +65,18 @@ var (
 		"DBMS_PIPE",
 		"../",
 		"/ETC/PASSWD",
+	}
+
+	stackedSQLWritePatterns = [...]string{
+		"INSERT INTO ",
+		"DELETE FROM ",
+		"DROP TABLE ",
+		"DROP DATABASE ",
+		"DROP SCHEMA ",
+		"ALTER TABLE ",
+		"CREATE TABLE ",
+		"CREATE TEMP TABLE ",
+		"CREATE TEMPORARY TABLE ",
 	}
 )
 
@@ -384,6 +398,72 @@ func tolerantQueryUnescape(query string) string {
 	return b.String()
 }
 
+func valueHasCopyProgramSQL(upperVal string) bool {
+	if !strings.Contains(upperVal, "COPY ") {
+		return false
+	}
+	for _, kw := range []string{" FROM PROGRAM", " TO PROGRAM"} {
+		idx := strings.Index(upperVal, kw)
+		if idx < 0 {
+			continue
+		}
+		after := idx + len(kw)
+		if after == len(upperVal) {
+			return true
+		}
+		switch upperVal[after] {
+		case ' ', '\t', '\r', '\n', '\'', '"', '(', ';':
+			return true
+		}
+	}
+	return false
+}
+
+func valueHasStackedSQLWrite(upperVal string) (string, bool) {
+	if valueHasCopyProgramSQL(upperVal) {
+		return "COPY PROGRAM", true
+	}
+	_, afterSemi, hasSemi := strings.Cut(upperVal, ";")
+	if !hasSemi {
+		return "", false
+	}
+	for _, pat := range stackedSQLWritePatterns {
+		if strings.Contains(afterSemi, pat) {
+			return strings.TrimSpace(pat), true
+		}
+	}
+	// Match stacked UPDATE <table> SET within the same parameter value after ';'.
+	if _, rest, ok := strings.Cut(afterSemi, "UPDATE "); ok {
+		if setIdx := strings.Index(rest, " SET "); setIdx > 0 && setIdx <= 64 {
+			return "UPDATE SET", true
+		}
+	}
+	return "", false
+}
+
+func rawQueryHasStackedSQLWrite(rawQuery string) (string, bool) {
+	// Split raw parameters on '&' and '=' BEFORE unescaping so percent-encoded '&'/'=' inside a
+	// parameter value cannot split one SQL payload into separate parameters.
+	for param := range strings.SplitSeq(rawQuery, "&") {
+		val := param
+		if _, afterEq, ok := strings.Cut(param, "="); ok {
+			val = afterEq
+		}
+		if len(val) < 6 {
+			continue
+		}
+		if kw, ok := valueHasStackedSQLWrite(strings.ToUpper(val)); ok {
+			return kw, true
+		}
+		if strings.ContainsAny(val, "%+") {
+			if kw, ok := valueHasStackedSQLWrite(strings.ToUpper(tolerantQueryUnescape(val))); ok {
+				return kw, true
+			}
+		}
+	}
+	return "", false
+}
+
 func rawQueryHasExploitProbe(rawPath string) (string, bool) {
 	const maxInspectQuery = 4096
 	_, query, hasQuery := strings.Cut(rawPath, "?")
@@ -403,11 +483,11 @@ func rawQueryHasExploitProbe(rawPath string) (string, bool) {
 			return kw, true
 		}
 	}
-	return "", false
+	return rawQueryHasStackedSQLWrite(query)
 }
 
 func isAttackWaveCandidate(rc *RequestContext, statusCode int) (matchedQueryKW string, matched bool) {
-	if rc == nil || rc.KYAVerified || rc.BypassFurther || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) || statusCode < 400 || statusCode >= 500 {
+	if rc == nil || rc.KYAVerified || rc.BypassFurther || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return "", false
 	}
 	// Cross-origin and metadata-ambiguous browser embeds stay strictly excluded so external pages
@@ -416,7 +496,12 @@ func isAttackWaveCandidate(rc *RequestContext, statusCode int) (matchedQueryKW s
 		return "", false
 	}
 	if kw, hasProbe := rawQueryHasExploitProbe(rc.RawPath); hasProbe {
-		return kw, true
+		if statusCode == http.StatusOK || (statusCode >= 400 && statusCode < 600) {
+			return kw, true
+		}
+	}
+	if statusCode < 400 || statusCode >= 500 {
+		return "", false
 	}
 	if isSuspiciousScannerMethod(rc.Method) {
 		return "", true

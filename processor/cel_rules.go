@@ -70,7 +70,10 @@ type CELRuleSpec struct {
 	// Quarantine keeps the client shadowed after the rule fires, so a retry the rule
 	// misses is still diverted.
 	Quarantine CELQuarantine `json:"quarantine,omitempty"`
-	When       string        `json:"when"`
+	// TaintIP publishes caller IP taint and attacker intelligence when the rule fires
+	// (respecting cross-origin, ambiguous-browser, scanner-allowlist, and observe-mode guards).
+	TaintIP bool   `json:"taint_ip,omitempty"`
+	When    string `json:"when"`
 }
 
 // CELQuarantine names what a shadow rule keeps diverting after it fires.
@@ -227,11 +230,20 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 		}
 
 		if spec.Quarantine != "" {
-			if spec.Action != CELActionShadow {
-				return nil, fmt.Errorf("rules[%d] (%q) quarantine is only valid when action is %q", i, id, CELActionShadow)
+			switch spec.Action {
+			case CELActionShadow, CELActionDecoy, CELActionLabyrinth:
+			default:
+				return nil, fmt.Errorf("rules[%d] (%q) quarantine is only valid when action is %q, %q, or %q", i, id, CELActionShadow, CELActionDecoy, CELActionLabyrinth)
 			}
 			if spec.Quarantine != CELQuarantineSession {
 				return nil, fmt.Errorf("rules[%d] (%q) has unsupported quarantine %q (expected %q)", i, id, spec.Quarantine, CELQuarantineSession)
+			}
+		}
+		if spec.TaintIP {
+			switch spec.Action {
+			case CELActionShadow, CELActionDecoy, CELActionLabyrinth:
+			default:
+				return nil, fmt.Errorf("rules[%d] (%q) taint_ip is only valid when action is %q, %q, or %q", i, id, CELActionShadow, CELActionDecoy, CELActionLabyrinth)
 			}
 		}
 
@@ -836,11 +848,20 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	case CELActionObserve:
 		return Decision{Kind: DecisionContinue}
 	case CELActionLabyrinth:
-		if (!rc.Mode.labyrinthsEnabled() && rc.Mode != ModeBlock) || rc.ScannerAllowlisted {
+		if rc.ScannerAllowlisted {
+			return Decision{Kind: DecisionContinue}
+		}
+		if !rc.Mode.labyrinthsEnabled() && rc.Mode != ModeBlock {
+			s.taintIP(rc, r.spec)
 			return Decision{Kind: DecisionContinue}
 		}
 		if rc.Mode == ModeBlock {
-			return s.blockLabyrinthMatch(rc, r.spec.ID)
+			dec := s.blockLabyrinthMatch(rc, r.spec.ID)
+			if dec.Kind == DecisionImmediate {
+				s.quarantine(rc, r.spec)
+				s.taintIP(rc, r.spec)
+			}
+			return dec
 		}
 		if !rc.IsProtected && s.waster != nil {
 			if s.waster.isRegisteredPath(rc.Path) {
@@ -858,15 +879,23 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			if s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath {
 				return Decision{Kind: DecisionContinue}
 			}
+			s.quarantine(rc, r.spec)
+			s.taintIP(rc, r.spec)
 			s.srv.recordActorClass(rc.Actor.Class)
 			return s.waster.serveLabyrinth(rc, s.waster.fallback, "cel_rule:"+r.spec.ID)
 		}
 		return Decision{Kind: DecisionContinue}
 	case CELActionDecoy:
-		if (!rc.Mode.labyrinthsEnabled() && rc.Mode != ModeBlock) || rc.ScannerAllowlisted || !s.decoyEligible(rc) {
+		if rc.ScannerAllowlisted || !s.decoyEligible(rc) {
+			return Decision{Kind: DecisionContinue}
+		}
+		if !rc.Mode.labyrinthsEnabled() && rc.Mode != ModeBlock {
+			s.taintIP(rc, r.spec)
 			return Decision{Kind: DecisionContinue}
 		}
 		if rc.Mode == ModeBlock {
+			s.quarantine(rc, r.spec)
+			s.taintIP(rc, r.spec)
 			s.srv.recordActorClass(rc.Actor.Class)
 			return s.srv.blockDecision(rc, r.spec.ID, "cel_rule_decoy")
 		}
@@ -874,6 +903,8 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 		if !ok {
 			return Decision{Kind: DecisionContinue}
 		}
+		s.quarantine(rc, r.spec)
+		s.taintIP(rc, r.spec)
 		rc.DeceptionResponse = true
 		s.srv.recordActorClass(rc.Actor.Class)
 		s.srv.incShadowResponse()
@@ -889,6 +920,7 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 	case CELActionShadow:
 		s.quarantine(rc, r.spec)
+		s.taintIP(rc, r.spec)
 		return Decision{Kind: DecisionContinue}
 	}
 	return Decision{Kind: DecisionContinue}
@@ -912,7 +944,12 @@ func (s *CELRuleStage) blockLabyrinthMatch(rc *RequestContext, ruleID string) De
 // the rule misses reaches the origin.
 func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
 	// MatchedCELAction is cleared for allowlisted scanners; observe mode never enforces.
-	if spec.Quarantine != CELQuarantineSession || !rc.Mode.keepsFromOrigin() || rc.MatchedCELAction != CELActionShadow {
+	if spec.Quarantine != CELQuarantineSession || !rc.Mode.keepsFromOrigin() {
+		return
+	}
+	switch rc.MatchedCELAction {
+	case CELActionShadow, CELActionDecoy, CELActionLabyrinth:
+	default:
 		return
 	}
 	// A signed partner write goes to the origin whatever the rule says.
@@ -930,5 +967,31 @@ func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
 		return
 	}
 
+	if (rc.MatchedCELAction == CELActionDecoy || rc.MatchedCELAction == CELActionLabyrinth) && rc.Telemetry != nil {
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.srv.shardFor(rc.SessionHash)
+		}
+		if sh != nil {
+			sh.mu.Lock()
+			rc.Telemetry.ReconConfirmed = true
+			rc.ReconConfirmed = true
+			sh.mu.Unlock()
+		}
+	}
 	s.srv.markShadowed(rc.SessionHash)
+}
+
+func (s *CELRuleStage) taintIP(rc *RequestContext, spec CELRuleSpec) {
+	if !spec.TaintIP || rc == nil || rc.ScannerAllowlisted || rc.KYABodySHA256 != "" {
+		return
+	}
+	crossOrigin := isCrossOriginRequest(rc)
+	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
+	enforce := !crossOrigin && !ambiguousBrowser && rc.Mode != ModeObserve
+	reason := "cel_rule:" + spec.ID
+	if !enforce {
+		reason = "cel_rule_observed:" + spec.ID
+	}
+	s.srv.publishCanaryIPTaint(rc, reason)
 }

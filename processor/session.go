@@ -731,15 +731,28 @@ func normalizePath(raw string) (string, bool) {
 		strings.Contains(noQuery, "/./") ||
 		strings.HasSuffix(noQuery, "/.") ||
 		strings.ContainsRune(noQuery, '\\') ||
+		strings.ContainsRune(noQuery, '\x00') ||
+		strings.Contains(low, "%00") ||
 		strings.Contains(low, "%2e") ||
 		strings.Contains(low, "%2f") ||
-		strings.Contains(low, "%5c")
+		strings.Contains(low, "%5c") ||
+		strings.HasSuffix(noQuery, ";") ||
+		strings.HasSuffix(low, "%3b") ||
+		strings.HasSuffix(noQuery, " ") ||
+		strings.HasSuffix(noQuery, "\t") ||
+		strings.HasSuffix(low, "%20") ||
+		strings.HasSuffix(low, "%09")
 
 	decoded := noQuery
 	if strings.ContainsRune(noQuery, '%') {
 		if unesc, err := url.PathUnescape(noQuery); err == nil {
 			decoded = unesc
-			if strings.Contains(decoded, "..") || strings.ContainsRune(decoded, '\\') {
+			if strings.Contains(decoded, "..") ||
+				strings.ContainsRune(decoded, '\\') ||
+				strings.ContainsRune(decoded, '\x00') ||
+				strings.HasSuffix(decoded, ";") ||
+				strings.HasSuffix(decoded, " ") ||
+				strings.HasSuffix(decoded, "\t") {
 				suspicious = true
 			}
 		} else {

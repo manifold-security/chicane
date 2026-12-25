@@ -218,6 +218,10 @@ type SessionTelemetry struct {
 	spaSweepCount              int
 	refusedPostSlots           *[refusedPostMaxSlots]refusedPostSlot
 	refusedPostCount           int
+	repeatedPostSlots          *[repeatedPostMaxSlots]repeatedPostSlot
+	repeatedPostCount          int
+	siteWalkSlots              *[siteWalkMaxSlots]siteWalkSlot
+	siteWalkCount              int
 	uaCategory                 uaKind
 	DisclosedModel             string
 	DisclosedHarness           string
@@ -331,7 +335,7 @@ func detectHeaderAnomalies(hdrs map[string]string, ua string) headerAnomalies {
 	chUA := strings.ToLower(strings.TrimSpace(hdrs["sec-ch-ua"]))
 	chPlatform := strings.ToLower(strings.Trim(strings.TrimSpace(hdrs["sec-ch-ua-platform"]), `"`))
 
-	if chUA != "" && containsCHBrand(chUA, "headlesschrome") {
+	if (chUA != "" && containsCHBrand(chUA, "headlesschrome")) || (uaLow != "" && containsProductToken(uaLow, "headlesschrome")) {
 		out.headlessCH = true
 	}
 

@@ -109,3 +109,39 @@ decoys:
             APP_ENV: production
             DATABASE_URL: postgres://svc_api:dc_pg_{{canary_token}}@{{persona_db_host}}:5432/app_prod
             INTERNAL_SIGNING_TOKEN: dc_tok_{{canary_token}}
+
+  - id: cloud-azure-tokens
+    type: json_template
+    read_only: true
+    case_insensitive: true
+    paths:
+      - /.azure/accessTokens.json
+      - /.azure/azureProfile.json
+    content_type: application/json; charset=utf-8
+    json:
+      installationId: "6c90f7a1-4b28-4e11-9d8a-7f4e2a1b8c30"
+      subscriptions:
+        - id: "8dd530e7-ea00-47a8-914d-97e55b939292"
+          name: "prod-compute"
+          tenantId: "074e3f93-4944-43f3-9f8d-6847e6bd7e04"
+          isDefault: true
+          state: "Enabled"
+          user:
+            name: "deploy-bot@{{persona_domain}}"
+            type: "servicePrincipal"
+      keyVaultUri: "https://kv-platform-{{persona_shard}}.vault.azure.net/"
+      clientSecretRef: "az_sp_{{canary_token}}"
+      backupSasUrl: "https://{{persona_domain}}/internal/storage/presign?sv=2022-11-02&ss=b&srt=co&sp=rl&sig=azsas_{{canary_token_lower}}"
+
+  - id: cloud-oci-registry-catalog
+    type: json_template
+    read_only: true
+    paths:
+      - /v2/_catalog
+    content_type: application/json; charset=utf-8
+    json:
+      repositories:
+        - "platform/settlement-engine"
+        - "platform/api-gateway"
+        - "platform/backup-sync"
+      registry_audit_ref: "oci_{{canary_token_lower}}"

@@ -2,13 +2,17 @@ package processor
 
 import (
 	"cmp"
+	"encoding/binary"
 	"hash/fnv"
 	"log/slog"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+
+	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
 type mediumSignal uint8
@@ -20,6 +24,9 @@ const (
 	mediumSignalSPAPathSweep
 	mediumSignalRefusedPOSTBurst
 	mediumSignalHeaderAnomaly
+	mediumSignalRepeatedPOSTBurst
+	mediumSignalScriptedSiteWalk
+	mediumSignalResponseSizeSpike
 	numMediumSignals
 )
 
@@ -35,6 +42,20 @@ const (
 	refusedPostThreshold = 5
 	refusedPostWindowSec = 5.0
 	refusedPostMaxSlots  = 16
+
+	repeatedPostThreshold = 15
+	repeatedPostWindowSec = 10.0
+	repeatedPostMaxSlots  = 24
+
+	siteWalkThreshold = 10
+	siteWalkWindowSec = 10.0
+	siteWalkMaxSlots  = 24
+
+	routeSizeBaselineCap      = 256
+	routeSizeMinBaselineBytes = 256
+	routeSizeMinBaselineCount = 3
+	routeSizeSpikeMinBytes    = 64 * 1024
+	routeSizeSpikeMultiplier  = 20
 )
 
 var (
@@ -61,6 +82,16 @@ var (
 		"libwww-perl/",
 	}
 
+	scriptedWalkUAPrefixes = [...]string{
+		"curl/",
+		"wget/",
+		"python-urllib/",
+		"python-requests/",
+		"python-httpx/",
+		"go-http-client/",
+		"powershell/",
+	}
+
 	evTLSNameMismatch = []string{"tls_name_mismatch"}
 	evSeveralSigns    = []string{"several_medium_signals"}
 )
@@ -74,6 +105,84 @@ type spaSweepSlot struct {
 type refusedPostSlot struct {
 	ts       float64
 	pathHash uint64
+}
+
+type repeatedPostSlot struct {
+	ts         float64
+	size       int64
+	pathHash   uint64
+	statusCode int
+}
+
+type siteWalkSlot struct {
+	ts       float64
+	pathHash uint64
+}
+
+type routeSizeBaseline struct {
+	minBytes int64
+	samples  int
+}
+
+type routeSizeBaselineStore struct {
+	mu      sync.Mutex
+	entries *simplelru.LRU[uint64, routeSizeBaseline]
+}
+
+func newRouteSizeBaselineStore() *routeSizeBaselineStore {
+	entries, err := simplelru.NewLRU[uint64, routeSizeBaseline](routeSizeBaselineCap, nil)
+	if err != nil {
+		panic("newRouteSizeBaselineStore: " + err.Error())
+	}
+	return &routeSizeBaselineStore{entries: entries}
+}
+
+// observe updates a route's clean response-size baseline and reports whether a zero-static
+// non-browser response jumped >= 20x above an established baseline (>= 3 samples, >= 256 B)
+// and reached >= 64 KiB (e.g. SQLi ' OR 1=1-- or mass IDOR table dumps on a 200 OK route).
+func (st *routeSizeBaselineStore) observe(pathHash uint64, size int64, suspectClient bool) (spiked bool, baselineBytes int64) {
+	if st == nil || st.entries == nil || pathHash == 0 || size <= 0 {
+		return false, 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+
+	cur, ok := st.entries.Get(pathHash)
+	if ok && cur.samples >= routeSizeMinBaselineCount && cur.minBytes >= routeSizeMinBaselineBytes {
+		if suspectClient && size >= routeSizeSpikeMinBytes && size >= cur.minBytes*routeSizeSpikeMultiplier {
+			return true, cur.minBytes
+		}
+	}
+	// Compare suspect responses against an established clean baseline without letting suspect
+	// clients or sub-256B responses train or lower the shared route baseline.
+	if suspectClient || size < routeSizeMinBaselineBytes {
+		return false, cur.minBytes
+	}
+	if !ok {
+		cur = routeSizeBaseline{minBytes: size, samples: 1}
+	} else {
+		if size < cur.minBytes {
+			cur.minBytes = size
+		}
+		if cur.samples < 1000 {
+			cur.samples++
+		}
+	}
+	st.entries.Add(pathHash, cur)
+	return false, cur.minBytes
+}
+
+func isScriptedWalkUA(ua string) bool {
+	trimmed := strings.ToLower(strings.TrimSpace(ua))
+	if trimmed == "" {
+		return false
+	}
+	for _, pfx := range scriptedWalkUAPrefixes {
+		if strings.HasPrefix(trimmed, pfx) {
+			return true
+		}
+	}
+	return containsProductToken(trimmed, "headlesschrome") || strings.Contains(trimmed, "powershell/")
 }
 
 func (m mediumSignal) String() string {
@@ -90,6 +199,12 @@ func (m mediumSignal) String() string {
 		return "refused_post_burst"
 	case mediumSignalHeaderAnomaly:
 		return "header_anomaly"
+	case mediumSignalRepeatedPOSTBurst:
+		return "repeated_post_burst"
+	case mediumSignalScriptedSiteWalk:
+		return "scripted_site_walk"
+	case mediumSignalResponseSizeSpike:
+		return "response_size_spike"
 	default:
 		return "unknown"
 	}
@@ -189,6 +304,25 @@ func isToolScriptFetch(rc *RequestContext, statusCode int) bool {
 	}
 	return strings.TrimSpace(rc.Headers["sec-fetch-site"]) == "" &&
 		strings.TrimSpace(rc.Headers["sec-fetch-dest"]) == ""
+}
+
+func hashExactPath(normPath string) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write([]byte(normPath))
+	return h.Sum64()
+}
+
+func hashHostScopedPath(host, normPath string) uint64 {
+	h := fnv.New64a()
+	if host != "" {
+		_, _ = h.Write([]byte(strings.ToLower(strings.TrimSpace(host))))
+	}
+	_, _ = h.Write([]byte{0})
+	// Combine with normalized numeric path so sibling IDs on the same host share a baseline.
+	var buf [8]byte
+	binary.LittleEndian.PutUint64(buf[:], hashNormalizedNumericPath(normPath))
+	_, _ = h.Write(buf[:])
+	return h.Sum64()
 }
 
 // hashNormalizedNumericPath hashes normPath with all purely numeric path segments collapsed
@@ -408,6 +542,101 @@ func (st *SessionTelemetry) recordRefusedPOSTBurst(nowSec float64, pathHash uint
 	return count >= refusedPostThreshold
 }
 
+// recordRepeatedPOSTBurst detects machine-speed POST brute-forcing against login/form endpoints
+// that re-render the form on failure with 200 OK (identical Content-Length) or 302 Found.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordRepeatedPOSTBurst(nowSec float64, statusCode int, size int64, pathHash uint64) bool {
+	if statusCode == http.StatusOK && size <= 0 {
+		return false
+	}
+	if st.repeatedPostSlots == nil {
+		st.repeatedPostSlots = new([repeatedPostMaxSlots]repeatedPostSlot)
+	}
+	slots := st.repeatedPostSlots
+	cutoff := nowSec - repeatedPostWindowSec
+	writeIdx := 0
+	for i := range st.repeatedPostCount {
+		if slots[i].ts >= cutoff {
+			slots[writeIdx] = slots[i]
+			writeIdx++
+		}
+	}
+	st.repeatedPostCount = writeIdx
+
+	entry := repeatedPostSlot{
+		ts:         nowSec,
+		size:       size,
+		pathHash:   pathHash,
+		statusCode: statusCode,
+	}
+	if st.repeatedPostCount < repeatedPostMaxSlots {
+		slots[st.repeatedPostCount] = entry
+		st.repeatedPostCount++
+	} else {
+		oldest := 0
+		for i := 1; i < st.repeatedPostCount; i++ {
+			if slots[i].ts < slots[oldest].ts {
+				oldest = i
+			}
+		}
+		slots[oldest] = entry
+	}
+
+	count := 0
+	for i := range st.repeatedPostCount {
+		if slots[i].pathHash == pathHash && slots[i].statusCode == statusCode && (statusCode == http.StatusFound || slots[i].size == size) {
+			count++
+		}
+	}
+	return count >= repeatedPostThreshold
+}
+
+// recordScriptedSiteWalk tracks distinct dynamic paths fetched by scripted/headless clients
+// within siteWalkWindowSec (10s) to catch rapid automated site mapping.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordScriptedSiteWalk(nowSec float64, pathHash uint64) bool {
+	if st.siteWalkSlots == nil {
+		st.siteWalkSlots = new([siteWalkMaxSlots]siteWalkSlot)
+	}
+	slots := st.siteWalkSlots
+	cutoff := nowSec - siteWalkWindowSec
+	writeIdx := 0
+	for i := range st.siteWalkCount {
+		if slots[i].ts >= cutoff {
+			slots[writeIdx] = slots[i]
+			writeIdx++
+		}
+	}
+	st.siteWalkCount = writeIdx
+
+	updated := false
+	for i := range st.siteWalkCount {
+		if slots[i].pathHash == pathHash {
+			if nowSec > slots[i].ts {
+				slots[i].ts = nowSec
+			}
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		entry := siteWalkSlot{ts: nowSec, pathHash: pathHash}
+		if st.siteWalkCount < siteWalkMaxSlots {
+			slots[st.siteWalkCount] = entry
+			st.siteWalkCount++
+		} else {
+			oldest := 0
+			for i := 1; i < st.siteWalkCount; i++ {
+				if slots[i].ts < slots[oldest].ts {
+					oldest = i
+				}
+			}
+			slots[oldest] = entry
+		}
+	}
+	return st.siteWalkCount >= siteWalkThreshold
+}
+
 func parsePositiveContentLength(raw string) int64 {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
@@ -465,15 +694,31 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	toolScript := isToolScriptFetch(rc, statusCode)
 	spaSweep := false
 	refusedBurst := false
-	var pathHash uint64
-	if !ambiguousBrowserGET && rc.Method == http.MethodGet && statusCode == http.StatusOK && rc.ResponseContentLength >= spaSweepMinBytes && !rc.IsStatic {
-		pathHash = hashNormalizedNumericPath(rc.Path)
-	} else if rc.Method == http.MethodPost && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden) {
+	repeatedPostBurst := false
+	scriptedWalk := false
+	sizeSpike := false
+	var (
+		pathHash      uint64
+		sizeSpikeBase int64
+	)
+	isDynamicGetOK := !ambiguousBrowserGET && rc.Method == http.MethodGet && statusCode == http.StatusOK && !rc.IsStatic
+	isRepeatedPostCandidate := rc.Method == http.MethodPost && !rc.IsStatic &&
+		((statusCode == http.StatusOK && rc.ResponseContentLength > 0) || statusCode == http.StatusFound)
+	isScriptedWalkCandidate := !rc.IsStatic && !rc.Actor.QuietElevatedLog && isScriptedWalkUA(rc.Headers["user-agent"])
+
+	if isDynamicGetOK || isRepeatedPostCandidate || isScriptedWalkCandidate ||
+		(rc.Method == http.MethodPost && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden)) {
 		pathHash = hashNormalizedNumericPath(rc.Path)
 	}
 
 	if !toolScript && pathHash == 0 {
 		return
+	}
+
+	if isDynamicGetOK && rc.ResponseContentLength > 0 && s.routeSizeBaselines != nil {
+		suspectClient := rc.StaticCount == 0 && !rc.FormRendered && (rc.Actor.Class != ActorHuman || rc.HeadlessClientHints || isScriptedWalkCandidate)
+		hostKey := cmp.Or(rc.Headers[":authority"], rc.Headers["host"])
+		sizeSpike, sizeSpikeBase = s.routeSizeBaselines.observe(hashHostScopedPath(hostKey, rc.Path), rc.ResponseContentLength, suspectClient)
 	}
 
 	var (
@@ -494,7 +739,7 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 			}
 		}
 	}
-	if !ambiguousBrowserGET && rc.Method == http.MethodGet && statusCode == http.StatusOK && rc.ResponseContentLength >= spaSweepMinBytes && !rc.IsStatic {
+	if isDynamicGetOK && rc.ResponseContentLength >= spaSweepMinBytes {
 		if rc.Telemetry.recordSPAPathSweep(nowSec, rc.ResponseContentLength, pathHash) {
 			spaSweep = true
 			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalSPAPathSweep, nowSec); first {
@@ -515,6 +760,38 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 				}
 			}
 		}
+	}
+	if isRepeatedPostCandidate && rc.Telemetry.StaticCount == 0 {
+		if rc.Telemetry.recordRepeatedPOSTBurst(nowSec, statusCode, rc.ResponseContentLength, hashExactPath(rc.Path)) {
+			repeatedPostBurst = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalRepeatedPOSTBurst, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalRepeatedPOSTBurst.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	if isScriptedWalkCandidate && rc.Telemetry.StaticCount == 0 {
+		if rc.Telemetry.recordScriptedSiteWalk(nowSec, hashExactPath(rc.Path)) {
+			scriptedWalk = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalScriptedSiteWalk, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalScriptedSiteWalk.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	if sizeSpike && rc.Telemetry.StaticCount == 0 && !rc.Telemetry.FormRendered {
+		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalResponseSizeSpike, nowSec); first {
+			triggeredSignals = append(triggeredSignals, mediumSignalResponseSizeSpike.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	} else {
+		sizeSpike = false
 	}
 	prevSeveral := rc.SeveralSignsFlagged
 	rc.SeveralSignsFlagged = rc.Telemetry.SeveralSignsFlagged
@@ -539,8 +816,23 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 
 	for _, sigName := range triggeredSignals {
 		s.incBehavioralSignal(sigName)
+		if sigName == mediumSignalResponseSizeSpike.String() {
+			s.logTelemetry(
+				rc,
+				"response_size_spike",
+				slog.Int64("http.response_bytes", rc.ResponseContentLength),
+				slog.Int64("defense.baseline_bytes", sizeSpikeBase),
+			)
+		} else if sigName == mediumSignalRepeatedPOSTBurst.String() {
+			s.logTelemetry(
+				rc,
+				"repeated_post_burst",
+				slog.Int("http.status", statusCode),
+				slog.Int64("http.response_bytes", rc.ResponseContentLength),
+			)
+		}
 	}
-	if spaSweep || refusedBurst || toolScript {
+	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike {
 		if severalJustFired {
 			s.incSeveralSignsAlert()
 			s.logTelemetry(
