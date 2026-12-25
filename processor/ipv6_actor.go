@@ -14,7 +14,7 @@ import (
 // Returns "" for invalid IP literals.
 func canonicalActorIP(rawIP string, ipv6Slash64 bool) string {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return ""
 	}
 	addr = addr.Unmap()
@@ -28,7 +28,7 @@ func canonicalActorIP(rawIP string, ipv6Slash64 bool) string {
 // /64 for IPv6 when ipv6Slash64 is true, or /128 for IPv6 when ipv6Slash64 is false.
 func canonicalActorPrefix(rawIP string, ipv6Slash64 bool) (netip.Prefix, bool) {
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return netip.Prefix{}, false
 	}
 	addr = addr.Unmap()
@@ -49,7 +49,7 @@ func exactIPMatchesAllowlist(rawIP string, cidrs []netip.Prefix) bool {
 		return false
 	}
 	addr, err := netip.ParseAddr(strings.TrimSpace(rawIP))
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return false
 	}
 	addr = addr.Unmap()

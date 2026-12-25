@@ -444,3 +444,46 @@ func TestForwardAuthDeployExamples(t *testing.T) {
 		})
 	}
 }
+
+func TestZonedIPv6RejectedInForwardAuthAndNormalizedForRemoteAddr(t *testing.T) {
+	t.Parallel()
+
+	// Forwarded IP headers with IPv6 zone identifiers must fail closed.
+	for _, raw := range []string{"2001:db8::1%eth0", "fe80::1%en0", "::ffff:198.51.100.1%eth0"} {
+		_, err := parseStrictIP(raw)
+		assert.Error(t, err, "parseStrictIP must reject zoned IPv6 %q", raw)
+	}
+	got, err := parseStrictIP("2001:db8::1")
+	require.NoError(t, err)
+	assert.Equal(t, "2001:db8::1", got)
+
+	pol := writeForwardAuthTestPolicy(t)
+	router, err := processor.NewRouter([]*processor.PolicySubset{pol}, slog.New(slog.DiscardHandler), processor.Options{
+		Mode: processor.ModeShadow,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = router.Close() })
+
+	fa, err := NewForwardAuthHandler(router, slog.New(slog.DiscardHandler))
+	require.NoError(t, err)
+
+	for _, hdr := range []string{"X-Forwarded-For", "X-Real-IP", "X-Envoy-External-Address"} {
+		req := httptest.NewRequest(http.MethodGet, "/_chicane/forward-auth", nil)
+		req.RemoteAddr = "127.0.0.1:54321"
+		req.Header.Set("X-Forwarded-Method", http.MethodGet)
+		req.Header.Set("X-Forwarded-Uri", "/contact")
+		req.Header.Set("X-Forwarded-Host", "example.com")
+		req.Header.Set(hdr, "2001:db8::1%eth0")
+		rec := httptest.NewRecorder()
+		fa.ServeHTTP(rec, req)
+
+		assert.Equal(t, http.StatusBadRequest, rec.Code, "header %s must reject zoned IPv6", hdr)
+	}
+
+	// Direct peer RemoteAddr on a link-local IPv6 socket strips %zone consistently with VerifiedClientIP.
+	req := httptest.NewRequest(http.MethodGet, "http://app.example.com/contact", nil)
+	req.RemoteAddr = "[fe80::1%en0]:54321"
+	hdrs := normalizeRequestHeadersCore(req, false, false)
+	assert.Equal(t, "fe80::1", hdrs["x-envoy-external-address"])
+	assert.Equal(t, "fe80::1", resolveVerifiedProxyClientIP(req, false, 0))
+}

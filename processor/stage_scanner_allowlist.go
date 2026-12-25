@@ -109,7 +109,7 @@ func extractStrictScannerXFF(xff string, trustedHops int) string {
 			return ""
 		}
 		addr, err := netip.ParseAddr(raw)
-		if err != nil {
+		if err != nil || addr.Zone() != "" {
 			return ""
 		}
 		if step == trustedHops {
