@@ -396,6 +396,18 @@ func TestCDNFormProofRejectsEmptySessionHash(t *testing.T) {
 	must.Equal(HTTPActionImmediate, decBadIP.Action)
 	is.Equal(http.StatusBadRequest, decBadIP.Immediate.StatusCode)
 	is.NotContains(decBadIP.Immediate.Headers, "set-cookie")
+
+	// Zoned IPv6 without a session cookie must not bind a cookieless CDN form proof.
+	_, decZonedIP := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/_chicane/proof", map[string]string{
+		":authority":        "example.com",
+		"x-forwarded-proto": "https",
+		"sec-fetch-site":    "same-origin",
+		"referer":           "https://example.com/form",
+	}, true, HTTPRequestOptions{ClientIPResolved: true, ClientIP: "2001:db8::1%eth0"})
+	must.Equal(HTTPActionImmediate, decZonedIP.Action)
+	is.Equal(http.StatusBadRequest, decZonedIP.Immediate.StatusCode)
+	is.NotContains(decZonedIP.Immediate.Headers, "set-cookie")
+	is.Contains(string(decZonedIP.Immediate.Body), "form_proof_session_required")
 }
 
 func TestSettlementStageCoordinatesWithConcurrentVoidAndShadow(t *testing.T) {
