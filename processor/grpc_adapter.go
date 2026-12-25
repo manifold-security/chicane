@@ -347,6 +347,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.BodyDuplicateKey = false
 	rc.BodyTooDeep = false
 	rc.BodyMalformedForm = false
+	rc.UploadFilenames = nil
+	rc.UploadSuspicious = false
+	rc.UploadReason = ""
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		parsed := parseInspectableBody(rc.Headers["content-type"], rc.RawBody)
 		rc.BodyMap = parsed.fields
@@ -356,6 +359,11 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		rc.BodyDuplicateKey = parsed.duplicateKey
 		rc.BodyTooDeep = parsed.tooDeep
 		rc.BodyMalformedForm = parsed.malformedForm
+		if up := inspectMultipartUpload(rc.Headers["content-type"], rc.RawBody); len(up.filenames) > 0 || up.suspicious {
+			rc.UploadFilenames = up.filenames
+			rc.UploadSuspicious = up.suspicious
+			rc.UploadReason = up.reason
+		}
 	}
 
 	// Non-protected tracked actions only extract JSON entities for the universal entity graph

@@ -172,6 +172,10 @@ func (s *Server) incURLTooLong() {
 	s.metrics.incSignal(urlTooLong)
 }
 
+func (s *Server) incUploadProbe() {
+	s.metrics.incSignal("upload_probe")
+}
+
 func (s *Server) addPatientZeroVoided(n int) {
 	if n <= 0 {
 		return

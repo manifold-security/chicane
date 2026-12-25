@@ -528,7 +528,7 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if rc == nil || rc.Mode == ModeBlock || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
 	}
-	idx, hit := s.srv.canaryByPath[rc.Path]
+	idx, hit := s.srv.lookupCanaryDecoy(rc.Path)
 	if !hit && s.srv.gitObjectPrefixDecoyIdx >= 0 {
 		if _, isLooseObj := parseGitLooseObjectHex(s.srv.gitObjectPrefix, rc.Path); isLooseObj {
 			idx = s.srv.gitObjectPrefixDecoyIdx

@@ -569,6 +569,7 @@ type Server struct {
 	voidedSessions              *ttlCache[string, struct{}]
 	redisPrefix                 string
 	canaryByPath                map[string]int
+	canaryByLowerPath           map[string]int
 	decoyIndexByID              map[string]int
 	canaryTemplates             map[int][]byte
 	gitObjectPrefix             string
@@ -624,6 +625,7 @@ type Server struct {
 	scannerTokenSecrets         [][]byte
 	stripScannerHeader          bool
 	celStage                    *CELRuleStage
+	routeSizeBaselines          *routeSizeBaselineStore
 	deceptionHeaders            []deceptionHeaderKV
 	deceptionRequestIDHeader    string
 	breadcrumbs                 []compiledBreadcrumb
@@ -718,6 +720,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		breadcrumbs:              breadcrumbs,
 		hasHTMLBreadcrumbs:       hasHTMLBreadcrumbs,
 		cachedPersonaDomain:      personaDom,
+		routeSizeBaselines:       newRouteSizeBaselineStore(),
 		legacyHexCanaries:        isTruthyEnv(os.Getenv("EXTPROC_LEGACY_HEX_CANARIES")),
 		redis:                    NewRedisMirror(cfg.RedisAddr, logger, cfg.RedisTLSPQOnly),
 		logger:                   logger,
@@ -750,6 +753,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		instanceNonce:               rand.Text(),
 		voidedSessions:              mustNewTTLCache[string, struct{}](maxShadowedSessions, shadowTTL),
 		canaryByPath:                map[string]int{},
+		canaryByLowerPath:           map[string]int{},
 		decoyIndexByID:              map[string]int{},
 		canaryTemplates:             map[int][]byte{},
 		gitObjectPrefixDecoyIdx:     -1,
@@ -991,6 +995,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	s.bodyStages = []BodyStage{
 		kyaStage,
 		canaryReplayStage,
+		&UploadProbeStage{srv: s},
 		nearMissGateStage,
 		syntheticAuthStage,
 		syntheticGraphQLStage,
@@ -1149,11 +1154,59 @@ func (s *Server) decoyPrefixTemplate(normPath string) string {
 	return ""
 }
 
+func canonicalLowerDecoyKey(normPath string) string {
+	low := strings.ToLower(normPath)
+	// Strip IIS/servlet parser-trick suffixes (;, NUL, trailing space/tab) ONLY in the final
+	// path segment so intermediate segments like /web.config;version=1/history never match /web.config.
+	lastSlash := strings.LastIndexByte(low, '/')
+	dir := low[:lastSlash+1]
+	base := low[lastSlash+1:]
+	origBase := base
+	if semi := strings.IndexByte(base, ';'); semi > 0 {
+		base = base[:semi]
+	}
+	if nul := strings.IndexByte(base, '\x00'); nul > 0 {
+		base = base[:nul]
+	}
+	base = strings.TrimRight(base, " \t")
+	// Never collapse a whitespace-only child segment (e.g. /web.config/%20) onto its parent path.
+	if origBase != "" && base == "" {
+		return low
+	}
+	out := dir + base
+	if len(out) > 1 {
+		out = strings.TrimRight(out, "/")
+		if out == "" {
+			out = "/"
+		}
+	}
+	return out
+}
+
+func (s *Server) lookupCanaryDecoy(normPath string) (int, bool) {
+	if s == nil || normPath == "" {
+		return 0, false
+	}
+	if idx, ok := s.canaryByPath[normPath]; ok {
+		return idx, true
+	}
+	if len(s.canaryByLowerPath) > 0 {
+		// Never let a case-insensitive fallback preempt a path explicitly owned by another decoy.
+		if _, exactOwned := s.allDecoyPaths[normPath]; exactOwned {
+			return 0, false
+		}
+		if idx, ok := s.canaryByLowerPath[canonicalLowerDecoyKey(normPath)]; ok {
+			return idx, true
+		}
+	}
+	return 0, false
+}
+
 func (s *Server) isCanaryPath(normPath string) bool {
 	if s == nil || normPath == "" {
 		return false
 	}
-	if _, ok := s.canaryByPath[normPath]; ok {
+	if _, ok := s.lookupCanaryDecoy(normPath); ok {
 		return true
 	}
 	if s.gitObjectPrefixDecoyIdx >= 0 && s.gitObjectPrefix != "" {
@@ -1169,6 +1222,9 @@ func (s *Server) isKnownDecoyPath(normPath string) bool {
 		return false
 	}
 	if _, ok := s.allDecoyPaths[normPath]; ok {
+		return true
+	}
+	if _, ok := s.lookupCanaryDecoy(normPath); ok {
 		return true
 	}
 	return s.decoyPrefixTemplate(normPath) != ""
@@ -1207,6 +1263,9 @@ func (s *Server) indexPolicy() {
 			for _, p := range d.Paths {
 				norm, _ := normalizePath(p)
 				s.canaryByPath[norm] = i
+				if d.CaseInsensitive != nil && *d.CaseInsensitive {
+					s.canaryByLowerPath[canonicalLowerDecoyKey(norm)] = i
+				}
 				if isGitObj && s.gitObjectPrefixDecoyIdx < 0 && norm != "/" {
 					s.gitObjectPrefix = norm
 					s.gitObjectPrefixDecoyIdx = i
@@ -1254,6 +1313,9 @@ func (s *Server) indexPolicy() {
 			for _, p := range d.Paths {
 				norm, _ := normalizePath(p)
 				s.canaryByPath[norm] = i
+				if d.CaseInsensitive != nil && *d.CaseInsensitive {
+					s.canaryByLowerPath[canonicalLowerDecoyKey(norm)] = i
+				}
 			}
 		case "near_miss_gate":
 			rt := buildNearMissGateRuntime(i, d)

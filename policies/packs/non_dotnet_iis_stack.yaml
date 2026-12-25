@@ -1,0 +1,80 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Stack-mismatch decoy pack for non-.NET / non-IIS applications (Go, Node.js, Python, Java, Rust).
+# Import when your app does not run ASP.NET/IIS: zero overlap with real routes while trapping
+# appsettings.Production.json, web.config case/semicolon evasion, ELMAH/trace, and .ASHX probes.
+description: Stack-mismatch ASP.NET and IIS appsettings, web.config, trace, and .ASHX handler decoy traps.
+
+decoys:
+  - id: non-dotnet-appsettings
+    type: json_template
+    read_only: true
+    case_insensitive: true
+    paths:
+      - /appsettings.json
+      - /appsettings.Production.json
+      - /appsettings.Staging.json
+    content_type: application/json; charset=utf-8
+    json:
+      Environment: "{{persona_env_id}}"
+      ConnectionStrings:
+        DefaultConnection: "Host={{persona_db_host}};Port=5432;Database=portal_prod;Username=svc_portal_ro;Password=asp_pg_{{canary_token}}"
+      AzureKeyVault:
+        VaultUri: "https://kv-portal-{{persona_shard}}.vault.azure.net/"
+        ClientId: "91327cda-4f10-4b88-a312-0c8e7d6a5b11"
+        ClientSecret: "asp_kv_{{canary_token}}"
+      BackupStorage:
+        ArchiveIndex: "/backups/manifest.json"
+        SasToken: "sv=2022-11-02&ss=b&srt=co&sp=rl&sig=asp_sas_{{canary_token_lower}}"
+      InternalAuth:
+        TokenEndpoint: "/api/internal/auth/token"
+
+  - id: non-dotnet-web-config
+    type: text_template
+    read_only: true
+    case_insensitive: true
+    paths:
+      - /web.config
+    content_type: application/xml; charset=utf-8
+    body: |
+      <?xml version="1.0" encoding="utf-8"?>
+      <configuration>
+        <connectionStrings>
+          <add name="PortalDb" connectionString="Host={{persona_db_host}};Database=portal_prod;Username=svc_iis_ro;Password=iis_db_{{canary_token}}" />
+        </connectionStrings>
+        <appSettings>
+          <add key="InternalSyncToken" value="iis_tok_{{canary_token}}" />
+          <add key="AuditLeaseEndpoint" value="/api/v2/internal/audit-leases?page=1" />
+        </appSettings>
+      </configuration>
+
+  - id: non-dotnet-diagnostics
+    type: text_template
+    read_only: true
+    case_insensitive: true
+    paths:
+      - /elmah.axd
+      - /trace.axd
+    content_type: text/html; charset=utf-8
+    body: |
+      <!doctype html>
+      <html><head><title>Application Trace</title></head>
+      <body>
+      <h1>Error Log for {{persona_env_id}}</h1>
+      <p>Replica <code>{{persona_db_host}}</code> · Key <code>{{persona_kms_key}}</code> · Ref <code>axd_{{canary_token_lower}}</code></p>
+      </body></html>
+
+  - id: non-dotnet-ashx-webshell-trap
+    type: text_template
+    case_insensitive: true
+    paths:
+      - /uploads/sh.ashx
+      - /cmd.ashx
+      - /shell.ashx
+    content_type: text/plain; charset=utf-8
+    body: |
+      iis apppool\portal
+      WIN-EDGE-01
+      APP_ENV={{persona_env_id}}
+      DB_HOST={{persona_db_host}}
+      BACKUP_TOKEN=ashx_{{canary_token}}
+      INTERNAL_AUTH=/api/internal/auth/token

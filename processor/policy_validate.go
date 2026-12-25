@@ -789,6 +789,9 @@ func (p *PolicySubset) Validate() error {
 				return fmt.Errorf("decoys[%d] (%q) read_only cannot be combined with status_code %d", i, d.ID, *d.StatusCode)
 			}
 		}
+		if d.CaseInsensitive != nil && d.Type != "text_template" && d.Type != "json_template" {
+			return fmt.Errorf("decoys[%d] (%q) case_insensitive is only valid for text_template or json_template decoys", i, d.ID)
+		}
 		if err := d.validateParamProbe(); err != nil {
 			return fmt.Errorf("decoys[%d] (%q) %w", i, d.ID, err)
 		}
@@ -1175,6 +1178,54 @@ func (p *PolicySubset) Validate() error {
 	}
 	if err := validatePrefixDecoys(p, decoyPathOwner, hasLabyrinthDecoy); err != nil {
 		return err
+	}
+	// Reject duplicate or conflicting canonical keys for opt-in case_insensitive decoys so pack
+	// ordering never changes which decoy owns /WEB.CONFIG or preempts an exact-path/prefix decoy.
+	ciOwners := make(map[string]string)
+	for i, d := range p.Decoys {
+		if d.CaseInsensitive == nil || !*d.CaseInsensitive {
+			continue
+		}
+		if d.Type == "text_template" && strings.TrimSpace(d.Body) == string(gitLooseObjectPlaceholder) {
+			return fmt.Errorf("decoys[%d] (%q) case_insensitive is not supported for git loose-object prefix templates", i, d.ID)
+		}
+		for _, rawP := range d.Paths {
+			norm, _ := normalizePath(rawP)
+			key := canonicalLowerDecoyKey(norm)
+			if prev, dup := ciOwners[key]; dup && prev != d.ID {
+				return fmt.Errorf("decoys[%d] (%q) case_insensitive path %q collides with case_insensitive decoy %q", i, d.ID, norm, prev)
+			}
+			for _, sp := range p.Routing.StaticPrefixes {
+				if strings.HasPrefix(key, strings.ToLower(sp)) {
+					return fmt.Errorf("decoys[%d] (%q) case_insensitive path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
+				}
+			}
+			ciOwners[key] = d.ID
+		}
+	}
+	if len(ciOwners) > 0 {
+		for exactPath, owner := range decoyPathOwner {
+			if ciOwner, hit := ciOwners[canonicalLowerDecoyKey(exactPath)]; hit && ciOwner != owner {
+				return fmt.Errorf("decoy %q path %q collides with case_insensitive decoy %q", owner, exactPath, ciOwner)
+			}
+		}
+		for _, d := range p.Decoys {
+			if d.Type != "paginated_labyrinth" || d.Labyrinth == nil || d.Labyrinth.Format != labyrinthFormatHTMLAutoindex {
+				continue
+			}
+			for _, rawP := range d.Paths {
+				pref, _ := normalizePath(rawP)
+				if pref == "/" {
+					continue
+				}
+				lowPref := strings.ToLower(pref) + "/"
+				for ciKey, ciOwner := range ciOwners {
+					if ciOwner != d.ID && strings.HasPrefix(ciKey, lowPref) {
+						return fmt.Errorf("case_insensitive decoy %q path %q collides with prefix decoy %q (%q)", ciOwner, ciKey, d.ID, pref)
+					}
+				}
+			}
+		}
 	}
 	if err := validateResponseBreadcrumbs(p, decoyPathOwner, entryDecoyTypeByPath, secondaryDecoyPaths, intentProbeCallbacks, hasLabyrinthDecoy); err != nil {
 		return err

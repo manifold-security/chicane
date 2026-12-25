@@ -330,7 +330,7 @@ func isAutoindexLeafFile(root, normPath string, trailingSlash bool) bool {
 	}
 	last := normPath[strings.LastIndexByte(normPath, '/')+1:]
 	lower := strings.ToLower(last)
-	return strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".sha256") || strings.HasSuffix(lower, ".log")
+	return strings.HasSuffix(lower, ".json") || strings.HasSuffix(lower, ".sha256") || strings.HasSuffix(lower, ".log") || strings.HasSuffix(lower, ".sql")
 }
 
 func sanitizeAutoindexDisplayPath(normPath string, trailingSlash bool) string {
@@ -581,6 +581,22 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 		}
 		body, _ = json.MarshalIndent(payload, "", "  ")
 		body = append(body, '\n')
+	case strings.HasSuffix(lower, ".sql"):
+		ct = "text/plain; charset=utf-8"
+		tok := s.srv.resolveCanaryTokenForScope(rc, sessionSeed, "canary", "autoindex_sql", prof.decoyID+":"+rc.Path, true)
+		if cmp.Or(rc.RawMethod, rc.Method) != http.MethodHead {
+			tok = s.srv.recordIssuedCanaryTokenScoped(rc, prof.decoyID, "canary", tok, "autoindex_sql", rc.Path)
+		}
+		tokLow := strings.ToLower(tok)
+		body = fmt.Appendf(nil,
+			"--\n-- PostgreSQL database dump (%s, shard %s, rev %s)\n--\nSET statement_timeout = 0;\nSET client_encoding = 'UTF8';\n\nCREATE TABLE IF NOT EXISTS public.service_tokens (\n    id integer NOT NULL,\n    service_name text NOT NULL,\n    api_token text NOT NULL,\n    kms_key text NOT NULL\n);\n\nINSERT INTO public.service_tokens (id, service_name, api_token, kms_key) VALUES\n    (1, 'archive-sync', 'sql_%s', '%s');\n\n-- Continuation shard archive: %s\n",
+			persona.EnvID,
+			persona.Shard,
+			persona.CommitSHA,
+			tokLow,
+			persona.KMSKey,
+			nextSub,
+		)
 	default:
 		ct = "text/plain; charset=utf-8"
 		chk := sha256.Sum256([]byte("autoindex_leaf|" + sessionSeed + "|" + rc.Path))
@@ -715,7 +731,22 @@ func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessio
 	b.WriteString("\">../</a>\n")
 
 	totalEntries := min(max(prof.pageSize, 3), maxLabyrinthPageSize)
-	fileEntries := 2
+	fileTemplates := []struct {
+		prefix string
+		ext    string
+		minSz  int
+	}{
+		{"manifest-", ".json", 320},
+		{"checksums-", ".sha256", 240},
+	}
+	if totalEntries >= 4 {
+		fileTemplates = append(fileTemplates, struct {
+			prefix string
+			ext    string
+			minSz  int
+		}{"db-snapshot-", ".sql", 4096})
+	}
+	fileEntries := len(fileTemplates)
 	dirEntries := max(totalEntries-fileEntries, 1)
 
 	dirPrefixes := [...]string{"snapshot-", "wal-", "shard-" + shardLabel + "-", "archive-"}
@@ -737,20 +768,13 @@ func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessio
 		)
 	}
 
-	fileTemplates := [2]struct {
-		prefix string
-		ext    string
-	}{
-		{"manifest-", ".json"},
-		{"checksums-", ".sha256"},
-	}
 	for i, ft := range fileTemplates {
 		tag := s.srv.hmacTag("autoindex_file", sessionSeed+"|"+normPath+"#f#"+strconv.Itoa(i))
 		month := (parseHex16(tag[0:4]) % 12) + 1
 		day := (parseHex16(tag[4:8]) % 28) + 1
 		hour := parseHex16(tag[8:12]) % 24
 		minute := parseHex16(tag[12:16]) % 60
-		size := 320 + parseHex16(tag[16:20])%640
+		size := ft.minSz + parseHex16(tag[16:20])%640
 		name := ft.prefix + tag[20:28] + ft.ext
 		href := (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
 		pad := max(48-len(name), 2)

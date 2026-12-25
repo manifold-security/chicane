@@ -70,6 +70,7 @@ var (
 		"decoy_id":   {},
 		"actor_type": {},
 		"quarantine": {},
+		"taint_ip":   {},
 		"when":       {},
 	}
 	allowedNearMissGateKeys = map[string]struct{}{
@@ -298,6 +299,7 @@ var (
 		"status_code":            {},
 		"observe_only":           {},
 		"read_only":              {},
+		"case_insensitive":       {},
 		"body":                   {},
 		"json":                   {},
 		"confirmation_prefix":    {},

@@ -14,6 +14,8 @@ rules:
     action: decoy
     decoy_id: sqli-soft-error-bait
     actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
     when: >-
       raw_path.lowerAscii().contains("information_schema") ||
       raw_path.lowerAscii().contains("pg_sleep(") ||
@@ -27,6 +29,8 @@ rules:
     action: decoy
     decoy_id: sqli-soft-error-bait
     actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
     when: >-
       decoded_query.lowerAscii().matches(r"union\s+(all\s+)?select\b")
   # The same in the path, which is read as sent, e.g. "/items/1+union+select+1".
@@ -34,18 +38,72 @@ rules:
     action: decoy
     decoy_id: sqli-soft-error-bait
     actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
     when: >-
       raw_path.lowerAscii().matches(r"union(%20|\+)(all(%20|\+))?select\b")
+  # Stacked SQL write/DDL statements in query parameters (e.g. "; UPDATE admin_users SET ...").
+  - id: sqli-stacked-write-probe
+    action: decoy
+    decoy_id: sqli-soft-error-bait
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      decoded_query.contains(";") && (
+        decoded_query.lowerAscii().contains("insert into ") ||
+        decoded_query.lowerAscii().contains("delete from ") ||
+        decoded_query.lowerAscii().contains("drop table ") ||
+        decoded_query.lowerAscii().contains("create table ") ||
+        decoded_query.lowerAscii().contains("create temp table ") ||
+        decoded_query.lowerAscii().contains("alter table ") ||
+        (decoded_query.lowerAscii().contains("update ") && decoded_query.lowerAscii().contains(" set "))
+      )
+  # PostgreSQL COPY ... FROM/TO PROGRAM OS command execution through SQL injection.
+  - id: sqli-copy-program-probe
+    action: decoy
+    decoy_id: sqli-soft-error-bait
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      decoded_query.lowerAscii().contains("copy ") && (
+        decoded_query.lowerAscii().contains(" from program") ||
+        decoded_query.lowerAscii().contains(" to program")
+      )
   - id: lfi-probe-soft-error
     action: decoy
     decoy_id: lfi-soft-error-bait
     actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
     when: >-
       raw_path.lowerAscii().contains("..%2f..%2f") ||
       raw_path.lowerAscii().contains("/etc/passwd") ||
       raw_path.lowerAscii().contains("%2fetc%2fpasswd") ||
       decoded_query.contains("../../../") ||
       decoded_query.lowerAscii().contains("/etc/passwd")
+  # Webshell file-exfil / UNC-path probes targeting script handlers (e.g. handler.ashx?p=\\fileserver\share\archive.zip).
+  - id: webshell-archive-exfil-probe
+    action: decoy
+    decoy_id: lfi-soft-error-bait
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      (
+        path.lowerAscii().endsWith(".ashx") ||
+        path.lowerAscii().endsWith(".aspx") ||
+        path.lowerAscii().endsWith(".asmx") ||
+        path.lowerAscii().endsWith(".php") ||
+        path.lowerAscii().endsWith(".jsp")
+      ) && (
+        decoded_query.lowerAscii().contains(".dit") ||
+        decoded_query.lowerAscii().contains(".kirbi") ||
+        decoded_query.lowerAscii().contains(".pfx") ||
+        decoded_query.contains(":\\") ||
+        decoded_query.contains("\\\\")
+      )
 
 decoys:
   - id: git-refs-trap
