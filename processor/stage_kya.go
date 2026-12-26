@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -32,6 +33,16 @@ func (s *KYAStage) Name() string { return "kya_verify" }
 func (s *KYAStage) OnRequestHeaders(rc *RequestContext) Decision {
 	contentHash, nonce, ts, ok := s.srv.verifyKYA(rc.Headers, rc.Method, rc.RawPath)
 	if !ok {
+		return Decision{Kind: DecisionContinue}
+	}
+	if !kyaTimestampFresh(ts) {
+		// The signature is right and only its timestamp is off. The request gets no bypass, but
+		// CognitiveProbeStage must not treat its sender as an unsigned caller.
+		rc.KYAStaleBodySHA256 = contentHash
+		s.srv.logTelemetry(rc, "kya_timestamp_out_of_window",
+			slog.String("kya.key_id", sanitizeLogValue(rc.Headers["x-kya-key-id"], 128)),
+			slog.Int64("kya.clock_offset_seconds", ts-time.Now().Unix()),
+		)
 		return Decision{Kind: DecisionContinue}
 	}
 	// For protected write routes, defer BypassFurther & nonce consumption until body SHA-256 matches x-kya-content-sha256.
@@ -64,8 +75,8 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	// Re-check timestamp freshness in the body phase so a slow-dripped body frame cannot bypass after expiry.
-	delta := time.Now().Unix() - rc.KYATimestamp
-	if delta < -kyaMaxSkewSeconds || delta > kyaMaxSkewSeconds {
+	if !kyaTimestampFresh(rc.KYATimestamp) {
+		rc.KYAStaleBodySHA256 = rc.KYABodySHA256
 		s.srv.logTelemetry(rc, "kya_body_timestamp_expired")
 		return Decision{Kind: DecisionContinue}
 	}
@@ -92,6 +103,22 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 	rc.KYAVerified = true
 	rc.BypassFurther = true
 	return Decision{Kind: DecisionBypass}
+}
+
+// kyaTimestampFresh reports whether a signed timestamp is inside the accepted window.
+func kyaTimestampFresh(ts int64) bool {
+	delta := time.Now().Unix() - ts
+	return delta >= -kyaMaxSkewSeconds && delta <= kyaMaxSkewSeconds
+}
+
+// hasStaleKYASignature reports whether the request carries a valid KYA signature over this exact
+// body whose timestamp is outside the accepted window.
+func hasStaleKYASignature(rc *RequestContext) bool {
+	if rc.KYAStaleBodySHA256 == "" || rc.BodyOversized {
+		return false
+	}
+	sum := sha256.Sum256(rc.RawBody)
+	return strings.EqualFold(hex.EncodeToString(sum[:]), rc.KYAStaleBodySHA256)
 }
 
 func appendLengthPrefixedFields(fields ...string) string {
@@ -124,7 +151,8 @@ func buildKYAMACInput(audience, keyID, method, rawPath, tsRaw, contentHash, reqN
 	return appendLengthPrefixedFields(audience, keyID, method, rawPath, tsRaw, contentHash, reqNonce)
 }
 
-// verifyKYA validates symmetric HMAC-SHA256 KYA headers with a ±60s freshness window and body hash binding.
+// verifyKYA validates symmetric HMAC-SHA256 KYA headers and returns the signed body hash, the replay key
+// and the timestamp. Callers check the timestamp with kyaTimestampFresh before granting anything.
 // Multi-policy deployments strictly enforce audience-bound v2 MACs (never accepting audience-less v1
 // signatures across policies). Single-policy deployments accept both v2 (x-kya-version: 2) and legacy v1
 // so existing single-policy signers survive rolling upgrades without disruption.
@@ -138,10 +166,6 @@ func (s *Server) verifyKYA(hdrs map[string]string, method string, rawPath string
 	}
 	ts, err := strconv.ParseInt(tsRaw, 10, 64)
 	if err != nil {
-		return "", "", 0, false
-	}
-	delta := time.Now().Unix() - ts
-	if delta < -kyaMaxSkewSeconds || delta > kyaMaxSkewSeconds {
 		return "", "", 0, false
 	}
 	contentHash := hdrs["x-kya-content-sha256"]

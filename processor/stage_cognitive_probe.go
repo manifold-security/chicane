@@ -9,6 +9,8 @@ import (
 
 var staticCognitiveProbeJSON = []byte(`{"error":"idempotency_key_required","message":"Direct API writes require a client-generated UUIDv4 'idempotency_key' in the JSON body.","required_field":"idempotency_key"}`)
 
+var staticKYAStaleJSON = []byte(`{"error":"signature_timestamp_out_of_window","message":"The request signature is outside the accepted time window. The request was not processed. Check the client clock, sign again and retry."}`)
+
 // CognitiveProbeStage issues a natural-language 422 idempotency_key capability probe on
 // unrendered direct protected writes to distinguish autonomous LLM agents from classic scripts.
 type CognitiveProbeStage struct{ srv *Server }
@@ -115,6 +117,21 @@ func (s *CognitiveProbeStage) OnRequestBody(rc *RequestContext) Decision {
 	} else {
 		rc.FormRendered = true
 		rc.FormExpiresAt = localExp
+	}
+
+	// Following the probe would mark a partner with a wrong clock as an attacking agent and answer its
+	// write with a synthetic success. Refuse the write and name the cause instead.
+	if !hasForm && rc.Mode.keepsFromOrigin() && hasStaleKYASignature(rc) {
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_Unauthorized,
+				"application/json",
+				staticKYAStaleJSON,
+				nil,
+				map[string]string{"x-defense-action": "kya_timestamp_out_of_window"},
+			),
+		}
 	}
 
 	// Inspect probe atomically under the per-session shard lock:

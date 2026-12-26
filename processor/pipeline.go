@@ -108,6 +108,7 @@ type RequestContext struct {
 	KYABodySHA256               string
 	KYANonce                    string
 	KYATimestamp                int64
+	KYAStaleBodySHA256          string // signed body hash of a valid KYA signature outside the time window
 	KYAVerified                 bool
 	MonitorVerified             bool
 	MonitorBypassed             bool
