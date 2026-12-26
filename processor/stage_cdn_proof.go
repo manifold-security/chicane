@@ -285,8 +285,8 @@ func (s *Server) hasBindableSessionIdentity(rc *RequestContext) bool {
 	if ip == "" {
 		return false
 	}
-	_, err := netip.ParseAddr(ip)
-	return err == nil
+	addr, err := netip.ParseAddr(ip)
+	return err == nil && addr.Zone() == ""
 }
 
 // verifyCDNFormProof validates an HMAC-SHA256 CDN form proof supplied via header or cookie.

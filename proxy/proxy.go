@@ -715,10 +715,14 @@ func normalizeRequestHeadersCore(r *http.Request, trustedProxy, forwardAuth bool
 		}
 	}
 	if _, ok := out["x-envoy-external-address"]; !ok && r.RemoteAddr != "" {
-		if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil && host != "" {
-			out["x-envoy-external-address"] = host
+		rawHost := strings.TrimSpace(r.RemoteAddr)
+		if host, _, err := net.SplitHostPort(rawHost); err == nil && host != "" {
+			rawHost = host
+		}
+		if addr, err := netip.ParseAddr(rawHost); err == nil {
+			out["x-envoy-external-address"] = addr.WithZone("").Unmap().String()
 		} else {
-			out["x-envoy-external-address"] = r.RemoteAddr
+			out["x-envoy-external-address"] = rawHost
 		}
 	}
 	return out

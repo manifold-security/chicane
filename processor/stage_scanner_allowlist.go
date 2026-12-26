@@ -57,6 +57,9 @@ func parseScannerAllowlistCIDRs(rawCIDRs []string) ([]netip.Prefix, error) {
 			if err != nil {
 				return nil, fmt.Errorf("scanner_allowlist.cidrs[%d] %q is not a valid IP/CIDR: %w", i, raw, err)
 			}
+			if addr.Zone() != "" {
+				return nil, fmt.Errorf("scanner_allowlist.cidrs[%d] %q is not a valid IP/CIDR", i, raw)
+			}
 			addr = addr.Unmap()
 			pfx = netip.PrefixFrom(addr, addr.BitLen())
 		}
@@ -109,7 +112,7 @@ func extractStrictScannerXFF(xff string, trustedHops int) string {
 			return ""
 		}
 		addr, err := netip.ParseAddr(raw)
-		if err != nil {
+		if err != nil || addr.Zone() != "" {
 			return ""
 		}
 		if step == trustedHops {

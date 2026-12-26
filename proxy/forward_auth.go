@@ -202,7 +202,7 @@ func parseStrictIP(raw string) (string, error) {
 		return "", errors.New("empty IP address")
 	}
 	addr, err := netip.ParseAddr(s)
-	if err != nil {
+	if err != nil || addr.Zone() != "" {
 		return "", fmt.Errorf("invalid IP address %q", s)
 	}
 	return addr.Unmap().String(), nil

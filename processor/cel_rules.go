@@ -127,7 +127,7 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 						return types.False
 					}
 					addr, err := netip.ParseAddr(strings.TrimSpace(ipStr))
-					if err != nil {
+					if err != nil || addr.Zone() != "" {
 						return types.False
 					}
 					prefix, err := netip.ParsePrefix(strings.TrimSpace(cidrStr))
@@ -354,7 +354,7 @@ func (s *CELRuleStage) Name() string { return "cel_rules" }
 func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 	clientIP := ""
 	if rawIP := s.srv.clientIPForContext(rc); rawIP != "" {
-		if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil {
+		if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil && addr.Zone() == "" {
 			clientIP = addr.Unmap().String()
 		}
 	}
