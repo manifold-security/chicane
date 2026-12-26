@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"slices"
@@ -26,6 +27,26 @@ type scaffoldPolicyCmd struct {
 	Out         string   `name:"out" help:"Output file path (writes to stdout when omitted)."`
 }
 
+func readBoundedInputFile(rawPath, flagName string, maxBytes int64) ([]byte, error) {
+	absPath, err := filepath.Abs(rawPath)
+	if err != nil || slices.Contains(strings.Split(filepath.ToSlash(absPath), "/"), "..") {
+		return nil, fmt.Errorf("invalid %s path %q", flagName, rawPath)
+	}
+	f, err := os.Open(absPath) // #nosec G304 -- explicit operator CLI input path resolved to clean absolute path
+	if err != nil {
+		return nil, fmt.Errorf("read %s %q: %w", flagName, rawPath, err)
+	}
+	defer func() { _ = f.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, fmt.Errorf("read %s %q: %w", flagName, rawPath, err)
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("%s %q exceeds maximum size of %d bytes", flagName, rawPath, maxBytes)
+	}
+	return raw, nil
+}
+
 func (c *scaffoldPolicyCmd) Run(opts *Options) error {
 	var eff Options
 	if opts != nil {
@@ -40,26 +61,18 @@ func (c *scaffoldPolicyCmd) Run(opts *Options) error {
 
 	var openAPIData []byte
 	if p := strings.TrimSpace(c.OpenAPI); p != "" {
-		absPath, err := filepath.Abs(p)
-		if err != nil || slices.Contains(strings.Split(filepath.ToSlash(absPath), "/"), "..") {
-			return fmt.Errorf("invalid --openapi path %q", c.OpenAPI)
-		}
-		raw, err := os.ReadFile(absPath) // #nosec G304 -- explicit operator CLI input path resolved to clean absolute path
+		raw, err := readBoundedInputFile(p, "--openapi", processor.MaxTerrainSpecBytes)
 		if err != nil {
-			return fmt.Errorf("read --openapi %q: %w", c.OpenAPI, err)
+			return err
 		}
 		openAPIData = raw
 	}
 
 	var manifest string
 	if p := strings.TrimSpace(c.RoutesFile); p != "" {
-		absPath, err := filepath.Abs(p)
-		if err != nil || slices.Contains(strings.Split(filepath.ToSlash(absPath), "/"), "..") {
-			return fmt.Errorf("invalid --routes path %q", c.RoutesFile)
-		}
-		raw, err := os.ReadFile(absPath) // #nosec G304 -- explicit operator CLI input path resolved to clean absolute path
+		raw, err := readBoundedInputFile(p, "--routes", processor.MaxTerrainSpecBytes)
 		if err != nil {
-			return fmt.Errorf("read --routes %q: %w", c.RoutesFile, err)
+			return err
 		}
 		manifest = string(raw)
 	}

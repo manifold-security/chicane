@@ -15,7 +15,8 @@ import (
 )
 
 const (
-	maxTerrainSpecBytes       = 4 << 20 // 4 MiB cap on OpenAPI / route manifest input
+	// MaxTerrainSpecBytes caps OpenAPI and route-manifest input sizes for terrain mapping.
+	MaxTerrainSpecBytes       = 4 << 20 // 4 MiB
 	maxTerrainRoutes          = 2048
 	maxTerrainProtectedWrites = 64
 	maxTerrainBreadcrumbs     = 6
@@ -29,12 +30,13 @@ var (
 
 // TerrainRoute describes a single real application endpoint extracted during Phase 1 terrain mapping.
 type TerrainRoute struct {
-	Method          string   `json:"method"`
-	Path            string   `json:"path"`
-	NormalizedPath  string   `json:"normalized_path"`
-	IsParameterized bool     `json:"is_parameterized"`
-	IsWrite         bool     `json:"is_write"`
-	Segments        []string `json:"segments,omitempty"`
+	Method              string   `json:"method"`
+	Path                string   `json:"path"`
+	NormalizedPath      string   `json:"normalized_path"`
+	IsParameterized     bool     `json:"is_parameterized"`
+	PolicyTemplateValid bool     `json:"policy_template_valid"`
+	IsWrite             bool     `json:"is_write"`
+	Segments            []string `json:"segments,omitempty"`
 }
 
 // TerrainMap captures an application's real routes, API prefixes, naming style, and authentication
@@ -109,7 +111,7 @@ type openAPIDocument struct {
 	Host                string                           `yaml:"host"`
 	Info                openAPIInfo                      `yaml:"info"`
 	Servers             []openAPIServer                  `yaml:"servers"`
-	Paths               map[string]map[string]any        `yaml:"paths"`
+	Paths               map[string]any                   `yaml:"paths"`
 	Components          openAPIComponents                `yaml:"components"`
 	SecurityDefinitions map[string]openAPISecurityScheme `yaml:"securityDefinitions"`
 }
@@ -120,7 +122,13 @@ type openAPIInfo struct {
 }
 
 type openAPIServer struct {
-	URL string `yaml:"url"`
+	URL       string                           `yaml:"url"`
+	Variables map[string]openAPIServerVariable `yaml:"variables"`
+}
+
+type openAPIServerVariable struct {
+	Default string   `yaml:"default"`
+	Enum    []string `yaml:"enum"`
 }
 
 type openAPIComponents struct {
@@ -134,14 +142,19 @@ type openAPISecurityScheme struct {
 	Scheme string `yaml:"scheme"`
 }
 
+type resolvedServerBase struct {
+	host       string // empty for relative server URLs (applies to every bound host)
+	basePrefix string // normalized without trailing slash, or "" for root
+}
+
 // MapApplicationTerrain performs Phase 1 read-only inspection of an OpenAPI 3.x / Swagger 2.0
 // document and/or route list to extract real routes, API prefixes, naming conventions, and auth style.
 func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
-	if len(opts.OpenAPIData) > maxTerrainSpecBytes {
-		return nil, fmt.Errorf("openapi input exceeds maximum size of %d bytes", maxTerrainSpecBytes)
+	if len(opts.OpenAPIData) > MaxTerrainSpecBytes {
+		return nil, fmt.Errorf("openapi input exceeds maximum size of %d bytes", MaxTerrainSpecBytes)
 	}
-	if len(opts.RouteManifest) > maxTerrainSpecBytes {
-		return nil, fmt.Errorf("route manifest exceeds maximum size of %d bytes", maxTerrainSpecBytes)
+	if len(opts.RouteManifest) > MaxTerrainSpecBytes {
+		return nil, fmt.Errorf("route manifest exceeds maximum size of %d bytes", MaxTerrainSpecBytes)
 	}
 
 	var (
@@ -164,8 +177,13 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 		}
 		hosts = append(hosts, nh)
 	}
+	explicitHosts := false
 	for _, h := range opts.Hosts {
+		before := len(hosts)
 		addHost(h)
+		if len(hosts) > before {
+			explicitHosts = true
+		}
 	}
 
 	addRoute := func(method, rawPath string) error {
@@ -189,30 +207,45 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 		if norm == "" {
 			return fmt.Errorf("invalid route path %q", rawPath)
 		}
-		isParam := isTemplatePath(norm)
-		var segs []string
+		isParam := strings.ContainsAny(norm, "{}")
+		var (
+			segs                []string
+			policyTemplateValid = true
+			canon               string
+		)
 		if isParam {
 			parsed, err := parseTemplateSegments(norm)
 			if err != nil {
-				return fmt.Errorf("parse route %q: %w", rawPath, err)
+				// Partial-segment OpenAPI templates (e.g. /reports/{id}.json) are valid for
+				// collision matching even though routing.protected_writes requires full-segment
+				// {param} placeholders.
+				if !validateOpenAPISegmentTemplates(norm) {
+					return fmt.Errorf("parse route %q: %w", rawPath, err)
+				}
+				policyTemplateValid = false
+				segs = splitPathSegments(norm)
+				canon = m + " " + canonicalizeOpenAPITemplateKey(segs)
+			} else {
+				segs = parsed
+				canon = canonicalTemplateKey(m, norm)
 			}
-			segs = parsed
 		} else {
 			segs = splitPathSegments(norm)
+			canon = m + " " + norm
 		}
-		canon := canonicalTemplateKey(m, norm)
 		if _, dup := seenRoutes[canon]; dup {
 			return nil
 		}
 		seenRoutes[canon] = struct{}{}
 		isWrite := m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete
 		routes = append(routes, TerrainRoute{
-			Method:          m,
-			Path:            clean,
-			NormalizedPath:  norm,
-			IsParameterized: isParam,
-			IsWrite:         isWrite,
-			Segments:        segs,
+			Method:              m,
+			Path:                clean,
+			NormalizedPath:      norm,
+			IsParameterized:     isParam,
+			PolicyTemplateValid: policyTemplateValid,
+			IsWrite:             isWrite,
+			Segments:            segs,
 		})
 		return nil
 	}
@@ -230,21 +263,14 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 		}
 		version = strings.TrimSpace(doc.Info.Version)
 
-		basePrefix := normalizeBasePrefix(doc.BasePath)
-		if strings.TrimSpace(doc.Host) != "" && len(hosts) == 0 {
-			addHost(doc.Host)
+		docServers, err := resolveOpenAPIServers(doc.Servers, doc.Host, doc.BasePath)
+		if err != nil {
+			return nil, err
 		}
-		for _, srv := range doc.Servers {
-			rawURL := strings.TrimSpace(srv.URL)
-			if rawURL == "" {
-				continue
-			}
-			if u, err := url.Parse(rawURL); err == nil {
-				if u.Host != "" && len(hosts) == 0 {
-					addHost(u.Hostname())
-				}
-				if basePrefix == "" && u.Path != "" && u.Path != "/" {
-					basePrefix = normalizeBasePrefix(u.Path)
+		if !explicitHosts {
+			for _, sb := range docServers {
+				if sb.host != "" {
+					addHost(sb.host)
 				}
 			}
 		}
@@ -284,24 +310,63 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 
 		pathKeys := make([]string, 0, len(doc.Paths))
 		for p := range doc.Paths {
+			// Skip OpenAPI/Swagger vendor extensions (x-*) inside the paths object.
+			if strings.HasPrefix(strings.ToLower(strings.TrimSpace(p)), "x-") {
+				continue
+			}
 			pathKeys = append(pathKeys, p)
 		}
 		slices.Sort(pathKeys)
+
 		for _, p := range pathKeys {
-			methodsMap := doc.Paths[p]
-			fullPath := joinBasePrefix(basePrefix, p)
+			if !strings.HasPrefix(strings.TrimSpace(p), "/") {
+				return nil, fmt.Errorf("openapi paths key %q must start with '/'", p)
+			}
+			pathItem, ok := toStringMap(doc.Paths[p])
+			if !ok {
+				return nil, fmt.Errorf("openapi paths[%q] must be a mapping", p)
+			}
+			pathServers := docServers
+			if rawPathSrvs, hasPathSrvs := pathItem["servers"]; hasPathSrvs {
+				parsed, srvErr := parseRawOpenAPIServers(rawPathSrvs)
+				if srvErr != nil {
+					return nil, fmt.Errorf("openapi paths[%q].servers: %w", p, srvErr)
+				}
+				if len(parsed) > 0 {
+					pathServers = parsed
+				}
+			}
+
 			matchedAny := false
 			for _, m := range openAPIHTTPMethods {
-				if _, ok := methodsMap[m]; ok {
-					matchedAny = true
-					if err := addRoute(strings.ToUpper(m), fullPath); err != nil {
+				rawOp, hasMethod := pathItem[m]
+				if !hasMethod {
+					continue
+				}
+				matchedAny = true
+				opServers := pathServers
+				if opMap, isMap := toStringMap(rawOp); isMap {
+					if rawOpSrvs, hasOpSrvs := opMap["servers"]; hasOpSrvs {
+						parsed, srvErr := parseRawOpenAPIServers(rawOpSrvs)
+						if srvErr != nil {
+							return nil, fmt.Errorf("openapi paths[%q].%s.servers: %w", p, m, srvErr)
+						}
+						if len(parsed) > 0 {
+							opServers = parsed
+						}
+					}
+				}
+				for _, basePrefix := range applicableBasePrefixes(opServers, hosts) {
+					if err := addRoute(strings.ToUpper(m), joinBasePrefix(basePrefix, p)); err != nil {
 						return nil, err
 					}
 				}
 			}
 			if !matchedAny {
-				if err := addRoute(http.MethodGet, fullPath); err != nil {
-					return nil, err
+				for _, basePrefix := range applicableBasePrefixes(pathServers, hosts) {
+					if err := addRoute(http.MethodGet, joinBasePrefix(basePrefix, p)); err != nil {
+						return nil, err
+					}
 				}
 			}
 		}
@@ -374,7 +439,7 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 	namingStyle := inferTerrainNamingStyle(routes)
 	apiPrefixes := inferTerrainAPIPrefixes(routes)
 	staticPrefixes := inferTerrainStaticPrefixes(routes)
-	readEntries := selectTerrainReadEntries(routes)
+	readEntries := selectTerrainReadEntries(routes, staticPrefixes)
 	protectedWrites := selectTerrainProtectedWrites(routes)
 
 	return &TerrainMap{
@@ -442,7 +507,7 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 		decoyPathSet[dp] = struct{}{}
 	}
 	for _, p := range terrain.ReadEntryPaths {
-		if _, isDecoy := decoyPathSet[p]; isDecoy {
+		if _, isDecoy := decoyPathSet[p]; isDecoy || pathUnderStaticPrefix(p, terrain.StaticPrefixes) {
 			continue
 		}
 		if !slices.Contains(breadcrumbPaths, p) {
@@ -454,7 +519,7 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 	}
 	if len(breadcrumbPaths) == 0 {
 		for _, fallback := range []string{"/", "/docs", "/login"} {
-			if _, isDecoy := decoyPathSet[fallback]; !isDecoy {
+			if _, isDecoy := decoyPathSet[fallback]; !isDecoy && !pathUnderStaticPrefix(fallback, terrain.StaticPrefixes) {
 				breadcrumbPaths = append(breadcrumbPaths, fallback)
 			}
 		}
@@ -645,14 +710,7 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 	}
 	rep.CheckedRealRoutes = len(terrain.RealRoutes)
 
-	avoidNorms := make([]string, 0, len(extraAvoid))
-	for _, a := range extraAvoid {
-		if c := canonicalizeTerrainPath(a); c != "" {
-			if n, _ := normalizePath(c); n != "" {
-				avoidNorms = append(avoidNorms, n)
-			}
-		}
-	}
+	avoidNorms := normalizeAvoidPaths(extraAvoid)
 
 	checkPath := func(decoyID, rawPath string) {
 		norm, _ := normalizePath(rawPath)
@@ -672,7 +730,7 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 			}
 		}
 		for _, avoid := range avoidNorms {
-			if norm == avoid || strings.HasPrefix(norm, avoid+"/") {
+			if pathMatchesAvoidPrefix(norm, avoid) {
 				rep.Collisions = append(rep.Collisions, TerrainCollision{
 					DecoyID:   decoyID,
 					DecoyPath: norm,
@@ -774,7 +832,7 @@ func candidateDecoyNamespaces(terrain *TerrainMap, serviceSlug string) []string 
 	return cands
 }
 
-func terrainPathsCollideAny(terrain *TerrainMap, extraAvoid, decoyPaths []string) bool {
+func normalizeAvoidPaths(extraAvoid []string) []string {
 	avoidNorms := make([]string, 0, len(extraAvoid))
 	for _, a := range extraAvoid {
 		if c := canonicalizeTerrainPath(a); c != "" {
@@ -783,6 +841,18 @@ func terrainPathsCollideAny(terrain *TerrainMap, extraAvoid, decoyPaths []string
 			}
 		}
 	}
+	return avoidNorms
+}
+
+func pathMatchesAvoidPrefix(norm, avoid string) bool {
+	if avoid == "/" {
+		return true
+	}
+	return norm == avoid || strings.HasPrefix(norm, avoid+"/")
+}
+
+func terrainPathsCollideAny(terrain *TerrainMap, extraAvoid, decoyPaths []string) bool {
+	avoidNorms := normalizeAvoidPaths(extraAvoid)
 	for _, dp := range decoyPaths {
 		norm, _ := normalizePath(dp)
 		if norm == "" {
@@ -794,7 +864,7 @@ func terrainPathsCollideAny(terrain *TerrainMap, extraAvoid, decoyPaths []string
 			}
 		}
 		for _, avoid := range avoidNorms {
-			if norm == avoid || strings.HasPrefix(norm, avoid+"/") {
+			if pathMatchesAvoidPrefix(norm, avoid) {
 				return true
 			}
 		}
@@ -809,10 +879,278 @@ func terrainRouteCollisionKind(rr TerrainRoute, decoyNorm string) (string, bool)
 		}
 		return "", false
 	}
-	if matchTemplateSegments(rr.Segments, decoyNorm) {
+	if rr.PolicyTemplateValid {
+		if matchTemplateSegments(rr.Segments, decoyNorm) {
+			return "template", true
+		}
+		return "", false
+	}
+	if matchOpenAPISegmentTemplates(rr.Segments, decoyNorm) {
 		return "template", true
 	}
 	return "", false
+}
+
+func validateOpenAPISegmentTemplates(normPath string) bool {
+	for _, seg := range splitPathSegments(normPath) {
+		if !strings.ContainsAny(seg, "{}") {
+			continue
+		}
+		inBrace := false
+		varLen := 0
+		for i := range len(seg) {
+			switch seg[i] {
+			case '{':
+				if inBrace {
+					return false
+				}
+				inBrace = true
+				varLen = 0
+			case '}':
+				if !inBrace || varLen == 0 {
+					return false
+				}
+				inBrace = false
+			default:
+				if inBrace {
+					varLen++
+				}
+			}
+		}
+		if inBrace {
+			return false
+		}
+	}
+	return true
+}
+
+func canonicalizeOpenAPITemplateKey(segs []string) string {
+	out := make([]string, len(segs))
+	for i, seg := range segs {
+		if !strings.ContainsRune(seg, '{') {
+			out[i] = seg
+			continue
+		}
+		var b strings.Builder
+		inBrace := false
+		for j := range len(seg) {
+			switch seg[j] {
+			case '{':
+				inBrace = true
+				b.WriteByte('*')
+			case '}':
+				inBrace = false
+			default:
+				if !inBrace {
+					b.WriteByte(seg[j])
+				}
+			}
+		}
+		out[i] = b.String()
+	}
+	return "/" + strings.Join(out, "/")
+}
+
+func matchOpenAPISegmentTemplates(patternSegs []string, decoyNorm string) bool {
+	gotSegs := splitPathSegments(decoyNorm)
+	if len(gotSegs) != len(patternSegs) {
+		return false
+	}
+	for i, pat := range patternSegs {
+		if !matchSingleOpenAPISegment(pat, gotSegs[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+// matchSingleOpenAPISegment matches an OpenAPI path segment that may contain one or more
+// non-empty {param} placeholders (e.g. "{id}.json" or "v{major}-{minor}") against concrete.
+func matchSingleOpenAPISegment(pat, concrete string) bool {
+	if !strings.ContainsRune(pat, '{') {
+		return pat == concrete
+	}
+	// Split pat into literal chunks separated by {param} wildcards.
+	var literals []string
+	var cur strings.Builder
+	inBrace := false
+	for i := range len(pat) {
+		switch pat[i] {
+		case '{':
+			literals = append(literals, cur.String())
+			cur.Reset()
+			inBrace = true
+		case '}':
+			inBrace = false
+		default:
+			if !inBrace {
+				cur.WriteByte(pat[i])
+			}
+		}
+	}
+	literals = append(literals, cur.String())
+	if len(literals) < 2 {
+		return pat == concrete
+	}
+	// First literal is a required prefix; last literal is a required suffix; every placeholder
+	// must match at least 1 character.
+	prefix := literals[0]
+	suffix := literals[len(literals)-1]
+	if !strings.HasPrefix(concrete, prefix) || !strings.HasSuffix(concrete, suffix) {
+		return false
+	}
+	if len(concrete) < len(prefix)+len(suffix)+(len(literals)-1) {
+		return false
+	}
+	rem := concrete[len(prefix) : len(concrete)-len(suffix)]
+	for _, mid := range literals[1 : len(literals)-1] {
+		// Require at least 1 char for the preceding placeholder.
+		if len(rem) < 1+len(mid) {
+			return false
+		}
+		if mid == "" {
+			rem = rem[1:]
+			continue
+		}
+		idx := strings.Index(rem[1:], mid)
+		if idx < 0 {
+			return false
+		}
+		rem = rem[1+idx+len(mid):]
+	}
+	return len(rem) >= 1
+}
+
+func resolveOpenAPIServers(servers []openAPIServer, swaggerHost, swaggerBasePath string) ([]resolvedServerBase, error) {
+	if len(servers) == 0 {
+		return []resolvedServerBase{{
+			host:       normalizeHost(swaggerHost),
+			basePrefix: normalizeBasePrefix(swaggerBasePath),
+		}}, nil
+	}
+	out := make([]resolvedServerBase, 0, len(servers))
+	for i, srv := range servers {
+		expanded, err := expandServerVariables(srv)
+		if err != nil {
+			return nil, fmt.Errorf("servers[%d]: %w", i, err)
+		}
+		parsed, err := parseServerURL(expanded)
+		if err != nil {
+			return nil, fmt.Errorf("servers[%d]: %w", i, err)
+		}
+		if !slices.Contains(out, parsed) {
+			out = append(out, parsed)
+		}
+	}
+	return out, nil
+}
+
+func parseRawOpenAPIServers(raw any) ([]resolvedServerBase, error) {
+	encoded, err := yaml.Marshal(raw)
+	if err != nil {
+		return nil, err
+	}
+	var servers []openAPIServer
+	if err := yaml.Unmarshal(encoded, &servers); err != nil {
+		return nil, err
+	}
+	if len(servers) == 0 {
+		return nil, nil
+	}
+	return resolveOpenAPIServers(servers, "", "")
+}
+
+func expandServerVariables(srv openAPIServer) (string, error) {
+	rawURL := strings.TrimSpace(srv.URL)
+	if rawURL == "" {
+		return "/", nil
+	}
+	if !strings.ContainsRune(rawURL, '{') {
+		return rawURL, nil
+	}
+	var b strings.Builder
+	for i := 0; i < len(rawURL); {
+		if rawURL[i] != '{' {
+			b.WriteByte(rawURL[i])
+			i++
+			continue
+		}
+		end := strings.IndexByte(rawURL[i+1:], '}')
+		if end < 0 {
+			return "", fmt.Errorf("unterminated server variable in %q", rawURL)
+		}
+		varName := rawURL[i+1 : i+1+end]
+		def, ok := srv.Variables[varName]
+		if !ok || strings.TrimSpace(def.Default) == "" {
+			return "", fmt.Errorf("server URL %q references variable %q without a default value", rawURL, varName)
+		}
+		b.WriteString(strings.TrimSpace(def.Default))
+		i += end + 2
+	}
+	return b.String(), nil
+}
+
+func parseServerURL(rawURL string) (resolvedServerBase, error) {
+	trimmed := strings.TrimSpace(rawURL)
+	if trimmed == "" || trimmed == "/" {
+		return resolvedServerBase{}, nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil {
+		return resolvedServerBase{}, fmt.Errorf("invalid server url %q: %w", rawURL, err)
+	}
+	host := ""
+	if u.Host != "" {
+		host = normalizeHost(u.Hostname())
+	}
+	return resolvedServerBase{
+		host:       host,
+		basePrefix: normalizeBasePrefix(u.Path),
+	}, nil
+}
+
+func applicableBasePrefixes(servers []resolvedServerBase, boundHosts []string) []string {
+	if len(servers) == 0 {
+		return []string{""}
+	}
+	var out []string
+	add := func(pfx string) {
+		if !slices.Contains(out, pfx) {
+			out = append(out, pfx)
+		}
+	}
+	for _, s := range servers {
+		if s.host == "" || len(boundHosts) == 0 || slices.Contains(boundHosts, s.host) {
+			add(s.basePrefix)
+		}
+	}
+	// If explicit --host overrides don't match spec server hostnames (e.g. scaffolding staging host
+	// from a prod OpenAPI file), still map every declared server basePrefix so real routes are never dropped.
+	if len(out) == 0 {
+		for _, s := range servers {
+			add(s.basePrefix)
+		}
+	}
+	return out
+}
+
+func toStringMap(raw any) (map[string]any, bool) {
+	switch m := raw.(type) {
+	case map[string]any:
+		return m, true
+	case map[any]any:
+		out := make(map[string]any, len(m))
+		for k, v := range m {
+			ks, ok := k.(string)
+			if !ok {
+				continue
+			}
+			out[ks] = v
+		}
+		return out, true
+	default:
+		return nil, false
+	}
 }
 
 func canonicalizeTerrainPath(raw string) string {
@@ -864,8 +1202,8 @@ func joinBasePrefix(basePrefix, p string) string {
 	if basePrefix == "" {
 		return trimmed
 	}
-	if strings.HasPrefix(trimmed, basePrefix+"/") || trimmed == basePrefix {
-		return trimmed
+	if trimmed == "" || trimmed == "/" {
+		return basePrefix
 	}
 	if !strings.HasPrefix(trimmed, "/") {
 		trimmed = "/" + trimmed
@@ -878,7 +1216,7 @@ func inferTerrainNamingStyle(routes []TerrainRoute) string {
 	snakeCount := 0
 	for _, r := range routes {
 		for _, seg := range r.Segments {
-			if seg == "*" || strings.HasPrefix(seg, "{") {
+			if seg == "*" || strings.ContainsAny(seg, "{}") {
 				continue
 			}
 			if strings.Contains(seg, "-") {
@@ -899,7 +1237,7 @@ func inferTerrainAPIPrefixes(routes []TerrainRoute) []string {
 	counts := map[string]int{}
 	for _, r := range routes {
 		segs := r.Segments
-		if len(segs) == 0 || segs[0] == "*" {
+		if len(segs) == 0 || segs[0] == "*" || strings.ContainsAny(segs[0], "{}") {
 			continue
 		}
 		first := strings.ToLower(segs[0])
@@ -953,12 +1291,31 @@ func inferTerrainStaticPrefixes(routes []TerrainRoute) []string {
 	return out
 }
 
-func selectTerrainReadEntries(routes []TerrainRoute) []string {
+func pathUnderStaticPrefix(normPath string, staticPrefixes []string) bool {
+	for _, pfx := range staticPrefixes {
+		if pfx == "" {
+			continue
+		}
+		trimmed := strings.TrimRight(pfx, "/")
+		if trimmed == "" {
+			return true
+		}
+		if normPath == trimmed || strings.HasPrefix(normPath, trimmed+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func selectTerrainReadEntries(routes []TerrainRoute, staticPrefixes []string) []string {
 	var preferred []string
 	var fallback []string
 	seen := map[string]struct{}{}
 	for _, r := range routes {
 		if r.Method != http.MethodGet || r.IsParameterized {
+			continue
+		}
+		if pathUnderStaticPrefix(r.NormalizedPath, staticPrefixes) {
 			continue
 		}
 		if _, dup := seen[r.NormalizedPath]; dup {
@@ -989,7 +1346,7 @@ func selectTerrainReadEntries(routes []TerrainRoute) []string {
 func selectTerrainProtectedWrites(routes []TerrainRoute) []TerrainRoute {
 	out := make([]TerrainRoute, 0, min(len(routes), maxTerrainProtectedWrites))
 	for _, r := range routes {
-		if !r.IsWrite {
+		if !r.IsWrite || !r.PolicyTemplateValid {
 			continue
 		}
 		low := strings.ToLower(r.NormalizedPath)

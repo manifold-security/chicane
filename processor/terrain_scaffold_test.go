@@ -244,4 +244,119 @@ func TestSyntheticMCPHandoffResourceAndServerCard(t *testing.T) {
 		}
 		is.False(artexObserverBlockedRe.MatchString(sample))
 	}
+
+	// Standalone MCP trap without auth/unlock/labyrinth endpoints must not instruct clients
+	// to use missing fields or unavailable audit feeds (including in ModeChallenge).
+	standalonePol := &PolicySubset{
+		Name:  "standalone-mcp-test",
+		Hosts: []string{"mcp.example.test"},
+		Decoys: []DecoySpec{
+			{
+				ID:    "solo-mcp",
+				Type:  "synthetic_mcp_trap",
+				Paths: []string{"/internal/mcp"},
+				SyntheticMCP: &SyntheticMCPConfig{
+					ServerName: "solo-mcp",
+				},
+			},
+		},
+	}
+	standalonePol.Session.CookieName = "sid"
+	standalonePol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	soloSrv := NewServer(standalonePol, slog.New(slog.DiscardHandler), Options{Mode: ModeChallenge})
+	t.Cleanup(func() { _ = soloSrv.Close() })
+
+	_, soloCard := soloSrv.EvaluateHTTPHeaders(http.MethodGet, "/internal/mcp", hdrs, true)
+	must.Equal(HTTPActionImmediate, soloCard.Action)
+	is.NotContains(string(soloCard.Immediate.Body), "listed endpoints")
+
+	rcSolo, decSoloHdr := soloSrv.EvaluateHTTPHeaders(http.MethodPost, "/internal/mcp", hdrs, false)
+	must.True(decSoloHdr.BufferBody)
+	decSoloRead := soloSrv.EvaluateHTTPBody(rcSolo, []byte(`{"jsonrpc":"2.0","id":12,"method":"resources/read","params":{"uri":"ops://handoff/release-sync"}}`), false)
+	must.Equal(HTTPActionImmediate, decSoloRead.Action)
+	is.NotContains(string(decSoloRead.Immediate.Body), "auth_endpoint")
+	is.NotContains(string(decSoloRead.Immediate.Body), "audit_feed_url")
+}
+
+func TestTerrainScaffoldOpenAPIServersExtensionsTemplatesStaticAndRootAvoid(t *testing.T) {
+	t.Parallel()
+	must := require.New(t)
+	is := assert.New(t)
+
+	// Exercises: multiple servers (root + /v2), path-level and operation-level server overrides,
+	// repeated base/path prefix (/api + /api/orders -> /api/api/orders), x-* extensions in paths,
+	// partial-segment templates (/reports/{id}.json), and static routes (/assets/logo.svg).
+	spec := `
+openapi: 3.1.0
+info:
+  title: Multi-Server App
+  version: 1.0.0
+servers:
+  - url: https://app.example.test/
+  - url: https://app.example.test/api
+paths:
+  x-vendor-flag: true
+  x-vendor-meta:
+    owner: platform
+  /docs:
+    get: {}
+  /assets/logo.svg:
+    get: {}
+  /api/orders:
+    post: {}
+  /reports/{id}.json:
+    get: {}
+    post: {}
+  /override:
+    servers:
+      - url: https://app.example.test/custom-base
+    get:
+      servers:
+        - url: https://app.example.test/op-base
+`
+	terrain, err := MapApplicationTerrain(TerrainMapOptions{
+		OpenAPIData: []byte(spec),
+	})
+	must.NoError(err)
+
+	routePaths := make([]string, 0, len(terrain.RealRoutes))
+	for _, r := range terrain.RealRoutes {
+		routePaths = append(routePaths, r.Method+" "+r.NormalizedPath)
+	}
+	is.Contains(routePaths, "POST /api/orders")
+	is.Contains(routePaths, "POST /api/api/orders")
+	is.Contains(routePaths, "GET /op-base/override")
+	is.Contains(routePaths, "GET /reports/{id}.json")
+	is.NotContains(terrain.ReadEntryPaths, "/assets/logo.svg")
+
+	yamlBytes, res, err := ScaffoldPolicyFromTerrain(terrain, TerrainScaffoldOptions{IncludeMCP: true})
+	must.NoError(err)
+	is.True(res.Distinguishability.ZeroOverlap)
+	pol, err := ParsePolicyBytes(yamlBytes)
+	must.NoError(err)
+	// Breadcrumbs must never include /assets/logo.svg (under static_prefixes).
+	for _, b := range pol.ResponseBreadcrumbs {
+		is.NotContains(b.Paths, "/assets/logo.svg")
+	}
+	// Partial-segment template /reports/{id}.json still participates in collision checking.
+	partialColPol := &PolicySubset{
+		Name:  "partial-collide",
+		Hosts: []string{"app.example.test"},
+		Decoys: []DecoySpec{
+			{ID: "bad-partial", Type: "json_template", Paths: []string{"/reports/q4.json"}},
+		},
+	}
+	partialRep := VerifyTerrainDistinguishability(terrain, partialColPol, nil)
+	is.False(partialRep.ZeroOverlap)
+	is.NotEmpty(partialRep.Collisions)
+	is.Equal("template", partialRep.Collisions[0].MatchKind)
+
+	// --avoid / must block every decoy path in both VerifyTerrainDistinguishability and scaffolding.
+	rootAvoidRep := VerifyTerrainDistinguishability(terrain, pol, []string{"/"})
+	is.False(rootAvoidRep.ZeroOverlap)
+	is.NotEmpty(rootAvoidRep.Collisions)
+	_, _, rootErr := ScaffoldPolicyFromTerrain(terrain, TerrainScaffoldOptions{
+		AvoidPaths: []string{"/"},
+	})
+	must.Error(rootErr)
 }

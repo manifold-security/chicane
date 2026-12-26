@@ -72,4 +72,14 @@ paths:
 	err = Run([]string{"scaffold-policy"}, &errBuf, Options{})
 	must.Error(err)
 	is.Contains(err.Error(), "specify at least one of --openapi, --routes, or --route")
+
+	// Oversized input file is rejected cleanly by the bounded reader.
+	bigPath := filepath.Join(dir, "oversized.txt")
+	f, createErr := os.Create(bigPath)
+	must.NoError(createErr)
+	must.NoError(f.Truncate(processor.MaxTerrainSpecBytes + 16))
+	must.NoError(f.Close())
+	err = Run([]string{"scaffold-policy", "--routes", bigPath}, &errBuf, Options{})
+	must.Error(err)
+	is.Contains(err.Error(), "exceeds maximum size")
 }
