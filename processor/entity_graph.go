@@ -835,7 +835,7 @@ func finalizeCanonicalHost(rawHost string) (string, bool) {
 	if addr, _, ok := normalizeIPHost(dom); ok {
 		return addr.String(), true
 	}
-	if strings.ContainsRune(dom, ':') {
+	if strings.ContainsAny(dom, ":%") {
 		return "", false
 	}
 	asciiHost, err := idna.Lookup.ToASCII(dom)
@@ -843,17 +843,37 @@ func finalizeCanonicalHost(rawHost string) (string, bool) {
 		return "", false
 	}
 	asciiHost = strings.ToLower(strings.TrimSuffix(asciiHost, "."))
-	if asciiHost == "" || strings.ContainsAny(asciiHost, " \t\r\n/?#@\\:") {
+	if asciiHost == "" || strings.ContainsAny(asciiHost, " \t\r\n/?#@\\:%") {
 		return "", false
 	}
 	return asciiHost, true
 }
 
 func canonicalizeDomainValue(raw string) string {
-	if host, ok := extractCanonicalHost(raw); ok {
-		return host
+	candidate := collapseASCIIWhitespace(raw)
+	if strings.Contains(candidate, "://") {
+		if u, err := url.Parse(candidate); err == nil && u.Hostname() != "" {
+			if dom := strings.TrimSuffix(strings.ToLower(u.Hostname()), "."); dom != "" {
+				return dom
+			}
+		}
+		return strings.ToLower(candidate)
 	}
-	return strings.ToLower(collapseASCIIWhitespace(raw))
+	hostPart := candidate
+	if idx := strings.IndexAny(hostPart, "/?#"); idx >= 0 {
+		hostPart = hostPart[:idx]
+	}
+	if at := strings.LastIndexByte(hostPart, '@'); at >= 0 && at+1 < len(hostPart) {
+		hostPart = hostPart[at+1:]
+	}
+	if h, _, err := net.SplitHostPort(hostPart); err == nil && h != "" {
+		hostPart = h
+	}
+	dom := strings.Trim(strings.ToLower(strings.TrimSpace(hostPart)), ".[]")
+	if dom == "" {
+		return strings.ToLower(candidate)
+	}
+	return dom
 }
 
 // canonicalizeRegistrableDomainValue extracts the Public Suffix List eTLD+1 for validated ASCII

@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"encoding/binary"
 	"log/slog"
 	"net/netip"
 	"net/url"
@@ -35,18 +36,6 @@ var (
 		".sslip.io",
 		".xip.io",
 		".localtest.me",
-	}
-
-	wildcardIMDSMarkers = []string{
-		"169.254.169.254",
-		"169-254-169-254",
-		"a9fea9fe",
-		"169.254.170.2",
-		"169-254-170-2",
-		"a9feaa02",
-		"100.100.100.200",
-		"100-100-100-200",
-		"646464c8",
 	}
 
 	// oobCallbackSuffixes, publicTunnelSubdomainSuffixes, and publicCaptureDomains are
@@ -146,7 +135,7 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 
 		switch typed := frame.val.(type) {
 		case string:
-			if info := inspectSSRFStringValue(frame.key, typed); info.suspicious {
+			if info := inspectSSRFStringValue(typed); info.suspicious {
 				if !info.observeOnly {
 					return info
 				}
@@ -161,7 +150,7 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 					break
 				}
 				visited++
-				if info := inspectSSRFStringValue(frame.key, item); info.suspicious {
+				if info := inspectSSRFStringValue(item); info.suspicious {
 					if !info.observeOnly {
 						return info
 					}
@@ -209,7 +198,7 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 	return observed
 }
 
-func inspectSSRFStringValue(key, raw string) ssrfProbeInfo {
+func inspectSSRFStringValue(raw string) ssrfProbeInfo {
 	if len(raw) == 0 || len(raw) > maxSSRFValueLen {
 		return ssrfProbeInfo{}
 	}
@@ -217,60 +206,7 @@ func inspectSSRFStringValue(key, raw string) ssrfProbeInfo {
 	if trimmed == "" {
 		return ssrfProbeInfo{}
 	}
-	if info := inspectSSRFURL(trimmed); info.suspicious {
-		return info
-	}
-	// GraphQL inline mutations may place URLs inside quoted string arguments of the "query" field.
-	if strings.EqualFold(key, "query") && strings.Contains(trimmed, "://") {
-		var observed ssrfProbeInfo
-		for _, lit := range extractQuotedStrings(trimmed, 16) {
-			if info := inspectSSRFURL(lit); info.suspicious {
-				if !info.observeOnly {
-					return info
-				}
-				if !observed.suspicious {
-					observed = info
-				}
-			}
-		}
-		return observed
-	}
-	return ssrfProbeInfo{}
-}
-
-func extractQuotedStrings(s string, maxItems int) []string {
-	var out []string
-	inQuote := false
-	escaped := false
-	start := 0
-	for i := 0; i < len(s); i++ {
-		c := s[i]
-		if !inQuote {
-			if c == '"' {
-				inQuote = true
-				start = i + 1
-			}
-			continue
-		}
-		if escaped {
-			escaped = false
-			continue
-		}
-		if c == '\\' {
-			escaped = true
-			continue
-		}
-		if c == '"' {
-			inQuote = false
-			if i > start {
-				out = append(out, s[start:i])
-				if len(out) >= maxItems {
-					break
-				}
-			}
-		}
-	}
-	return out
+	return inspectSSRFURL(trimmed)
 }
 
 func inspectSSRFURL(raw string) ssrfProbeInfo {
@@ -384,10 +320,40 @@ func normalizeRawHostLabel(rawHost string) (normalized string, wasPercentOrUnico
 		wasPercentOrUnicodeEncoded = true
 	}
 	host = strings.ToLower(strings.TrimSuffix(strings.TrimSpace(host), "."))
-	if zoneIdx := strings.IndexByte(host, '%'); zoneIdx > 0 {
-		host = host[:zoneIdx]
-	}
 	return host, wasPercentOrUnicodeEncoded
+}
+
+// extractWildcardDNSIP parses the address-bearing tail of a wildcard DNS prefix (such as
+// 169.254.169.254, app.169.254.169.254, app-169-254-169-254, or app.a9fea9fe for nip.io/sslip.io).
+func extractWildcardDNSIP(prefix string) (netip.Addr, bool) {
+	if prefix == "" {
+		return netip.Addr{}, false
+	}
+	labels := strings.Split(prefix, ".")
+	// 1. Dotted IPv4 in the trailing 4 labels (e.g. 169.254.169.254 or app.169.254.169.254).
+	if len(labels) >= 4 {
+		tail := strings.Join(labels[len(labels)-4:], ".")
+		if addr, err := netip.ParseAddr(tail); err == nil && addr.Is4() {
+			return addr, true
+		}
+	}
+	last := labels[len(labels)-1]
+	// 2. Hyphenated IPv4 at the end of the final label (e.g. 169-254-169-254 or app-169-254-169-254).
+	if parts := strings.Split(last, "-"); len(parts) >= 4 {
+		tail := strings.Join(parts[len(parts)-4:], ".")
+		if addr, err := netip.ParseAddr(tail); err == nil && addr.Is4() {
+			return addr, true
+		}
+	}
+	// 3. Exact 8-hex-digit label (e.g. a9fea9fe or app.a9fea9fe).
+	if len(last) == 8 {
+		if v, ok := parseInetAtonPart("0x" + last); ok {
+			var b [4]byte
+			binary.BigEndian.PutUint32(b[:], v)
+			return netip.AddrFrom4(b), true
+		}
+	}
+	return netip.Addr{}, false
 }
 
 func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
@@ -410,6 +376,11 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 		}
 	}
 
+	// Residual percent signs are only valid as IPv6 zone delimiters (already handled by normalizeIPHost).
+	if strings.ContainsRune(host, '%') {
+		return ssrfProbeInfo{}
+	}
+
 	if _, isIMDSHost := cloudMetadataHosts[host]; isIMDSHost {
 		return ssrfProbeInfo{
 			suspicious: true,
@@ -428,8 +399,8 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 
 	for _, suffix := range wildcardDNSSuffixes {
 		if prefix, found := strings.CutSuffix(host, suffix); found {
-			for _, marker := range wildcardIMDSMarkers {
-				if strings.Contains(prefix, marker) {
+			if addr, ok := extractWildcardDNSIP(prefix); ok {
+				if _, isIMDS := cloudMetadataIPs[addr]; isIMDS {
 					return ssrfProbeInfo{
 						suspicious: true,
 						reason:     "dns_rebinding",
@@ -498,6 +469,8 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 // used an obfuscated or IPv6-embedded form rather than canonical dotted-decimal IPv4 / canonical IPv6.
 func normalizeIPHost(host string) (addr netip.Addr, encoded bool, ok bool) {
 	if parsed, err := netip.ParseAddr(host); err == nil {
+		hasZone := parsed.Zone() != ""
+		parsed = parsed.WithZone("")
 		if parsed.Is4In6() {
 			return parsed.Unmap(), true, true
 		}
@@ -515,7 +488,7 @@ func normalizeIPHost(host string) (addr netip.Addr, encoded bool, ok bool) {
 				return netip.AddrFrom4([4]byte{b[12], b[13], b[14], b[15]}), true, true
 			}
 		}
-		return parsed, false, true
+		return parsed, hasZone, true
 	}
 
 	parts := strings.Split(host, ".")

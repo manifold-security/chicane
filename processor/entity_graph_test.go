@@ -1683,11 +1683,14 @@ func TestEntityGraphCanonicalNormalizers(t *testing.T) {
 	is.Equal("evil.com", normalizeEntityValue("evil.com/x@victim.com", EntityNormalizeDomain))
 	is.Equal("evil.com", normalizeEntityValue("evil.com?next=user@victim.com", EntityNormalizeDomain))
 	is.Equal("evil.com", normalizeEntityValue("evil.com#user@victim.com", EntityNormalizeDomain))
-	// Non-standard IPv4/IPv6 encodings collapse to canonical IP under domain & registrable_domain.
-	is.Equal("169.254.169.254", normalizeEntityValue("http://2852039166/latest/meta-data/", EntityNormalizeDomain))
-	is.Equal("169.254.169.254", normalizeEntityValue("http://0xa9fea9fe/latest/meta-data/", EntityNormalizeDomain))
-	is.Equal("169.254.169.254", normalizeEntityValue("http://[::ffff:a9fe:a9fe]/latest/", EntityNormalizeDomain))
+	// Non-standard IPv4/IPv6 encodings collapse to canonical IP under registrable_domain without
+	// altering legacy domain normalization keys.
+	is.Equal("169.254.169.254", normalizeEntityValue("http://2852039166/latest/meta-data/", EntityNormalizeRegistrableDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://0xa9fea9fe/latest/meta-data/", EntityNormalizeRegistrableDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://[::ffff:a9fe:a9fe]/latest/", EntityNormalizeRegistrableDomain))
 	is.Equal("169.254.169.254", normalizeEntityValue("http://0251.0376.0251.0376/latest/", EntityNormalizeRegistrableDomain))
+	// Residual percent signs in non-IP hosts preserve fallback key rather than truncating at %.
+	is.Equal("example.com%zz", normalizeEntityValue("example.com%zz", EntityNormalizeRegistrableDomain))
 	// registrable_domain collapses randomized subdomains while preserving PSL multi-tenant suffixes.
 	is.Equal("attacker-vps.net", normalizeEntityValue("https://acct1.attacker-vps.net/cb", EntityNormalizeRegistrableDomain))
 	is.Equal("attacker-vps.net", normalizeEntityValue("https://acct2.attacker-vps.net/cb", EntityNormalizeRegistrableDomain))
