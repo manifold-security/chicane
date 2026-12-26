@@ -24,6 +24,7 @@ import (
 
 	"github.com/cedar-policy/cedar-go"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -96,11 +97,12 @@ func capHoldAction(requested, ceiling EntityHoldAction) EntityHoldAction {
 type EntityNormalizer string
 
 const (
-	EntityNormalizeNone       EntityNormalizer = "none"
-	EntityNormalizeLowercase  EntityNormalizer = "lowercase"
-	EntityNormalizeAlnumUpper EntityNormalizer = "alnum_upper"
-	EntityNormalizeURL        EntityNormalizer = "url"
-	EntityNormalizeDomain     EntityNormalizer = "domain"
+	EntityNormalizeNone              EntityNormalizer = "none"
+	EntityNormalizeLowercase         EntityNormalizer = "lowercase"
+	EntityNormalizeAlnumUpper        EntityNormalizer = "alnum_upper"
+	EntityNormalizeURL               EntityNormalizer = "url"
+	EntityNormalizeDomain            EntityNormalizer = "domain"
+	EntityNormalizeRegistrableDomain EntityNormalizer = "registrable_domain"
 )
 
 // EntityExclusivity documents whether cross-account fan-in on an extracted entity is high-signal
@@ -121,7 +123,7 @@ type EntityExtractor struct {
 	Path        string            `json:"path"`                // dot-separated JSON path when from=json
 	Index       int               `json:"index"`               // 1-based URL path segment index when from=path_segment
 	Exclusivity EntityExclusivity `json:"exclusivity"`         // optional: exclusive | shared
-	Normalize   EntityNormalizer  `json:"normalize,omitempty"` // optional: none | lowercase | alnum_upper | url | domain
+	Normalize   EntityNormalizer  `json:"normalize,omitempty"` // optional: none | lowercase | alnum_upper | url | domain | registrable_domain
 }
 
 // BoolExtractor declaratively extracts a boolean provenance flag (e.g. slsa_verified, ci_trusted).
@@ -803,7 +805,10 @@ func canonicalizeDomainValue(raw string) string {
 	candidate := collapseASCIIWhitespace(raw)
 	if strings.Contains(candidate, "://") {
 		if u, err := url.Parse(candidate); err == nil && u.Hostname() != "" {
-			if dom := strings.TrimSuffix(strings.ToLower(u.Hostname()), "."); dom != "" {
+			if dom, _ := normalizeRawHostLabel(u.Hostname()); dom != "" {
+				if addr, _, ok := normalizeIPHost(dom); ok {
+					return addr.String()
+				}
 				return dom
 			}
 		}
@@ -819,9 +824,30 @@ func canonicalizeDomainValue(raw string) string {
 	if h, _, err := net.SplitHostPort(hostPart); err == nil && h != "" {
 		hostPart = h
 	}
-	dom := strings.Trim(strings.ToLower(strings.TrimSpace(hostPart)), ".[]")
+	dom, _ := normalizeRawHostLabel(strings.Trim(strings.TrimSpace(hostPart), "[]"))
 	if dom == "" {
 		return strings.ToLower(candidate)
+	}
+	if addr, _, ok := normalizeIPHost(dom); ok {
+		return addr.String()
+	}
+	return dom
+}
+
+// canonicalizeRegistrableDomainValue extracts the Public Suffix List eTLD+1 for hostnames (so
+// randomized per-request subdomains like a1.attacker.example and a2.attacker.example collapse to
+// attacker.example while multi-tenant PSL suffixes like github.io remain tenant-isolated), while
+// preserving canonical IP addresses and internal/single-label hostnames as-is.
+func canonicalizeRegistrableDomainValue(raw string) string {
+	dom := canonicalizeDomainValue(raw)
+	if dom == "" {
+		return ""
+	}
+	if _, _, ok := normalizeIPHost(dom); ok {
+		return dom
+	}
+	if etld1, err := publicsuffix.EffectiveTLDPlusOne(dom); err == nil && etld1 != "" {
+		return etld1
 	}
 	return dom
 }
@@ -857,6 +883,8 @@ func normalizeEntityValue(raw string, mode EntityNormalizer) string {
 		return canonicalizeURLValue(raw)
 	case EntityNormalizeDomain:
 		return canonicalizeDomainValue(raw)
+	case EntityNormalizeRegistrableDomain:
+		return canonicalizeRegistrableDomainValue(raw)
 	default:
 		return raw
 	}

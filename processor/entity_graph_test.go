@@ -1683,6 +1683,19 @@ func TestEntityGraphCanonicalNormalizers(t *testing.T) {
 	is.Equal("evil.com", normalizeEntityValue("evil.com/x@victim.com", EntityNormalizeDomain))
 	is.Equal("evil.com", normalizeEntityValue("evil.com?next=user@victim.com", EntityNormalizeDomain))
 	is.Equal("evil.com", normalizeEntityValue("evil.com#user@victim.com", EntityNormalizeDomain))
+	// Non-standard IPv4/IPv6 encodings collapse to canonical IP under domain & registrable_domain.
+	is.Equal("169.254.169.254", normalizeEntityValue("http://2852039166/latest/meta-data/", EntityNormalizeDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://0xa9fea9fe/latest/meta-data/", EntityNormalizeDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://[::ffff:a9fe:a9fe]/latest/", EntityNormalizeDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://0251.0376.0251.0376/latest/", EntityNormalizeRegistrableDomain))
+	// registrable_domain collapses randomized subdomains while preserving PSL multi-tenant suffixes.
+	is.Equal("attacker-vps.net", normalizeEntityValue("https://acct1.attacker-vps.net/cb", EntityNormalizeRegistrableDomain))
+	is.Equal("attacker-vps.net", normalizeEntityValue("https://acct2.attacker-vps.net/cb", EntityNormalizeRegistrableDomain))
+	is.Equal("oastify.com", normalizeEntityValue("https://probe99.oastify.com/hit", EntityNormalizeRegistrableDomain))
+	is.Equal("evil.co.uk", normalizeEntityValue("https://a.b.evil.co.uk/hook", EntityNormalizeRegistrableDomain))
+	is.Equal("tenant1.github.io", normalizeEntityValue("https://tenant1.github.io/hook", EntityNormalizeRegistrableDomain))
+	is.Equal("tenant2.github.io", normalizeEntityValue("https://tenant2.github.io/hook", EntityNormalizeRegistrableDomain))
+	is.Equal("internal-meta", normalizeEntityValue("http://internal-meta:8090/latest/", EntityNormalizeRegistrableDomain))
 
 	// 5. Valkey writeWorker failure with lease schedules non-blocking release retry and shuts down race-free.
 	pol := newEntityGraphTestPolicy(t, EntityHoldObserve, "shared_destination.cedar")

@@ -530,6 +530,7 @@ type Server struct {
 	kyaStage              *KYAStage
 	scannerAllowlistStage *ScannerAllowlistStage
 	canaryReplayStage     *CanaryReplayStage
+	ssrfProbeStage        *SSRFProbeStage
 	shadowStage           *ShadowRouterStage
 	urlLimitStage         *urlLimitStage
 	wasterStage           *TokenWasterStage
@@ -915,6 +916,8 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	s.kyaStage = kyaStage
 	s.scannerAllowlistStage = scannerAllowlistStage
 	s.canaryReplayStage = canaryReplayStage
+	ssrfProbeStage := &SSRFProbeStage{srv: s}
+	s.ssrfProbeStage = ssrfProbeStage
 	wmStage := &WatermarkStage{srv: s}
 	shadowStage := &ShadowRouterStage{srv: s}
 	s.shadowStage = shadowStage
@@ -996,6 +999,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		kyaStage,
 		canaryReplayStage,
 		&UploadProbeStage{srv: s},
+		ssrfProbeStage,
 		nearMissGateStage,
 		syntheticAuthStage,
 		syntheticGraphQLStage,

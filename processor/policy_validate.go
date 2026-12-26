@@ -1562,9 +1562,9 @@ func validateEntityExtractor(ex *EntityExtractor, routeSegCount int, scope strin
 		return fmt.Errorf("%s.exclusivity %q must be \"exclusive\" or \"shared\"", scope, ex.Exclusivity)
 	}
 	switch ex.Normalize {
-	case "", EntityNormalizeNone, EntityNormalizeLowercase, EntityNormalizeAlnumUpper, EntityNormalizeURL, EntityNormalizeDomain:
+	case "", EntityNormalizeNone, EntityNormalizeLowercase, EntityNormalizeAlnumUpper, EntityNormalizeURL, EntityNormalizeDomain, EntityNormalizeRegistrableDomain:
 	default:
-		return fmt.Errorf("%s.normalize %q must be one of none, lowercase, alnum_upper, url, domain", scope, ex.Normalize)
+		return fmt.Errorf("%s.normalize %q must be one of none, lowercase, alnum_upper, url, domain, registrable_domain", scope, ex.Normalize)
 	}
 	switch ex.From {
 	case "header":

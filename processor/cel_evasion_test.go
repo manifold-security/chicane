@@ -919,6 +919,17 @@ func TestStockRulesAnswerLongURLs(t *testing.T) {
 		"url=http%3A%2F%2F169%2e254%2e169%2e254":  "ssrf-cloud-metadata-labyrinth",
 		"url=http://[fd00:ec2::254]/latest/":      "ssrf-cloud-metadata-other-labyrinth",
 		"url=http://metadata%2egoogle%2einternal": "ssrf-cloud-metadata-other-labyrinth",
+		"url=http://2852039166/latest/meta-data/": "ssrf-cloud-metadata-encoded-labyrinth",
+		"url=http://0xa9fea9fe/latest/meta-data/": "ssrf-cloud-metadata-encoded-labyrinth",
+		"url=http://0251.0376.0251.0376/latest/":  "ssrf-cloud-metadata-alt-ip-labyrinth",
+		"url=http://0xa9.0xfe.0xa9.0xfe/latest/":  "ssrf-cloud-metadata-alt-ip-labyrinth",
+		"url=http://[::ffff:a9fe:a9fe]/latest/":   "ssrf-cloud-metadata-rebinding-labyrinth",
+		"url=http://7f000001.a9fea9fe.rbndr.us/":  "ssrf-cloud-metadata-rebinding-labyrinth",
+		"url=https://probe1.oastify.com/callback": "ssrf-oob-oast-observe",
+		"url=https://probe1.interact.sh/callback": "ssrf-oob-callback-observe",
+		"url=https://abc123.ngrok-free.app/hook":  "ssrf-ngrok-tunnel-observe",
+		"url=https://demo1.trycloudflare.com/cb":  "ssrf-public-tunnel-observe",
+		"url=https://webhook.site/7f3a-9c1e-b204": "ssrf-webhook-capture-observe",
 		"url=http://db.prod.svc.cluster.local/":   "ssrf-internal-k8s-dns-observe",
 	}
 	maps.Copy(labProbes, siteProbes)

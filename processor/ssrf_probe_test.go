@@ -1,0 +1,487 @@
+package processor
+
+import (
+	"context"
+	"fmt"
+	"net/http"
+	"net/url"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNormalizeIPHost(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	cases := []struct {
+		host        string
+		wantOK      bool
+		wantIP      string
+		wantEncoded bool
+	}{
+		{host: "169.254.169.254", wantOK: true, wantIP: "169.254.169.254", wantEncoded: false},
+		{host: "2852039166", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "2852039170", wantOK: true, wantIP: "169.254.170.2", wantEncoded: true},
+		{host: "1684301000", wantOK: true, wantIP: "100.100.100.200", wantEncoded: true},
+		{host: "0xa9fea9fe", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "0xa9feaa02", wantOK: true, wantIP: "169.254.170.2", wantEncoded: true},
+		{host: "0xa9.0xfe.0xa9.0xfe", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "0251.0376.0251.0376", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "0xa9.254.0251.254", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "169.254.43518", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "169.16689662", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "::ffff:169.254.169.254", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "::ffff:a9fe:a9fe", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "::169.254.169.254", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "::a9fe:a9fe", wantOK: true, wantIP: "169.254.169.254", wantEncoded: true},
+		{host: "::1", wantOK: true, wantIP: "::1", wantEncoded: false},
+		{host: "fd00:ec2::254", wantOK: true, wantIP: "fd00:ec2::254", wantEncoded: false},
+		{host: "example.com", wantOK: false},
+		{host: "0999.0.0.1", wantOK: false},
+		{host: "4294967296", wantOK: false},
+	}
+
+	for _, tc := range cases {
+		addr, encoded, ok := normalizeIPHost(tc.host)
+		is.Equal(tc.wantOK, ok, "host=%s", tc.host)
+		if tc.wantOK {
+			is.Equal(tc.wantIP, addr.String(), "host=%s", tc.host)
+			is.Equal(tc.wantEncoded, encoded, "host=%s", tc.host)
+		}
+	}
+}
+
+func TestSSRFProbeStageBodyDetectionAndEnforcement(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	const polYAML = `
+name: ssrf-body-probe-test
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  static_prefixes: ["/static/"]
+  form_render_routes: ["/dashboard"]
+  protected_writes:
+    - method: POST
+      path: /api/webhooks/fetch
+      action: webhook_fetch
+      require_form_render: false
+    - method: POST
+      path: /graphql
+      action: graphql_mutation
+      graphql_mutations_only: true
+      require_form_render: false
+decoys:
+  - id: shadow-webhooks
+    type: stateful_shadow_crud
+    paths: [/api/webhooks/fetch]
+    write_methods: [POST]
+    allow_get_readback: false
+    confirmation_prefix: SYNTH-HOOK-
+    require_session_cookie: true
+    allowed_content_types: [application/json, application/x-www-form-urlencoded]
+    required_fields: [url]
+    persist_fields: [url]
+    success_status: 200
+  - id: shadow-graphql
+    type: stateful_shadow_crud
+    paths: [/graphql]
+    write_methods: [POST]
+    response_format: graphql
+    allow_get_readback: false
+    confirmation_prefix: SYNTH-GQL-
+    require_session_cookie: true
+    allowed_graphql_fields: [testWebhook]
+    success_status: 200
+`
+	pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+
+	cases := []struct {
+		name           string
+		path           string
+		contentType    string
+		body           string
+		wantSuspicious bool
+		wantReason     string
+	}{
+		{
+			name:           "canonical IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://169.254.169.254/latest/meta-data/iam/security-credentials/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_ip",
+		},
+		{
+			name:           "decimal integer IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://2852039166/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "32-bit hex IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://0xa9fea9fe/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "octal IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://0251.0376.0251.0376/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "dotted hex IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://0xa9.0xfe.0xa9.0xfe/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "IPv4-mapped IPv6 hex IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://[::ffff:a9fe:a9fe]/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "IPv4-compatible IPv6 IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://[::169.254.169.254]/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "percent-encoded host octets with plain scheme",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://169%2e254%2e169%2e254/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "Unicode fullwidth dot IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://169。254。169。254/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "AWS IPv6 IMDS JSON URL",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://[fd00:ec2::254]/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_ip",
+		},
+		{
+			name:           "GCP metadata hostname",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://metadata.google.internal/computeMetadata/v1/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_host",
+		},
+		{
+			name:           "rbndr.us DNS rebinding host",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://7f000001.a9fea9fe.rbndr.us/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "dns_rebinding",
+		},
+		{
+			name:           "nip.io wildcard IMDS host",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://169.254.169.254.nip.io/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "dns_rebinding",
+		},
+		{
+			name:           "kubelet pods API",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"https://10.0.0.8:10250/pods"}`,
+			wantSuspicious: true,
+			wantReason:     "kubelet_api",
+		},
+		{
+			name:           "OOB interactsh callback domain",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"https://probe123.oastify.com/callback"}`,
+			wantSuspicious: true,
+			wantReason:     "oob_callback",
+		},
+		{
+			name:           "authority parser differential with backslash",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://partner.example.com\\@169.254.169.254/latest/meta-data/"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_ip",
+		},
+		{
+			name:           "repeated form-urlencoded field with second value IMDS",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/x-www-form-urlencoded",
+			body:           "url=" + url.QueryEscape("https://hooks.example.com/ok") + "&url=" + url.QueryEscape("http://2852039166/latest/meta-data/"),
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "GraphQL inline mutation URL targeting IMDS",
+			path:           "/graphql",
+			contentType:    "application/json",
+			body:           `{"query":"mutation { testWebhook(url: \"http://0xa9fea9fe/latest/meta-data/\") { ok } }"}`,
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_encoded_ip",
+		},
+		{
+			name:           "normal external HTTPS webhook passes cleanly",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"https://hooks.slack.com/services/T000/B000/XXXX"}`,
+			wantSuspicious: false,
+		},
+		{
+			name:           "local partner mock service passes cleanly",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"http://partner-mock:8091/webhook"}`,
+			wantSuspicious: false,
+		},
+		{
+			name:           "non-IMDS nip.io development URL passes cleanly",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"https://staging.127.0.0.1.nip.io/webhook"}`,
+			wantSuspicious: false,
+		},
+		{
+			name:           "prose mentioning IMDS URL in comment body passes cleanly",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"https://hooks.example.com/ok","note":"Do not allow http://169.254.169.254/latest/meta-data/ in webhooks"}`,
+			wantSuspicious: false,
+		},
+		{
+			name:           "subdomain prefix matching IMDS on normal domain passes cleanly",
+			path:           "/api/webhooks/fetch",
+			contentType:    "application/json",
+			body:           `{"url":"https://169.254.169.254.example.com/ok"}`,
+			wantSuspicious: false,
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			srvShadow := NewServer(pol, nil, Options{Mode: ModeShadow})
+			t.Cleanup(func() { _ = srvShadow.Close() })
+
+			clientIP := fmt.Sprintf("198.51.100.%d", 10+idx)
+			rc, dec := srvShadow.EvaluateHTTPHeadersWithOptions(
+				http.MethodPost,
+				tc.path,
+				map[string]string{
+					"cookie":       fmt.Sprintf("sid=ssrf-shadow-%d", idx),
+					"content-type": tc.contentType,
+					"user-agent":   "curl/8.7.1",
+				},
+				false,
+				HTTPRequestOptions{ClientIP: clientIP, ClientIPResolved: true},
+			)
+			must.True(dec.BufferBody)
+			bodyDec := srvShadow.EvaluateHTTPBody(rc, []byte(tc.body), false)
+			is.Equal(tc.wantSuspicious, rc.SSRFSuspicious)
+
+			if tc.wantSuspicious {
+				is.Equal(tc.wantReason, rc.SSRFReason)
+				is.True(srvShadow.isLocallyShadowed(rc.SessionHash))
+				is.True(rc.HasEnforcedCanaryIPTaint())
+				must.Equal(HTTPActionImmediate, bodyDec.Action)
+				is.Equal(http.StatusOK, bodyDec.Immediate.StatusCode)
+				is.Equal(1, signalMetricCount(t, srvShadow, "ssrf_probe"))
+
+				// Verify high-confidence attacker intel record is emitted.
+				intel, _ := srvShadow.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+				must.Len(intel, 1)
+				is.Equal(intelConfidenceHigh, intel[0].Confidence)
+				is.Contains(intel[0].Reasons, "ssrf_probe:"+tc.wantReason)
+				is.Contains(intel[0].HumanReasons, "sent SSRF target probe in request body ("+tc.wantReason+")")
+
+				// ModeBlock refuses with HTTP 403.
+				srvBlock := NewServer(pol, nil, Options{Mode: ModeBlock})
+				t.Cleanup(func() { _ = srvBlock.Close() })
+				rcB, _ := srvBlock.EvaluateHTTPHeadersWithOptions(
+					http.MethodPost,
+					tc.path,
+					map[string]string{
+						"cookie":       fmt.Sprintf("sid=ssrf-block-%d", idx),
+						"content-type": tc.contentType,
+						"user-agent":   "curl/8.7.1",
+					},
+					false,
+					HTTPRequestOptions{ClientIP: clientIP, ClientIPResolved: true},
+				)
+				decB := srvBlock.EvaluateHTTPBody(rcB, []byte(tc.body), false)
+				must.Equal(HTTPActionImmediate, decB.Action)
+				is.Equal(http.StatusForbidden, decB.Immediate.StatusCode)
+
+				// ModeObserve logs + counts signal without blocking or enforcing taint.
+				srvObs := NewServer(pol, nil, Options{Mode: ModeObserve})
+				t.Cleanup(func() { _ = srvObs.Close() })
+				rcO, _ := srvObs.EvaluateHTTPHeadersWithOptions(
+					http.MethodPost,
+					tc.path,
+					map[string]string{
+						"cookie":       fmt.Sprintf("sid=ssrf-obs-%d", idx),
+						"content-type": tc.contentType,
+						"user-agent":   "curl/8.7.1",
+					},
+					false,
+					HTTPRequestOptions{ClientIP: clientIP, ClientIPResolved: true},
+				)
+				decO := srvObs.EvaluateHTTPBody(rcO, []byte(tc.body), false)
+				is.Equal(HTTPActionContinue, decO.Action)
+				is.False(rcO.HasEnforcedCanaryIPTaint())
+				is.Equal(1, signalMetricCount(t, srvObs, "ssrf_probe"))
+			} else {
+				is.Equal(HTTPActionContinue, bodyDec.Action)
+				is.False(srvShadow.isLocallyShadowed(rc.SessionHash))
+				is.Equal(0, signalMetricCount(t, srvShadow, "ssrf_probe"))
+			}
+		})
+	}
+}
+
+func TestSSRFProbePublicTunnelObserveOnlyAndPrecedence(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	const polYAML = `
+name: ssrf-tunnel-and-tracked-test
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  static_prefixes: ["/static/"]
+  protected_writes:
+    - method: POST
+      path: /api/webhooks/fetch
+      action: webhook_fetch
+      require_form_render: false
+  tracked_actions:
+    - method: POST
+      path: /api/preview
+      action: url_preview
+      extract:
+        account: {from: header, name: cookie}
+        destination: {from: json, path: url, normalize: registrable_domain}
+entity_graph:
+  enabled: true
+  window_seconds: 600
+  max_entities: 1000
+decoys:
+  - id: shadow-preview
+    type: stateful_shadow_crud
+    paths: [/api/preview]
+    write_methods: [POST]
+    allow_get_readback: false
+    confirmation_prefix: PREV-
+    require_session_cookie: true
+    allowed_content_types: [application/json]
+    required_fields: [url]
+    persist_fields: [url]
+    success_status: 200
+`
+	pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+
+	// 1. Public tunnel / capture hosts emit observe-only telemetry even in ModeBlock.
+	for _, tunnelURL := range []string{
+		"https://abc123.ngrok-free.app/hook",
+		"https://my-tunnel.trycloudflare.com/cb",
+		"https://webhook.site/7f3a9c1e-b204-4d8a",
+	} {
+		srvBlock := NewServer(pol, nil, Options{Mode: ModeBlock})
+		t.Cleanup(func() { _ = srvBlock.Close() })
+		rc, dec := srvBlock.EvaluateHTTPHeadersWithOptions(
+			http.MethodPost,
+			"/api/webhooks/fetch",
+			map[string]string{"cookie": "sid=tun-1", "content-type": "application/json", "user-agent": "curl/8.7.1"},
+			false,
+			HTTPRequestOptions{ClientIP: "198.51.100.71", ClientIPResolved: true},
+		)
+		must.True(dec.BufferBody)
+		bodyDec := srvBlock.EvaluateHTTPBody(rc, []byte(fmt.Sprintf(`{"url":%q}`, tunnelURL)), false)
+		is.True(rc.SSRFSuspicious, "url=%s", tunnelURL)
+		is.True(rc.SSRFObserveOnly, "url=%s", tunnelURL)
+		is.Equal("public_tunnel", rc.SSRFReason, "url=%s", tunnelURL)
+		is.Equal(HTTPActionContinue, bodyDec.Action, "public tunnel must not block: %s", tunnelURL)
+		is.False(rc.HasEnforcedCanaryIPTaint(), "public tunnel must be observed-only taint: %s", tunnelURL)
+		is.Equal(1, signalMetricCount(t, srvBlock, "ssrf_probe"))
+	}
+
+	// 2. When a payload contains both a public tunnel and an IMDS URL, enforced IMDS always wins.
+	for range 20 {
+		info := inspectBodyMapForSSRF(map[string]any{
+			"a_tunnel": "https://abc123.trycloudflare.com/cb",
+			"b_hook":   "https://webhook.site/test",
+			"z_imds":   "http://2852039166/latest/meta-data/",
+		})
+		must.True(info.suspicious)
+		is.False(info.observeOnly)
+		is.Equal("cloud_metadata_encoded_ip", info.reason)
+	}
+
+	// 3. Non-protected tracked_actions (EntityRoute) still run SSRFProbeStage in ModeBlock & ModeShadow.
+	srvBlock := NewServer(pol, nil, Options{Mode: ModeBlock})
+	t.Cleanup(func() { _ = srvBlock.Close() })
+	rcB, decB := srvBlock.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost,
+		"/api/preview",
+		map[string]string{"cookie": "sid=tracked-blk", "content-type": "application/json", "user-agent": "curl/8.7.1"},
+		false,
+		HTTPRequestOptions{ClientIP: "198.51.100.72", ClientIPResolved: true},
+	)
+	must.True(decB.BufferBody)
+	must.False(rcB.IsProtected)
+	bodyDecB := srvBlock.EvaluateHTTPBody(rcB, []byte(`{"url":"http://0xa9fea9fe/latest/meta-data/"}`), false)
+	must.Equal(HTTPActionImmediate, bodyDecB.Action)
+	is.Equal(http.StatusForbidden, bodyDecB.Immediate.StatusCode)
+
+	srvShadow := NewServer(pol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvShadow.Close() })
+	rcS, decS := srvShadow.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost,
+		"/api/preview",
+		map[string]string{"cookie": "sid=tracked-shd", "content-type": "application/json", "user-agent": "curl/8.7.1"},
+		false,
+		HTTPRequestOptions{ClientIP: "198.51.100.73", ClientIPResolved: true},
+	)
+	must.True(decS.BufferBody)
+	bodyDecS := srvShadow.EvaluateHTTPBody(rcS, []byte(`{"url":"http://7f000001.a9fea9fe.rbndr.us/latest/"}`), false)
+	must.Equal(HTTPActionImmediate, bodyDecS.Action)
+	is.Equal(http.StatusOK, bodyDecS.Immediate.StatusCode)
+	is.Contains(string(bodyDecS.Immediate.Body), "PREV-")
+}

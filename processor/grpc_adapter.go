@@ -350,6 +350,10 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.UploadFilenames = nil
 	rc.UploadSuspicious = false
 	rc.UploadReason = ""
+	rc.SSRFSuspicious = false
+	rc.SSRFObserveOnly = false
+	rc.SSRFReason = ""
+	rc.SSRFTarget = ""
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		parsed := parseInspectableBody(rc.Headers["content-type"], rc.RawBody)
 		rc.BodyMap = parsed.fields
@@ -364,18 +368,32 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			rc.UploadSuspicious = up.suspicious
 			rc.UploadReason = up.reason
 		}
+		if ssrf := inspectBodyMapForSSRF(rc.BodyMap); ssrf.suspicious {
+			rc.SSRFSuspicious = true
+			rc.SSRFObserveOnly = ssrf.observeOnly
+			rc.SSRFReason = ssrf.reason
+			rc.SSRFTarget = ssrf.target
+		}
 	}
 
 	// Non-protected tracked actions only extract JSON entities for the universal entity graph
-	// and inspect buffered bodies for canary token replays without entering protected-write stages
-	// (fail-open on oversized/unparseable payloads). If a tracked route is also configured as
-	// stateful_shadow_crud and an enforced body replay just shadowed the session, divert this write
-	// through ShadowRouterStage instead of forwarding it to the real origin.
+	// and inspect buffered bodies for canary token replays and SSRF target probes without entering
+	// protected-write stages (fail-open on oversized/unparseable payloads). If a tracked route is
+	// also configured as stateful_shadow_crud and an enforced replay or SSRF probe just shadowed
+	// the session, divert this write through ShadowRouterStage instead of forwarding it to origin.
 	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending {
 		if rc.KYABodySHA256 == "" && s.canaryReplayStage != nil {
 			_ = s.canaryReplayStage.OnRequestBody(rc)
 			if rc.Mode == ModeShadow && rc.CanaryReplayEnforced && s.shadowStage != nil && s.isShadowableRoute(rc.Path, false) {
 				rc.ShadowBodyPending = true
+				return s.shadowStage.OnRequestBody(rc)
+			}
+		}
+		if rc.KYABodySHA256 == "" && s.ssrfProbeStage != nil {
+			if dec := s.ssrfProbeStage.OnRequestBody(rc); dec.Kind == DecisionImmediate {
+				return dec
+			}
+			if rc.ShadowBodyPending && s.shadowStage != nil && s.isShadowableRoute(rc.Path, false) {
 				return s.shadowStage.OnRequestBody(rc)
 			}
 		}
