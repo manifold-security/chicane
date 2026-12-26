@@ -14,6 +14,7 @@ For step-by-step setup across standalone Docker, systemd, NGINX, Traefik, Caddy,
 | `chicane proxy` | Standalone HTTP reverse proxy (`:8080`) | Full pipeline (same stages as `chicane serve`, without Envoy) | Single services, Docker Compose, non-Envoy origins |
 | `chicane forward-auth` | HTTP ForwardAuth (`127.0.0.1:8082`) | Headers-only: CEL rules, high-confidence canary decoys, labyrinth triggers, Valkey Decision Bus, KYA header verification | NGINX `auth_request`, Traefik `ForwardAuth`, Caddy `forward_auth`, HAProxy |
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | CLI offline check | Strict YAML 1.2 + import DAG + CEL compilation + schema checks | CI gates and pre-deploy validation |
+| `chicane scaffold-policy` | CLI terrain-first scaffolder | Two-phase OpenAPI 3.x / Swagger 2.0 (`--openapi`), route-manifest (`--routes`), or `--route` terrain mapper + multi-step decoy synthesis with fail-closed `0%`-overlap distinguishability verification and self-validation | Onboarding APIs without colliding with real routes |
 | `chicane kya-sign` | CLI header signer | Audience-bound v2 KYA HMAC-SHA256 headers (`EXTPROC_KYA_SECRET`, JSON or `curl`) | Authorized internal agents, CI, and e2e checks |
 | `chicane healthcheck` | HTTP probe (`HEALTHCHECK_URL`) | Isolated container liveness/readiness probe | Distroless containers without `curl` |
 
