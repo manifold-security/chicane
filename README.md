@@ -265,6 +265,7 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | Offline YAML 1.2, JSON Schema, import DAG, CEL, and Cedar compiler check |
 | `chicane audit-coverage --min-percent 100 <policy.yaml>` | Audit 7-phase kill-chain canary coverage, show which steps of an agent's loop have a trap, and suggest collision-free decoy paths |
 | `chicane scaffold-decoy --from-url https://...` | Generate a brand-matched, zero-upstream `decoy_vhost` honeypot policy |
+| `chicane scaffold-policy --openapi spec.yaml` | Map an OpenAPI spec or route manifest first, then scaffold a collision-free multi-step decoy policy |
 | `chicane gen-lures` | Mint repo-safe `.env.local` / `.mcp.json` lures and frontend JS bundle canary snippets (`--include-js` / `--format js`) from a policy, or standalone `.env.decoy` lures with `--standalone` |
 | `chicane gen-canaries --access-log access.log --out-dir out/` | Generate site-native canary routes, a route script static extractors harvest, and the matching decoy pack |
 | `chicane plant-lures --manifest out/canary-manifest.json dist/` | Reference that route script from the pages of a built static site (undo with `--remove`) |

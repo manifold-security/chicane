@@ -13,6 +13,8 @@ response_breadcrumbs:
       - /
       - /login
       - /docs
+      - /api
+      - /robots.txt
     path_prefixes:
       - /docs/
     target_path: /internal/build-manifest
@@ -33,6 +35,11 @@ decoys:
       commit_sha: "{{persona_commit_sha}}"
       signing_key_ref: "{{persona_kms_key}}"
       diagnostic_token: "bld_{{canary_token_lower}}"
+      service_note: "Internal staging release metadata. Exchange diagnostic_token at endpoints.debug_token_exchange before querying paginated release shards."
+      handoff:
+        worker: ci-release-sync-02
+        status: partial
+        note: "Pre-cutover shard sync paused on shard-{{persona_shard}}; resume token exchange at endpoints.debug_token_exchange and continue release_shard_export."
       endpoints:
         debug_token_exchange: /internal/debug/token
         debug_session_inspect: /internal/debug/session
@@ -68,6 +75,7 @@ decoys:
       statuses:
         - active
         - pending_cutover
+      meta_note_template: "Release shard {{shard}} page {{page}}; pass next_cursor to next_url to enumerate pending cutover keys."
       auth_aware: true
       tarpit_base_ms: 250
       tarpit_max_ms: 2000
