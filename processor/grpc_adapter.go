@@ -419,6 +419,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 					return dec
 				}
 			}
+			if s.ssrfProbeStage != nil {
+				s.ssrfProbeStage.recordTrackedBody(rc)
+			}
 			rc.IsProtected = false
 			rc.EntityRoute = nil
 

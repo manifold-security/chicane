@@ -1704,6 +1704,12 @@ func TestEntityGraphCanonicalNormalizers(t *testing.T) {
 	is.Equal("xn--bcher-kva.example", normalizeEntityValue("https://other.xn--bcher-kva.example/cb", EntityNormalizeRegistrableDomain))
 	// Malformed URL fallback must never pass path text into the PSL.
 	is.Equal("https://example.com:bad/report.example.org", normalizeEntityValue("https://example.com:bad/report.example.org", EntityNormalizeRegistrableDomain))
+	// Non-numeric ports and unmatched brackets preserve fallback keys; scheme-relative and query URLs parse host cleanly.
+	is.Equal("api.example.com:not-a-port", normalizeEntityValue("api.example.com:not-a-port", EntityNormalizeRegistrableDomain))
+	is.Equal("example.com", normalizeEntityValue("api.example.com?next=https://other.example/", EntityNormalizeRegistrableDomain))
+	is.Equal("example.com", normalizeEntityValue("//sub.example.com/callback", EntityNormalizeRegistrableDomain))
+	// Deprecated IPv4-compatible IPv6 [::2] must not merge with 0.0.0.2 in graph fan-in.
+	is.Equal("::2", normalizeEntityValue("http://[::2]/cb", EntityNormalizeRegistrableDomain))
 
 	// 5. Valkey writeWorker failure with lease schedules non-blocking release retry and shuts down race-free.
 	pol := newEntityGraphTestPolicy(t, EntityHoldObserve, "shared_destination.cedar")

@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -802,14 +803,49 @@ func canonicalizeURLValue(raw string) string {
 	return out.String()
 }
 
+func hasLeadingURLScheme(s string) bool {
+	idx := strings.Index(s, "://")
+	if idx <= 0 {
+		return false
+	}
+	for i := range idx {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidDecimalPort(port string) bool {
+	if port == "" || len(port) > 5 {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 0 && n <= 65535
+}
+
 func extractCanonicalHost(raw string) (host string, extracted bool) {
 	candidate := collapseASCIIWhitespace(raw)
 	if candidate == "" {
 		return "", false
 	}
-	if strings.Contains(candidate, "://") {
+	if hasLeadingURLScheme(candidate) || strings.HasPrefix(candidate, "//") {
 		u, err := url.Parse(candidate)
 		if err != nil || u.Hostname() == "" {
+			return "", false
+		}
+		if p := u.Port(); p != "" && !isValidDecimalPort(p) {
 			return "", false
 		}
 		return finalizeCanonicalHost(u.Hostname())
@@ -821,18 +857,41 @@ func extractCanonicalHost(raw string) (host string, extracted bool) {
 	if at := strings.LastIndexByte(hostPart, '@'); at >= 0 && at+1 < len(hostPart) {
 		hostPart = hostPart[at+1:]
 	}
-	if h, _, err := net.SplitHostPort(hostPart); err == nil && h != "" {
+	if strings.HasPrefix(hostPart, "[") {
+		if strings.HasSuffix(hostPart, "]") {
+			inner := hostPart[1 : len(hostPart)-1]
+			if addr, _, ok := normalizeIPHostWithCompat(inner, false); ok && (addr.Is6() || strings.Contains(inner, ":")) {
+				return addr.String(), true
+			}
+			return "", false
+		}
+		h, p, err := net.SplitHostPort(hostPart)
+		if err != nil || h == "" || !isValidDecimalPort(p) {
+			return "", false
+		}
+		return finalizeCanonicalHost(h)
+	}
+	if strings.ContainsRune(hostPart, ':') {
+		h, p, err := net.SplitHostPort(hostPart)
+		if err != nil || h == "" || !isValidDecimalPort(p) {
+			return "", false
+		}
 		hostPart = h
 	}
-	return finalizeCanonicalHost(strings.Trim(strings.TrimSpace(hostPart), "[]"))
+	if strings.ContainsAny(hostPart, "[]") {
+		return "", false
+	}
+	return finalizeCanonicalHost(strings.TrimSpace(hostPart))
 }
 
 func finalizeCanonicalHost(rawHost string) (string, bool) {
 	dom, _ := normalizeRawHostLabel(rawHost)
-	if dom == "" || strings.ContainsAny(dom, " \t\r\n/?#@\\") {
+	if dom == "" || strings.ContainsAny(dom, " \t\r\n/?#@\\[]") {
 		return "", false
 	}
-	if addr, _, ok := normalizeIPHost(dom); ok {
+	// Collapse non-standard IPv4 encodings and IPv4-mapped IPv6 without rewriting deprecated
+	// IPv4-compatible IPv6 literals (so [::2] never merges with 0.0.0.2 in graph fan-in).
+	if addr, _, ok := normalizeIPHostWithCompat(dom, false); ok {
 		return addr.String(), true
 	}
 	if strings.ContainsAny(dom, ":%") {
@@ -843,7 +902,7 @@ func finalizeCanonicalHost(rawHost string) (string, bool) {
 		return "", false
 	}
 	asciiHost = strings.ToLower(strings.TrimSuffix(asciiHost, "."))
-	if asciiHost == "" || strings.ContainsAny(asciiHost, " \t\r\n/?#@\\:%") {
+	if asciiHost == "" || strings.ContainsAny(asciiHost, " \t\r\n/?#@\\:%[]") {
 		return "", false
 	}
 	return asciiHost, true

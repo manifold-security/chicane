@@ -135,7 +135,9 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 
 		switch typed := frame.val.(type) {
 		case string:
-			if info := inspectSSRFStringValue(typed); info.suspicious {
+			if len(typed) > maxSSRFValueLen {
+				truncated = true
+			} else if info := inspectSSRFStringValue(typed); info.suspicious {
 				if !info.observeOnly {
 					return info
 				}
@@ -144,20 +146,18 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 				}
 			}
 		case []string:
+			if frame.depth >= maxSSRFWalkDepth {
+				if len(typed) > 0 {
+					truncated = true
+				}
+				continue
+			}
 			for _, item := range typed {
-				if visited >= maxSSRFWalkValues {
+				if len(queue)-head >= maxSSRFWalkValues {
 					truncated = true
 					break
 				}
-				visited++
-				if info := inspectSSRFStringValue(item); info.suspicious {
-					if !info.observeOnly {
-						return info
-					}
-					if !observed.suspicious {
-						observed = info
-					}
-				}
+				queue = append(queue, ssrfWalkFrame{key: frame.key, val: item, depth: frame.depth + 1})
 			}
 		case []any:
 			if frame.depth >= maxSSRFWalkDepth {
@@ -468,13 +468,17 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 // hex, octal, dotted-hex, mixed-radix, and 2/3-part short forms). encoded is true when the input
 // used an obfuscated or IPv6-embedded form rather than canonical dotted-decimal IPv4 / canonical IPv6.
 func normalizeIPHost(host string) (addr netip.Addr, encoded bool, ok bool) {
+	return normalizeIPHostWithCompat(host, true)
+}
+
+func normalizeIPHostWithCompat(host string, unwrapIPv4Compat bool) (addr netip.Addr, encoded bool, ok bool) {
 	if parsed, err := netip.ParseAddr(host); err == nil {
 		hasZone := parsed.Zone() != ""
 		parsed = parsed.WithZone("")
 		if parsed.Is4In6() {
 			return parsed.Unmap(), true, true
 		}
-		if parsed.Is6() {
+		if unwrapIPv4Compat && parsed.Is6() {
 			b := parsed.As16()
 			allZeroPrefix := true
 			for i := range 12 {
