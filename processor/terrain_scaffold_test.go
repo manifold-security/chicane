@@ -156,7 +156,8 @@ POST /login
 			},
 		},
 	}
-	report := VerifyTerrainDistinguishability(&res.Terrain, collidingPol, []string{"/api/v2/internal"})
+	report, err := VerifyTerrainDistinguishability(&res.Terrain, collidingPol, []string{"/api/v2/internal"})
+	must.NoError(err)
 	is.False(report.ZeroOverlap)
 	is.Len(report.Collisions, 3)
 	kinds := make([]string, 0, len(report.Collisions))
@@ -346,13 +347,15 @@ paths:
 			{ID: "bad-partial", Type: "json_template", Paths: []string{"/reports/q4.json"}},
 		},
 	}
-	partialRep := VerifyTerrainDistinguishability(terrain, partialColPol, nil)
+	partialRep, err := VerifyTerrainDistinguishability(terrain, partialColPol, nil)
+	must.NoError(err)
 	is.False(partialRep.ZeroOverlap)
 	is.NotEmpty(partialRep.Collisions)
 	is.Equal("template", partialRep.Collisions[0].MatchKind)
 
 	// --avoid / must block every decoy path in both VerifyTerrainDistinguishability and scaffolding.
-	rootAvoidRep := VerifyTerrainDistinguishability(terrain, pol, []string{"/"})
+	rootAvoidRep, err := VerifyTerrainDistinguishability(terrain, pol, []string{"/"})
+	must.NoError(err)
 	is.False(rootAvoidRep.ZeroOverlap)
 	is.NotEmpty(rootAvoidRep.Collisions)
 	_, _, rootErr := ScaffoldPolicyFromTerrain(terrain, TerrainScaffoldOptions{
@@ -360,7 +363,10 @@ paths:
 	})
 	must.Error(rootErr)
 
-	// Invalid --avoid (missing leading slash) must fail closed rather than silently dropping it.
+	// Invalid --avoid (missing leading slash) must fail closed in both direct verifier and scaffolding.
+	_, directBadAvoidErr := VerifyTerrainDistinguishability(terrain, pol, []string{"/internal", "api/internal"})
+	must.Error(directBadAvoidErr)
+	must.ErrorContains(directBadAvoidErr, "invalid avoid path")
 	_, _, badAvoidErr := ScaffoldPolicyFromTerrain(terrain, TerrainScaffoldOptions{
 		AvoidPaths: []string{"api/internal"},
 	})
@@ -426,4 +432,32 @@ paths:
 	must.NoError(err)
 	is.NotEqual("/api/internal", res.DecoyNamespace)
 	is.True(res.Distinguishability.ZeroOverlap)
+
+	// 3. Directory-relative server URL without leading '/' fails closed.
+	_, relErr := MapApplicationTerrain(TerrainMapOptions{
+		OpenAPIData: []byte(`
+openapi: 3.1.0
+info: { title: RelApp, version: 1.0.0 }
+servers:
+  - url: internal
+paths:
+  /health:
+    get: {}
+`),
+	})
+	must.Error(relErr)
+	must.ErrorContains(relErr, "must start with '/'")
+
+	// 4. OpenAPI 3.2 query / additionalOperations fail closed rather than being silently omitted.
+	_, oa32Err := MapApplicationTerrain(TerrainMapOptions{
+		OpenAPIData: []byte(`
+openapi: 3.2.0
+info: { title: OA32, version: 1.0.0 }
+paths:
+  /search:
+    query: {}
+`),
+	})
+	must.Error(oa32Err)
+	must.ErrorContains(oa32Err, "OpenAPI 3.2")
 }

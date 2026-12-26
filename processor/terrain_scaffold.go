@@ -188,9 +188,6 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 	}
 
 	addRoute := func(method, rawPath string) error {
-		if len(routes) >= maxTerrainRoutes {
-			return fmt.Errorf("terrain route count exceeds maximum of %d", maxTerrainRoutes)
-		}
 		m := strings.ToUpper(strings.TrimSpace(method))
 		if m == "" {
 			m = http.MethodGet
@@ -235,6 +232,9 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 		canon := terrainRouteDedupKey(m, norm)
 		if _, dup := seenRoutes[canon]; dup {
 			return nil
+		}
+		if len(routes) >= maxTerrainRoutes {
+			return fmt.Errorf("terrain route count exceeds maximum of %d", maxTerrainRoutes)
 		}
 		seenRoutes[canon] = struct{}{}
 		isWrite := m == http.MethodPost || m == http.MethodPut || m == http.MethodPatch || m == http.MethodDelete
@@ -328,6 +328,12 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 			}
 			if rawRef, hasRef := pathItem["$ref"]; hasRef {
 				return nil, fmt.Errorf("openapi paths[%q] uses unsupported $ref %v; dereference the spec before scaffolding", p, rawRef)
+			}
+			if _, hasQuery := pathItem["query"]; hasQuery {
+				return nil, fmt.Errorf("openapi paths[%q] uses unsupported OpenAPI 3.2 'query' operation", p)
+			}
+			if _, hasAddOps := pathItem["additionalOperations"]; hasAddOps {
+				return nil, fmt.Errorf("openapi paths[%q] uses unsupported OpenAPI 3.2 'additionalOperations'", p)
 			}
 			pathServers := docServers
 			if rawPathSrvs, hasPathSrvs := pathItem["servers"]; hasPathSrvs {
@@ -551,7 +557,7 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 	for _, pw := range terrain.ProtectedWrites {
 		protectedWriteDocs = append(protectedWriteDocs, map[string]any{
 			"method":              pw.Method,
-			"path":                pw.NormalizedPath,
+			"path":                pw.Path,
 			"action":              deriveActionName(pw.Method, pw.NormalizedPath),
 			"require_form_render": false,
 		})
@@ -703,7 +709,10 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 		return nil, nil, fmt.Errorf("generated policy self-validation failed: %w", err)
 	}
 
-	dist := VerifyTerrainDistinguishability(terrain, pol, opts.AvoidPaths)
+	dist, err := VerifyTerrainDistinguishability(terrain, pol, opts.AvoidPaths)
+	if err != nil {
+		return nil, nil, err
+	}
 	if !dist.ZeroOverlap {
 		first := dist.Collisions[0]
 		return nil, nil, fmt.Errorf("distinguishability check failed: decoy %q path %q collides with %s (%s)",
@@ -725,14 +734,17 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 
 // VerifyTerrainDistinguishability checks every non-shadow decoy path and breadcrumb target in pol
 // against every mapped real application route (exact and parameterized templates) plus avoid paths.
-func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, extraAvoid []string) TerrainDistinguishabilityReport {
+func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, extraAvoid []string) (TerrainDistinguishabilityReport, error) {
 	rep := TerrainDistinguishabilityReport{ZeroOverlap: true}
 	if terrain == nil || pol == nil {
-		return rep
+		return rep, nil
 	}
 	rep.CheckedRealRoutes = len(terrain.RealRoutes)
 
-	avoidNorms, _ := normalizeAvoidPaths(extraAvoid)
+	avoidNorms, err := normalizeAvoidPaths(extraAvoid)
+	if err != nil {
+		return TerrainDistinguishabilityReport{}, err
+	}
 
 	checkPath := func(decoyID, rawPath string) {
 		norm, _ := normalizePath(rawPath)
@@ -776,7 +788,7 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 	for _, b := range pol.ResponseBreadcrumbs {
 		checkPath("breadcrumb:"+b.ID, b.TargetPath)
 	}
-	return rep
+	return rep, nil
 }
 
 type terrainDecoyPaths struct {
@@ -1175,6 +1187,11 @@ func parseServerURL(rawURL string) (resolvedServerBase, error) {
 	u, err := url.Parse(trimmed)
 	if err != nil {
 		return resolvedServerBase{}, fmt.Errorf("invalid server url %q: %w", rawURL, err)
+	}
+	// Reject directory-relative server URLs (e.g. "internal" or "./v2") whose resolved base path
+	// depends on the unknown URL from which the OpenAPI document was served.
+	if u.Scheme == "" && u.Host == "" && !strings.HasPrefix(trimmed, "/") {
+		return resolvedServerBase{}, fmt.Errorf("relative server url %q must start with '/' (or specify an absolute http/https URL)", rawURL)
 	}
 	host := ""
 	if u.Host != "" {
