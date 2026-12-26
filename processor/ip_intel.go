@@ -633,55 +633,92 @@ func (c *PrefixIPClassifier) ClassifyIPWithProviderCheck(addr netip.Addr, claime
 	return out, verified
 }
 
-// IPDecisionInput describes an exact /32 (IPv4) or /128 (IPv6) IP decision to publish into
-// Chicane's DecisionStore (local LRU + optional Valkey Decision Bus).
+// IPDecisionInput describes an exact /32 (IPv4) or /128 (IPv6) IP decision (or a pre-hashed
+// ScopeCredential decision via CredentialHash) to publish into Chicane's DecisionStore (local LRU
+// + optional Valkey Decision Bus).
 type IPDecisionInput struct {
-	IP           string         `json:"ip"`
-	Action       DecisionAction `json:"action"`
-	ActorType    ActorClass     `json:"actor_type,omitempty"`
-	Reason       string         `json:"reason,omitempty"`
-	Source       string         `json:"source,omitempty"`
-	TTL          time.Duration  `json:"-"`
-	TTLSeconds   int64          `json:"ttl_seconds,omitempty"`
-	AllowPrivate bool           `json:"-"`
+	IP             string         `json:"ip,omitempty"`
+	CredentialHash string         `json:"credential_hash,omitempty"`
+	Action         DecisionAction `json:"action"`
+	ActorType      ActorClass     `json:"actor_type,omitempty"`
+	Reason         string         `json:"reason,omitempty"`
+	Source         string         `json:"source,omitempty"`
+	TTL            time.Duration  `json:"-"`
+	TTLSeconds     int64          `json:"ttl_seconds,omitempty"`
+	AllowPrivate   bool           `json:"-"`
 }
 
-// PublishIPDecision hashes a validated /32 or /128 client IP with the server's policy salt
-// and publishes a bounded-TTL ScopeIP ActiveDecision into the local + Valkey DecisionStore,
-// returning whether the local publish succeeded and whether the async Valkey mirror enqueue dropped.
+// PublishIPDecision hashes a validated /32 or /128 client IP (or accepts an explicit
+// CredentialHash for ScopeCredential) and publishes a bounded-TTL ActiveDecision into the local +
+// Valkey DecisionStore, returning whether the local publish succeeded and whether the async Valkey
+// mirror enqueue dropped.
+func isHexPseudonym24(s string) bool {
+	if len(s) != 24 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDropped bool, err error) {
 	if s == nil || s.decisions == nil {
 		return false, false, errors.New("decision store unavailable")
 	}
 	raw := strings.TrimSpace(in.IP)
-	if raw == "" {
-		return false, false, errors.New("ip is required")
+	rawCredHash := strings.TrimSpace(in.CredentialHash)
+	if raw != "" && rawCredHash != "" {
+		return false, false, errors.New("specify either ip or credential_hash, not both")
 	}
-	var addr netip.Addr
-	if strings.ContainsRune(raw, '/') {
-		pfx, parseErr := netip.ParsePrefix(raw)
-		if parseErr != nil {
-			return false, false, fmt.Errorf("invalid ip/cidr %q: %w", in.IP, parseErr)
+	if raw == "" && rawCredHash == "" {
+		return false, false, errors.New("ip or credential_hash is required")
+	}
+	var (
+		scope DecisionScope
+		value string
+	)
+	if rawCredHash != "" {
+		if s.pol == nil || strings.TrimSpace(s.pol.Session.CredentialHeader) == "" {
+			return false, false, errors.New("credential-scoped decisions require session.credential_header on the target policy")
 		}
-		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
-			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+		if !isHexPseudonym24(rawCredHash) {
+			return false, false, errors.New("invalid credential_hash: expected 24 lowercase hex characters")
 		}
-		if !pfx.IsSingleIP() {
-			return false, false, fmt.Errorf("decision bus requires a single host IP (/32 or /128), got %q", in.IP)
-		}
-		addr = pfx.Addr().Unmap()
+		scope = ScopeCredential
+		value = rawCredHash
 	} else {
-		parsed, parseErr := netip.ParseAddr(raw)
-		if parseErr != nil || parsed.Zone() != "" {
-			return false, false, fmt.Errorf("invalid ip %q", in.IP)
+		var addr netip.Addr
+		if strings.ContainsRune(raw, '/') {
+			pfx, parseErr := netip.ParsePrefix(raw)
+			if parseErr != nil {
+				return false, false, fmt.Errorf("invalid ip/cidr %q: %w", in.IP, parseErr)
+			}
+			if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+				pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+			}
+			if !pfx.IsSingleIP() {
+				return false, false, fmt.Errorf("decision bus requires a single host IP (/32 or /128), got %q", in.IP)
+			}
+			addr = pfx.Addr().Unmap()
+		} else {
+			parsed, parseErr := netip.ParseAddr(raw)
+			if parseErr != nil || parsed.Zone() != "" {
+				return false, false, fmt.Errorf("invalid ip %q", in.IP)
+			}
+			addr = parsed.Unmap()
 		}
-		addr = parsed.Unmap()
-	}
-	if !in.AllowPrivate {
-		hostPfx := netip.PrefixFrom(addr, addr.BitLen())
-		if valErr := ValidatePublicPrefix(hostPfx, 32, 128); valErr != nil {
-			return false, false, valErr
+		if !in.AllowPrivate {
+			hostPfx := netip.PrefixFrom(addr, addr.BitLen())
+			if valErr := ValidatePublicPrefix(hostPfx, 32, 128); valErr != nil {
+				return false, false, valErr
+			}
 		}
+		scope = ScopeIP
+		value = s.HashExactIPForDecision(addr.String())
 	}
 
 	action := DecisionAction(strings.ToLower(strings.TrimSpace(string(in.Action))))
@@ -690,8 +727,15 @@ func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDr
 	}
 	switch action {
 	case ActionObserve, ActionShadow, ActionLabyrinth:
+	case ActionPhantom:
+		if scope != ScopeCredential {
+			return false, false, errors.New("action phantom requires credential_hash scope (IP-scoped phantom cutoff is disallowed)")
+		}
+		if !s.pol.PhantomOrigin.Enabled {
+			return false, false, errors.New("action phantom requires phantom_origin.enabled: true on the target policy")
+		}
 	default:
-		return false, false, fmt.Errorf("unsupported decision action %q (expected observe, shadow, or labyrinth)", in.Action)
+		return false, false, fmt.Errorf("unsupported decision action %q (expected observe, shadow, labyrinth, or phantom)", in.Action)
 	}
 
 	actorType := ActorClass(strings.ToLower(strings.TrimSpace(string(in.ActorType))))
@@ -727,10 +771,9 @@ func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDr
 	if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
 		expUnix++
 	}
-	ipHash := s.HashExactIPForDecision(addr.String())
 	dec := ActiveDecision{
-		Scope:     ScopeIP,
-		Value:     ipHash,
+		Scope:     scope,
+		Value:     value,
 		Action:    action,
 		ActorType: actorType,
 		Reason:    sanitizeLogValue(in.Reason, maxDecisionReasonLen),
@@ -772,6 +815,9 @@ func (r *Router) PublishIPDecision(policyName string, in IPDecisionInput) (publi
 		return 0, 0, errors.New("nil router")
 	}
 	target := strings.TrimSpace(policyName)
+	if strings.TrimSpace(in.CredentialHash) != "" && target == "" && len(r.servers) > 1 {
+		return 0, 0, errors.New("credential_hash decisions require an explicit policy name when multiple policies are loaded")
+	}
 	matched := 0
 	for _, srv := range r.servers {
 		if target != "" && srv.pol.Name != target {

@@ -68,7 +68,11 @@ type RequestContext struct {
 	VerifiedClientIPSet         bool                // true when the adapter explicitly evaluated VerifiedClientIP
 	EndOfStream                 bool
 	SessionHash                 string
-	SessionCookieBound          bool // true when SessionHash came from the configured session cookie (not IP+UA fallback)
+	SessionCookieBound          bool   // true when SessionHash came from the configured session cookie (not IP+UA fallback)
+	CredentialHash              string // policy-salted HMAC pseudonym of session.credential_header when configured and present
+	CredentialPrefix            string // safe non-secret key prefix (e.g. "ghp_") derived without revealing token entropy
+	CredentialHeaderAmbiguous   bool   // true when session.credential_header was supplied more than once with ambiguous values
+	DisclosedIntent             string // opted-in sanitized intent string captured by IntentProbeStage when log_intent_text is true
 	IsStatic                    bool
 	StaticFastPath              bool // true when RequestHeaders exited early via the static fast path
 	DeferStaticCredit           bool // true for static-prefixed .map requests whose StaticCount credit waits for upstream 2xx/304
@@ -98,6 +102,7 @@ type RequestContext struct {
 	DisallowBodyHeaderMutation  bool // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool
+	PhantomRouted               bool // true when a confirmed session/credential decision cuts this caller off from real origin via local phantom responses
 	EntityShadowAudited         bool
 	DeceptionResponse           bool
 	PersonaRequestID            string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
@@ -293,14 +298,14 @@ func (rc *RequestContext) IsScannerDeceptionExempt() bool {
 	return rc != nil && rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision() && !rc.CanaryReplayObserved && !rc.CanaryReplayEnforced
 }
 
-// DecisionRequiresShadow reports whether the current request matched a non-expired shadow/labyrinth
+// DecisionRequiresShadow reports whether the current request matched a non-expired shadow/labyrinth/phantom
 // ActiveDecision or a request-scoped shadow/labyrinth CEL rule (never extending legacy shadow markers).
 func (rc *RequestContext) DecisionRequiresShadow() bool {
 	if rc == nil {
 		return false
 	}
 	if rc.ActiveDecision != nil &&
-		(rc.ActiveDecision.Action == ActionShadow || rc.ActiveDecision.Action == ActionLabyrinth) {
+		(rc.ActiveDecision.Action == ActionShadow || rc.ActiveDecision.Action == ActionLabyrinth || rc.ActiveDecision.Action == ActionPhantom) {
 		return true
 	}
 	return rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth

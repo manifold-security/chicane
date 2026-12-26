@@ -95,6 +95,7 @@ var (
 		"intent_probe_bait",
 		"intent_probe_disclosure",
 		"decoy_vhost",
+		"phantom_origin",
 		"cognitive_probe_issued",
 		"cognitive_probe_confirmed",
 		"delay_shed",

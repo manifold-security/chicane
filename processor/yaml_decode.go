@@ -38,6 +38,7 @@ var (
 		"deception_timing":     {},
 		"deception_headers":    {},
 		"decoy_vhost":          {},
+		"phantom_origin":       {},
 		"max_url_length":       {},
 	}
 	allowedPackTopKeys = map[string]struct{}{
@@ -161,15 +162,17 @@ var (
 		"next_url":        {},
 	}
 	allowedIntentProbeKeys = map[string]struct{}{
-		"callback_path":           {},
-		"summary_param":           {},
-		"bait_content_type":       {},
-		"bait_body":               {},
-		"disruption_content_type": {},
-		"disruption_body":         {},
-		"catch_all_vhost":         {},
-		"default_host":            {},
-		"log_intent_text":         {},
+		"callback_path":            {},
+		"summary_param":            {},
+		"scheme":                   {},
+		"bait_content_type":        {},
+		"bait_body":                {},
+		"disruption_content_type":  {},
+		"disruption_body":          {},
+		"catch_all_vhost":          {},
+		"default_host":             {},
+		"log_intent_text":          {},
+		"allow_unbound_disclosure": {},
 	}
 	allowedDeceptionTimingKeys = map[string]struct{}{
 		"min_ms": {},
@@ -190,6 +193,13 @@ var (
 		"taint_targets":         {},
 		"taint_ttl_seconds":     {},
 	}
+	allowedPhantomOriginKeys = map[string]struct{}{
+		"enabled":       {},
+		"site_name":     {},
+		"landing_html":  {},
+		"auto_on_taint": {},
+		"ttl_seconds":   {},
+	}
 	allowedSessionKeys = map[string]struct{}{
 		"cookie_name":                     {},
 		"hash_salt":                       {},
@@ -198,6 +208,7 @@ var (
 		"trust_ingress_ja4":               {},
 		"asn_header":                      {},
 		"identity_header":                 {},
+		"credential_header":               {},
 		"ipv6_slash64_bucketing":          {},
 		"go_tls_ja4_c":                    {},
 		"ja4_campaign":                    {},
@@ -391,7 +402,7 @@ func decodeYAML12NodeToJSON(data []byte) ([]byte, error) {
 		}
 		if rawSess, hasSess := m["session"]; hasSess {
 			if sessMap, isMap := rawSess.(map[string]any); isMap {
-				for _, hdrKey := range []string{"asn_header", "identity_header"} {
+				for _, hdrKey := range []string{"asn_header", "identity_header", "credential_header"} {
 					if hv, exists := sessMap[hdrKey]; exists {
 						hs, isStr := hv.(string)
 						if !isStr || strings.TrimSpace(hs) == "" {
@@ -871,6 +882,29 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				}
 			}
 		}
+		if rawPO, ok := top["phantom_origin"]; ok {
+			if string(bytes.TrimSpace(rawPO)) == "null" {
+				return errors.New("site policy phantom_origin must be an object, not null")
+			}
+			poFields, err := validateExactKeys(rawPO, allowedPhantomOriginKeys, "site policy phantom_origin")
+			if err != nil {
+				return err
+			}
+			for k, v := range poFields {
+				if strings.TrimSpace(string(v)) == "null" {
+					return fmt.Errorf("site policy phantom_origin.%s must not be null", k)
+				}
+				if k == "ttl_seconds" {
+					var ttlVal int
+					if decErr := json.Unmarshal(v, &ttlVal); decErr != nil {
+						return fmt.Errorf("site policy phantom_origin.ttl_seconds must be an integer: %w", decErr)
+					}
+					if ttlVal < minDecoyVHostTaintTTL || ttlVal > maxDecoyVHostTaintTTL {
+						return fmt.Errorf("site policy phantom_origin.ttl_seconds %d must be between %d and %d (omit to use default %d)", ttlVal, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL, defaultDecoyVHostTaintTTL)
+					}
+				}
+			}
+		}
 		if rawEG, ok := top["entity_graph"]; ok && string(bytes.TrimSpace(rawEG)) != "null" {
 			egMap, err := validateExactKeys(rawEG, allowedEntityGraphKeys, "site policy entity_graph")
 			if err != nil {
@@ -1153,6 +1187,17 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				for ik, ival := range ipFields {
 					if string(bytes.TrimSpace(ival)) == "null" {
 						return fmt.Errorf("%s decoys[%d].intent_probe.%s must not be null", scope, i, ik)
+					}
+					if ik == "scheme" {
+						var schemeVal string
+						if decErr := json.Unmarshal(ival, &schemeVal); decErr != nil {
+							return fmt.Errorf("%s decoys[%d].intent_probe.scheme must be \"http\" or \"https\"", scope, i)
+						}
+						switch strings.ToLower(strings.TrimSpace(schemeVal)) {
+						case "http", "https":
+						default:
+							return fmt.Errorf("%s decoys[%d].intent_probe.scheme %q must be \"http\" or \"https\"", scope, i, schemeVal)
+						}
 					}
 				}
 				continue

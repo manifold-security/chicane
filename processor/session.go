@@ -91,6 +91,9 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if rc.RequestArrivedAt.IsZero() {
 		rc.RequestArrivedAt = time.Now()
 	}
+	if rc.CredentialHash == "" && s.pol.Session.CredentialHeader != "" {
+		_, rc.CredentialHash, rc.CredentialPrefix = s.extractCredentialForContext(rc)
+	}
 	if rc.LurePlacement == "" {
 		if lp := s.extractLurePlacementForRequest(rc); lp != "" {
 			rc.LurePlacement = lp

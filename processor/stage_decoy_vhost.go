@@ -94,9 +94,63 @@ func (c DecoyVHostConfig) effectiveTaintTTL() time.Duration {
 	return time.Duration(c.TaintTTLSeconds) * time.Second
 }
 
+// PhantomOriginConfig enables same-hostname post-taint full-origin cutoff on a real-upstream
+// policy: once a confirmed actor (cookie-bound session or configured API credential, never bare
+// shared NAT IP by default) trips a decoy, canary replay, intent_probe, or ActionPhantom decision,
+// interactive traps and stateful_shadow_crud still answer their configured routes while every other
+// unmatched route on the SAME hostname is answered locally so 0% of requests reach the real origin.
+// Legitimate users on the same hostname continue hitting the real origin untouched.
+type PhantomOriginConfig struct {
+	Enabled     bool   `json:"enabled"`
+	SiteName    string `json:"site_name,omitempty"`
+	LandingHTML string `json:"landing_html,omitempty"`
+	AutoOnTaint bool   `json:"auto_on_taint,omitempty"`
+	TTLSeconds  int    `json:"ttl_seconds,omitempty"`
+}
+
+func (c PhantomOriginConfig) effectiveSiteName(fallback string) string {
+	if name := strings.TrimSpace(c.SiteName); name != "" {
+		return name
+	}
+	if name := strings.TrimSpace(fallback); name != "" {
+		return name
+	}
+	return defaultDecoyVHostSiteName
+}
+
+func (c PhantomOriginConfig) effectiveTTL() time.Duration {
+	if c.TTLSeconds <= 0 {
+		return time.Duration(defaultDecoyVHostTaintTTL) * time.Second
+	}
+	return time.Duration(c.TTLSeconds) * time.Second
+}
+
+func (c PhantomOriginConfig) asDecoyVHostConfig(fallbackSiteName string) DecoyVHostConfig {
+	return DecoyVHostConfig{
+		Enabled:     true,
+		SiteName:    c.effectiveSiteName(fallbackSiteName),
+		LandingHTML: c.LandingHTML,
+	}
+}
+
+func (s *Server) shouldServePhantomOrigin(rc *RequestContext) bool {
+	if s == nil || rc == nil || s.pol.DecoyVHost.Enabled || !s.pol.PhantomOrigin.Enabled {
+		return false
+	}
+	if rc.Mode != ModeShadow || !rc.PhantomRouted {
+		return false
+	}
+	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
+		return false
+	}
+	return true
+}
+
 // DecoyVHostStage serves a zero-upstream honeypot vhost for every unmatched request on a policy
-// with decoy_vhost.enabled: true. It runs after all specific decoy stages so interactive traps
-// handle their own routes first while guaranteeing zero traffic leaks to any backend.
+// with decoy_vhost.enabled: true, AND serves same-host phantom-origin cutoff responses for
+// confirmed quarantined callers (ActionPhantom / phantom_origin) on real-upstream policies.
+// It runs after all specific decoy stages and ShadowRouterStage so interactive traps and stateful
+// shadow CRUD handle their own routes first while guaranteeing zero traffic leaks to any backend.
 type DecoyVHostStage struct {
 	srv *Server
 }
@@ -104,13 +158,20 @@ type DecoyVHostStage struct {
 func (s *DecoyVHostStage) Name() string { return "decoy_vhost" }
 
 func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if s.srv == nil || rc == nil || !s.srv.pol.DecoyVHost.Enabled {
+	if s.srv == nil || rc == nil {
+		return Decision{Kind: DecisionContinue}
+	}
+	phantomMode := s.srv.shouldServePhantomOrigin(rc)
+	if !s.srv.pol.DecoyVHost.Enabled && !phantomMode {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.HasPendingBodyTrap() {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
+		if phantomMode {
+			return Decision{Kind: DecisionContinue}
+		}
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
@@ -121,6 +182,9 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 				s.debugHeaders(rc, "decoy_vhost_bypass_local"),
 			),
 		}
+	}
+	if phantomMode {
+		return s.servePhantomHeaders(rc)
 	}
 	cfg := s.srv.pol.DecoyVHost
 	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
@@ -311,11 +375,136 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 }
 
+func (s *DecoyVHostStage) servePhantomHeaders(rc *RequestContext) Decision {
+	cfg := s.srv.pol.PhantomOrigin.asDecoyVHostConfig(s.srv.pol.Name)
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	if wireMethod == http.MethodOptions {
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"allow": "GET, POST, HEAD, OPTIONS"},
+				s.debugHeaders(rc, "phantom_origin_options"),
+			),
+		}
+	}
+	s.srv.incPhantomOriginHit()
+	s.srv.incShadowResponse()
+	rc.DeceptionResponse = true
+	s.srv.recordActorClass(rc.Actor.Class)
+
+	switch {
+	case (rc.Path == "/" || rc.Path == "/login" || rc.Path == "/signin" || rc.Path == "/portal" || rc.Path == "/dashboard") && (wireMethod == http.MethodGet || wireMethod == http.MethodHead):
+		var body []byte
+		if wireMethod == http.MethodGet {
+			body = s.renderLandingHTML(rc, cfg)
+		}
+		s.srv.logTelemetry(
+			rc,
+			"phantom_origin_landing",
+			slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+			slog.Bool("defense.phantom_origin", true),
+		)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_OK,
+				"text/html; charset=utf-8",
+				body,
+				map[string]string{"cache-control": "no-store"},
+				s.debugHeaders(rc, "phantom_origin_landing"),
+			),
+		}
+	case (rc.Path == "/login" || rc.Path == "/signin") && wireMethod == http.MethodPost:
+		traceID, bareTok := s.mintVHostCanaryToken(rc, true)
+		payload, _ := json.Marshal(map[string]any{
+			"error":    "invalid_credentials",
+			"message":  "Session verification required. Contact administrator to re-issue access token.",
+			"trace_id": traceID,
+		})
+		s.srv.logTelemetry(
+			rc,
+			"phantom_origin_auth_denied",
+			slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+			slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)),
+			slog.Bool("defense.phantom_origin", true),
+		)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_Unauthorized,
+				"application/json; charset=utf-8",
+				payload,
+				map[string]string{
+					"cache-control":    "no-store",
+					"www-authenticate": `Bearer realm="portal"`,
+				},
+				s.debugHeaders(rc, "phantom_origin_auth_denied"),
+			),
+		}
+	default:
+		wantsJSON := s.prefersJSON(rc)
+		var (
+			contentType string
+			body        []byte
+			bareTok     string
+		)
+		switch {
+		case wireMethod != http.MethodHead:
+			var traceID string
+			traceID, bareTok = s.mintVHostCanaryToken(rc, false)
+			if wantsJSON {
+				contentType = "application/json; charset=utf-8"
+				body, _ = json.Marshal(map[string]any{
+					"error":    "not_found",
+					"message":  "The requested resource does not exist on this environment.",
+					"path":     sanitizeLogValue(rc.Path, 128),
+					"trace_id": traceID,
+				})
+			} else {
+				contentType = "text/html; charset=utf-8"
+				body = s.renderNotFoundHTML(cfg, rc.Path, traceID)
+			}
+		case wantsJSON:
+			contentType = "application/json; charset=utf-8"
+		default:
+			contentType = "text/html; charset=utf-8"
+		}
+		attrs := []slog.Attr{
+			slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+			slog.Bool("defense.phantom_origin", true),
+		}
+		if bareTok != "" {
+			attrs = append(attrs, slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)))
+		}
+		s.srv.logTelemetry(rc, "phantom_origin_not_found", attrs...)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NotFound,
+				contentType,
+				body,
+				map[string]string{"cache-control": "no-store"},
+				s.debugHeaders(rc, "phantom_origin_not_found"),
+			),
+		}
+	}
+}
+
 func (s *DecoyVHostStage) OnRequestBody(rc *RequestContext) Decision {
-	if s.srv == nil || rc == nil || !s.srv.pol.DecoyVHost.Enabled {
+	if s.srv == nil || rc == nil {
+		return Decision{Kind: DecisionContinue}
+	}
+	phantomMode := s.srv.shouldServePhantomOrigin(rc)
+	if !s.srv.pol.DecoyVHost.Enabled && !phantomMode {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
+		if phantomMode {
+			return Decision{Kind: DecisionContinue}
+		}
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
@@ -327,9 +516,14 @@ func (s *DecoyVHostStage) OnRequestBody(rc *RequestContext) Decision {
 			),
 		}
 	}
-	// If a body-pending stage yielded DecisionContinue on a zero-upstream decoy vhost, answer
-	// locally with a branded 404 rather than forwarding to a non-existent backend.
+	// If a body-pending stage yielded DecisionContinue on a zero-upstream decoy vhost or
+	// phantom-quarantined session, answer locally with a branded 404 rather than forwarding upstream.
 	cfg := s.srv.pol.DecoyVHost
+	actionName := "decoy_vhost_not_found"
+	if phantomMode {
+		cfg = s.srv.pol.PhantomOrigin.asDecoyVHostConfig(s.srv.pol.Name)
+		actionName = "phantom_origin_not_found"
+	}
 	traceID, bareTok := s.mintVHostCanaryToken(rc, false)
 	var (
 		contentType string
@@ -347,14 +541,19 @@ func (s *DecoyVHostStage) OnRequestBody(rc *RequestContext) Decision {
 		contentType = "text/html; charset=utf-8"
 		body = s.renderNotFoundHTML(cfg, rc.Path, traceID)
 	}
-	s.srv.incDecoyVHostHit()
+	if phantomMode {
+		s.srv.incPhantomOriginHit()
+	} else {
+		s.srv.incDecoyVHostHit()
+	}
 	s.srv.incShadowResponse()
 	rc.DeceptionResponse = true
 	s.srv.logTelemetry(
 		rc,
-		"decoy_vhost_not_found",
+		actionName,
 		slog.String("defense.vhost_site", cfg.effectiveSiteName()),
 		slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)),
+		slog.Bool("defense.phantom_origin", phantomMode),
 	)
 	return Decision{
 		Kind: DecisionImmediate,
@@ -363,7 +562,7 @@ func (s *DecoyVHostStage) OnRequestBody(rc *RequestContext) Decision {
 			contentType,
 			body,
 			map[string]string{"cache-control": "no-store"},
-			s.debugHeaders(rc, "decoy_vhost_not_found"),
+			s.debugHeaders(rc, actionName),
 		),
 	}
 }

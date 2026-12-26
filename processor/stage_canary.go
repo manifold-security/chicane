@@ -915,9 +915,20 @@ type canaryCandidate struct {
 }
 
 func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
+	s.publishCanaryIPTaintWithOpts(rc, reason, false, "")
+}
+
+func (s *Server) publishCanaryIPTaintWithOpts(rc *RequestContext, reason string, credBound bool, schemeOverride string) {
 	st := s.canaryIPTaint
 	if st == nil {
 		return
+	}
+	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
+	incomingEnforced := !isObservedOnlyIPTaint(cleanReason)
+	// Skip implicit credential/phantom auto-quarantine for bare CEL taint_ip rules: CEL rules
+	// opt into session/credential/phantom scope explicitly via rules[].quarantine.
+	if incomingEnforced && !strings.HasPrefix(cleanReason, "cel_rule:") {
+		s.maybeAutoQuarantineWithOpts(rc, cleanReason, credBound, schemeOverride)
 	}
 	ip := s.clientIPForContext(rc)
 	if ip == "" {
@@ -929,8 +940,6 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 	}
 	now := time.Now()
 	nowNano := now.UnixNano()
-	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
-	incomingEnforced := !isObservedOnlyIPTaint(cleanReason)
 	rec := canaryIPTaintRecord{
 		Reason:        cleanReason,
 		ExpiresAtNano: now.Add(st.posTTL).UnixNano(),
@@ -952,7 +961,7 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 					rc.CanaryIPTaintEnforced = true
 				}
 				if rc.Mode != ModeObserve {
-					s.recordAttackerIntel(rc, ip, ipHash, cleanReason, st.posTTL)
+					s.recordAttackerIntelWithCredential(rc, ip, ipHash, cleanReason, st.posTTL, credBound)
 					if s.onCrossPolicyTaint != nil {
 						s.onCrossPolicyTaint(ip, cleanReason)
 					}
@@ -991,7 +1000,7 @@ func (s *Server) publishCanaryIPTaint(rc *RequestContext, reason string) {
 		rc.CanaryIPTaintEnforced = true
 	}
 	if incomingEnforced && rc.Mode != ModeObserve {
-		s.recordAttackerIntel(rc, ip, ipHash, cleanReason, st.posTTL)
+		s.recordAttackerIntelWithCredential(rc, ip, ipHash, cleanReason, st.posTTL, credBound)
 		if s.onCrossPolicyTaint != nil {
 			s.onCrossPolicyTaint(ip, cleanReason)
 		}
@@ -1187,18 +1196,22 @@ func (s *Server) canaryCandidateEnforceable(rc *RequestContext, source canarySou
 // GETs lacking origin metadata stay observation-only (independent of cookies, since IP taint is
 // shared across requests from the same client IP).
 func isCrossOriginRequest(rc *RequestContext) bool {
-	if isCrossOriginBody(rc) {
+	return isCrossOriginRequestWithScheme(rc, "")
+}
+
+func isCrossOriginRequestWithScheme(rc *RequestContext, schemeOverride string) bool {
+	if isCrossOriginBodyWithScheme(rc, schemeOverride) {
 		return true
 	}
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	if sfs == "same-origin" {
 		return isSameOriginSubresourceEmbed(rc)
 	}
-	// If Origin was present, isCrossOriginBody already verified it matches the target origin.
+	// If Origin was present, isCrossOriginBodyWithScheme already verified it matches the target origin.
 	if strings.TrimSpace(rc.Headers["origin"]) != "" {
 		return false
 	}
-	reqScheme := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
+	reqScheme := strings.ToLower(strings.TrimSpace(cmp.Or(schemeOverride, rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
 	reqAuthority := strings.TrimSpace(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	ref := strings.TrimSpace(rc.Headers["referer"])
 	if ref != "" {
@@ -1252,13 +1265,13 @@ func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
 	return strings.Contains(ua, "Mozilla/") && classifyUA(ua) == uaKindNone
 }
 
-// isCrossOriginBody reports whether browser fetch metadata (Sec-Fetch-Site / Origin) indicates a
-// cross-origin or ambiguous-origin request. For cross-session body replays, this conservatively
-// withholds session shadowing to prevent cross-site browser <form>/simple-POST CSRF self-shadowing;
-// scripted agents that forge Sec-Fetch-Site/Origin still emit canary_token_replay telemetry
-// (defense.canary_enforced=false) and passive IP taint, while header and same-session replays
-// remain unconditionally session-enforced.
-func isCrossOriginBody(rc *RequestContext) bool {
+// isCrossOriginBodyWithScheme reports whether browser fetch metadata (Sec-Fetch-Site / Origin)
+// indicates a cross-origin or ambiguous-origin request. For cross-session body replays, this
+// conservatively withholds session shadowing to prevent cross-site browser <form>/simple-POST CSRF
+// self-shadowing; scripted agents that forge Sec-Fetch-Site/Origin still emit canary_token_replay
+// telemetry (defense.canary_enforced=false) and passive IP taint, while header and same-session
+// replays remain unconditionally session-enforced.
+func isCrossOriginBodyWithScheme(rc *RequestContext, schemeOverride string) bool {
 	sfs := strings.ToLower(strings.TrimSpace(rc.Headers["sec-fetch-site"]))
 	switch sfs {
 	case "same-origin":
@@ -1281,7 +1294,7 @@ func isCrossOriginBody(rc *RequestContext) bool {
 	if !ok {
 		return true
 	}
-	reqScheme := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
+	reqScheme := strings.ToLower(strings.TrimSpace(cmp.Or(schemeOverride, rc.Headers[":scheme"], rc.Headers["x-forwarded-proto"])))
 	reqAuthority := strings.TrimSpace(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	if (reqScheme != "http" && reqScheme != "https") || reqAuthority == "" {
 		// Ambiguous browser origin metadata stays observation-only for cross-session body replays.

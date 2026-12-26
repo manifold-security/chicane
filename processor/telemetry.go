@@ -122,6 +122,11 @@ func (s *Server) incDecoyVHostHit() {
 	s.metrics.incDeception("decoy_vhost")
 }
 
+func (s *Server) incPhantomOriginHit() {
+	s.stats.PhantomOriginHits.Add(1)
+	s.metrics.incDeception("phantom_origin")
+}
+
 func (s *Server) incCrossPolicyTaint(sourcePolicy string) {
 	s.stats.CrossPolicyTaints.Add(1)
 	if sourcePolicy == "" {

@@ -160,7 +160,7 @@ func (s *Server) handleRequestHeaders(
 
 	// Static-asset fast path: record subresource hit for human browser detection, then return
 	// immediately without walking security stages or emitting request logs (<5µs).
-	if rc.IsStatic && !rc.IsProtected && rc.EntityRoute == nil && !s.pol.DecoyVHost.Enabled {
+	if rc.IsStatic && !rc.IsProtected && rc.EntityRoute == nil && !s.pol.DecoyVHost.Enabled && !s.hasActivePhantomDecision(rc) {
 		if len(s.syntheticAuthTraps) > 0 && s.syntheticAuthStage != nil && hasSyntheticAuthCandidate(rc) {
 			if rc.Headers["x-kya-signature"] != "" && s.kyaStage != nil {
 				_ = s.kyaStage.OnRequestHeaders(rc)
@@ -407,10 +407,16 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	// fail closed and remain protected.
 	if rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed {
 		if classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly {
-			// Resolve deferred KYA verification first, then run canary-token replay (covers
+			// Resolve deferred KYA verification first, enforce any KYA-deferred ModeBlock phantom
+			// decision if verification did not grant bypass, then run canary-token replay (covers
 			// both KYA-deferred headers/query and GraphQL variable body replays).
 			if rc.KYABodySHA256 != "" && s.kyaStage != nil {
 				if dec := s.kyaStage.OnRequestBody(rc); dec.Kind == DecisionBypass || dec.Kind == DecisionImmediate {
+					return dec
+				}
+			}
+			if s.decisionBusStage != nil {
+				if dec := s.decisionBusStage.OnRequestBody(rc); dec.Kind == DecisionBypass || dec.Kind == DecisionImmediate {
 					return dec
 				}
 			}
@@ -424,6 +430,13 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			}
 			rc.IsProtected = false
 			rc.EntityRoute = nil
+
+			// Phantom-quarantined callers never read through graphql_mutations_only to real origin.
+			if s.decoyVHostStage != nil && s.shouldServePhantomOrigin(rc) {
+				if dec := s.decoyVHostStage.OnRequestBody(rc); dec.Kind == DecisionImmediate || dec.Kind == DecisionBypass {
+					return dec
+				}
+			}
 
 			// The read goes on to the origin, unless no rule read its URL.
 			return s.urlLimitStage.OnRequestBody(rc)

@@ -66,8 +66,19 @@ func (p *PolicySubset) Validate() error {
 	if err := validateSessionEdgeHeader("identity_header", p.Session.IdentityHeader); err != nil {
 		return err
 	}
+	if err := validateSessionEdgeHeader("credential_header", p.Session.CredentialHeader); err != nil {
+		return err
+	}
 	if p.Session.ASNHeader != "" && p.Session.IdentityHeader != "" && strings.EqualFold(p.Session.ASNHeader, p.Session.IdentityHeader) {
 		return errors.New("session.asn_header and session.identity_header must be distinct headers")
+	}
+	if p.Session.CredentialHeader != "" {
+		if p.Session.ASNHeader != "" && strings.EqualFold(p.Session.CredentialHeader, p.Session.ASNHeader) {
+			return errors.New("session.credential_header and session.asn_header must be distinct headers")
+		}
+		if p.Session.IdentityHeader != "" && strings.EqualFold(p.Session.CredentialHeader, p.Session.IdentityHeader) {
+			return errors.New("session.credential_header and session.identity_header must be distinct headers")
+		}
 	}
 	if fp := p.Session.CDNFormProof; fp.Enabled {
 		fpHdr := strings.ToLower(cmp.Or(strings.TrimSpace(fp.HeaderName), defaultCDNProofHeaderName))
@@ -75,6 +86,7 @@ func (p *PolicySubset) Validate() error {
 		for _, pair := range []struct{ field, val string }{
 			{"asn_header", p.Session.ASNHeader},
 			{"identity_header", p.Session.IdentityHeader},
+			{"credential_header", p.Session.CredentialHeader},
 		} {
 			if pair.val == "" {
 				continue
@@ -410,6 +422,40 @@ func (p *PolicySubset) Validate() error {
 			seenTargets[trimmed] = struct{}{}
 		}
 	}
+	if po := p.PhantomOrigin; po.Enabled || po.AutoOnTaint || po.TTLSeconds != 0 || po.SiteName != "" || po.LandingHTML != "" {
+		if po.Enabled && p.DecoyVHost.Enabled {
+			return errors.New("phantom_origin.enabled and decoy_vhost.enabled are mutually exclusive (decoy_vhost already serves all routes locally)")
+		}
+		if po.AutoOnTaint && !po.Enabled {
+			return errors.New("phantom_origin.auto_on_taint requires phantom_origin.enabled: true")
+		}
+		if po.TTLSeconds != 0 && !po.Enabled {
+			return errors.New("phantom_origin.ttl_seconds requires phantom_origin.enabled: true")
+		}
+		if utf8.RuneCountInString(strings.TrimSpace(po.SiteName)) > maxDecoyVHostSiteNameLen {
+			return fmt.Errorf("phantom_origin.site_name length %d exceeds maximum of %d characters", utf8.RuneCountInString(strings.TrimSpace(po.SiteName)), maxDecoyVHostSiteNameLen)
+		}
+		if len(po.LandingHTML) > maxDecoyVHostLandingBytes {
+			return fmt.Errorf("phantom_origin.landing_html size %d exceeds maximum of %d bytes", len(po.LandingHTML), maxDecoyVHostLandingBytes)
+		}
+		if po.TTLSeconds != 0 && (po.TTLSeconds < minDecoyVHostTaintTTL || po.TTLSeconds > maxDecoyVHostTaintTTL) {
+			return fmt.Errorf("phantom_origin.ttl_seconds %d must be between %d and %d", po.TTLSeconds, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL)
+		}
+	}
+	if !p.PhantomOrigin.Enabled {
+		for i, r := range p.Rules {
+			if r.Quarantine == CELQuarantinePhantom {
+				return fmt.Errorf("rules[%d] (%q) quarantine %q requires phantom_origin.enabled: true", i, r.ID, CELQuarantinePhantom)
+			}
+		}
+	}
+	if strings.TrimSpace(p.Session.CredentialHeader) == "" {
+		for i, r := range p.Rules {
+			if r.Quarantine == CELQuarantineCredential {
+				return fmt.Errorf("rules[%d] (%q) quarantine %q requires session.credential_header", i, r.ID, CELQuarantineCredential)
+			}
+		}
+	}
 	if p.Thresholds.Tier2Confirm != nil {
 		tc := *p.Thresholds.Tier2Confirm
 		if math.IsNaN(tc) || math.IsInf(tc, 0) || tc <= 0 || tc > 1.0 {
@@ -677,8 +723,14 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) intent_probe.%s %q must be a valid MIME media type (type/subtype)", i, d.ID, ctField.name, ctField.val)
 				}
 			}
+			if sc := strings.TrimSpace(ipCfg.Scheme); sc != "" && sc != "http" && sc != "https" {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.scheme %q must be 'http' or 'https'", i, d.ID, ipCfg.Scheme)
+			}
 			if dh := strings.TrimSpace(ipCfg.DefaultHost); dh != "" && !isValidIntentProbeHost(dh) {
 				return fmt.Errorf("decoys[%d] (%q) intent_probe.default_host %q must be a valid host/authority (1..%d chars of [A-Za-z0-9.-:\\[\\]])", i, d.ID, dh, maxIntentProbeHostLen)
+			}
+			if ipCfg.AllowUnboundDisclosure && (!ipCfg.CatchAllVHost || !p.DecoyVHost.Enabled) {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.allow_unbound_disclosure requires intent_probe.catch_all_vhost: true and decoy_vhost.enabled: true", i, d.ID)
 			}
 			if ipCfg.CatchAllVHost {
 				if !p.DecoyVHost.Enabled {
@@ -1766,6 +1818,9 @@ func policyHeaderConflict(p *PolicySubset, lowerHdr string) string {
 	}
 	if p.Session.IdentityHeader != "" && lowerHdr == strings.ToLower(strings.TrimSpace(p.Session.IdentityHeader)) {
 		return "session.identity_header"
+	}
+	if p.Session.CredentialHeader != "" && lowerHdr == strings.ToLower(strings.TrimSpace(p.Session.CredentialHeader)) {
+		return "session.credential_header"
 	}
 	checkExtract := func(ex *EntityExtractSpec, scope string) string {
 		if ex == nil {

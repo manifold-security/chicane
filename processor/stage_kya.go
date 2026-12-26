@@ -216,15 +216,19 @@ type MonitorBypassStage struct{ srv *Server }
 
 func (s *MonitorBypassStage) Name() string { return "monitor_bypass" }
 
-func (s *MonitorBypassStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if rc == nil || !rc.MonitorVerified || rc.SuspiciousPath || rc.IsProtected {
-		return Decision{Kind: DecisionContinue}
+func (s *Server) isMonitorBypassEligible(rc *RequestContext) bool {
+	if s == nil || rc == nil || !rc.MonitorVerified || rc.SuspiciousPath || rc.IsProtected {
+		return false
 	}
 	if rc.RawMethod != http.MethodGet && rc.RawMethod != http.MethodHead {
-		return Decision{Kind: DecisionContinue}
+		return false
 	}
 	rawPathPart, _, _ := strings.Cut(rc.RawPath, "?")
-	if rawPathPart != rc.Path || !s.srv.isMonitorAllowedPath(rc.Path) {
+	return rawPathPart == rc.Path && s.isMonitorAllowedPath(rc.Path)
+}
+
+func (s *MonitorBypassStage) OnRequestHeaders(rc *RequestContext) Decision {
+	if !s.srv.isMonitorBypassEligible(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.ActiveDecision != nil || rc.CanaryTripped || rc.CanaryReplayObserved || s.srv.isShadowed(rc.SessionHash) {

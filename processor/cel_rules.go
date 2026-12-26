@@ -76,11 +76,17 @@ type CELRuleSpec struct {
 	When    string `json:"when"`
 }
 
-// CELQuarantine names what a shadow rule keeps diverting after it fires.
+// CELQuarantine names what a shadow/decoy/labyrinth rule keeps diverting after it fires.
 type CELQuarantine string
 
-// CELQuarantineSession keeps the matching session shadowed.
-const CELQuarantineSession CELQuarantine = "session"
+const (
+	// CELQuarantineSession keeps the matching cookie-bound session shadowed.
+	CELQuarantineSession CELQuarantine = "session"
+	// CELQuarantineCredential publishes a ScopeCredential shadow decision for the configured credential header.
+	CELQuarantineCredential CELQuarantine = "credential"
+	// CELQuarantinePhantom publishes same-host ActionPhantom cutoff for the cookie-bound session and/or credential.
+	CELQuarantinePhantom CELQuarantine = "phantom"
+)
 
 type compiledCELRule struct {
 	spec             CELRuleSpec
@@ -106,6 +112,8 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("is_protected", cel.BoolType),
 		cel.Variable("form_rendered", cel.BoolType),
 		cel.Variable("session_cookie_bound", cel.BoolType),
+		cel.Variable("has_credential", cel.BoolType),
+		cel.Variable("credential_hash", cel.StringType),
 		cel.Variable("canary_tripped", cel.BoolType),
 		cel.Variable("static_count", cel.IntType),
 		cel.Variable("dynamic_count", cel.IntType),
@@ -237,8 +245,10 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			default:
 				return nil, fmt.Errorf("rules[%d] (%q) quarantine is only valid when action is %q, %q, or %q", i, id, CELActionShadow, CELActionDecoy, CELActionLabyrinth)
 			}
-			if spec.Quarantine != CELQuarantineSession {
-				return nil, fmt.Errorf("rules[%d] (%q) has unsupported quarantine %q (expected %q)", i, id, spec.Quarantine, CELQuarantineSession)
+			switch spec.Quarantine {
+			case CELQuarantineSession, CELQuarantineCredential, CELQuarantinePhantom:
+			default:
+				return nil, fmt.Errorf("rules[%d] (%q) has unsupported quarantine %q (expected %q, %q, or %q)", i, id, spec.Quarantine, CELQuarantineSession, CELQuarantineCredential, CELQuarantinePhantom)
 			}
 		}
 		if spec.TaintIP {
@@ -383,6 +393,8 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"is_protected":                  rc.IsProtected,
 		"form_rendered":                 rc.FormRendered,
 		"session_cookie_bound":          rc.SessionCookieBound,
+		"has_credential":                rc.CredentialHash != "",
+		"credential_hash":               rc.CredentialHash,
 		"canary_tripped":                rc.CanaryTripped,
 		"static_count":                  int64(rc.StaticCount),
 		"dynamic_count":                 int64(rc.DynamicCount),
@@ -943,12 +955,11 @@ func (s *CELRuleStage) blockLabyrinthMatch(rc *RequestContext, ruleID string) De
 	return s.srv.blockDecision(rc, ruleID, "cel_rule_labyrinth")
 }
 
-// quarantine marks the session shadowed when a quarantining rule fires, as the detection
-// stages do. Without it only the matching request is diverted, and a retry with a variant
-// the rule misses reaches the origin.
+// quarantine marks the session or credential shadowed (or cut off via same-host phantom origin)
+// when a quarantining rule fires, so follow-up requests that miss the rule remain diverted.
 func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
 	// MatchedCELAction is cleared for allowlisted scanners; observe mode never enforces.
-	if spec.Quarantine != CELQuarantineSession || !rc.Mode.keepsFromOrigin() {
+	if spec.Quarantine == "" || !rc.Mode.keepsFromOrigin() {
 		return
 	}
 	switch rc.MatchedCELAction {
@@ -960,14 +971,17 @@ func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
 	if rc.KYABodySHA256 != "" {
 		return
 	}
-	// Without the cookie the session is keyed by IP and User-Agent, which unrelated clients
-	// can share: one of them tripping the rule must not shadow the others.
-	if !rc.SessionCookieBound {
-		return
-	}
 	// Another site can make a visitor's browser send the matching request with their cookie,
 	// so quarantine under the same proof of origin the canary decoys ask for.
 	if isCrossOriginRequest(rc) || isMetadataAmbiguousBrowserGET(rc) {
+		return
+	}
+
+	hasCookie := rc.SessionCookieBound && rc.SessionHash != ""
+	hasCred := rc.CredentialHash != ""
+	if (spec.Quarantine == CELQuarantineSession && !hasCookie) ||
+		(spec.Quarantine == CELQuarantineCredential && !hasCred) ||
+		(spec.Quarantine == CELQuarantinePhantom && !hasCookie && !hasCred) {
 		return
 	}
 
@@ -983,7 +997,76 @@ func (s *CELRuleStage) quarantine(rc *RequestContext, spec CELRuleSpec) {
 			sh.mu.Unlock()
 		}
 	}
-	s.srv.markShadowed(rc.SessionHash)
+
+	now := time.Now()
+	reason := sanitizeLogValue("cel_quarantine:"+spec.ID, maxDecisionReasonLen)
+	switch spec.Quarantine {
+	case CELQuarantineSession:
+		if s.srv.pol.PhantomOrigin.Enabled && s.srv.pol.PhantomOrigin.AutoOnTaint {
+			// Publish ONLY a session-scoped ActionPhantom decision so quarantine: session never
+			// widens to a shared service credential carried on the same request.
+			ttl := s.srv.pol.PhantomOrigin.effectiveTTL()
+			_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+				Scope:     ScopeSession,
+				Value:     rc.SessionHash,
+				Action:    ActionPhantom,
+				ActorType: rc.Actor.Class,
+				Reason:    reason,
+				Source:    "cel_quarantine_session_phantom",
+				ExpiresAt: now.Add(ttl).Unix(),
+			}, now)
+		} else {
+			s.srv.markShadowed(rc.SessionHash)
+		}
+	case CELQuarantineCredential:
+		action := ActionShadow
+		if s.srv.pol.PhantomOrigin.Enabled && s.srv.pol.PhantomOrigin.AutoOnTaint {
+			action = ActionPhantom
+		}
+		ttl := s.srv.decisions.defaultTTL
+		if s.srv.pol.PhantomOrigin.Enabled {
+			ttl = s.srv.pol.PhantomOrigin.effectiveTTL()
+		}
+		_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+			Scope:     ScopeCredential,
+			Value:     rc.CredentialHash,
+			Action:    action,
+			ActorType: rc.Actor.Class,
+			Reason:    reason,
+			Source:    "cel_quarantine",
+			ExpiresAt: now.Add(ttl).Unix(),
+		}, now)
+	case CELQuarantinePhantom:
+		if !s.srv.pol.PhantomOrigin.Enabled {
+			return
+		}
+		// Rely on the expiring ActionPhantom decision (via DecisionRequiresShadow) without writing
+		// the legacy 30-minute sliding shadow marker so short phantom_origin.ttl_seconds is honored.
+		ttl := s.srv.pol.PhantomOrigin.effectiveTTL()
+		expUnix := now.Add(ttl).Unix()
+		if hasCookie {
+			_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+				Scope:     ScopeSession,
+				Value:     rc.SessionHash,
+				Action:    ActionPhantom,
+				ActorType: rc.Actor.Class,
+				Reason:    reason,
+				Source:    "cel_quarantine_phantom",
+				ExpiresAt: expUnix,
+			}, now)
+		}
+		if hasCred {
+			_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+				Scope:     ScopeCredential,
+				Value:     rc.CredentialHash,
+				Action:    ActionPhantom,
+				ActorType: rc.Actor.Class,
+				Reason:    reason,
+				Source:    "cel_quarantine_phantom",
+				ExpiresAt: expUnix,
+			}, now)
+		}
+	}
 }
 
 func (s *CELRuleStage) taintIP(rc *RequestContext, spec CELRuleSpec) {

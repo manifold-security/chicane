@@ -87,8 +87,8 @@
           },
           "quarantine": {
             "type": "string",
-            "enum": ["session"],
-            "description": "Keep the matching cookie-bound session shadowed (and recon-tainted on decoy/labyrinth rules) after the rule fires, so follow-up requests that no longer match the rule are still diverted."
+            "enum": ["session", "credential", "phantom"],
+            "description": "Keep the matching cookie-bound session or configured credential diverted after the rule fires (`session` shadows the session, `credential` publishes a ScopeCredential shadow decision, and `phantom` publishes same-host ActionPhantom cutoff for the session and/or credential)."
           },
           "taint_ip": {
             "type": "boolean",
@@ -514,6 +514,11 @@
                 "pattern": "^[A-Za-z0-9_-]+$",
                 "not": { "pattern": "^[Bb][Ii][Nn][Dd]$" }
               },
+              "scheme": {
+                "type": "string",
+                "enum": ["http", "https"],
+                "description": "Optional canonical external scheme for advertised {{CALLBACK_URL}} / {{SCHEME}} values when TLS terminates upstream (e.g. CloudFront + AWS NLB terminateAtNlb)."
+              },
               "bait_content_type": {
                 "type": "string",
                 "minLength": 1,
@@ -547,6 +552,10 @@
               },
               "log_intent_text": {
                 "type": "boolean"
+              },
+              "allow_unbound_disclosure": {
+                "type": "boolean",
+                "default": false
               }
             }
           }

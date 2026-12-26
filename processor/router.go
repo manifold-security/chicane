@@ -259,6 +259,11 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 					tgt.AcceptExternalIPTaint(ip, srcName, reason, taintTTL)
 				}
 			}
+			srcSrv.onCrossPolicyCredentialTaint = func(rawCred, reason string) {
+				for _, tgt := range targets {
+					tgt.AcceptExternalCredentialTaint(rawCred, srcName, reason, taintTTL)
+				}
+			}
 		}
 	}
 
@@ -457,6 +462,9 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 		}
 		if srv.pol.DecoyVHost.Enabled {
 			return fmt.Errorf("policy %q enables decoy_vhost zero-upstream serving, which is incompatible with forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+		}
+		if srv.pol.PhantomOrigin.Enabled {
+			return fmt.Errorf("policy %q enables phantom_origin same-host cutoff serving, which is incompatible with forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
 		}
 		if srv.originVerifyHeader != "" {
 			return fmt.Errorf("policy %q configures session.cloudfront_origin_verify_header (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use extproc serve or extproc proxy)", srv.pol.Name, srv.originVerifyHeader)

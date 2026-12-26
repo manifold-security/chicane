@@ -141,6 +141,13 @@
           "pattern": "^[A-Za-z0-9_-]+$",
           "description": "Opt-in ingress-attested header carrying an authenticated account or API key identifier (e.g. x-authenticated-user or x-api-key-id) for per-identity swarm breadth tracking across rotating proxy IPs. Enable only when your auth proxy overwrites this header."
         },
+        "credential_header": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 64,
+          "pattern": "^[A-Za-z0-9_-]+$",
+          "description": "Optional HTTP header carrying a Bearer/API token (e.g. authorization or x-api-key) pseudonymized with the policy HMAC salt for credential-scoped DecisionBus containment, rotating-proxy intent_probe binding, and AttackerIntelRecord revocation hints (raw secrets are never stored or logged)."
+        },
         "ipv6_slash64_bucketing": {
           "type": "boolean",
           "default": false,
@@ -494,8 +501,8 @@
           },
           "quarantine": {
             "type": "string",
-            "enum": ["session"],
-            "description": "Keep the matching cookie-bound session shadowed (and recon-tainted on decoy/labyrinth rules) after the rule fires, so follow-up requests that no longer match the rule are still diverted."
+            "enum": ["session", "credential", "phantom"],
+            "description": "Keep the matching cookie-bound session or configured credential diverted after the rule fires (`session` shadows the session, `credential` publishes a ScopeCredential shadow decision, and `phantom` publishes same-host ActionPhantom cutoff for the session and/or credential)."
           },
           "taint_ip": {
             "type": "boolean",
@@ -1023,6 +1030,11 @@
                 "pattern": "^[A-Za-z0-9_-]+$",
                 "not": { "pattern": "^[Bb][Ii][Nn][Dd]$" }
               },
+              "scheme": {
+                "type": "string",
+                "enum": ["http", "https"],
+                "description": "Optional canonical external scheme for advertised {{CALLBACK_URL}} / {{SCHEME}} values when TLS terminates upstream (e.g. CloudFront + AWS NLB terminateAtNlb)."
+              },
               "bait_content_type": {
                 "type": "string",
                 "minLength": 1,
@@ -1056,6 +1068,11 @@
               },
               "log_intent_text": {
                 "type": "boolean"
+              },
+              "allow_unbound_disclosure": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt-in on dedicated zero-user catch_all_vhost decoys so a worker that strips bind= or rotates IPs between Stage 1 and Stage 2 still classifies as ai_agent and logs opted-in intent text without enforcing unverified cross-policy IP taint."
               }
             }
           }
@@ -1322,6 +1339,31 @@
           "items": { "type": "string", "minLength": 1, "maxLength": 128 }
         },
         "taint_ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 1800
+        }
+      }
+    },
+    "phantom_origin": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Same-hostname post-taint full-origin cutoff on a real-upstream policy. Confirmed quarantined cookie sessions or credentials (never bare NAT IPs) keep hitting interactive traps and stateful_shadow_crud while every remaining unmatched route on the same hostname is served locally so 0% of requests reach the real origin.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "site_name": { "type": "string", "maxLength": 80 },
+        "landing_html": {
+          "type": "string",
+          "maxLength": 65536,
+          "description": "Optional custom portal HTML served on / and /login to phantom-quarantined callers."
+        },
+        "auto_on_taint": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, confirmed origin-verified decoy hits, canary replays, and intent_probe disclosures automatically publish ActionPhantom for the caller's cookie-bound session and/or configured credential."
+        },
+        "ttl_seconds": {
           "type": "integer",
           "minimum": 60,
           "maximum": 86400,

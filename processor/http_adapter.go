@@ -219,7 +219,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 
 	s.updateSessionTelemetry(rc)
 
-	if rc.IsStatic && !rc.IsProtected && rc.EntityRoute == nil && !s.pol.DecoyVHost.Enabled {
+	if rc.IsStatic && !rc.IsProtected && rc.EntityRoute == nil && !s.pol.DecoyVHost.Enabled && !s.hasActivePhantomDecision(rc) {
 		if len(s.syntheticAuthTraps) > 0 && s.syntheticAuthStage != nil && hasSyntheticAuthCandidate(rc) {
 			if rc.Headers["x-kya-signature"] != "" && s.kyaStage != nil {
 				_ = s.kyaStage.OnRequestHeaders(rc)

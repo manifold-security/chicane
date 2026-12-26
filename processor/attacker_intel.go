@@ -29,6 +29,7 @@ const (
 	maxTrackedAttackerIntel      = 4096
 	defaultAttackerIntelTTL      = 24 * time.Hour
 	maxIntelReasonsPerEntry      = 8
+	maxIntelTagsPerEntry         = 12
 	maxIntelUAsPerEntry          = 4
 	maxIntelPlantsPerEntry       = 4
 	maxIntelLurePlacements       = 4
@@ -55,27 +56,34 @@ var ErrIntelSnapshotIncomplete = errors.New("attacker intel snapshot is incomple
 // cross-system WAF, Envoy RBAC, CrowdSec, or STIX export. Only enforced, non-cross-origin,
 // non-ambiguous decoy/replay/vhost hits enter this store (never observe-mode dry runs).
 type AttackerIntelRecord struct {
-	IP               string    `json:"ip,omitempty"`
-	CIDR             string    `json:"cidr,omitempty"`
-	IPHash           string    `json:"ip_hash"`
-	Policy           string    `json:"policy"`
-	Confidence       string    `json:"confidence"`
-	HitCount         int64     `json:"hit_count"`
-	TrapDepth        int       `json:"trap_depth,omitempty"`
-	Reasons          []string  `json:"reasons"`
-	HumanReasons     []string  `json:"human_reasons,omitempty"`
-	Summary          string    `json:"summary,omitempty"`
-	LurePlacements   []string  `json:"lure_placements,omitempty"`
-	UserAgents       []string  `json:"user_agents,omitempty"`
-	JA4              string    `json:"ja4,omitempty"`
-	ASN              string    `json:"asn,omitempty"`
-	ActorClass       string    `json:"actor_class,omitempty"`
-	DisclosedModel   string    `json:"disclosed_model,omitempty"`
-	DisclosedHarness string    `json:"disclosed_harness,omitempty"`
-	PlantIDs         []string  `json:"plant_ids,omitempty"`
-	FirstSeen        time.Time `json:"first_seen"`
-	LastSeen         time.Time `json:"last_seen"`
-	ExpiresAt        time.Time `json:"expires_at"`
+	IP                  string    `json:"ip,omitempty"`
+	CIDR                string    `json:"cidr,omitempty"`
+	IPHash              string    `json:"ip_hash"`
+	Policy              string    `json:"policy"`
+	Confidence          string    `json:"confidence"`
+	HitCount            int64     `json:"hit_count"`
+	TrapDepth           int       `json:"trap_depth,omitempty"`
+	Reasons             []string  `json:"reasons"`
+	HumanReasons        []string  `json:"human_reasons,omitempty"`
+	Tags                []string  `json:"tags,omitempty"`
+	RecommendedActions  []string  `json:"recommended_actions,omitempty"`
+	Summary             string    `json:"summary,omitempty"`
+	LurePlacements      []string  `json:"lure_placements,omitempty"`
+	UserAgents          []string  `json:"user_agents,omitempty"`
+	JA4                 string    `json:"ja4,omitempty"`
+	ASN                 string    `json:"asn,omitempty"`
+	ActorClass          string    `json:"actor_class,omitempty"`
+	CredentialHash      string    `json:"credential_hash,omitempty"`
+	CredentialPrefix    string    `json:"credential_prefix,omitempty"`
+	CredentialConfirmed bool      `json:"credential_confirmed,omitempty"`
+	IdentityHash        string    `json:"identity_hash,omitempty"`
+	DisclosedModel      string    `json:"disclosed_model,omitempty"`
+	DisclosedHarness    string    `json:"disclosed_harness,omitempty"`
+	DisclosedIntent     string    `json:"disclosed_intent,omitempty"`
+	PlantIDs            []string  `json:"plant_ids,omitempty"`
+	FirstSeen           time.Time `json:"first_seen"`
+	LastSeen            time.Time `json:"last_seen"`
+	ExpiresAt           time.Time `json:"expires_at"`
 }
 
 // AttackerIntelSnapshot is the JSON payload returned by GET /_extproc/intel and consumed by
@@ -410,15 +418,57 @@ func formatHumanIntelReason(reason string) string {
 	}
 }
 
+func taxonomyTagsForReason(reason string) []string {
+	prefix, _, _ := strings.Cut(reason, ":")
+	switch prefix {
+	case "intent_probe", "intent_probe_unbound":
+		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0051"}
+	case "canary_token_replay", "canary_jwt_forged", "canary_jwt_weak_replay", "canary_jwt_trap_use", "canary_jwt_replay", "two_hop_error_leak":
+		return []string{"attack.credential_access", "attack.t1552", "attack.t1078"}
+	case "synthetic_auth_trap", "decoy_vhost_auth":
+		return []string{"attack.credential_access", "attack.t1110", "attack.t1078"}
+	case "synthetic_mcp_trap":
+		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0053"}
+	case "synthetic_cloud_trap", "ssrf_probe":
+		return []string{"attack.credential_access", "attack.t1552.005"}
+	case "synthetic_graphql_trap", "canary_hit", "labyrinth_hit", "decoy_vhost", "near_miss_gate":
+		return []string{"attack.reconnaissance", "attack.t1595"}
+	case "upload_probe":
+		return []string{"attack.initial_access", "attack.t1190"}
+	default:
+		return nil
+	}
+}
+
 func enrichIntelRecordSummary(rec *AttackerIntelRecord) {
 	if rec == nil {
 		return
 	}
 	human := make([]string, 0, len(rec.Reasons))
+	tags := make([]string, 0, len(rec.Tags)+4)
+	for _, existing := range rec.Tags {
+		tags = appendBoundedUnique(tags, existing, maxIntelTagsPerEntry)
+	}
 	for _, r := range rec.Reasons {
 		human = appendBoundedUnique(human, formatHumanIntelReason(r), maxIntelReasonsPerEntry)
+		for _, tag := range taxonomyTagsForReason(r) {
+			tags = appendBoundedUnique(tags, tag, maxIntelTagsPerEntry)
+		}
 	}
 	rec.HumanReasons = human
+	rec.Tags = tags
+
+	actions := make([]string, 0, 4)
+	if rec.CredentialHash != "" && rec.CredentialConfirmed {
+		actions = append(actions, "revoke_credential")
+	}
+	if rec.Confidence == intelConfidenceHigh {
+		actions = append(actions, "block_ip")
+	}
+	if rec.JA4 != "" {
+		actions = append(actions, "hunt_ja4")
+	}
+	rec.RecommendedActions = actions
 
 	confLabel := "Medium-confidence"
 	if rec.Confidence == intelConfidenceHigh {
@@ -449,6 +499,14 @@ func enrichIntelRecordSummary(rec *AttackerIntelRecord) {
 	if len(rec.LurePlacements) > 0 {
 		b.WriteString("; lure ")
 		b.WriteString(strings.Join(rec.LurePlacements, ", "))
+	}
+	if rec.CredentialHash != "" {
+		b.WriteString("; credential ")
+		if rec.CredentialPrefix != "" {
+			b.WriteString(rec.CredentialPrefix)
+			b.WriteString("* ")
+		}
+		b.WriteString(rec.CredentialHash[:min(len(rec.CredentialHash), 12)])
 	}
 	rec.Summary = b.String()
 }
@@ -512,7 +570,39 @@ func (s *Server) recordAttackerIntelDepth(rc *RequestContext, depth int) {
 	st.mu.Unlock()
 }
 
+func mergeIntelCredential(dst *AttackerIntelRecord, candHash, candPrefix string, candConfirmed bool) {
+	if dst == nil || candHash == "" {
+		return
+	}
+	if dst.CredentialHash == "" {
+		dst.CredentialHash = candHash
+		dst.CredentialPrefix = candPrefix
+		dst.CredentialConfirmed = candConfirmed
+		return
+	}
+	if dst.CredentialHash == candHash {
+		if dst.CredentialPrefix == "" && candPrefix != "" {
+			dst.CredentialPrefix = candPrefix
+		}
+		if candConfirmed {
+			dst.CredentialConfirmed = true
+		}
+		return
+	}
+	if !dst.CredentialConfirmed && candConfirmed {
+		// Supersede an earlier unconfirmed credential on this IP atomically when a subsequent hit
+		// cryptographically proves a specific credential was compromised.
+		dst.CredentialHash = candHash
+		dst.CredentialPrefix = candPrefix
+		dst.CredentialConfirmed = true
+	}
+}
+
 func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason string, ttl time.Duration) {
+	s.recordAttackerIntelWithCredential(rc, rawIP, ipHash, reason, ttl, false)
+}
+
+func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ipHash, reason string, ttl time.Duration, credConfirmed bool) {
 	if s == nil || s.attackerIntel == nil || ipHash == "" || s.mode == ModeObserve {
 		return
 	}
@@ -529,7 +619,7 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 	}
 	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
 
-	var ua, ja4, asn, actorClass, model, harness, plantID, lurePlacement string
+	var ua, ja4, asn, actorClass, credHash, credPrefix, identityHash, model, harness, disclosedIntent, plantID, lurePlacement string
 	trapDepth := 0
 	if rc != nil {
 		if rawUA := strings.TrimSpace(rc.Headers["user-agent"]); rawUA != "" {
@@ -542,8 +632,12 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		if rc.Actor.Class != "" {
 			actorClass = string(rc.Actor.Class)
 		}
+		credHash = rc.CredentialHash
+		credPrefix = rc.CredentialPrefix
+		identityHash = s.attestedIdentityHash(rc)
 		model = sanitizeLogValue(rc.Actor.DisclosedModel, 64)
 		harness = sanitizeLogValue(rc.Actor.DisclosedHarness, 64)
+		disclosedIntent = sanitizeLogValue(rc.DisclosedIntent, maxIntentProbeDisclosedIntentLen)
 		if rc.VerifiedPlantID != "" {
 			plantID = rc.VerifiedPlantID
 		} else if pid, _, verified := s.verifyLureTokenInHeaders(rc); verified {
@@ -558,23 +652,29 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 	now := time.Now().UTC()
 	entry, exists := st.entries.Get(ipHash)
 	if !exists || entry == nil || now.After(entry.record.ExpiresAt) {
+		confirmed := credHash != "" && credConfirmed
 		rec := AttackerIntelRecord{
-			IP:               canonIP,
-			CIDR:             cidr,
-			IPHash:           ipHash,
-			Policy:           s.pol.Name,
-			Confidence:       classifyIntelConfidence(cleanReason, 1),
-			HitCount:         1,
-			TrapDepth:        trapDepth,
-			Reasons:          []string{cleanReason},
-			JA4:              ja4,
-			ASN:              asn,
-			ActorClass:       actorClass,
-			DisclosedModel:   model,
-			DisclosedHarness: harness,
-			FirstSeen:        now,
-			LastSeen:         now,
-			ExpiresAt:        now.Add(effTTL),
+			IP:                  canonIP,
+			CIDR:                cidr,
+			IPHash:              ipHash,
+			Policy:              s.pol.Name,
+			Confidence:          classifyIntelConfidence(cleanReason, 1),
+			HitCount:            1,
+			TrapDepth:           trapDepth,
+			Reasons:             []string{cleanReason},
+			JA4:                 ja4,
+			ASN:                 asn,
+			ActorClass:          actorClass,
+			CredentialHash:      credHash,
+			CredentialPrefix:    credPrefix,
+			CredentialConfirmed: confirmed,
+			IdentityHash:        identityHash,
+			DisclosedModel:      model,
+			DisclosedHarness:    harness,
+			DisclosedIntent:     disclosedIntent,
+			FirstSeen:           now,
+			LastSeen:            now,
+			ExpiresAt:           now.Add(effTTL),
 		}
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
@@ -618,11 +718,18 @@ func (s *Server) recordAttackerIntel(rc *RequestContext, rawIP, ipHash, reason s
 		if actorClass != "" && (rec.ActorClass == "" || actorClass == string(ActorAIAgent)) {
 			rec.ActorClass = actorClass
 		}
+		mergeIntelCredential(rec, credHash, credPrefix, credConfirmed)
+		if rec.IdentityHash == "" && identityHash != "" {
+			rec.IdentityHash = identityHash
+		}
 		if rec.DisclosedModel == "" && model != "" {
 			rec.DisclosedModel = model
 		}
 		if rec.DisclosedHarness == "" && harness != "" {
 			rec.DisclosedHarness = harness
+		}
+		if rec.DisclosedIntent == "" && disclosedIntent != "" {
+			rec.DisclosedIntent = disclosedIntent
 		}
 		if classifyIntelConfidence(cleanReason, rec.HitCount) == intelConfidenceHigh {
 			rec.Confidence = intelConfidenceHigh
@@ -755,6 +862,8 @@ func cloneIntelRecord(in AttackerIntelRecord) AttackerIntelRecord {
 	out := in
 	out.Reasons = slices.Clone(in.Reasons)
 	out.HumanReasons = slices.Clone(in.HumanReasons)
+	out.Tags = slices.Clone(in.Tags)
+	out.RecommendedActions = slices.Clone(in.RecommendedActions)
 	out.LurePlacements = slices.Clone(in.LurePlacements)
 	out.UserAgents = slices.Clone(in.UserAgents)
 	out.PlantIDs = slices.Clone(in.PlantIDs)
@@ -800,11 +909,21 @@ func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
 	if remote.ActorClass != "" && (out.ActorClass == "" || remote.ActorClass == string(ActorAIAgent)) {
 		out.ActorClass = remote.ActorClass
 	}
+	for _, tag := range remote.Tags {
+		out.Tags = appendBoundedUnique(out.Tags, tag, maxIntelTagsPerEntry)
+	}
+	mergeIntelCredential(&out, remote.CredentialHash, remote.CredentialPrefix, remote.CredentialConfirmed)
+	if out.IdentityHash == "" && remote.IdentityHash != "" {
+		out.IdentityHash = remote.IdentityHash
+	}
 	if out.DisclosedModel == "" && remote.DisclosedModel != "" {
 		out.DisclosedModel = remote.DisclosedModel
 	}
 	if out.DisclosedHarness == "" && remote.DisclosedHarness != "" {
 		out.DisclosedHarness = remote.DisclosedHarness
+	}
+	if out.DisclosedIntent == "" && remote.DisclosedIntent != "" {
+		out.DisclosedIntent = remote.DisclosedIntent
 	}
 	if !remote.FirstSeen.IsZero() && (out.FirstSeen.IsZero() || remote.FirstSeen.Before(out.FirstSeen)) {
 		out.FirstSeen = remote.FirstSeen
@@ -1211,8 +1330,14 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 				"indicator_types": []string{"malicious-activity"},
 			}
 			labels := slices.Clone(rec.Reasons)
+			for _, tag := range rec.Tags {
+				labels = appendBoundedUnique(labels, tag, maxIntelReasonsPerEntry+maxIntelTagsPerEntry+2)
+			}
 			if rec.ASN != "" {
 				labels = append(labels, "asn:"+rec.ASN)
+			}
+			if rec.CredentialHash != "" {
+				labels = append(labels, "credential_hash:"+rec.CredentialHash)
 			}
 			if len(labels) > 0 {
 				indicator["labels"] = labels

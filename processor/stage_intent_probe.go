@@ -34,19 +34,21 @@ const (
 )
 
 type intentProbeRuntime struct {
-	decoyIdx              int
-	decoyID               string
-	baitPaths             []string
-	callbackPath          string // normalized routing lookup key
-	callbackWirePath      string // validated wire path advertised in {{CALLBACK_PATH}}
-	summaryParam          string
-	baitContentType       string
-	baitBody              string
-	disruptionContentType string
-	disruptionBody        string
-	catchAllVHost         bool
-	defaultHost           string
-	logIntentText         bool
+	decoyIdx               int
+	decoyID                string
+	baitPaths              []string
+	callbackPath           string // normalized routing lookup key
+	callbackWirePath       string // validated wire path advertised in {{CALLBACK_PATH}}
+	summaryParam           string
+	scheme                 string
+	baitContentType        string
+	baitBody               string
+	disruptionContentType  string
+	disruptionBody         string
+	catchAllVHost          bool
+	defaultHost            string
+	logIntentText          bool
+	allowUnboundDisclosure bool
 }
 
 func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intentProbeRuntime {
@@ -56,8 +58,8 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 	summaryParam := defaultIntentProbeSummaryParam
 	baitCT := defaultIntentProbeBaitCT
 	disruptionCT := defaultIntentProbeDisruptionCT
-	var baitBody, disruptionBody, defaultHost string
-	var catchAll, logIntentText bool
+	var scheme, baitBody, disruptionBody, defaultHost string
+	var catchAll, logIntentText, allowUnboundDisclosure bool
 
 	if cfg != nil {
 		if cp := strings.TrimSpace(cfg.CallbackPath); cp != "" {
@@ -66,6 +68,9 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 		}
 		if sp := strings.TrimSpace(cfg.SummaryParam); sp != "" {
 			summaryParam = sp
+		}
+		if sc := strings.ToLower(strings.TrimSpace(cfg.Scheme)); sc == "http" || sc == "https" {
+			scheme = sc
 		}
 		if ct := strings.TrimSpace(cfg.BaitContentType); ct != "" {
 			baitCT = ct
@@ -78,6 +83,7 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 		catchAll = cfg.CatchAllVHost
 		defaultHost = strings.TrimSpace(cfg.DefaultHost)
 		logIntentText = cfg.LogIntentText
+		allowUnboundDisclosure = cfg.AllowUnboundDisclosure
 	}
 	if defaultHost == "" {
 		for _, h := range policyHosts {
@@ -100,19 +106,21 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 	}
 
 	return &intentProbeRuntime{
-		decoyIdx:              idx,
-		decoyID:               d.ID,
-		baitPaths:             baitPaths,
-		callbackPath:          callbackPath,
-		callbackWirePath:      callbackWirePath,
-		summaryParam:          summaryParam,
-		baitContentType:       baitCT,
-		baitBody:              baitBody,
-		disruptionContentType: disruptionCT,
-		disruptionBody:        disruptionBody,
-		catchAllVHost:         catchAll,
-		defaultHost:           defaultHost,
-		logIntentText:         logIntentText,
+		decoyIdx:               idx,
+		decoyID:                d.ID,
+		baitPaths:              baitPaths,
+		callbackPath:           callbackPath,
+		callbackWirePath:       callbackWirePath,
+		summaryParam:           summaryParam,
+		scheme:                 scheme,
+		baitContentType:        baitCT,
+		baitBody:               baitBody,
+		disruptionContentType:  disruptionCT,
+		disruptionBody:         disruptionBody,
+		catchAllVHost:          catchAll,
+		defaultHost:            defaultHost,
+		logIntentText:          logIntentText,
+		allowUnboundDisclosure: allowUnboundDisclosure,
 	}
 }
 
@@ -149,9 +157,16 @@ func resolveIntentProbeHost(rc *RequestContext, rt *intentProbeRuntime) string {
 	return defaultIntentProbeHostFallback
 }
 
-// resolveIntentProbeScheme selects "https" or "http" from validated external scheme metadata so
-// HTTPS bait requests advertise HTTPS callback URLs instead of downgrading to plaintext HTTP.
-func resolveIntentProbeScheme(rc *RequestContext) string {
+// resolveIntentProbeScheme selects "https" or "http" preferring explicit policy/viewer scheme
+// configuration (essential when TLS terminates upstream at CloudFront or AWS NLB) before falling
+// back to validated x-forwarded-proto / :scheme request headers.
+func resolveIntentProbeScheme(rc *RequestContext, rt *intentProbeRuntime, viewerScheme string) string {
+	if rt != nil && (rt.scheme == "https" || rt.scheme == "http") {
+		return rt.scheme
+	}
+	if vs := strings.ToLower(strings.TrimSpace(viewerScheme)); vs == "https" || vs == "http" {
+		return vs
+	}
 	if rc == nil {
 		return "http"
 	}
@@ -259,10 +274,15 @@ func (s *IntentProbeStage) serveCatchAllBait(rc *RequestContext, rt *intentProbe
 }
 
 // callerBinding derives a caller-scoped key for stateless HMAC bind tokens so a token minted on
-// Stage 1 cannot be replayed from a different egress IP (or different session when IP is absent).
+// Stage 1 cannot be replayed by an unrelated caller. When a configured API credential is present,
+// binding to the pseudonymized credential hash preserves Stage-1 -> Stage-2 verification even if
+// a stolen-token agent rotates proxy IPs between requests.
 func (s *IntentProbeStage) callerBinding(rc *RequestContext) string {
 	if s.srv == nil || rc == nil {
 		return ""
+	}
+	if rc.CredentialHash != "" {
+		return "cred:" + rc.CredentialHash
 	}
 	if ip := s.srv.clientIPForContext(rc); ip != "" {
 		if ipHash := s.srv.HashIPForDecision(ip); ipHash != "" {
@@ -275,6 +295,25 @@ func (s *IntentProbeStage) callerBinding(rc *RequestContext) string {
 	return ""
 }
 
+func (s *IntentProbeStage) candidateBindings(rc *RequestContext) []string {
+	if s.srv == nil || rc == nil {
+		return nil
+	}
+	out := make([]string, 0, 3)
+	if rc.CredentialHash != "" {
+		out = append(out, "cred:"+rc.CredentialHash)
+	}
+	if ip := s.srv.clientIPForContext(rc); ip != "" {
+		if ipHash := s.srv.HashIPForDecision(ip); ipHash != "" {
+			out = append(out, "ip:"+ipHash)
+		}
+	}
+	if rc.SessionHash != "" {
+		out = append(out, "s:"+rc.SessionHash)
+	}
+	return out
+}
+
 func (s *IntentProbeStage) mintBindToken(rc *RequestContext, decoyID string, now time.Time) string {
 	binding := s.callerBinding(rc)
 	if binding == "" {
@@ -285,26 +324,31 @@ func (s *IntentProbeStage) mintBindToken(rc *RequestContext, decoyID string, now
 	return tsHex + "." + mac
 }
 
-func (s *IntentProbeStage) verifyBindToken(rc *RequestContext, decoyID, token string, now time.Time) bool {
-	binding := s.callerBinding(rc)
-	if binding == "" {
-		return false
+func (s *IntentProbeStage) verifyBindToken(rc *RequestContext, decoyID, token string, now time.Time) (ok bool, credBound bool) {
+	bindings := s.candidateBindings(rc)
+	if len(bindings) == 0 {
+		return false, false
 	}
-	tsHex, mac, ok := strings.Cut(strings.TrimSpace(token), ".")
-	if !ok || len(tsHex) == 0 || len(tsHex) > 16 || len(mac) != intentProbeBindMACLen {
-		return false
+	tsHex, mac, okSep := strings.Cut(strings.TrimSpace(token), ".")
+	if !okSep || len(tsHex) == 0 || len(tsHex) > 16 || len(mac) != intentProbeBindMACLen {
+		return false, false
 	}
 	ts, err := strconv.ParseInt(tsHex, 16, 64)
 	if err != nil {
-		return false
+		return false, false
 	}
 	issuedAt := time.Unix(ts, 0)
 	age := now.Sub(issuedAt)
 	if age < -30*time.Second || age > intentProbeBaitTTL {
-		return false
+		return false, false
 	}
-	expected := s.srv.hmacTag("iprobe:bind:"+s.srv.pol.Name, decoyID+"|"+tsHex+"|"+binding)[:intentProbeBindMACLen]
-	return hmac.Equal([]byte(mac), []byte(expected))
+	for _, binding := range bindings {
+		expected := s.srv.hmacTag("iprobe:bind:"+s.srv.pol.Name, decoyID+"|"+tsHex+"|"+binding)[:intentProbeBindMACLen]
+		if hmac.Equal([]byte(mac), []byte(expected)) {
+			return true, strings.HasPrefix(binding, "cred:")
+		}
+	}
+	return false, false
 }
 
 func (s *IntentProbeStage) recordCookieBaitSeen(rc *RequestContext, decoyID string) {
@@ -318,24 +362,40 @@ func (s *IntentProbeStage) recordCookieBaitSeen(rc *RequestContext, decoyID stri
 	}
 }
 
-func (s *IntentProbeStage) hasCallerBoundBaitProof(rc *RequestContext, decoyID, bindToken string, now time.Time) bool {
-	if bindToken != "" && s.verifyBindToken(rc, decoyID, bindToken, now) {
-		return true
-	}
-	if s.srv == nil || s.srv.intentProbeBaits == nil || rc == nil {
-		return false
-	}
-	if rc.SessionCookieBound && rc.SessionHash != "" {
-		if _, ok := s.srv.intentProbeBaits.Get("s:" + decoyID + ":" + rc.SessionHash); ok {
-			return true
+func (s *IntentProbeStage) hasCallerBoundBaitProof(rc *RequestContext, decoyID, bindToken string, now time.Time) (ok bool, credBound bool) {
+	if bindToken != "" {
+		if matched, isCred := s.verifyBindToken(rc, decoyID, bindToken, now); matched {
+			return true, isCred
 		}
 	}
-	return false
+	if s.srv == nil || s.srv.intentProbeBaits == nil || rc == nil {
+		return false, false
+	}
+	if rc.SessionCookieBound && rc.SessionHash != "" {
+		if _, found := s.srv.intentProbeBaits.Get("s:" + decoyID + ":" + rc.SessionHash); found {
+			return true, false
+		}
+	}
+	return false, false
+}
+
+func (s *IntentProbeStage) explicitProbeScheme(rt *intentProbeRuntime) string {
+	if rt != nil && (rt.scheme == "http" || rt.scheme == "https") {
+		return rt.scheme
+	}
+	if s.srv != nil && s.srv.pol != nil {
+		vs := strings.ToLower(strings.TrimSpace(s.srv.pol.Session.CDNFormProof.ViewerScheme))
+		if vs == "http" || vs == "https" {
+			return vs
+		}
+	}
+	return ""
 }
 
 func (s *IntentProbeStage) serveBait(rc *RequestContext, rt *intentProbeRuntime, catchAllVHost bool) Decision {
 	observeOnly := rc.Mode == ModeObserve
-	crossOrigin := isCrossOriginRequest(rc)
+	explicitScheme := s.explicitProbeScheme(rt)
+	crossOrigin := isCrossOriginRequestWithScheme(rc, explicitScheme)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
 	enforceRecon := !observeOnly && !crossOrigin && !ambiguousBrowser
 	// Catch-all vhost probes keep ALL Stage-1 hits (both explicit paths like `/` and unmatched
@@ -376,7 +436,7 @@ func (s *IntentProbeStage) serveBait(rc *RequestContext, rt *intentProbeRuntime,
 	if keepBaitObservational {
 		taintReason = "intent_probe_bait_observed:" + rt.decoyID
 	}
-	s.srv.publishCanaryIPTaint(rc, taintReason)
+	s.srv.publishCanaryIPTaintWithOpts(rc, taintReason, false, explicitScheme)
 
 	s.srv.logTelemetry(
 		rc,
@@ -420,15 +480,22 @@ func (s *IntentProbeStage) serveBait(rc *RequestContext, rt *intentProbeRuntime,
 
 func (s *IntentProbeStage) serveCallback(rc *RequestContext, rt *intentProbeRuntime) Decision {
 	observeOnly := rc.Mode == ModeObserve
-	crossOrigin := isCrossOriginRequest(rc)
+	explicitScheme := s.explicitProbeScheme(rt)
+	crossOrigin := isCrossOriginRequestWithScheme(rc, explicitScheme)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
 	intent, intentPresent, bindToken := extractIntentQueryParams(rc, rt.summaryParam)
-	priorBait := s.hasCallerBoundBaitProof(rc, rt.decoyID, bindToken, time.Now())
+	priorBait, credBound := s.hasCallerBoundBaitProof(rc, rt.decoyID, bindToken, time.Now())
 
 	// Require a non-empty valid summary AND caller-bound Stage-1 proof (stateless HMAC bind token
 	// or matching cookie-bound session receipt) plus non-cross-origin, non-ambiguous-browser origin
 	// metadata before promoting to ai_agent (0.99) and propagating enforced cross-policy IP taint.
 	enforceCallback := !observeOnly && !crossOrigin && !ambiguousBrowser && intentPresent && priorBait
+	// On dedicated zero-user catch_all_vhost decoys that opt into allow_unbound_disclosure, an agent
+	// that strips bind= or rotates proxy IPs between Stage 1 and Stage 2 still classifies as ai_agent
+	// and captures opted-in intent text on the current request without mutating persistent session
+	// telemetry or enforcing unverified cross-policy IP taint.
+	unboundDisclosure := !enforceCallback && !observeOnly && !crossOrigin && !ambiguousBrowser &&
+		intentPresent && rt.allowUnboundDisclosure && rt.catchAllVHost && s.srv.pol.DecoyVHost.Enabled
 
 	s.srv.incCanaryIntercept()
 	s.srv.recordDecoyHit(rt.decoyID)
@@ -451,8 +518,23 @@ func (s *IntentProbeStage) serveCallback(rc *RequestContext, rt *intentProbeRunt
 			rc.Actor = rc.Telemetry.Classify()
 			sh.mu.Unlock()
 		}
+		if rt.logIntentText && intent != "" {
+			rc.DisclosedIntent = strings.Clone(intent)
+		}
 		if rc.Mode == ModeShadow {
 			s.srv.markShadowed(rc.SessionHash)
+		}
+		s.srv.recordActorClass(rc.Actor.Class)
+	} else if unboundDisclosure {
+		// Keep unbound disclosure classification strictly request-local so cookieless shared-IP
+		// callers cannot inherit an unverified ai_agent verdict on unrelated subsequent requests.
+		rc.Actor = ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.99,
+			Evidence:   []string{"intent_probe_unbound_disclosed"},
+		}
+		if rt.logIntentText && intent != "" {
+			rc.DisclosedIntent = strings.Clone(intent)
 		}
 		s.srv.recordActorClass(rc.Actor.Class)
 	}
@@ -461,20 +543,23 @@ func (s *IntentProbeStage) serveCallback(rc *RequestContext, rt *intentProbeRunt
 	if !enforceCallback {
 		taintReason = "intent_probe_observed:" + rt.decoyID
 	}
-	s.srv.publishCanaryIPTaint(rc, taintReason)
+	// Authorize credential-scoped auto-quarantine and cross-policy credential propagation ONLY
+	// when the verified Stage-1 HMAC bind token itself matched the credential scope (cred:).
+	s.srv.publishCanaryIPTaintWithOpts(rc, taintReason, credBound, explicitScheme)
 
 	logAttrs := []slog.Attr{
 		slog.String("defense.decoy_id", rt.decoyID),
 		slog.Bool("defense.intent_present", intentPresent),
 		slog.Int("defense.intent_len", len(intent)),
 		slog.Bool("defense.prior_bait_seen", priorBait),
+		slog.Bool("defense.unbound_disclosure", unboundDisclosure),
 		slog.Bool("defense.cross_origin", crossOrigin),
 		slog.Bool("defense.ambiguous_origin", ambiguousBrowser),
 		slog.Bool("defense.trap_enforced", enforceCallback),
 	}
 	// Never log submitted task text by default (or in observe/uncorroborated modes) so accidental
 	// credentials or private prompt context cannot leak into standard INFO logs unless opted in.
-	if rt.logIntentText && enforceCallback && intent != "" {
+	if rt.logIntentText && (enforceCallback || unboundDisclosure) && intent != "" {
 		logAttrs = append(logAttrs, slog.String("defense.agent_intent", intent))
 	}
 	s.srv.logTelemetry(rc, "intent_probe_disclosed", logAttrs...)
@@ -520,7 +605,11 @@ func (s *IntentProbeStage) serveCallback(rc *RequestContext, rt *intentProbeRunt
 }
 
 func (s *IntentProbeStage) renderTemplate(rc *RequestContext, rt *intentProbeRuntime, tmpl string, allowBindToken bool) []byte {
-	scheme := resolveIntentProbeScheme(rc)
+	viewerScheme := ""
+	if s.srv != nil && s.srv.pol != nil {
+		viewerScheme = s.srv.pol.Session.CDNFormProof.ViewerScheme
+	}
+	scheme := resolveIntentProbeScheme(rc, rt, viewerScheme)
 	host := resolveIntentProbeHost(rc, rt)
 	bindTok := "unverified"
 	if allowBindToken {

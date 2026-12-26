@@ -11,6 +11,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
@@ -29,9 +30,10 @@ const (
 type DecisionScope string
 
 const (
-	ScopeSession DecisionScope = "session"
-	ScopeIP      DecisionScope = "ip"
-	ScopeJA4     DecisionScope = "ja4"
+	ScopeSession    DecisionScope = "session"
+	ScopeCredential DecisionScope = "credential"
+	ScopeIP         DecisionScope = "ip"
+	ScopeJA4        DecisionScope = "ja4"
 )
 
 // DecisionAction controls how extproc enforces an ActiveDecision when the server is in an active mode.
@@ -41,6 +43,7 @@ const (
 	ActionObserve   DecisionAction = "observe"
 	ActionShadow    DecisionAction = "shadow"
 	ActionLabyrinth DecisionAction = "labyrinth"
+	ActionPhantom   DecisionAction = "phantom"
 )
 
 // DecisionKey is a (scope, hashedValue) lookup tuple. Values must be pre-hashed pseudonyms for PII
@@ -66,12 +69,16 @@ type ActiveDecision struct {
 // Validate checks that a decision has a supported scope, action, non-empty key, and valid expiry.
 func (d ActiveDecision) Validate(now time.Time) error {
 	switch d.Scope {
-	case ScopeSession, ScopeIP, ScopeJA4:
+	case ScopeSession, ScopeCredential, ScopeIP, ScopeJA4:
 	default:
 		return errors.New("unsupported decision scope")
 	}
 	switch d.Action {
 	case ActionObserve, ActionShadow, ActionLabyrinth:
+	case ActionPhantom:
+		if d.Scope != ScopeSession && d.Scope != ScopeCredential {
+			return errors.New("action phantom requires session or credential scope")
+		}
 	default:
 		return errors.New("unsupported decision action")
 	}
@@ -159,6 +166,17 @@ func (ds *DecisionStore) redisKey(scope DecisionScope, value string) string {
 // Publish stores a decision locally and mirrors it asynchronously to Valkey/Redis with bounded TTL,
 // returning whether the local publish succeeded and whether the async Valkey mirror enqueue dropped.
 func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) (published bool, mirrorDropped bool) {
+	return ds.publishWithOptions(dec, now, false)
+}
+
+// PublishPreservingPhantom publishes an automatic decision while atomically preserving any active
+// ActionPhantom decision on the same (scope, value) against weaker-action downgrades AND against
+// shorter automatic TTLs (explicit operator Publish calls can still replace or shorten).
+func (ds *DecisionStore) PublishPreservingPhantom(dec ActiveDecision, now time.Time) (published bool, mirrorDropped bool) {
+	return ds.publishWithOptions(dec, now, true)
+}
+
+func (ds *DecisionStore) publishWithOptions(dec ActiveDecision, now time.Time, preservePhantom bool) (published bool, mirrorDropped bool) {
 	if ds == nil {
 		return false, false
 	}
@@ -190,6 +208,18 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) (published b
 		return false, false
 	}
 
+	ck := decisionCacheKey(dec.Scope, dec.Value)
+	if preservePhantom && ds.redis.Enabled() {
+		// Hydrate local cache from Valkey when absent/stale before checking preservation under lock.
+		ds.caches.mu.Lock()
+		entry, hasLocal := ds.caches.posCache.Get(ck)
+		needHydrate := !hasLocal || entry.decision.ExpiresAt <= now.Unix() || entry.refreshAfter <= now.UnixMilli()
+		ds.caches.mu.Unlock()
+		if needHydrate {
+			_, _ = ds.Lookup([]DecisionKey{{Scope: dec.Scope, Value: dec.Value}}, now)
+		}
+	}
+
 	var payloadStr string
 	var ttlSec int
 	if ds.redis.Enabled() {
@@ -199,8 +229,15 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) (published b
 		}
 	}
 
-	ck := decisionCacheKey(dec.Scope, dec.Value)
 	ds.caches.mu.Lock()
+	if preservePhantom {
+		if cur, ok := ds.caches.posCache.Get(ck); ok && cur.decision.ExpiresAt > now.Unix() && cur.decision.Action == ActionPhantom {
+			if dec.Action != ActionPhantom || dec.ExpiresAt <= cur.decision.ExpiresAt {
+				ds.caches.mu.Unlock()
+				return false, false
+			}
+		}
+	}
 	if payloadStr != "" {
 		if !ds.redis.TrySetEXAsync(ds.redisKey(dec.Scope, dec.Value), payloadStr, ttlSec) {
 			ds.caches.droppedWrites.Add(1)
@@ -219,19 +256,45 @@ func (ds *DecisionStore) Publish(dec ActiveDecision, now time.Time) (published b
 	return true, mirrorDropped
 }
 
+func betterDecisionCandidate(cand ActiveDecision, candIdx int, best ActiveDecision, hasBest bool, bestIdx int) bool {
+	if !hasBest {
+		return true
+	}
+	if cand.Action == ActionPhantom && best.Action != ActionPhantom {
+		return true
+	}
+	if best.Action == ActionPhantom && cand.Action != ActionPhantom {
+		return false
+	}
+	return candIdx < bestIdx
+}
+
+func decisionEligible(dec ActiveDecision, allowPhantom, allowSessionPhantom bool) bool {
+	if dec.Action != ActionPhantom {
+		return true
+	}
+	if !allowPhantom {
+		return false
+	}
+	if dec.Scope == ScopeSession && !allowSessionPhantom {
+		return false
+	}
+	return true
+}
+
 // Lookup checks candidate (scope, value) keys in strict priority order. Higher-priority uncached
 // keys are resolved before returning a lower-priority cached match, in-flight MGet responses never
 // overwrite fresher local publishes, and Valkey outages trigger a 1s fast-fail cooldown so hot-path
 // requests never stall for 5ms per request inside Envoy's 50ms budget.
 func (ds *DecisionStore) Lookup(keys []DecisionKey, now time.Time) (ActiveDecision, bool) {
-	dec, ok, _, _ := ds.lookupWithExtra(keys, now, "")
+	dec, ok, _, _ := ds.lookupWithOptions(keys, now, "", true, true)
 	return dec, ok
 }
 
-// lookupWithExtra resolves DecisionStore keys and optionally piggybacks one isolated extra Valkey
+// lookupWithOptions resolves DecisionStore keys and optionally piggybacks one isolated extra Valkey
 // key (such as passive canary IP taint) onto the same single MGet round-trip without mixing the
 // extra key into DecisionStore's LRU or ActiveDecision precedence.
-func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extraRedisKey string) (ActiveDecision, bool, string, bool) {
+func (ds *DecisionStore) lookupWithOptions(keys []DecisionKey, now time.Time, extraRedisKey string, allowPhantom, allowSessionPhantom bool) (ActiveDecision, bool, string, bool) {
 	if ds == nil || (len(keys) == 0 && extraRedisKey == "") {
 		return ActiveDecision{}, false, "", false
 	}
@@ -242,14 +305,16 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 	fetchExtra := redisAllowed && extraRedisKey != ""
 
 	type candidate struct {
+		idx      int
 		key      DecisionKey
 		cacheKey string
 		redisKey string
 		fallback *ActiveDecision
 	}
 	var toFetch []candidate
-	var fallbackHit *ActiveDecision
-	fallbackIdx := len(keys)
+	var localHit ActiveDecision
+	hasLocalHit := false
+	localHitIdx := len(keys)
 
 	ds.caches.mu.Lock()
 	for idx, k := range keys {
@@ -261,21 +326,22 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 		if entry, ok := ds.caches.posCache.Get(ck); ok {
 			if entry.decision.ExpiresAt > nowUnix {
 				if !redisAllowed || entry.refreshAfter > nowMs {
-					// Fresh positive hit: return immediately when no higher-priority decision key
-					// needs fetching; taint-only lookups run via lookupCanaryIPTaintRemote so their
-					// backoff stays isolated from DecisionStore.
-					if len(toFetch) == 0 {
-						ds.caches.mu.Unlock()
-						return entry.decision, true, "", false
-					}
 					d := entry.decision
-					fallbackHit = &d
-					fallbackIdx = idx
-					break
+					if decisionEligible(d, allowPhantom, allowSessionPhantom) && betterDecisionCandidate(d, idx, localHit, hasLocalHit, localHitIdx) {
+						localHit = d
+						hasLocalHit = true
+						localHitIdx = idx
+					}
+					if hasLocalHit && len(toFetch) == 0 && (localHit.Action == ActionPhantom || !allowPhantom || k.Scope != ScopeSession) {
+						ds.caches.mu.Unlock()
+						return localHit, true, "", false
+					}
+					continue
 				}
 				// Positive entry is due for a Redis refresh; keep it as fail-open fallback.
 				d := entry.decision
 				toFetch = append(toFetch, candidate{
+					idx:      idx,
 					key:      DecisionKey{Scope: k.Scope, Value: val},
 					cacheKey: ck,
 					redisKey: ds.redisKey(k.Scope, val),
@@ -293,6 +359,7 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 				ds.caches.negCache.Remove(ck)
 			}
 			toFetch = append(toFetch, candidate{
+				idx:      idx,
 				key:      DecisionKey{Scope: k.Scope, Value: val},
 				cacheKey: ck,
 				redisKey: ds.redisKey(k.Scope, val),
@@ -302,8 +369,8 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 	ds.caches.mu.Unlock()
 
 	if len(toFetch) == 0 {
-		if fallbackHit != nil {
-			return *fallbackHit, true, "", false
+		if hasLocalHit {
+			return localHit, true, "", false
 		}
 		return ActiveDecision{}, false, "", false
 	}
@@ -319,13 +386,20 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 	if vals == nil {
 		// Trip fast-fail cooldown so an unavailable Valkey never adds 5ms to every request.
 		ds.caches.redisBackoffUntil.Store(now.Add(ds.backoffTTL).UnixMilli())
+		best := localHit
+		hasBest := hasLocalHit
+		bestIdx := localHitIdx
 		for _, c := range toFetch {
-			if c.fallback != nil {
-				return *c.fallback, true, "", false
+			if c.fallback != nil && decisionEligible(*c.fallback, allowPhantom, allowSessionPhantom) {
+				if betterDecisionCandidate(*c.fallback, c.idx, best, hasBest, bestIdx) {
+					best = *c.fallback
+					hasBest = true
+					bestIdx = c.idx
+				}
 			}
 		}
-		if fallbackHit != nil {
-			return *fallbackHit, true, "", false
+		if hasBest {
+			return best, true, "", false
 		}
 		return ActiveDecision{}, false, "", false
 	}
@@ -336,17 +410,19 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 	}
 
 	refreshMs := now.Add(ds.cacheSyncTT).UnixMilli()
-	var matched ActiveDecision
-	found := false
+	matched := localHit
+	found := hasLocalHit
+	matchedIdx := localHitIdx
 
 	if len(toFetch) > 0 {
 		ds.caches.mu.Lock()
 		for _, c := range toFetch {
 			// Never let an in-flight MGet overwrite a fresher local Publish that landed concurrently.
 			if cur, ok := ds.caches.posCache.Get(c.cacheKey); ok && cur.localWriteAt >= lookupStartNs && cur.decision.ExpiresAt > nowUnix {
-				if !found {
+				if decisionEligible(cur.decision, allowPhantom, allowSessionPhantom) && betterDecisionCandidate(cur.decision, c.idx, matched, found, matchedIdx) {
 					matched = cur.decision
 					found = true
+					matchedIdx = c.idx
 				}
 				continue
 			}
@@ -357,9 +433,10 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 				if cur, hasCur := ds.caches.posCache.Get(c.cacheKey); hasCur && cur.mirrorDropped && cur.decision.ExpiresAt > nowUnix {
 					cur.refreshAfter = refreshMs
 					ds.caches.posCache.Add(c.cacheKey, cur)
-					if !found {
+					if decisionEligible(cur.decision, allowPhantom, allowSessionPhantom) && betterDecisionCandidate(cur.decision, c.idx, matched, found, matchedIdx) {
 						matched = cur.decision
 						found = true
+						matchedIdx = c.idx
 					}
 					continue
 				}
@@ -386,9 +463,10 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 				mirrorDropped: false,
 			})
 			ds.caches.negCache.Remove(c.cacheKey)
-			if !found {
+			if decisionEligible(dec, allowPhantom, allowSessionPhantom) && betterDecisionCandidate(dec, c.idx, matched, found, matchedIdx) {
 				matched = dec
 				found = true
+				matchedIdx = c.idx
 			}
 		}
 		ds.caches.mu.Unlock()
@@ -396,9 +474,6 @@ func (ds *DecisionStore) lookupWithExtra(keys []DecisionKey, now time.Time, extr
 
 	if found {
 		return matched, true, extraVal, fetchExtra
-	}
-	if fallbackHit != nil && fallbackIdx < len(keys) {
-		return *fallbackHit, true, extraVal, fetchExtra
 	}
 	return ActiveDecision{}, false, extraVal, fetchExtra
 }
@@ -436,10 +511,14 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if s.srv.decisions == nil {
 		return Decision{Kind: DecisionContinue}
 	}
-	var keys [4]DecisionKey
+	var keys [5]DecisionKey
 	n := 0
 	if rc.SessionHash != "" {
 		keys[n] = DecisionKey{Scope: ScopeSession, Value: rc.SessionHash}
+		n++
+	}
+	if rc.CredentialHash != "" {
+		keys[n] = DecisionKey{Scope: ScopeCredential, Value: rc.CredentialHash}
 		n++
 	}
 	var ipHash string
@@ -485,7 +564,34 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 	}
 
-	dec, ok, extraVal, extraFetched := s.srv.decisions.lookupWithExtra(keys[:n], now, extraTaintKey)
+	if rc.CredentialHeaderAmbiguous && rc.Mode.keepsFromOrigin() &&
+		!rc.KYAVerified && !s.srv.isMonitorBypassEligible(rc) && !s.srv.isAuthorizedScanner(rc) {
+		s.srv.logTelemetry(rc, "ambiguous_credential_header")
+		var dbgHdrs map[string]string
+		if s.srv.debugHeaders {
+			dbgHdrs = map[string]string{"x-defense-action": "ambiguous_credential_header"}
+		}
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_BadRequest,
+				"application/json",
+				[]byte(`{"error":"ambiguous_credential_header","message":"Duplicate credential headers are not permitted."}`),
+				map[string]string{"cache-control": "no-store"},
+				dbgHdrs,
+			),
+		}
+	}
+
+	phantomExempt := rc.KYAVerified || s.srv.isMonitorBypassEligible(rc) || s.srv.isAuthorizedScanner(rc)
+	allowPhantom := s.srv.pol.PhantomOrigin.Enabled && !phantomExempt
+	dec, ok, extraVal, extraFetched := s.srv.decisions.lookupWithOptions(
+		keys[:n],
+		now,
+		extraTaintKey,
+		allowPhantom,
+		rc.SessionCookieBound,
+	)
 	if extraFetched && ipHash != "" {
 		s.srv.hydrateCanaryIPTaint(rc, ipHash, extraVal, now)
 	} else if extraTaintKey != "" && ipHash != "" {
@@ -499,7 +605,7 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if !ok && s.srv.ja4Campaign != nil && swarmJA4Hash != "" && ipHash != "" && rc.KYABodySHA256 == "" {
 		campDec, exemptReg, campOK := s.srv.ja4Campaign.LookupActive(swarmJA4Hash, ipHash, s.srv.mode, now)
 		if campOK {
-			if exemptReg || rc.MonitorVerified || s.srv.isAuthorizedScanner(rc) {
+			if exemptReg || s.srv.isMonitorBypassEligible(rc) || s.srv.isAuthorizedScanner(rc) {
 				s.srv.incJA4CampaignRegularExemption()
 				s.srv.logTelemetry(
 					rc,
@@ -563,10 +669,42 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		s.srv.incDecisionEnforced()
 		return s.waster.serveLabyrinth(rc, s.waster.fallback, "decision_bus:"+dec.Source)
 	}
+	if dec.Action == ActionPhantom {
+		if rc.Mode == ModeBlock {
+			// Defer blocking KYA-signed protected writes until KYAStage.OnRequestBody verifies the
+			// body signature; DecisionBusStage.OnRequestBody enforces the block if KYA verification fails.
+			if rc.KYABodySHA256 != "" {
+				return Decision{Kind: DecisionContinue}
+			}
+			s.srv.incDecisionEnforced()
+			s.srv.recordActorClass(rc.Actor.Class)
+			return s.srv.blockDecision(rc, "decision_bus:"+dec.Source, cmp.Or(dec.Reason, "decision_bus_phantom_blocked"))
+		}
+		// Mark for same-host phantom-origin cutoff: interactive decoys and ShadowRouterStage
+		// still answer their configured paths, and DecoyVHostStage intercepts every remaining
+		// unmatched route locally so zero requests from this caller reach the real origin.
+		rc.PhantomRouted = true
+		s.srv.incDecisionEnforced()
+		return Decision{Kind: DecisionContinue}
+	}
 	if dec.Action == ActionShadow || dec.Action == ActionLabyrinth {
 		// Downstream ShadowRouterStage enforces rc.DecisionRequiresShadow() without extending legacy
 		// 30-minute sliding shadow markers past dec.ExpiresAt.
 		s.srv.incDecisionEnforced()
 	}
 	return Decision{Kind: DecisionContinue}
+}
+
+// OnRequestBody enforces deferred ModeBlock ActionPhantom decisions after KYAStage.OnRequestBody
+// finishes verifying KYA-signed protected writes.
+func (s *DecisionBusStage) OnRequestBody(rc *RequestContext) Decision {
+	if rc == nil || rc.ActiveDecision == nil || rc.ActiveDecision.Action != ActionPhantom {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.Mode != ModeBlock || rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
+		return Decision{Kind: DecisionContinue}
+	}
+	s.srv.incDecisionEnforced()
+	s.srv.recordActorClass(rc.Actor.Class)
+	return s.srv.blockDecision(rc, "decision_bus:"+rc.ActiveDecision.Source, cmp.Or(rc.ActiveDecision.Reason, "decision_bus_phantom_blocked"))
 }

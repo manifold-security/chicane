@@ -119,15 +119,17 @@ type SyntheticCloudConfig struct {
 // actor classification to ai_agent (0.99), publishes enforced cross-policy IP taint and attacker
 // intel, and serves DisruptionBody.
 type IntentProbeConfig struct {
-	CallbackPath          string `json:"callback_path"`
-	SummaryParam          string `json:"summary_param,omitempty"`
-	BaitContentType       string `json:"bait_content_type,omitempty"`
-	BaitBody              string `json:"bait_body"`
-	DisruptionContentType string `json:"disruption_content_type,omitempty"`
-	DisruptionBody        string `json:"disruption_body"`
-	CatchAllVHost         bool   `json:"catch_all_vhost,omitempty"`
-	DefaultHost           string `json:"default_host,omitempty"`
-	LogIntentText         bool   `json:"log_intent_text,omitempty"`
+	CallbackPath           string `json:"callback_path"`
+	SummaryParam           string `json:"summary_param,omitempty"`
+	Scheme                 string `json:"scheme,omitempty"`
+	BaitContentType        string `json:"bait_content_type,omitempty"`
+	BaitBody               string `json:"bait_body"`
+	DisruptionContentType  string `json:"disruption_content_type,omitempty"`
+	DisruptionBody         string `json:"disruption_body"`
+	CatchAllVHost          bool   `json:"catch_all_vhost,omitempty"`
+	DefaultHost            string `json:"default_host,omitempty"`
+	LogIntentText          bool   `json:"log_intent_text,omitempty"`
+	AllowUnboundDisclosure bool   `json:"allow_unbound_disclosure,omitempty"`
 }
 
 // CDNFormProofConfig enables an optional uncached signed form-proof endpoint (e.g. GET /_chicane/proof)
@@ -258,6 +260,7 @@ type PolicySubset struct {
 		TrustIngressJA4              bool               `json:"trust_ingress_ja4"`
 		ASNHeader                    string             `json:"asn_header,omitempty"`
 		IdentityHeader               string             `json:"identity_header,omitempty"`
+		CredentialHeader             string             `json:"credential_header,omitempty"`
 		IPv6Slash64Bucketing         bool               `json:"ipv6_slash64_bucketing,omitempty"`
 		GoTLSJA4C                    []string           `json:"go_tls_ja4_c,omitempty"`
 		JA4Campaign                  JA4CampaignConfig  `json:"ja4_campaign,omitzero"`
@@ -293,6 +296,7 @@ type PolicySubset struct {
 	DeceptionTiming         DeceptionTimingConfig    `json:"deception_timing"`
 	DeceptionHeaders        DeceptionHeadersConfig   `json:"deception_headers"`
 	DecoyVHost              DecoyVHostConfig         `json:"decoy_vhost"`
+	PhantomOrigin           PhantomOriginConfig      `json:"phantom_origin"`
 	// MaxURLLength caps the request path plus query, in bytes as forwarded to the origin,
 	// before any rule runs. 0 means defaultURLLengthLimit.
 	MaxURLLength int `json:"max_url_length,omitempty"`
