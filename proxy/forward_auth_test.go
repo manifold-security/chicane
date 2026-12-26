@@ -451,7 +451,7 @@ func TestZonedIPv6RejectedInForwardAuthAndNormalizedForRemoteAddr(t *testing.T) 
 	// Forwarded IP headers with IPv6 zone identifiers must fail closed.
 	for _, raw := range []string{"2001:db8::1%eth0", "fe80::1%en0", "::ffff:198.51.100.1%eth0"} {
 		_, err := parseStrictIP(raw)
-		assert.Error(t, err, "parseStrictIP must reject zoned IPv6 %q", raw)
+		require.Error(t, err, "parseStrictIP must reject zoned IPv6 %q", raw)
 	}
 	got, err := parseStrictIP("2001:db8::1")
 	require.NoError(t, err)
