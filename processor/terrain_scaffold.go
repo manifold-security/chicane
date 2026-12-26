@@ -20,12 +20,13 @@ const (
 	maxTerrainRoutes          = 2048
 	maxTerrainProtectedWrites = 64
 	maxTerrainBreadcrumbs     = 6
+	maxServerVarExpansions    = 32
 )
 
 var (
 	reColonPathParam   = regexp.MustCompile(`^:([A-Za-z_][A-Za-z0-9_]*)$`)
 	reActionNonAlnum   = regexp.MustCompile(`[^a-z0-9]+`)
-	openAPIHTTPMethods = []string{"get", "head", "post", "put", "patch", "delete", "options"}
+	openAPIHTTPMethods = []string{"get", "head", "post", "put", "patch", "delete", "options", "trace"}
 )
 
 // TerrainRoute describes a single real application endpoint extracted during Phase 1 terrain mapping.
@@ -195,7 +196,7 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 			m = http.MethodGet
 		}
 		switch m {
-		case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions:
+		case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, http.MethodOptions, http.MethodTrace:
 		default:
 			return fmt.Errorf("unsupported HTTP method %q for route %q", method, rawPath)
 		}
@@ -211,7 +212,6 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 		var (
 			segs                []string
 			policyTemplateValid = true
-			canon               string
 		)
 		if isParam {
 			parsed, err := parseTemplateSegments(norm)
@@ -224,15 +224,15 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 				}
 				policyTemplateValid = false
 				segs = splitPathSegments(norm)
-				canon = m + " " + canonicalizeOpenAPITemplateKey(segs)
 			} else {
 				segs = parsed
-				canon = canonicalTemplateKey(m, norm)
 			}
 		} else {
 			segs = splitPathSegments(norm)
-			canon = m + " " + norm
 		}
+		// Distinguish literal '*' segments from template placeholders in the dedup key so
+		// '/api/internal/*' and '/api/internal/{name}' are both preserved for collision checks.
+		canon := terrainRouteDedupKey(m, norm)
 		if _, dup := seenRoutes[canon]; dup {
 			return nil
 		}
@@ -326,6 +326,9 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 			if !ok {
 				return nil, fmt.Errorf("openapi paths[%q] must be a mapping", p)
 			}
+			if rawRef, hasRef := pathItem["$ref"]; hasRef {
+				return nil, fmt.Errorf("openapi paths[%q] uses unsupported $ref %v; dereference the spec before scaffolding", p, rawRef)
+			}
 			pathServers := docServers
 			if rawPathSrvs, hasPathSrvs := pathItem["servers"]; hasPathSrvs {
 				parsed, srvErr := parseRawOpenAPIServers(rawPathSrvs)
@@ -334,6 +337,13 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 				}
 				if len(parsed) > 0 {
 					pathServers = parsed
+					if !explicitHosts {
+						for _, sb := range pathServers {
+							if sb.host != "" {
+								addHost(sb.host)
+							}
+						}
+					}
 				}
 			}
 
@@ -353,6 +363,13 @@ func MapApplicationTerrain(opts TerrainMapOptions) (*TerrainMap, error) {
 						}
 						if len(parsed) > 0 {
 							opServers = parsed
+							if !explicitHosts {
+								for _, sb := range opServers {
+									if sb.host != "" {
+										addHost(sb.host)
+									}
+								}
+							}
 						}
 					}
 				}
@@ -480,6 +497,11 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 		return nil, nil, errors.New("terrain map contains no real routes")
 	}
 
+	avoidNorms, err := normalizeAvoidPaths(opts.AvoidPaths)
+	if err != nil {
+		return nil, nil, err
+	}
+
 	serviceSlug := slugifyPolicyName(terrain.ServiceName)
 	namespaces := candidateDecoyNamespaces(terrain, serviceSlug)
 
@@ -490,7 +512,7 @@ func ScaffoldPolicyFromTerrain(terrain *TerrainMap, opts TerrainScaffoldOptions)
 	)
 	for _, ns := range namespaces {
 		cand := buildTerrainDecoyPaths(ns, terrain.NamingStyle, opts.IncludeMCP)
-		if !terrainPathsCollideAny(terrain, opts.AvoidPaths, cand.allPaths()) {
+		if !terrainPathsCollideAny(terrain, avoidNorms, cand.allPaths()) {
 			chosenNS = ns
 			chosenPaths = cand
 			found = true
@@ -710,7 +732,7 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 	}
 	rep.CheckedRealRoutes = len(terrain.RealRoutes)
 
-	avoidNorms := normalizeAvoidPaths(extraAvoid)
+	avoidNorms, _ := normalizeAvoidPaths(extraAvoid)
 
 	checkPath := func(decoyID, rawPath string) {
 		norm, _ := normalizePath(rawPath)
@@ -832,16 +854,23 @@ func candidateDecoyNamespaces(terrain *TerrainMap, serviceSlug string) []string 
 	return cands
 }
 
-func normalizeAvoidPaths(extraAvoid []string) []string {
+func normalizeAvoidPaths(extraAvoid []string) ([]string, error) {
 	avoidNorms := make([]string, 0, len(extraAvoid))
 	for _, a := range extraAvoid {
-		if c := canonicalizeTerrainPath(a); c != "" {
-			if n, _ := normalizePath(c); n != "" {
-				avoidNorms = append(avoidNorms, n)
-			}
+		if strings.TrimSpace(a) == "" {
+			continue
 		}
+		c := canonicalizeTerrainPath(a)
+		if c == "" {
+			return nil, fmt.Errorf("invalid avoid path %q: must start with '/' and omit whitespace", a)
+		}
+		n, _ := normalizePath(c)
+		if n == "" {
+			return nil, fmt.Errorf("invalid avoid path %q", a)
+		}
+		avoidNorms = append(avoidNorms, n)
 	}
-	return avoidNorms
+	return avoidNorms, nil
 }
 
 func pathMatchesAvoidPrefix(norm, avoid string) bool {
@@ -851,8 +880,7 @@ func pathMatchesAvoidPrefix(norm, avoid string) bool {
 	return norm == avoid || strings.HasPrefix(norm, avoid+"/")
 }
 
-func terrainPathsCollideAny(terrain *TerrainMap, extraAvoid, decoyPaths []string) bool {
-	avoidNorms := normalizeAvoidPaths(extraAvoid)
+func terrainPathsCollideAny(terrain *TerrainMap, avoidNorms, decoyPaths []string) bool {
 	for _, dp := range decoyPaths {
 		norm, _ := normalizePath(dp)
 		if norm == "" {
@@ -924,31 +952,38 @@ func validateOpenAPISegmentTemplates(normPath string) bool {
 	return true
 }
 
-func canonicalizeOpenAPITemplateKey(segs []string) string {
-	out := make([]string, len(segs))
-	for i, seg := range segs {
-		if !strings.ContainsRune(seg, '{') {
-			out[i] = seg
-			continue
-		}
-		var b strings.Builder
+func terrainRouteDedupKey(method, normPath string) string {
+	segs := splitPathSegments(normPath)
+	var b strings.Builder
+	b.WriteString(method)
+	b.WriteByte(' ')
+	if len(segs) == 0 {
+		b.WriteByte('/')
+		return b.String()
+	}
+	for _, seg := range segs {
+		b.WriteByte('/')
 		inBrace := false
-		for j := range len(seg) {
-			switch seg[j] {
+		for i := range len(seg) {
+			ch := seg[i]
+			switch ch {
 			case '{':
 				inBrace = true
-				b.WriteByte('*')
+				b.WriteString("\x00P\x00")
 			case '}':
 				inBrace = false
 			default:
 				if !inBrace {
-					b.WriteByte(seg[j])
+					if ch == '\x00' {
+						continue
+					}
+					b.WriteByte('L')
+					b.WriteByte(ch)
 				}
 			}
 		}
-		out[i] = b.String()
 	}
-	return "/" + strings.Join(out, "/")
+	return b.String()
 }
 
 func matchOpenAPISegmentTemplates(patternSegs []string, decoyNorm string) bool {
@@ -1030,16 +1065,18 @@ func resolveOpenAPIServers(servers []openAPIServer, swaggerHost, swaggerBasePath
 	}
 	out := make([]resolvedServerBase, 0, len(servers))
 	for i, srv := range servers {
-		expanded, err := expandServerVariables(srv)
+		expandedList, err := expandServerVariables(srv)
 		if err != nil {
 			return nil, fmt.Errorf("servers[%d]: %w", i, err)
 		}
-		parsed, err := parseServerURL(expanded)
-		if err != nil {
-			return nil, fmt.Errorf("servers[%d]: %w", i, err)
-		}
-		if !slices.Contains(out, parsed) {
-			out = append(out, parsed)
+		for _, expanded := range expandedList {
+			parsed, err := parseServerURL(expanded)
+			if err != nil {
+				return nil, fmt.Errorf("servers[%d]: %w", i, err)
+			}
+			if !slices.Contains(out, parsed) {
+				out = append(out, parsed)
+			}
 		}
 	}
 	return out, nil
@@ -1060,34 +1097,74 @@ func parseRawOpenAPIServers(raw any) ([]resolvedServerBase, error) {
 	return resolveOpenAPIServers(servers, "", "")
 }
 
-func expandServerVariables(srv openAPIServer) (string, error) {
+func expandServerVariables(srv openAPIServer) ([]string, error) {
 	rawURL := strings.TrimSpace(srv.URL)
 	if rawURL == "" {
-		return "/", nil
+		return []string{"/"}, nil
 	}
 	if !strings.ContainsRune(rawURL, '{') {
-		return rawURL, nil
+		return []string{rawURL}, nil
 	}
-	var b strings.Builder
+	type urlPart struct {
+		literal string
+		choices []string
+	}
+	var parts []urlPart
 	for i := 0; i < len(rawURL); {
 		if rawURL[i] != '{' {
-			b.WriteByte(rawURL[i])
-			i++
+			next := strings.IndexByte(rawURL[i:], '{')
+			if next < 0 {
+				parts = append(parts, urlPart{literal: rawURL[i:]})
+				break
+			}
+			parts = append(parts, urlPart{literal: rawURL[i : i+next]})
+			i += next
 			continue
 		}
 		end := strings.IndexByte(rawURL[i+1:], '}')
 		if end < 0 {
-			return "", fmt.Errorf("unterminated server variable in %q", rawURL)
+			return nil, fmt.Errorf("unterminated server variable in %q", rawURL)
 		}
 		varName := rawURL[i+1 : i+1+end]
 		def, ok := srv.Variables[varName]
 		if !ok || strings.TrimSpace(def.Default) == "" {
-			return "", fmt.Errorf("server URL %q references variable %q without a default value", rawURL, varName)
+			return nil, fmt.Errorf("server URL %q references variable %q without a default value", rawURL, varName)
 		}
-		b.WriteString(strings.TrimSpace(def.Default))
+		var choices []string
+		addChoice := func(v string) {
+			t := strings.TrimSpace(v)
+			if t != "" && !slices.Contains(choices, t) {
+				choices = append(choices, t)
+			}
+		}
+		addChoice(def.Default)
+		for _, ev := range def.Enum {
+			addChoice(ev)
+		}
+		parts = append(parts, urlPart{choices: choices})
 		i += end + 2
 	}
-	return b.String(), nil
+
+	results := []string{""}
+	for _, part := range parts {
+		if len(part.choices) == 0 {
+			for idx := range results {
+				results[idx] += part.literal
+			}
+			continue
+		}
+		if len(results)*len(part.choices) > maxServerVarExpansions {
+			return nil, fmt.Errorf("server URL %q variable enum combinations exceed maximum of %d", rawURL, maxServerVarExpansions)
+		}
+		next := make([]string, 0, len(results)*len(part.choices))
+		for _, prefix := range results {
+			for _, choice := range part.choices {
+				next = append(next, prefix+choice)
+			}
+		}
+		results = next
+	}
+	return results, nil
 }
 
 func parseServerURL(rawURL string) (resolvedServerBase, error) {

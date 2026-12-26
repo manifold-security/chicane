@@ -359,4 +359,71 @@ paths:
 		AvoidPaths: []string{"/"},
 	})
 	must.Error(rootErr)
+
+	// Invalid --avoid (missing leading slash) must fail closed rather than silently dropping it.
+	_, _, badAvoidErr := ScaffoldPolicyFromTerrain(terrain, TerrainScaffoldOptions{
+		AvoidPaths: []string{"api/internal"},
+	})
+	must.Error(badAvoidErr)
+	must.ErrorContains(badAvoidErr, "invalid avoid path")
+}
+
+func TestTerrainScaffoldRefRejectionStarDedupEnumServerAndTrace(t *testing.T) {
+	t.Parallel()
+	must := require.New(t)
+	is := assert.New(t)
+
+	// 1. Path Item $ref fails closed.
+	_, err := MapApplicationTerrain(TerrainMapOptions{
+		OpenAPIData: []byte(`
+openapi: 3.1.0
+info: { title: RefApp, version: 1.0.0 }
+paths:
+  /external:
+    $ref: '#/components/pathItems/Shared'
+`),
+	})
+	must.Error(err)
+	must.ErrorContains(err, "$ref")
+
+	// 2. Literal '*' and '{name}' template are never conflated during deduplication, enum server
+	//    variables expand all allowed prefixes, TRACE operations are mapped, and operation-level
+	//    absolute server hosts are inferred when document servers are relative.
+	spec := `
+openapi: 3.1.0
+info: { title: EdgeApp, version: 1.0.0 }
+servers:
+  - url: /{base}
+    variables:
+      base:
+        default: api
+        enum: [api, v2]
+paths:
+  /internal/*:
+    get: {}
+  /internal/{name}:
+    get: {}
+  /diag:
+    trace:
+      servers:
+        - url: https://edge.example.test/diag-base
+`
+	terrain, err := MapApplicationTerrain(TerrainMapOptions{OpenAPIData: []byte(spec)})
+	must.NoError(err)
+	is.Contains(terrain.Hosts, "edge.example.test")
+
+	routeStrings := make([]string, 0, len(terrain.RealRoutes))
+	for _, r := range terrain.RealRoutes {
+		routeStrings = append(routeStrings, r.Method+" "+r.NormalizedPath)
+	}
+	is.Contains(routeStrings, "GET /api/internal/*")
+	is.Contains(routeStrings, "GET /api/internal/{name}")
+	is.Contains(routeStrings, "GET /v2/internal/{name}")
+	is.Contains(routeStrings, "TRACE /diag-base/diag")
+
+	// Because /api/internal/{name} is preserved alongside /api/internal/*, Phase 2 must NOT pick /api/internal.
+	_, res, err := ScaffoldPolicyFromTerrain(terrain, TerrainScaffoldOptions{IncludeMCP: true})
+	must.NoError(err)
+	is.NotEqual("/api/internal", res.DecoyNamespace)
+	is.True(res.Distinguishability.ZeroOverlap)
 }
