@@ -295,7 +295,7 @@
               "drip_ja4_step_bytes_per_sec": { "type": "integer", "minimum": 0, "maximum": 4096, "default": 0 },
               "drip_max_duration_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0 },
               "dead_end_page": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 },
-              "dead_end_status": { "type": "integer", "enum": [200, 410, 426, 429, 503, 504] },
+              "dead_end_status": { "type": "integer", "enum": [200, 410, 429, 503, 504] },
               "dead_end_message": { "type": "string", "minLength": 1, "maxLength": 512 }
             }
           },

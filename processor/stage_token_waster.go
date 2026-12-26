@@ -707,9 +707,6 @@ func (s *TokenWasterStage) serveAutoindexDeadEnd(rc *RequestContext, prof *labyr
 	switch statusCode {
 	case http.StatusGone:
 		envoyStatus = typev3.StatusCode_Gone
-	case http.StatusUpgradeRequired:
-		envoyStatus = typev3.StatusCode_UpgradeRequired
-		respHdrs["upgrade"] = "TLS/1.3, HTTP/2.0"
 	case http.StatusTooManyRequests:
 		envoyStatus = typev3.StatusCode_TooManyRequests
 		respHdrs["retry-after"] = "30"
@@ -1040,15 +1037,6 @@ func (s *TokenWasterStage) buildDeadEndResponseData(
 			"message": msg,
 		})
 		return statusCode, typev3.StatusCode_Gone, body, map[string]string{"cache-control": "no-store"}
-	case http.StatusUpgradeRequired:
-		body, _ := json.Marshal(map[string]string{
-			"error":   "upgrade_required",
-			"message": msg,
-		})
-		return statusCode, typev3.StatusCode_UpgradeRequired, body, map[string]string{
-			"cache-control": "no-store",
-			"upgrade":       "TLS/1.3, HTTP/2.0",
-		}
 	case http.StatusTooManyRequests:
 		body, _ := json.Marshal(map[string]string{
 			"error":   "rate_limited",

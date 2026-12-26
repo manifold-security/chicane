@@ -256,13 +256,18 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	}
 	var (
 		sessJA4Mutations int
+		sessJA4AddedNew  bool
 		ja4FirstMutated  bool
+		ja4PromEmitted   bool
 	)
-	if rc.SessionCookieBound && ja4Sig != "" {
-		sessJA4Mutations, ja4FirstMutated = tel.ja4Stacks.record(ja4Sig)
-		if sessJA4Mutations > 0 {
+	if rc.SessionCookieBound && ja4Sig.sig != "" {
+		sessJA4Mutations, sessJA4AddedNew, ja4FirstMutated = tel.ja4Stacks.record(ja4Sig)
+		// Only refresh the 1h medium-signal timestamp when a new distinct stack is observed
+		// after the baseline so ordinary subsequent requests do not keep an old mutation alive.
+		if sessJA4AddedNew && sessJA4Mutations > 0 {
 			if first, sev, _ := tel.recordMediumSignal(mediumSignalJA4Mutation, nowSec); first {
 				triggeredMedSignals = append(triggeredMedSignals, mediumSignalJA4Mutation.String())
+				ja4PromEmitted = true
 				if sev {
 					severalJustFired = true
 				}
@@ -337,19 +342,19 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	sh.mu.Unlock()
-	if ja4Sig != "" && s.ja4IPMutations != nil {
+	// Keep cookie-bound session mutation counts authoritative so a tainted neighbor behind a
+	// shared NAT IP can never cause a clean cookie-bound session to appear ja4_mutated.
+	if !rc.SessionCookieBound && ja4Sig.sig != "" && s.ja4IPMutations != nil {
 		if ipHash := s.HashIPForDecision(s.clientIPForContext(rc)); ipHash != "" {
 			ipMut, ipFirst := s.ja4IPMutations.LookupAndUpdateIfTracked(ipHash, ja4Sig, time.Unix(0, nowNano))
-			if ipMut > rc.JA4Mutations {
-				rc.JA4Mutations = ipMut
-			}
+			rc.JA4Mutations = ipMut
 			if ipFirst {
 				ja4FirstMutated = true
 			}
 		}
 	}
 	if ja4FirstMutated {
-		s.incJA4Mutation()
+		s.incJA4Mutation(!ja4PromEmitted)
 		s.logTelemetry(
 			rc,
 			"ja4_mutation_detected",

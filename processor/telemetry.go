@@ -158,9 +158,11 @@ func (s *Server) incDripStreamShed() {
 	s.metrics.incDeception("drip_shed")
 }
 
-func (s *Server) incJA4Mutation() {
+func (s *Server) incJA4Mutation(emitSignalMetric bool) {
 	s.stats.JA4MutationDetections.Add(1)
-	s.metrics.incSignal("ja4_mutation")
+	if emitSignalMetric {
+		s.metrics.incSignal("ja4_mutation")
+	}
 }
 
 func (s *Server) incShibbolethDisclosure() {

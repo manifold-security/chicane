@@ -16,39 +16,54 @@ import (
 )
 
 func TestJA4StackSignatureIgnoresTransportAndALPNFlips(t *testing.T) {
-	// Browser switching QUIC/HTTP3 -> TCP/HTTP2 -> TCP/HTTP1.1 keeps identical JA4_b + JA4_c.
-	h3 := "q13d1516h3_8daaf6152771_02713d6af862"
+	// Browser switching QUIC/HTTP3 (even with QUIC-specific TLS extensions in JA4_c) ->
+	// TCP/HTTP2 -> TCP/HTTP1.1 must never count as a TLS stack mutation.
+	h3 := "q13d1516h3_8daaf6152771_999999999999"
 	h2 := "t13d1516h2_8daaf6152771_02713d6af862"
 	h1 := "t13d1516h1_8daaf6152771_02713d6af862"
 	curl := "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6"
 
-	assert.Equal(t, "8daaf6152771_02713d6af862", ja4StackSignature(h3))
-	assert.Equal(t, ja4StackSignature(h3), ja4StackSignature(h2))
+	assert.Equal(t, ja4StackKey{transport: 'q', sig: "8daaf6152771_999999999999"}, ja4StackSignature(h3))
+	assert.Equal(t, ja4StackKey{transport: 't', sig: "8daaf6152771_02713d6af862"}, ja4StackSignature(h2))
 	assert.Equal(t, ja4StackSignature(h2), ja4StackSignature(h1))
 	assert.NotEqual(t, ja4StackSignature(h2), ja4StackSignature(curl))
 
 	var set ja4StackSet
-	mut, first := set.record(ja4StackSignature(h3))
+	mut, added, first := set.record(ja4StackSignature(h3))
 	assert.Equal(t, 0, mut)
+	assert.True(t, added)
 	assert.False(t, first)
-	mut, first = set.record(ja4StackSignature(h2))
+	mut, added, first = set.record(ja4StackSignature(h2))
 	assert.Equal(t, 0, mut)
+	assert.True(t, added)
 	assert.False(t, first)
-	mut, first = set.record(ja4StackSignature(h1))
+	mut, added, first = set.record(ja4StackSignature(h1))
 	assert.Equal(t, 0, mut)
+	assert.False(t, added)
 	assert.False(t, first)
 
-	// Genuine TLS stack swap -> 1 mutation, reported as first mutation once.
-	mut, first = set.record(ja4StackSignature(curl))
+	// Genuine same-transport TLS stack swap -> 1 mutation, reported as first mutation once.
+	mut, added, first = set.record(ja4StackSignature(curl))
 	assert.Equal(t, 1, mut)
+	assert.True(t, added)
 	assert.True(t, first)
-	// Out-of-order repeat of earlier stack does not inflate mutation count.
-	mut, first = set.record(ja4StackSignature(h2))
+	// Out-of-order repeat of earlier stack does not inflate mutation count or mark addedNew.
+	mut, added, first = set.record(ja4StackSignature(h2))
 	assert.Equal(t, 1, mut)
+	assert.False(t, added)
 	assert.False(t, first)
+
+	// LookupAndUpdateIfTracked must not extend taint expiry on ordinary requests.
+	t0 := time.Now()
+	store := newJA4IPMutationStore(16, 10*time.Second)
+	store.RecordTainted("ip1", ja4StackSignature(h2), t0)
+	m1, _ := store.LookupAndUpdateIfTracked("ip1", ja4StackSignature(curl), t0.Add(9*time.Second))
+	assert.Equal(t, 1, m1)
+	mExpired, _ := store.LookupAndUpdateIfTracked("ip1", ja4StackSignature(curl), t0.Add(11*time.Second))
+	assert.Equal(t, 0, mExpired)
 }
 
-func TestJA4MutationTarpitEscalationSlowDripAndDeadEnd426_429(t *testing.T) {
+func TestJA4MutationTarpitEscalationSlowDripAndDeadEnd429(t *testing.T) {
 	is := assert.New(t)
 	must := require.New(t)
 
@@ -88,15 +103,15 @@ decoys:
       dead_end_page: 3
       dead_end_status: 429
       dead_end_message: "Shard export quota exceeded; retry later."
-  - id: autoindex-426-labyrinth
+  - id: autoindex-429-labyrinth
     type: paginated_labyrinth
     paths:
       - /archive/
     labyrinth:
       format: html_autoindex
       dead_end_page: 2
-      dead_end_status: 426
-      dead_end_message: "Protocol upgrade required for archive shard downloads."
+      dead_end_status: 429
+      dead_end_message: "Archive download rate limit reached; retry later."
 `
 	tmpDir := t.TempDir()
 	polPath := filepath.Join(tmpDir, "policy.yaml")
@@ -170,7 +185,19 @@ decoys:
 	is.Equal(3, dec3.Immediate.DripBytesPerSec)
 	is.NotContains(strings.ToLower(string(dec3.Immediate.Body)), "tarpit")
 
-	// 5. CEL rule sees ja4_mutated and ja4_mutations on subsequent request from that tainted IP.
+	// 5. Clean cookie-bound session behind the SAME tainted NAT IP stays authoritative (0 mutations)
+	//    and does NOT trigger the ja4_mutated CEL rule!
+	rcNATNeighbor, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/api/check",
+		map[string]string{"host": "trap.example.test", "cookie": "sid=clean-nat-victim", "user-agent": "Mozilla/5.0", "x-ja4": ja4C},
+		true,
+		HTTPRequestOptions{ClientIP: "198.51.100.77", ClientIPResolved: true},
+	)
+	is.Equal(0, rcNATNeighbor.JA4Mutations)
+	is.NotEqual(ActorAIAgent, rcNATNeighbor.Actor.Class)
+
+	// 6. Cookieless request from that tainted IP sees ja4_mutated and ja4_mutations in CEL.
 	rcCEL, _ := srv.EvaluateHTTPHeadersWithOptions(
 		http.MethodGet,
 		"/api/check",
@@ -181,7 +208,7 @@ decoys:
 	is.Equal(2, rcCEL.JA4Mutations)
 	is.Equal(ActorAIAgent, rcCEL.Actor.Class)
 
-	// 6. Cookie-bound session rotating IPs while mutating JA4 still detects mutation via SessionTelemetry.
+	// 7. Cookie-bound session rotating IPs while mutating JA4 still detects mutation via SessionTelemetry.
 	_, _ = srv.EvaluateHTTPHeadersWithOptions(
 		http.MethodGet,
 		"/home",
@@ -199,19 +226,19 @@ decoys:
 	is.Equal(1, rcRot.JA4Mutations)
 	is.Equal(ActorAIAgent, rcRot.Actor.Class)
 
-	// 7. HTML autoindex dead-end 426 returns Upgrade header and zero honeypot tells.
-	_, dec426 := srv.EvaluateHTTPHeadersWithOptions(
+	// 8. HTML autoindex dead-end 429 returns Retry-After header and zero honeypot tells.
+	_, dec429 := srv.EvaluateHTTPHeadersWithOptions(
 		http.MethodGet,
 		"/archive/shard-a/shard-b/",
 		map[string]string{"host": "trap.example.test", "cookie": "sid=cookie-sess-1", "user-agent": "curl/8.5.0", "x-ja4": ja4B},
 		true,
 		HTTPRequestOptions{ClientIP: "198.51.100.202", ClientIPResolved: true},
 	)
-	must.Equal(HTTPActionImmediate, dec426.Action)
-	must.NotNil(dec426.Immediate)
-	is.Equal(http.StatusUpgradeRequired, dec426.Immediate.StatusCode)
-	is.NotEmpty(dec426.Immediate.Headers["upgrade"])
-	is.NotContains(strings.ToLower(string(dec426.Immediate.Body)), "tarpit")
+	must.Equal(HTTPActionImmediate, dec429.Action)
+	must.NotNil(dec429.Immediate)
+	is.Equal(http.StatusTooManyRequests, dec429.Immediate.StatusCode)
+	is.Equal("30", dec429.Immediate.Headers["retry-after"])
+	is.NotContains(strings.ToLower(string(dec429.Immediate.Body)), "tarpit")
 }
 
 func TestLabyrinthJA4AndDripPolicyValidation(t *testing.T) {
@@ -253,6 +280,14 @@ func TestLabyrinthJA4AndDripPolicyValidation(t *testing.T) {
 		Labyrinth: &LabyrinthConfig{DripMaxDurationMs: 500},
 	}}
 	must.ErrorContains(p4.Validate(), "drip_bytes_per_sec")
+
+	// Unsupported dead_end_status (426) must fail.
+	p5 := basePol
+	p5.Decoys = []DecoySpec{{
+		ID: "d5", Type: "paginated_labyrinth", Paths: []string{"/d5"},
+		Labyrinth: &LabyrinthConfig{DeadEndPage: 2, DeadEndStatus: http.StatusUpgradeRequired},
+	}}
+	must.ErrorContains(p5.Validate(), "dead_end_status")
 }
 
 func TestWriteDrippedBodyAndReaderBoundsCancellationAndShedding(t *testing.T) {
@@ -300,8 +335,17 @@ func TestWriteDrippedBodyAndReaderBoundsCancellationAndShedding(t *testing.T) {
 		<-srv.dripSem
 	}
 
-	// 4. NewDrippedReader returns complete payload within maxDuration and releases its semaphore slot.
-	rdr := srv.NewDrippedReader(t.Context(), payload, 10, 140*time.Millisecond)
+	// 4. Neighboring rates > 20 B/s pace at distinct intervals rather than collapsing onto 20 B/s.
+	c38, i38 := dripChunkSchedule(38)
+	c39, i39 := dripChunkSchedule(39)
+	is.Equal(2, c38)
+	is.Equal(2, c39)
+	is.Greater(i38, i39)
+
+	// 5. NewDrippedReader returns complete payload within maxDuration and releases its semaphore slot.
+	rdr, active, writeDL := srv.NewDrippedReader(t.Context(), payload, 10, 140*time.Millisecond)
+	is.True(active)
+	is.False(writeDL.IsZero())
 	t3 := time.Now()
 	got, readErr := io.ReadAll(rdr)
 	must.NoError(readErr)

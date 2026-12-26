@@ -1187,7 +1187,7 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
 						}
 						if lk == "dead_end_status" && trimmedLabVal == "0" {
-							return fmt.Errorf("%s decoys[%d].labyrinth.dead_end_status must be one of 200, 410, 426, 429, 503, 504 (omit to default to 200)", scope, i)
+							return fmt.Errorf("%s decoys[%d].labyrinth.dead_end_status must be one of 200, 410, 429, 503, 504 (omit to default to 200)", scope, i)
 						}
 					}
 				}

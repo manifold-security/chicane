@@ -765,9 +765,9 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status requires labyrinth.dead_end_page > 0", i, d.ID)
 				}
 				switch d.Labyrinth.DeadEndStatus {
-				case http.StatusOK, http.StatusGone, http.StatusUpgradeRequired, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				case http.StatusOK, http.StatusGone, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 				default:
-					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status %d must be one of 200, 410, 426, 429, 503, 504", i, d.ID, d.Labyrinth.DeadEndStatus)
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status %d must be one of 200, 410, 429, 503, 504", i, d.ID, d.Labyrinth.DeadEndStatus)
 				}
 			}
 			if strings.TrimSpace(d.Labyrinth.DeadEndMessage) != "" {

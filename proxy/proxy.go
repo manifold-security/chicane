@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/manifold-security/chicane/processor"
@@ -30,6 +31,12 @@ type evalState struct {
 	rc              *processor.RequestContext
 	removeHeaders   []string
 	headerMutations map[string]string
+	dripFlush       *dripFlushState
+}
+
+type dripFlushState struct {
+	active       atomic.Bool
+	deadlineNano atomic.Int64
 }
 
 type stitchedReadCloser struct {
@@ -67,10 +74,13 @@ func (b *serverTrailerScrubBody) Close() error {
 }
 
 // serverHeaderResponseWriter normalizes the Server header on 1xx informational responses (e.g.
-// 103 Early Hints) forwarded by httputil.ReverseProxy before ModifyResponse runs.
+// 103 Early Hints) forwarded by httputil.ReverseProxy before ModifyResponse runs, and flushes
+// each chunk immediately ONLY when ModifyResponse activates a bounded slow-drip replacement.
 type serverHeaderResponseWriter struct {
 	http.ResponseWriter
 	serverHeader string
+	dripFlush    *dripFlushState
+	deadlineSet  bool
 }
 
 func (w *serverHeaderResponseWriter) Unwrap() http.ResponseWriter {
@@ -82,6 +92,27 @@ func (w *serverHeaderResponseWriter) WriteHeader(statusCode int) {
 		w.Header().Set("Server", w.serverHeader)
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *serverHeaderResponseWriter) Write(p []byte) (int, error) {
+	if w.dripFlush == nil || !w.dripFlush.active.Load() {
+		return w.ResponseWriter.Write(p)
+	}
+	rc := http.NewResponseController(w.ResponseWriter)
+	if !w.deadlineSet {
+		w.deadlineSet = true
+		if dlNano := w.dripFlush.deadlineNano.Load(); dlNano > 0 {
+			_ = rc.SetWriteDeadline(time.Unix(0, dlNano))
+		}
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		return n, err
+	}
+	if flushErr := rc.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+		return n, flushErr
+	}
+	return n, nil
 }
 
 // requestBindingTransport guarantees resp.Request is populated even when a caller supplies
@@ -198,8 +229,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 
 	target := url.URL{Scheme: upstream.Scheme, Host: upstream.Host}
 	rp := &httputil.ReverseProxy{
-		Transport:     requestBindingTransport{base: transport},
-		FlushInterval: 100 * time.Millisecond,
+		Transport: requestBindingTransport{base: transport},
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// A rule on "x-debug-token" does not match "x_debug_token", so the origin must not
 			// get that spelling either. Rules still see it and can match it by its own name.
@@ -307,7 +337,14 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 							return nil
 						}
 						if imm.DripBytesPerSec > 0 && imm.DripMaxDuration > 0 && len(imm.Body) > 0 {
-							resp.Body = st.srv.NewDrippedReader(resp.Request.Context(), imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+							rdr, active, writeDL := st.srv.NewDrippedReader(resp.Request.Context(), imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+							resp.Body = rdr
+							if active && st.dripFlush != nil {
+								if !writeDL.IsZero() {
+									st.dripFlush.deadlineNano.Store(writeDL.UnixNano())
+								}
+								st.dripFlush.active.Store(true)
+							}
 						} else {
 							resp.Body = io.NopCloser(bytes.NewReader(imm.Body))
 						}
@@ -513,15 +550,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upCtx, cancel := context.WithTimeout(r.Context(), h.upstreamTimeout)
 	defer cancel()
+	dripState := &dripFlushState{}
 	reqWithEval := r.WithContext(context.WithValue(upCtx, evalContextKey{}, evalState{
 		srv:             srv,
 		rc:              rc,
 		removeHeaders:   removeHdrs,
 		headerMutations: headerMuts,
+		dripFlush:       dripState,
 	}))
-	outW := w
-	if h.serverHeader != "" {
-		outW = &serverHeaderResponseWriter{ResponseWriter: w, serverHeader: h.serverHeader}
+	outW := &serverHeaderResponseWriter{
+		ResponseWriter: w,
+		serverHeader:   h.serverHeader,
+		dripFlush:      dripState,
 	}
 	h.proxy.ServeHTTP(outW, reqWithEval)
 }

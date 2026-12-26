@@ -783,7 +783,7 @@
               },
               "dead_end_status": {
                 "type": "integer",
-                "enum": [200, 410, 426, 429, 503, 504],
+                "enum": [200, 410, 429, 503, 504],
                 "description": "Optional HTTP status returned at dead_end_page (defaults to 200 with has_more: false and empty items)."
               },
               "dead_end_message": {
