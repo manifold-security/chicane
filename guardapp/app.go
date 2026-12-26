@@ -125,6 +125,7 @@ type cli struct {
 	PlantLures     plantLuresCmd     `cmd:"" name:"plant-lures" help:"Reference a gen-canaries route script from the pages of a built static site (undo with --remove)."`
 	CaptureDecoys  captureDecoysCmd  `cmd:"" name:"capture-decoys" help:"Capture wire-level HTTP decoy transcripts for a policy (for offline stealth audits and blind LLM discriminator runs)."`
 	ScaffoldDecoy  scaffoldDecoyCmd  `cmd:"" name:"scaffold-decoy" help:"Auto-scaffold a site-cloned zero-upstream decoy_vhost YAML policy with 100% kill-chain coverage."`
+	ScaffoldPolicy scaffoldPolicyCmd `cmd:"" name:"scaffold-policy" help:"Map an OpenAPI spec or route manifest first, then scaffold a collision-free multi-step decoy policy."`
 	ExportIntel    exportIntelCmd    `cmd:"" name:"export-intel" help:"Fetch or convert confirmed attacker intel into Cloudflare WAF, AWS WAF, Envoy RBAC, CrowdSec, STIX, or CIDR lists."`
 	KYASign        kyaSignCmd        `cmd:"" name:"kya-sign" help:"Sign audience-bound v2 KYA request headers using EXTPROC_KYA_SECRET."`
 	Healthcheck    healthcheckCmd    `cmd:"" name:"healthcheck" help:"Probe HEALTHCHECK_URL (default http://127.0.0.1:9090/healthz) for distroless container healthchecks."`
