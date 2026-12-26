@@ -24,6 +24,7 @@ import (
 
 	"github.com/cedar-policy/cedar-go"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
+	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
 )
 
@@ -801,18 +802,17 @@ func canonicalizeURLValue(raw string) string {
 	return out.String()
 }
 
-func canonicalizeDomainValue(raw string) string {
+func extractCanonicalHost(raw string) (host string, extracted bool) {
 	candidate := collapseASCIIWhitespace(raw)
+	if candidate == "" {
+		return "", false
+	}
 	if strings.Contains(candidate, "://") {
-		if u, err := url.Parse(candidate); err == nil && u.Hostname() != "" {
-			if dom, _ := normalizeRawHostLabel(u.Hostname()); dom != "" {
-				if addr, _, ok := normalizeIPHost(dom); ok {
-					return addr.String()
-				}
-				return dom
-			}
+		u, err := url.Parse(candidate)
+		if err != nil || u.Hostname() == "" {
+			return "", false
 		}
-		return strings.ToLower(candidate)
+		return finalizeCanonicalHost(u.Hostname())
 	}
 	hostPart := candidate
 	if idx := strings.IndexAny(hostPart, "/?#"); idx >= 0 {
@@ -824,32 +824,55 @@ func canonicalizeDomainValue(raw string) string {
 	if h, _, err := net.SplitHostPort(hostPart); err == nil && h != "" {
 		hostPart = h
 	}
-	dom, _ := normalizeRawHostLabel(strings.Trim(strings.TrimSpace(hostPart), "[]"))
-	if dom == "" {
-		return strings.ToLower(candidate)
-	}
-	if addr, _, ok := normalizeIPHost(dom); ok {
-		return addr.String()
-	}
-	return dom
+	return finalizeCanonicalHost(strings.Trim(strings.TrimSpace(hostPart), "[]"))
 }
 
-// canonicalizeRegistrableDomainValue extracts the Public Suffix List eTLD+1 for hostnames (so
-// randomized per-request subdomains like a1.attacker.example and a2.attacker.example collapse to
-// attacker.example while multi-tenant PSL suffixes like github.io remain tenant-isolated), while
-// preserving canonical IP addresses and internal/single-label hostnames as-is.
+func finalizeCanonicalHost(rawHost string) (string, bool) {
+	dom, _ := normalizeRawHostLabel(rawHost)
+	if dom == "" || strings.ContainsAny(dom, " \t\r\n/?#@\\") {
+		return "", false
+	}
+	if addr, _, ok := normalizeIPHost(dom); ok {
+		return addr.String(), true
+	}
+	if strings.ContainsRune(dom, ':') {
+		return "", false
+	}
+	asciiHost, err := idna.Lookup.ToASCII(dom)
+	if err != nil || asciiHost == "" {
+		return "", false
+	}
+	asciiHost = strings.ToLower(strings.TrimSuffix(asciiHost, "."))
+	if asciiHost == "" || strings.ContainsAny(asciiHost, " \t\r\n/?#@\\:") {
+		return "", false
+	}
+	return asciiHost, true
+}
+
+func canonicalizeDomainValue(raw string) string {
+	if host, ok := extractCanonicalHost(raw); ok {
+		return host
+	}
+	return strings.ToLower(collapseASCIIWhitespace(raw))
+}
+
+// canonicalizeRegistrableDomainValue extracts the Public Suffix List eTLD+1 for validated ASCII
+// hostnames (after IDNA ToASCII normalization, so Unicode and Punycode spellings collapse to the
+// same entity key and randomized subdomains like a1.attacker.example and a2.attacker.example merge
+// while multi-tenant PSL suffixes like github.io remain tenant-isolated). Malformed inputs that do
+// not yield a valid host preserve their fallback key instead of passing path text into the PSL.
 func canonicalizeRegistrableDomainValue(raw string) string {
-	dom := canonicalizeDomainValue(raw)
-	if dom == "" {
-		return ""
+	host, ok := extractCanonicalHost(raw)
+	if !ok {
+		return strings.ToLower(collapseASCIIWhitespace(raw))
 	}
-	if _, _, ok := normalizeIPHost(dom); ok {
-		return dom
+	if _, _, isIP := normalizeIPHost(host); isIP {
+		return host
 	}
-	if etld1, err := publicsuffix.EffectiveTLDPlusOne(dom); err == nil && etld1 != "" {
+	if etld1, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && etld1 != "" {
 		return etld1
 	}
-	return dom
+	return host
 }
 
 // normalizeEntityValue canonicalizes raw (a non-empty trimmed string <=512 bytes) before HMAC

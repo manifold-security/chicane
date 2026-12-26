@@ -215,22 +215,6 @@ decoys:
 			wantReason:     "dns_rebinding",
 		},
 		{
-			name:           "kubelet pods API",
-			path:           "/api/webhooks/fetch",
-			contentType:    "application/json",
-			body:           `{"url":"https://10.0.0.8:10250/pods"}`,
-			wantSuspicious: true,
-			wantReason:     "kubelet_api",
-		},
-		{
-			name:           "OOB interactsh callback domain",
-			path:           "/api/webhooks/fetch",
-			contentType:    "application/json",
-			body:           `{"url":"https://probe123.oastify.com/callback"}`,
-			wantSuspicious: true,
-			wantReason:     "oob_callback",
-		},
-		{
 			name:           "authority parser differential with backslash",
 			path:           "/api/webhooks/fetch",
 			contentType:    "application/json",
@@ -417,11 +401,17 @@ decoys:
 `
 	pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
 
-	// 1. Public tunnel / capture hosts emit observe-only telemetry even in ModeBlock.
-	for _, tunnelURL := range []string{
-		"https://abc123.ngrok-free.app/hook",
-		"https://my-tunnel.trycloudflare.com/cb",
-		"https://webhook.site/7f3a9c1e-b204-4d8a",
+	// 1. Kubelet, OOB callbacks, and public tunnel/capture hosts emit observe-only telemetry even
+	//    in ModeBlock (matching policies/packs/ssrf_traps.yaml parity).
+	for _, tc := range []struct {
+		rawURL     string
+		wantReason string
+	}{
+		{"https://abc123.ngrok-free.app/hook", "public_tunnel"},
+		{"https://my-tunnel.trycloudflare.com/cb", "public_tunnel"},
+		{"https://webhook.site/7f3a9c1e-b204-4d8a", "public_tunnel"},
+		{"https://probe123.oastify.com/callback", "oob_callback"},
+		{"https://10.0.0.8:10250/pods", "kubelet_api"},
 	} {
 		srvBlock := NewServer(pol, nil, Options{Mode: ModeBlock})
 		t.Cleanup(func() { _ = srvBlock.Close() })
@@ -433,20 +423,21 @@ decoys:
 			HTTPRequestOptions{ClientIP: "198.51.100.71", ClientIPResolved: true},
 		)
 		must.True(dec.BufferBody)
-		bodyDec := srvBlock.EvaluateHTTPBody(rc, []byte(fmt.Sprintf(`{"url":%q}`, tunnelURL)), false)
-		is.True(rc.SSRFSuspicious, "url=%s", tunnelURL)
-		is.True(rc.SSRFObserveOnly, "url=%s", tunnelURL)
-		is.Equal("public_tunnel", rc.SSRFReason, "url=%s", tunnelURL)
-		is.Equal(HTTPActionContinue, bodyDec.Action, "public tunnel must not block: %s", tunnelURL)
-		is.False(rc.HasEnforcedCanaryIPTaint(), "public tunnel must be observed-only taint: %s", tunnelURL)
+		bodyDec := srvBlock.EvaluateHTTPBody(rc, []byte(fmt.Sprintf(`{"url":%q}`, tc.rawURL)), false)
+		is.True(rc.SSRFSuspicious, "url=%s", tc.rawURL)
+		is.True(rc.SSRFObserveOnly, "url=%s", tc.rawURL)
+		is.Equal(tc.wantReason, rc.SSRFReason, "url=%s", tc.rawURL)
+		is.Equal(HTTPActionContinue, bodyDec.Action, "observe-only class must not block: %s", tc.rawURL)
+		is.False(rc.HasEnforcedCanaryIPTaint(), "observe-only class must not publish enforced IP taint: %s", tc.rawURL)
 		is.Equal(1, signalMetricCount(t, srvBlock, "ssrf_probe"))
 	}
 
-	// 2. When a payload contains both a public tunnel and an IMDS URL, enforced IMDS always wins.
+	// 2. When a payload contains both an observe-only target and an enforced IMDS URL, enforced IMDS always wins.
 	for range 20 {
 		info := inspectBodyMapForSSRF(map[string]any{
 			"a_tunnel": "https://abc123.trycloudflare.com/cb",
 			"b_hook":   "https://webhook.site/test",
+			"c_oob":    "https://probe123.oastify.com/cb",
 			"z_imds":   "http://2852039166/latest/meta-data/",
 		})
 		must.True(info.suspicious)
@@ -454,7 +445,31 @@ decoys:
 		is.Equal("cloud_metadata_encoded_ip", info.reason)
 	}
 
-	// 3. Non-protected tracked_actions (EntityRoute) still run SSRFProbeStage in ModeBlock & ModeShadow.
+	// 3. Malformed form bodies (BodyParsed == false) fail open instead of enforcing partial decodes.
+	srvMalformed := NewServer(pol, nil, Options{Mode: ModeBlock})
+	t.Cleanup(func() { _ = srvMalformed.Close() })
+	rcM, _ := srvMalformed.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost,
+		"/api/webhooks/fetch",
+		map[string]string{"cookie": "sid=badform", "content-type": "application/x-www-form-urlencoded", "user-agent": "curl/8.7.1"},
+		false,
+		HTTPRequestOptions{ClientIP: "198.51.100.74", ClientIPResolved: true},
+	)
+	_ = srvMalformed.EvaluateHTTPBody(rcM, []byte("url=http%3A%2F%2F169.254.169.254%2Flatest%2F&broken=%ZZ"), false)
+	is.False(rcM.BodyParsed)
+	is.False(rcM.SSRFSuspicious)
+
+	// 4. Truncation is surfaced explicitly when the walk budget is exhausted without an enforced hit.
+	oversizedArr := make([]any, maxSSRFWalkValues+10)
+	for i := range oversizedArr {
+		oversizedArr[i] = "https://example.com/ok"
+	}
+	truncInfo := inspectBodyMapForSSRF(map[string]any{"items": oversizedArr})
+	is.False(truncInfo.suspicious)
+	is.True(truncInfo.truncated)
+
+	// 5. Non-protected STREAMED tracked_actions record telemetry + session/IP taint for subsequent
+	//    requests without attempting an immediate block/shadow after chunks already streamed to origin.
 	srvBlock := NewServer(pol, nil, Options{Mode: ModeBlock})
 	t.Cleanup(func() { _ = srvBlock.Close() })
 	rcB, decB := srvBlock.EvaluateHTTPHeadersWithOptions(
@@ -467,8 +482,9 @@ decoys:
 	must.True(decB.BufferBody)
 	must.False(rcB.IsProtected)
 	bodyDecB := srvBlock.EvaluateHTTPBody(rcB, []byte(`{"url":"http://0xa9fea9fe/latest/meta-data/"}`), false)
-	must.Equal(HTTPActionImmediate, bodyDecB.Action)
-	is.Equal(http.StatusForbidden, bodyDecB.Immediate.StatusCode)
+	is.Equal(HTTPActionContinue, bodyDecB.Action)
+	is.True(rcB.HasEnforcedCanaryIPTaint())
+	is.Equal(1, signalMetricCount(t, srvBlock, "ssrf_probe"))
 
 	srvShadow := NewServer(pol, nil, Options{Mode: ModeShadow})
 	t.Cleanup(func() { _ = srvShadow.Close() })
@@ -481,7 +497,19 @@ decoys:
 	)
 	must.True(decS.BufferBody)
 	bodyDecS := srvShadow.EvaluateHTTPBody(rcS, []byte(`{"url":"http://7f000001.a9fea9fe.rbndr.us/latest/"}`), false)
-	must.Equal(HTTPActionImmediate, bodyDecS.Action)
-	is.Equal(http.StatusOK, bodyDecS.Immediate.StatusCode)
-	is.Contains(string(bodyDecS.Immediate.Body), "PREV-")
+	is.Equal(HTTPActionContinue, bodyDecS.Action)
+	is.True(srvShadow.isLocallyShadowed(rcS.SessionHash))
+	is.True(rcS.HasEnforcedCanaryIPTaint())
+	// Subsequent request from the now-shadowed session IS immediately shadowed before streaming.
+	rcS2, decS2 := srvShadow.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost,
+		"/api/preview",
+		map[string]string{"cookie": "sid=tracked-shd", "content-type": "application/json", "user-agent": "curl/8.7.1"},
+		false,
+		HTTPRequestOptions{ClientIP: "198.51.100.73", ClientIPResolved: true},
+	)
+	must.True(decS2.BufferBody)
+	bodyDecS2 := srvShadow.EvaluateHTTPBody(rcS2, []byte(`{"url":"https://example.com/ok"}`), false)
+	must.Equal(HTTPActionImmediate, bodyDecS2.Action)
+	is.Contains(string(bodyDecS2.Immediate.Body), "PREV-")
 }

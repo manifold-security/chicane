@@ -92,6 +92,7 @@ type RequestContext struct {
 	UploadReason                string
 	SSRFSuspicious              bool
 	SSRFObserveOnly             bool
+	SSRFScanTruncated           bool
 	SSRFReason                  string
 	SSRFTarget                  string
 	DisallowBodyHeaderMutation  bool // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)

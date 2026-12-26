@@ -4,13 +4,14 @@ import (
 	"log/slog"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 )
 
 const (
 	maxSSRFWalkDepth  = 12
-	maxSSRFWalkValues = 128
+	maxSSRFWalkValues = 512
 	maxSSRFValueLen   = 4096
 	maxSSRFTargetLen  = 96
 )
@@ -48,6 +49,9 @@ var (
 		"646464c8",
 	}
 
+	// oobCallbackSuffixes, publicTunnelSubdomainSuffixes, and publicCaptureDomains are
+	// observe-only signals (matching packs/ssrf_traps.yaml): they emit telemetry and metrics
+	// without disrupting authorized security testing or developer webhook workflows.
 	oobCallbackSuffixes = []string{
 		".oastify.com",
 		".oast.pro",
@@ -60,9 +64,6 @@ var (
 		".burpcollaborator.net",
 	}
 
-	// publicTunnelSubdomainSuffixes and publicCaptureDomains are observe-only signals: they are
-	// widely used during SSRF verification and data exfiltration, but also appear in developer
-	// webhook testing, so they emit telemetry without blocking or shadowing legitimate traffic.
 	publicTunnelSubdomainSuffixes = []string{
 		".ngrok-free.app",
 		".ngrok.io",
@@ -95,6 +96,7 @@ var (
 type ssrfProbeInfo struct {
 	suspicious  bool
 	observeOnly bool
+	truncated   bool
 	reason      string
 	target      string
 }
@@ -105,28 +107,41 @@ type ssrfWalkFrame struct {
 	depth int
 }
 
-// inspectBodyMapForSSRF walks a parsed JSON or form-urlencoded body map iteratively (bounded in
-// depth and visited value count) looking for URL values targeting cloud IMDS endpoints (including
-// decimal, hex, octal, short-form, IPv4-mapped/IPv4-compatible IPv6, percent-encoded, and
-// Unicode-dot encodings), DNS-rebinding services, kubelet APIs, OOB SSRF callback domains, or
-// observe-only public tunnel/capture hosts.
+// inspectBodyMapForSSRF walks a parsed JSON or form-urlencoded body map deterministically in
+// breadth-first order (sorted map keys, forward array order, bounded in depth and visited value
+// count) looking for URL values targeting cloud IMDS endpoints (including decimal, hex, octal,
+// short-form, percent-encoded, Unicode-dot, and IPv4-mapped/IPv4-compatible IPv6 encodings),
+// DNS-rebinding services, or observe-only kubelet, OOB callback, and public tunnel/capture hosts.
 //
-// Enforced matches always take precedence over observe-only matches regardless of map iteration
-// order. Note that edge payload inspection complements—but does not replace—connection-time
-// egress IP validation for open redirects and arbitrary attacker-controlled DNS-rebinding domains.
+// Enforced matches always take precedence over observe-only matches; truncated is set when the
+// walk hits maxSSRFWalkDepth or maxSSRFWalkValues without an enforced hit. Note that edge payload
+// inspection complements—but does not replace—connection-time egress IP validation for open
+// redirects and arbitrary attacker-controlled DNS-rebinding domains.
 func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 	if len(bodyMap) == 0 {
 		return ssrfProbeInfo{}
 	}
-	stack := make([]ssrfWalkFrame, 0, len(bodyMap))
-	for k, v := range bodyMap {
-		stack = append(stack, ssrfWalkFrame{key: k, val: v, depth: 1})
+	rootKeys := make([]string, 0, len(bodyMap))
+	for k := range bodyMap {
+		rootKeys = append(rootKeys, k)
 	}
+	slices.Sort(rootKeys)
+
+	queue := make([]ssrfWalkFrame, 0, len(rootKeys))
+	for _, k := range rootKeys {
+		queue = append(queue, ssrfWalkFrame{key: k, val: bodyMap[k], depth: 1})
+	}
+
 	var observed ssrfProbeInfo
+	truncated := false
 	visited := 0
-	for len(stack) > 0 && visited < maxSSRFWalkValues {
-		frame := stack[len(stack)-1]
-		stack = stack[:len(stack)-1]
+
+	for head := 0; head < len(queue); head++ {
+		if visited >= maxSSRFWalkValues {
+			truncated = true
+			break
+		}
+		frame := queue[head]
 		visited++
 
 		switch typed := frame.val.(type) {
@@ -142,6 +157,7 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 		case []string:
 			for _, item := range typed {
 				if visited >= maxSSRFWalkValues {
+					truncated = true
 					break
 				}
 				visited++
@@ -156,26 +172,40 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 			}
 		case []any:
 			if frame.depth >= maxSSRFWalkDepth {
+				if len(typed) > 0 {
+					truncated = true
+				}
 				continue
 			}
 			for _, item := range typed {
-				if len(stack)+visited >= maxSSRFWalkValues*2 {
+				if len(queue)-head >= maxSSRFWalkValues {
+					truncated = true
 					break
 				}
-				stack = append(stack, ssrfWalkFrame{key: frame.key, val: item, depth: frame.depth + 1})
+				queue = append(queue, ssrfWalkFrame{key: frame.key, val: item, depth: frame.depth + 1})
 			}
 		case map[string]any:
 			if frame.depth >= maxSSRFWalkDepth {
+				if len(typed) > 0 {
+					truncated = true
+				}
 				continue
 			}
-			for k, item := range typed {
-				if len(stack)+visited >= maxSSRFWalkValues*2 {
+			keys := make([]string, 0, len(typed))
+			for k := range typed {
+				keys = append(keys, k)
+			}
+			slices.Sort(keys)
+			for _, k := range keys {
+				if len(queue)-head >= maxSSRFWalkValues {
+					truncated = true
 					break
 				}
-				stack = append(stack, ssrfWalkFrame{key: k, val: item, depth: frame.depth + 1})
+				queue = append(queue, ssrfWalkFrame{key: k, val: typed[k], depth: frame.depth + 1})
 			}
 		}
 	}
+	observed.truncated = truncated
 	return observed
 }
 
@@ -410,15 +440,18 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 		}
 	}
 
+	// Kubelet, OOB callback, and public tunnel/capture hosts remain observe-only in parity with
+	// policies/packs/ssrf_traps.yaml so internal ops and developer webhook testing are undisturbed.
 	if port == "10250" {
 		lowPath := strings.ToLower(path)
 		if strings.HasPrefix(lowPath, "/pods") ||
 			strings.HasPrefix(lowPath, "/run/") ||
 			strings.HasPrefix(lowPath, "/logs/") {
 			return ssrfProbeInfo{
-				suspicious: true,
-				reason:     "kubelet_api",
-				target:     sanitizeLogValue(host+":10250", maxSSRFTargetLen),
+				suspicious:  true,
+				observeOnly: true,
+				reason:      "kubelet_api",
+				target:      sanitizeLogValue(host+":10250", maxSSRFTargetLen),
 			}
 		}
 	}
@@ -426,9 +459,10 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 	for _, suffix := range oobCallbackSuffixes {
 		if strings.HasSuffix(host, suffix) {
 			return ssrfProbeInfo{
-				suspicious: true,
-				reason:     "oob_callback",
-				target:     sanitizeLogValue(host, maxSSRFTargetLen),
+				suspicious:  true,
+				observeOnly: true,
+				reason:      "oob_callback",
+				target:      sanitizeLogValue(host, maxSSRFTargetLen),
 			}
 		}
 	}
@@ -574,17 +608,38 @@ func parseInetAtonPart(part string) (uint32, bool) {
 
 // SSRFProbeStage detects high-confidence SSRF target URLs inside buffered JSON and
 // form-urlencoded request bodies (cloud metadata IPs including decimal/hex/octal/percent-encoded/
-// Unicode-dot/IPv4-mapped/IPv4-compatible IPv6 forms, DNS-rebinding domains, kubelet endpoints,
-// OOB callback hosts, and observe-only public tunnel/capture domains).
+// Unicode-dot/IPv4-mapped/IPv4-compatible IPv6 forms, DNS-rebinding domains, and observe-only
+// kubelet, OOB callback, and public tunnel/capture hosts).
 type SSRFProbeStage struct{ srv *Server }
 
 func (s *SSRFProbeStage) Name() string { return "ssrf_probe" }
 
 func (s *SSRFProbeStage) OnRequestBody(rc *RequestContext) Decision {
-	if s == nil || s.srv == nil || rc == nil || !rc.SSRFSuspicious {
+	return s.evaluate(rc, true)
+}
+
+// recordTrackedBody records telemetry and taints the session/IP for subsequent requests on
+// non-protected STREAMED tracked_actions without attempting an immediate block/shadow response
+// after earlier body chunks have already been forwarded to origin.
+func (s *SSRFProbeStage) recordTrackedBody(rc *RequestContext) {
+	_ = s.evaluate(rc, false)
+}
+
+func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decision {
+	if s == nil || s.srv == nil || rc == nil {
 		return Decision{Kind: DecisionContinue}
 	}
 	if rc.KYAVerified || rc.ScannerAllowlisted || rc.BypassFurther {
+		return Decision{Kind: DecisionContinue}
+	}
+	if !rc.SSRFSuspicious {
+		if rc.SSRFScanTruncated {
+			s.srv.logTelemetry(
+				rc,
+				"ssrf_probe_scan_truncated",
+				slog.Bool("defense.ssrf_scan_truncated", true),
+			)
+		}
 		return Decision{Kind: DecisionContinue}
 	}
 	reason := rc.SSRFReason
@@ -623,8 +678,13 @@ func (s *SSRFProbeStage) OnRequestBody(rc *RequestContext) Decision {
 		slog.String("defense.ssrf_reason", reason),
 		slog.String("defense.ssrf_target", rc.SSRFTarget),
 		slog.Bool("defense.ssrf_observe_only", rc.SSRFObserveOnly),
+		slog.Bool("defense.ssrf_scan_truncated", rc.SSRFScanTruncated),
+		slog.Bool("defense.ssrf_streamed_tracked", !allowImmediate),
 	)
 
+	if !allowImmediate {
+		return Decision{Kind: DecisionContinue}
+	}
 	if rc.Mode == ModeBlock && enforce {
 		return s.srv.blockDecision(rc, "ssrf_probe", reason)
 	}

@@ -1696,6 +1696,11 @@ func TestEntityGraphCanonicalNormalizers(t *testing.T) {
 	is.Equal("tenant1.github.io", normalizeEntityValue("https://tenant1.github.io/hook", EntityNormalizeRegistrableDomain))
 	is.Equal("tenant2.github.io", normalizeEntityValue("https://tenant2.github.io/hook", EntityNormalizeRegistrableDomain))
 	is.Equal("internal-meta", normalizeEntityValue("http://internal-meta:8090/latest/", EntityNormalizeRegistrableDomain))
+	// Unicode IDN and Punycode spellings collapse to the same ASCII registrable domain.
+	is.Equal("xn--bcher-kva.example", normalizeEntityValue("https://sub.bücher.example/cb", EntityNormalizeRegistrableDomain))
+	is.Equal("xn--bcher-kva.example", normalizeEntityValue("https://other.xn--bcher-kva.example/cb", EntityNormalizeRegistrableDomain))
+	// Malformed URL fallback must never pass path text into the PSL.
+	is.Equal("https://example.com:bad/report.example.org", normalizeEntityValue("https://example.com:bad/report.example.org", EntityNormalizeRegistrableDomain))
 
 	// 5. Valkey writeWorker failure with lease schedules non-blocking release retry and shuts down race-free.
 	pol := newEntityGraphTestPolicy(t, EntityHoldObserve, "shared_destination.cedar")
