@@ -212,6 +212,9 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 	if cmp.Or(rc.RawMethod, rc.Method) == http.MethodOptions {
 		return
 	}
+	// Seed tainted-IP JA4 tracking on every synthetic deception response so cookieless clients
+	// that mutate their TLS stack after encountering a decoy/tarpit escalate on retry.
+	s.recordTaintedIPJA4(rc)
 	if len(s.deceptionHeaders) == 0 && s.deceptionRequestIDHeader == "" {
 		return
 	}

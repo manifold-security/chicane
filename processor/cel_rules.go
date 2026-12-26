@@ -116,6 +116,8 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("ip_intel_verified_ai_provider", cel.BoolType),
 		cel.Variable("ip_intel_spoofed_ai_ua", cel.BoolType),
 		cel.Variable("ip_intel_tags", cel.ListType(cel.StringType)),
+		cel.Variable("ja4_mutations", cel.IntType),
+		cel.Variable("ja4_mutated", cel.BoolType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
 				[]*cel.Type{cel.StringType, cel.StringType},
@@ -391,6 +393,8 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"ip_intel_verified_ai_provider": rc.IPIntelVerifiedAIProvider,
 		"ip_intel_spoofed_ai_ua":        rc.IPIntelSpoofedAIUA,
 		"ip_intel_tags":                 nonNilStrings(rc.IPIntelTags),
+		"ja4_mutations":                 int64(rc.JA4Mutations),
+		"ja4_mutated":                   rc.JA4Mutations > 0,
 	}
 }
 

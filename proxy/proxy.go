@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/manifold-security/chicane/processor"
@@ -30,6 +31,11 @@ type evalState struct {
 	rc              *processor.RequestContext
 	removeHeaders   []string
 	headerMutations map[string]string
+	dripFlush       *dripFlushState
+}
+
+type dripFlushState struct {
+	active atomic.Bool
 }
 
 type stitchedReadCloser struct {
@@ -67,10 +73,12 @@ func (b *serverTrailerScrubBody) Close() error {
 }
 
 // serverHeaderResponseWriter normalizes the Server header on 1xx informational responses (e.g.
-// 103 Early Hints) forwarded by httputil.ReverseProxy before ModifyResponse runs.
+// 103 Early Hints) forwarded by httputil.ReverseProxy before ModifyResponse runs, and flushes
+// each chunk immediately ONLY when ModifyResponse activates a bounded slow-drip replacement.
 type serverHeaderResponseWriter struct {
 	http.ResponseWriter
 	serverHeader string
+	dripFlush    *dripFlushState
 }
 
 func (w *serverHeaderResponseWriter) Unwrap() http.ResponseWriter {
@@ -82,6 +90,21 @@ func (w *serverHeaderResponseWriter) WriteHeader(statusCode int) {
 		w.Header().Set("Server", w.serverHeader)
 	}
 	w.ResponseWriter.WriteHeader(statusCode)
+}
+
+func (w *serverHeaderResponseWriter) Write(p []byte) (int, error) {
+	if w.dripFlush == nil || !w.dripFlush.active.Load() {
+		return w.ResponseWriter.Write(p)
+	}
+	n, err := w.ResponseWriter.Write(p)
+	if err != nil {
+		return n, err
+	}
+	rc := http.NewResponseController(w.ResponseWriter)
+	if flushErr := rc.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
+		return n, flushErr
+	}
+	return n, nil
 }
 
 // requestBindingTransport guarantees resp.Request is populated even when a caller supplies
@@ -305,7 +328,15 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 							resp.Header.Del("Content-Length")
 							return nil
 						}
-						resp.Body = io.NopCloser(bytes.NewReader(imm.Body))
+						if imm.DripBytesPerSec > 0 && imm.DripMaxDuration > 0 && len(imm.Body) > 0 {
+							rdr, active := st.srv.NewDrippedReader(resp.Request.Context(), imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+							resp.Body = rdr
+							if active && st.dripFlush != nil {
+								st.dripFlush.active.Store(true)
+							}
+						} else {
+							resp.Body = io.NopCloser(bytes.NewReader(imm.Body))
+						}
 						resp.ContentLength = int64(len(imm.Body))
 						resp.Header.Set("Content-Length", strconv.Itoa(len(imm.Body)))
 						return nil
@@ -508,15 +539,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	upCtx, cancel := context.WithTimeout(r.Context(), h.upstreamTimeout)
 	defer cancel()
+	dripState := &dripFlushState{}
 	reqWithEval := r.WithContext(context.WithValue(upCtx, evalContextKey{}, evalState{
 		srv:             srv,
 		rc:              rc,
 		removeHeaders:   removeHdrs,
 		headerMutations: headerMuts,
+		dripFlush:       dripState,
 	}))
-	outW := w
-	if h.serverHeader != "" {
-		outW = &serverHeaderResponseWriter{ResponseWriter: w, serverHeader: h.serverHeader}
+	outW := &serverHeaderResponseWriter{
+		ResponseWriter: w,
+		serverHeader:   h.serverHeader,
+		dripFlush:      dripState,
 	}
 	h.proxy.ServeHTTP(outW, reqWithEval)
 }
@@ -538,14 +572,23 @@ func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w h
 	if h.serverHeader != "" {
 		w.Header().Set("Server", h.serverHeader)
 	}
+	if len(imm.Body) > 0 && w.Header().Get("Content-Length") == "" {
+		w.Header().Set("Content-Length", strconv.Itoa(len(imm.Body)))
+	}
 	code := imm.StatusCode
 	if code == 0 {
 		code = http.StatusOK
 	}
 	w.WriteHeader(code)
 	if len(imm.Body) > 0 {
-		if _, err := w.Write(imm.Body); err != nil {
-			h.logger.Debug("standalone proxy write immediate response failed", "err", err)
+		var writeErr error
+		if srv != nil && imm.DripBytesPerSec > 0 && imm.DripMaxDuration > 0 {
+			writeErr = srv.WriteDrippedBody(ctx, w, imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+		} else {
+			_, writeErr = w.Write(imm.Body)
+		}
+		if writeErr != nil {
+			h.logger.Debug("standalone proxy write immediate response failed", "err", writeErr)
 		}
 	}
 }

@@ -117,6 +117,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	}
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
 	attestedJA4 := s.attestedSwarmJA4(rc)
+	ja4Sig := ja4StackSignature(attestedJA4)
 	rc.AttestedGoJA4 = isKnownGoJA4(attestedJA4, s.pol.Session.GoTLSJA4C)
 	rc.TLSNameMismatch = detectTLSNameMismatch(attestedJA4, ua, s.pol.Session.GoTLSJA4C)
 	rc.HandmadeMozillaUA = isHandmadeMozillaUA(ua)
@@ -253,6 +254,33 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 			}
 		}
 	}
+	var (
+		sessJA4Mutations    int
+		sessJA4MutIncreased bool
+		ja4FirstMutated     bool
+		ja4PromEmitted      bool
+	)
+	if rc.SessionCookieBound {
+		if ja4Sig.sig != "" {
+			sessJA4Mutations, sessJA4MutIncreased, ja4FirstMutated = tel.ja4Stacks.record(ja4Sig)
+			// Refresh the 1h medium-signal timestamp only when recording a new attested stack
+			// actually increases the session's mutation count (never on repeated stacks or a new
+			// transport establishing its first baseline).
+			if sessJA4MutIncreased {
+				if first, sev, _ := tel.recordMediumSignal(mediumSignalJA4Mutation, nowSec); first {
+					triggeredMedSignals = append(triggeredMedSignals, mediumSignalJA4Mutation.String())
+					ja4PromEmitted = true
+					if sev {
+						severalJustFired = true
+					}
+				}
+			}
+		} else {
+			// Preserve the session's recorded mutation count even on requests where ingress omits JA4.
+			sessJA4Mutations = tel.ja4Stacks.mutations()
+		}
+	}
+	rc.JA4Mutations = sessJA4Mutations
 	rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
 	anomalies.severalSigns = tel.SeveralSignsFlagged
 	if severalJustFired {
@@ -320,6 +348,25 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	sh.mu.Unlock()
+	// Keep cookie-bound session mutation counts authoritative so a tainted neighbor behind a
+	// shared NAT IP can never cause a clean cookie-bound session to appear ja4_mutated. For
+	// cookieless callers with a verified client IP, preview the tainted-IP count read-only here
+	// (deferring mutations until recordTaintedIPJA4 runs post-KYA/monitor/scanner checks).
+	if !rc.SessionCookieBound && s.ja4IPMutations != nil {
+		if verifiedIP := authoritativeScannerClientIP(rc); verifiedIP != "" {
+			if ipHash := s.HashIPForDecision(verifiedIP); ipHash != "" {
+				rc.JA4Mutations = s.ja4IPMutations.PreviewIfTracked(ipHash, ja4Sig, time.Unix(0, nowNano))
+			}
+		}
+	}
+	if ja4FirstMutated {
+		s.incJA4Mutation(!ja4PromEmitted)
+		s.logTelemetry(
+			rc,
+			"ja4_mutation_detected",
+			slog.Int("defense.ja4_mutations", rc.JA4Mutations),
+		)
+	}
 	for _, sigName := range triggeredMedSignals {
 		s.incBehavioralSignal(sigName)
 	}

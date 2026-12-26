@@ -80,24 +80,29 @@ var (
 		"token_prefix":    {},
 	}
 	allowedLabyrinthKeys = map[string]struct{}{
-		"format":             {},
-		"hop_paths":          {},
-		"page_size":          {},
-		"rotate_every":       {},
-		"id_prefix":          {},
-		"shard_prefix":       {},
-		"key_prefix":         {},
-		"scopes":             {},
-		"statuses":           {},
-		"meta_note_template": {},
-		"omit_cursor_header": {},
-		"auth_aware":         {},
-		"tarpit_base_ms":     {},
-		"tarpit_max_ms":      {},
-		"tarpit_start_page":  {},
-		"dead_end_page":      {},
-		"dead_end_status":    {},
-		"dead_end_message":   {},
+		"format":                      {},
+		"hop_paths":                   {},
+		"page_size":                   {},
+		"rotate_every":                {},
+		"id_prefix":                   {},
+		"shard_prefix":                {},
+		"key_prefix":                  {},
+		"scopes":                      {},
+		"statuses":                    {},
+		"meta_note_template":          {},
+		"omit_cursor_header":          {},
+		"auth_aware":                  {},
+		"tarpit_base_ms":              {},
+		"tarpit_max_ms":               {},
+		"tarpit_start_page":           {},
+		"tarpit_ja4_mutation_ms":      {},
+		"drip_bytes_per_sec":          {},
+		"drip_min_bytes_per_sec":      {},
+		"drip_ja4_step_bytes_per_sec": {},
+		"drip_max_duration_ms":        {},
+		"dead_end_page":               {},
+		"dead_end_status":             {},
+		"dead_end_message":            {},
 	}
 	allowedScannerAllowlistKeys = map[string]struct{}{
 		"cidrs":              {},
@@ -1175,12 +1180,14 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
 						}
-					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "dead_end_page", "dead_end_status", "dead_end_message":
+					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "tarpit_ja4_mutation_ms",
+						"drip_bytes_per_sec", "drip_min_bytes_per_sec", "drip_ja4_step_bytes_per_sec", "drip_max_duration_ms",
+						"dead_end_page", "dead_end_status", "dead_end_message":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
 						}
 						if lk == "dead_end_status" && trimmedLabVal == "0" {
-							return fmt.Errorf("%s decoys[%d].labyrinth.dead_end_status must be one of 200, 410, 503, 504 (omit to default to 200)", scope, i)
+							return fmt.Errorf("%s decoys[%d].labyrinth.dead_end_status must be one of 200, 410, 429, 503, 504 (omit to default to 200)", scope, i)
 						}
 					}
 				}

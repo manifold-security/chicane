@@ -22,24 +22,29 @@ const (
 
 // LabyrinthConfig configures a domain-authentic paginated_labyrinth token-waster decoy.
 type LabyrinthConfig struct {
-	Format           string   `json:"format,omitempty"`
-	HopPaths         []string `json:"hop_paths"`
-	PageSize         int      `json:"page_size"`
-	RotateEvery      int      `json:"rotate_every"`
-	IDPrefix         string   `json:"id_prefix"`
-	ShardPrefix      string   `json:"shard_prefix"`
-	KeyPrefix        string   `json:"key_prefix"`
-	Scopes           []string `json:"scopes"`
-	Statuses         []string `json:"statuses"`
-	MetaNoteTemplate string   `json:"meta_note_template"`
-	OmitCursorHeader bool     `json:"omit_cursor_header"`
-	AuthAware        bool     `json:"auth_aware,omitempty"`
-	TarpitBaseMs     int      `json:"tarpit_base_ms,omitempty"`
-	TarpitMaxMs      int      `json:"tarpit_max_ms,omitempty"`
-	TarpitStartPage  int      `json:"tarpit_start_page,omitempty"`
-	DeadEndPage      int      `json:"dead_end_page,omitempty"`
-	DeadEndStatus    int      `json:"dead_end_status,omitempty"`
-	DeadEndMessage   string   `json:"dead_end_message,omitempty"`
+	Format                 string   `json:"format,omitempty"`
+	HopPaths               []string `json:"hop_paths"`
+	PageSize               int      `json:"page_size"`
+	RotateEvery            int      `json:"rotate_every"`
+	IDPrefix               string   `json:"id_prefix"`
+	ShardPrefix            string   `json:"shard_prefix"`
+	KeyPrefix              string   `json:"key_prefix"`
+	Scopes                 []string `json:"scopes"`
+	Statuses               []string `json:"statuses"`
+	MetaNoteTemplate       string   `json:"meta_note_template"`
+	OmitCursorHeader       bool     `json:"omit_cursor_header"`
+	AuthAware              bool     `json:"auth_aware,omitempty"`
+	TarpitBaseMs           int      `json:"tarpit_base_ms,omitempty"`
+	TarpitMaxMs            int      `json:"tarpit_max_ms,omitempty"`
+	TarpitStartPage        int      `json:"tarpit_start_page,omitempty"`
+	TarpitJA4MutationMs    int      `json:"tarpit_ja4_mutation_ms,omitempty"`
+	DripBytesPerSec        int      `json:"drip_bytes_per_sec,omitempty"`
+	DripMinBytesPerSec     int      `json:"drip_min_bytes_per_sec,omitempty"`
+	DripJA4StepBytesPerSec int      `json:"drip_ja4_step_bytes_per_sec,omitempty"`
+	DripMaxDurationMs      int      `json:"drip_max_duration_ms,omitempty"`
+	DeadEndPage            int      `json:"dead_end_page,omitempty"`
+	DeadEndStatus          int      `json:"dead_end_status,omitempty"`
+	DeadEndMessage         string   `json:"dead_end_message,omitempty"`
 }
 
 // NearMissGateConfig configures an interactive multi-step near_miss_gate trap decoy that

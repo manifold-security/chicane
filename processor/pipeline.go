@@ -130,6 +130,9 @@ type RequestContext struct {
 	ResponseHeadersPresent      bool
 	UpstreamResponseHeaderSet   map[string]struct{}
 	TarpitDelay                 time.Duration
+	DripBytesPerSec             int
+	DripMaxDuration             time.Duration
+	JA4Mutations                int
 	Shard                       *sessionShard
 	Telemetry                   *SessionTelemetry
 	samplePathSnap              [maxSessionSamplePaths]string
