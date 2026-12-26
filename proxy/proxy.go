@@ -35,8 +35,7 @@ type evalState struct {
 }
 
 type dripFlushState struct {
-	active       atomic.Bool
-	deadlineNano atomic.Int64
+	active atomic.Bool
 }
 
 type stitchedReadCloser struct {
@@ -80,7 +79,6 @@ type serverHeaderResponseWriter struct {
 	http.ResponseWriter
 	serverHeader string
 	dripFlush    *dripFlushState
-	deadlineSet  bool
 }
 
 func (w *serverHeaderResponseWriter) Unwrap() http.ResponseWriter {
@@ -98,17 +96,11 @@ func (w *serverHeaderResponseWriter) Write(p []byte) (int, error) {
 	if w.dripFlush == nil || !w.dripFlush.active.Load() {
 		return w.ResponseWriter.Write(p)
 	}
-	rc := http.NewResponseController(w.ResponseWriter)
-	if !w.deadlineSet {
-		w.deadlineSet = true
-		if dlNano := w.dripFlush.deadlineNano.Load(); dlNano > 0 {
-			_ = rc.SetWriteDeadline(time.Unix(0, dlNano))
-		}
-	}
 	n, err := w.ResponseWriter.Write(p)
 	if err != nil {
 		return n, err
 	}
+	rc := http.NewResponseController(w.ResponseWriter)
 	if flushErr := rc.Flush(); flushErr != nil && !errors.Is(flushErr, http.ErrNotSupported) {
 		return n, flushErr
 	}
@@ -337,12 +329,9 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 							return nil
 						}
 						if imm.DripBytesPerSec > 0 && imm.DripMaxDuration > 0 && len(imm.Body) > 0 {
-							rdr, active, writeDL := st.srv.NewDrippedReader(resp.Request.Context(), imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+							rdr, active := st.srv.NewDrippedReader(resp.Request.Context(), imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
 							resp.Body = rdr
 							if active && st.dripFlush != nil {
-								if !writeDL.IsZero() {
-									st.dripFlush.deadlineNano.Store(writeDL.UnixNano())
-								}
 								st.dripFlush.active.Store(true)
 							}
 						} else {

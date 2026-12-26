@@ -32,6 +32,7 @@ hosts:
 session:
   cookie_name: sid
   trust_ingress_ja4: true
+  trusted_xff_hops: 1
 decoys:
   - id: drip-labyrinth
     type: paginated_labyrinth
@@ -76,7 +77,7 @@ decoys:
 	req1, err := http.NewRequestWithContext(t.Context(), http.MethodGet, edge.URL+"/api/v2/internal/shards", nil)
 	must.NoError(err)
 	req1.Host = "trap.example.test"
-	req1.Header.Set("X-Forwarded-For", "198.51.100.88")
+	req1.Header.Set("X-Forwarded-For", "198.51.100.88, 10.0.0.1")
 	req1.Header.Set("X-JA4", "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6")
 	req1.Header.Set("User-Agent", "curl/8.5.0")
 	t0 := time.Now()
@@ -89,11 +90,11 @@ decoys:
 	is.Contains(string(body1), `"has_more":true`)
 	is.GreaterOrEqual(time.Since(t0), 180*time.Millisecond)
 
-	// 2. Retry from same IP with mutated JA4 B on page 2 -> 429 dead-end with Retry-After + escalated tarpit & drip.
+	// 2. Retry from same verified IP with mutated JA4 B on page 2 -> 429 dead-end with Retry-After + escalated tarpit & drip.
 	req2, err := http.NewRequestWithContext(t.Context(), http.MethodGet, edge.URL+"/api/v2/internal/shards?page=2", nil)
 	must.NoError(err)
 	req2.Host = "trap.example.test"
-	req2.Header.Set("X-Forwarded-For", "198.51.100.88")
+	req2.Header.Set("X-Forwarded-For", "198.51.100.88, 10.0.0.1")
 	req2.Header.Set("X-JA4", "t13d1711h2_5b57614c22b0_ab7e3b40a677")
 	req2.Header.Set("User-Agent", "python-requests/2.32.0")
 	t1 := time.Now()
@@ -112,7 +113,7 @@ decoys:
 	reqHead, err := http.NewRequestWithContext(t.Context(), http.MethodHead, edge.URL+"/api/v2/internal/shards", nil)
 	must.NoError(err)
 	reqHead.Host = "trap.example.test"
-	reqHead.Header.Set("X-Forwarded-For", "198.51.100.88")
+	reqHead.Header.Set("X-Forwarded-For", "198.51.100.88, 10.0.0.1")
 	reqHead.Header.Set("X-JA4", "t13d1711h2_5b57614c22b0_ab7e3b40a677")
 	respHead, err := client.Do(reqHead)
 	must.NoError(err)

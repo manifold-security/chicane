@@ -15,52 +15,63 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestJA4StackSignatureIgnoresTransportAndALPNFlips(t *testing.T) {
-	// Browser switching QUIC/HTTP3 (even with QUIC-specific TLS extensions in JA4_c) ->
-	// TCP/HTTP2 -> TCP/HTTP1.1 must never count as a TLS stack mutation.
+func TestJA4StackSignatureIgnoresTransportALPNAndTLS13Resumption(t *testing.T) {
+	// Browser switching QUIC/HTTP3 -> TCP/HTTP2 -> TCP/HTTP1.1, or resuming TLS 1.3 with
+	// pre_shared_key (changing JA4_c extensions while keeping JA4_b cipher list), must never
+	// count as a TLS stack mutation.
 	h3 := "q13d1516h3_8daaf6152771_999999999999"
 	h2 := "t13d1516h2_8daaf6152771_02713d6af862"
+	h2Resumed := "t13d1517h2_8daaf6152771_aaaaaaaaaaaa"
 	h1 := "t13d1516h1_8daaf6152771_02713d6af862"
 	curl := "t13d3112h2_e8f1e7e78f70_b26ce05bbdd6"
 
-	assert.Equal(t, ja4StackKey{transport: 'q', sig: "8daaf6152771_999999999999"}, ja4StackSignature(h3))
-	assert.Equal(t, ja4StackKey{transport: 't', sig: "8daaf6152771_02713d6af862"}, ja4StackSignature(h2))
+	assert.Equal(t, ja4StackKey{transport: 'q', sig: "8daaf6152771"}, ja4StackSignature(h3))
+	assert.Equal(t, ja4StackKey{transport: 't', sig: "8daaf6152771"}, ja4StackSignature(h2))
+	assert.Equal(t, ja4StackSignature(h2), ja4StackSignature(h2Resumed))
 	assert.Equal(t, ja4StackSignature(h2), ja4StackSignature(h1))
 	assert.NotEqual(t, ja4StackSignature(h2), ja4StackSignature(curl))
 
 	var set ja4StackSet
-	mut, added, first := set.record(ja4StackSignature(h3))
+	mut, inc, first := set.record(ja4StackSignature(h3))
 	assert.Equal(t, 0, mut)
-	assert.True(t, added)
+	assert.False(t, inc)
 	assert.False(t, first)
-	mut, added, first = set.record(ja4StackSignature(h2))
+	mut, inc, first = set.record(ja4StackSignature(h2))
 	assert.Equal(t, 0, mut)
-	assert.True(t, added)
+	assert.False(t, inc)
 	assert.False(t, first)
-	mut, added, first = set.record(ja4StackSignature(h1))
+	mut, inc, first = set.record(ja4StackSignature(h2Resumed))
 	assert.Equal(t, 0, mut)
-	assert.False(t, added)
+	assert.False(t, inc)
+	assert.False(t, first)
+	mut, inc, first = set.record(ja4StackSignature(h1))
+	assert.Equal(t, 0, mut)
+	assert.False(t, inc)
 	assert.False(t, first)
 
 	// Genuine same-transport TLS stack swap -> 1 mutation, reported as first mutation once.
-	mut, added, first = set.record(ja4StackSignature(curl))
+	mut, inc, first = set.record(ja4StackSignature(curl))
 	assert.Equal(t, 1, mut)
-	assert.True(t, added)
+	assert.True(t, inc)
 	assert.True(t, first)
-	// Out-of-order repeat of earlier stack does not inflate mutation count or mark addedNew.
-	mut, added, first = set.record(ja4StackSignature(h2))
+	// First baseline on a separate transport ('d') does not increase mutation count.
+	mut, inc, first = set.record(ja4StackKey{transport: 'd', sig: "111111111111"})
 	assert.Equal(t, 1, mut)
-	assert.False(t, added)
+	assert.False(t, inc)
+	assert.False(t, first)
+	// Out-of-order repeat of earlier stack does not inflate mutation count or set mutIncreased.
+	mut, inc, first = set.record(ja4StackSignature(h2))
+	assert.Equal(t, 1, mut)
+	assert.False(t, inc)
 	assert.False(t, first)
 
-	// LookupAndUpdateIfTracked must not extend taint expiry on ordinary requests.
+	// PreviewIfTracked must neither mutate stored state nor extend taint expiry.
 	t0 := time.Now()
 	store := newJA4IPMutationStore(16, 10*time.Second)
 	store.RecordTainted("ip1", ja4StackSignature(h2), t0)
-	m1, _ := store.LookupAndUpdateIfTracked("ip1", ja4StackSignature(curl), t0.Add(9*time.Second))
-	assert.Equal(t, 1, m1)
-	mExpired, _ := store.LookupAndUpdateIfTracked("ip1", ja4StackSignature(curl), t0.Add(11*time.Second))
-	assert.Equal(t, 0, mExpired)
+	assert.Equal(t, 1, store.PreviewIfTracked("ip1", ja4StackSignature(curl), t0.Add(9*time.Second)))
+	assert.Equal(t, 0, store.PreviewIfTracked("ip1", ja4StackSignature(h2), t0.Add(9*time.Second)))
+	assert.Equal(t, 0, store.PreviewIfTracked("ip1", ja4StackSignature(curl), t0.Add(11*time.Second)))
 }
 
 func TestJA4MutationTarpitEscalationSlowDripAndDeadEnd429(t *testing.T) {
@@ -226,6 +237,27 @@ decoys:
 	is.Equal(1, rcRot.JA4Mutations)
 	is.Equal(ActorAIAgent, rcRot.Actor.Class)
 
+	// 7b. Cookie-bound session with recorded mutation retains ja4_mutations even when ingress omits JA4.
+	rcNoJA4, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/api/check",
+		map[string]string{"host": "trap.example.test", "cookie": "sid=cookie-sess-1", "user-agent": "Mozilla/5.0"},
+		true,
+		HTTPRequestOptions{ClientIP: "198.51.100.202", ClientIPResolved: true},
+	)
+	is.Equal(1, rcNoJA4.JA4Mutations)
+	is.Equal(ActorAIAgent, rcNoJA4.Actor.Class)
+
+	// 7c. Unverified IP (VerifiedClientIPSet=true with empty VerifiedClientIP) must fail closed on IP tracking.
+	rcUnverified, _ := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/api/check",
+		map[string]string{"host": "trap.example.test", "x-forwarded-for": "198.51.100.77", "user-agent": "Mozilla/5.0", "x-ja4": ja4C},
+		true,
+		HTTPRequestOptions{VerifiedClientIP: "", VerifiedClientIPSet: true},
+	)
+	is.Equal(0, rcUnverified.JA4Mutations)
+
 	// 8. HTML autoindex dead-end 429 returns Retry-After header and zero honeypot tells.
 	_, dec429 := srv.EvaluateHTTPHeadersWithOptions(
 		http.MethodGet,
@@ -343,9 +375,8 @@ func TestWriteDrippedBodyAndReaderBoundsCancellationAndShedding(t *testing.T) {
 	is.Greater(i38, i39)
 
 	// 5. NewDrippedReader returns complete payload within maxDuration and releases its semaphore slot.
-	rdr, active, writeDL := srv.NewDrippedReader(t.Context(), payload, 10, 140*time.Millisecond)
+	rdr, active := srv.NewDrippedReader(t.Context(), payload, 10, 140*time.Millisecond)
 	is.True(active)
-	is.False(writeDL.IsZero())
 	t3 := time.Now()
 	got, readErr := io.ReadAll(rdr)
 	must.NoError(readErr)

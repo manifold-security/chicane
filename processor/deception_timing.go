@@ -178,14 +178,20 @@ func (s *Server) WriteDrippedBody(
 
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
 	deadline := time.Now().Add(effDur)
-	// Bound socket writes/flushes during the paced window so a slow receiver cannot hold a
-	// drip concurrency slot until http.Server.WriteTimeout expires.
-	_ = rc.SetWriteDeadline(deadline.Add(dripWriteHeadroom))
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
 	pos := 0
 	for pos < len(body) {
+		if pos > 0 && time.Until(deadline) <= 0 {
+			// Release the bounded drip slot before writing the unpaced remainder so the outer
+			// server write timeout stays intact and the slot is freed immediately at cutoff.
+			releaseSem()
+			if _, err := w.Write(body[pos:]); err != nil {
+				return err
+			}
+			return flush()
+		}
 		end := min(pos+chunkSize, len(body))
 		if _, err := w.Write(body[pos:end]); err != nil {
 			return err
@@ -199,7 +205,6 @@ func (s *Server) WriteDrippedBody(
 		}
 		rem := time.Until(deadline)
 		if rem <= 0 {
-			// Release the bounded drip slot before writing the unpaced remainder.
 			releaseSem()
 			if _, err := w.Write(body[pos:]); err != nil {
 				return err
@@ -237,20 +242,19 @@ type drippedReadCloser struct {
 
 // NewDrippedReader returns an io.ReadCloser that paces reads of body at bytesPerSec up to
 // maxDuration (for ModifyResponse synthetic decoys in standalone HTTP proxy mode), along with
-// a boolean indicating whether slow-drip pacing is active (false when shed or bypassed) and
-// the bounded write deadline for the paced phase.
+// a boolean indicating whether slow-drip pacing is active (false when shed or bypassed).
 func (s *Server) NewDrippedReader(
 	ctx context.Context,
 	body []byte,
 	bytesPerSec int,
 	maxDuration time.Duration,
-) (io.ReadCloser, bool, time.Time) {
+) (io.ReadCloser, bool) {
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	effDur := effectiveDripDuration(ctx, maxDuration)
 	if len(body) == 0 || s == nil || bytesPerSec <= 0 || effDur <= 0 || ctx.Err() != nil {
-		return io.NopCloser(bytesReaderCopy(body)), false, time.Time{}
+		return io.NopCloser(bytesReaderCopy(body)), false
 	}
 	var sem chan struct{}
 	if s.dripSem != nil {
@@ -259,7 +263,7 @@ func (s *Server) NewDrippedReader(
 			sem = s.dripSem
 		default:
 			s.incDripStreamShed()
-			return io.NopCloser(bytesReaderCopy(body)), false, time.Time{}
+			return io.NopCloser(bytesReaderCopy(body)), false
 		}
 	}
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
@@ -272,7 +276,7 @@ func (s *Server) NewDrippedReader(
 		deadline:  deadline,
 		firstRead: true,
 		sem:       sem,
-	}, true, deadline.Add(dripWriteHeadroom)
+	}, true
 }
 
 func bytesReaderCopy(b []byte) io.Reader {
@@ -327,14 +331,14 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 	d.firstRead = false
 	limit := d.chunkSize
 	if time.Now().After(d.deadline) {
+		d.release()
 		limit = len(d.body) - d.pos
 	}
 	end := min(d.pos+limit, len(d.body))
 	n := copy(p, d.body[d.pos:end])
 	d.pos += n
-	if d.pos >= len(d.body) {
-		d.release()
-	}
+	// Keep the drip slot held through the final paced chunk's downstream write+flush;
+	// the subsequent EOF Read or Close() releases it.
 	return n, nil
 }
 
