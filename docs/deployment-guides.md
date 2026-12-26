@@ -432,6 +432,8 @@ EXTPROC_KYA_SECRET="$PARTNER_SHARED_SECRET" \
   --format curl
 ```
 
+Signatures are accepted for 60 seconds on either side of the server clock. A request with a valid signature outside that window gets no bypass. Chicane logs `kya_timestamp_out_of_window` with the clock offset, or `kya_body_timestamp_expired` when the signature expired while the body was arriving. In `shadow` and `block` modes, a write that would get the `idempotency_key` probe gets `401 signature_timestamp_out_of_window` instead. Decoys, rules and holds that act on other evidence still apply.
+
 ### Embedding Chicane in your own Go binary (`guardapp`)
 
 If you want to run private ML/LLM session evaluators, custom providers, or internal telemetry hooks without maintaining a fork, wrap `guardapp.Execute` in a tiny `main.go`:
