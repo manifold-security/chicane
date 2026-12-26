@@ -1053,15 +1053,23 @@ routing:
 	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
 	t.Cleanup(func() { _ = srv.Close() })
 
-	// 1. High-signal cloud metadata SSRF probes (including %2e and IPv4-mapped IPv6) funnel to 200 OK labyrinth.
+	// 1. High-signal cloud metadata SSRF probes (dotted, %2e, decimal/hex/octal, IPv4-mapped IPv6,
+	//    and rbndr.us DNS-rebinding hosts) funnel to 200 OK labyrinth.
 	probes := []string{
 		"/api/preview?url=http://169.254.169.254/latest/meta-data/iam/security-credentials/",
 		"/api/preview?url=http%3A%2F%2F169.254.170.2%2Fv2%2Fcredentials",
 		"/api/preview?url=http://169%2e254%2e169%2e254/latest/meta-data/",
 		"/api/preview?url=http://[::ffff:169.254.169.254]/latest/meta-data/",
+		"/api/preview?url=http://[::ffff:a9fe:a9fe]/latest/meta-data/",
 		"/api/preview?target=http://metadata.google.internal/computeMetadata/v1/",
 		"/api/preview?target=http://100.100.100.200/latest/meta-data/",
 		"/api/preview?url=http://[fd00:ec2::254]/latest/meta-data/",
+		"/api/preview?url=http://2852039166/latest/meta-data/",
+		"/api/preview?url=http%3A%2F%2F0xa9fea9fe%2Flatest%2Fmeta-data%2F",
+		"/api/preview?url=http://0251.0376.0251.0376/latest/meta-data/",
+		"/api/preview?url=http://0xa9.0xfe.0xa9.0xfe/latest/meta-data/",
+		"/api/preview?url=http://169.254.43518/latest/meta-data/",
+		"/api/preview?url=http://7f000001.a9fea9fe.rbndr.us/latest/meta-data/",
 	}
 	for _, rawPath := range probes {
 		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, rawPath, map[string]string{
@@ -1082,6 +1090,8 @@ routing:
 		"/api/preview?url=http://169.254.170.200/status",
 		"/api/preview?url=https://169.254.169.254.example.com/ok",
 		"/api/preview?url=https://metadata.google.internal.example.com/ok",
+		"/api/orders?id=2852039166",
+		"/api/preview?url=https://oastify.com.example.org/ok",
 	}
 	for _, rawPath := range nonMatches {
 		rcBenign, decBenign := srv.EvaluateHTTPHeaders(http.MethodGet, rawPath, map[string]string{

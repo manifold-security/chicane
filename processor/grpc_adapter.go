@@ -350,6 +350,11 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.UploadFilenames = nil
 	rc.UploadSuspicious = false
 	rc.UploadReason = ""
+	rc.SSRFSuspicious = false
+	rc.SSRFObserveOnly = false
+	rc.SSRFScanTruncated = false
+	rc.SSRFReason = ""
+	rc.SSRFTarget = ""
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		parsed := parseInspectableBody(rc.Headers["content-type"], rc.RawBody)
 		rc.BodyMap = parsed.fields
@@ -364,13 +369,22 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			rc.UploadSuspicious = up.suspicious
 			rc.UploadReason = up.reason
 		}
+		if rc.BodyParsed && len(rc.BodyMap) > 0 {
+			ssrf := inspectBodyMapForSSRF(rc.BodyMap)
+			rc.SSRFScanTruncated = ssrf.truncated
+			if ssrf.suspicious {
+				rc.SSRFSuspicious = true
+				rc.SSRFObserveOnly = ssrf.observeOnly
+				rc.SSRFReason = ssrf.reason
+				rc.SSRFTarget = ssrf.target
+			}
+		}
 	}
 
-	// Non-protected tracked actions only extract JSON entities for the universal entity graph
-	// and inspect buffered bodies for canary token replays without entering protected-write stages
-	// (fail-open on oversized/unparseable payloads). If a tracked route is also configured as
-	// stateful_shadow_crud and an enforced body replay just shadowed the session, divert this write
-	// through ShadowRouterStage instead of forwarding it to the real origin.
+	// Non-protected tracked actions run in Envoy STREAMED body mode so large uploads never hit
+	// Envoy's request buffer cap. Extract JSON entities for the universal entity graph, check
+	// canary token replays, and record SSRF telemetry/session taint for subsequent requests
+	// without attempting to block or shadow an already-streamed current request.
 	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending {
 		if rc.KYABodySHA256 == "" && s.canaryReplayStage != nil {
 			_ = s.canaryReplayStage.OnRequestBody(rc)
@@ -378,6 +392,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				rc.ShadowBodyPending = true
 				return s.shadowStage.OnRequestBody(rc)
 			}
+		}
+		if rc.KYABodySHA256 == "" && s.ssrfProbeStage != nil {
+			s.ssrfProbeStage.recordTrackedBody(rc)
 		}
 		if rc.EntityRoute != nil && s.entityGraphStage != nil {
 			_ = s.entityGraphStage.OnRequestBody(rc)
@@ -401,6 +418,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				if dec := s.canaryReplayStage.OnRequestBody(rc); dec.Kind == DecisionBypass || dec.Kind == DecisionImmediate {
 					return dec
 				}
+			}
+			if s.ssrfProbeStage != nil {
+				s.ssrfProbeStage.recordTrackedBody(rc)
 			}
 			rc.IsProtected = false
 			rc.EntityRoute = nil

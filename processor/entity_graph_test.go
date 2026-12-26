@@ -1683,6 +1683,33 @@ func TestEntityGraphCanonicalNormalizers(t *testing.T) {
 	is.Equal("evil.com", normalizeEntityValue("evil.com/x@victim.com", EntityNormalizeDomain))
 	is.Equal("evil.com", normalizeEntityValue("evil.com?next=user@victim.com", EntityNormalizeDomain))
 	is.Equal("evil.com", normalizeEntityValue("evil.com#user@victim.com", EntityNormalizeDomain))
+	// Non-standard IPv4/IPv6 encodings collapse to canonical IP under registrable_domain without
+	// altering legacy domain normalization keys.
+	is.Equal("169.254.169.254", normalizeEntityValue("http://2852039166/latest/meta-data/", EntityNormalizeRegistrableDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://0xa9fea9fe/latest/meta-data/", EntityNormalizeRegistrableDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://[::ffff:a9fe:a9fe]/latest/", EntityNormalizeRegistrableDomain))
+	is.Equal("169.254.169.254", normalizeEntityValue("http://0251.0376.0251.0376/latest/", EntityNormalizeRegistrableDomain))
+	// Residual percent signs in non-IP hosts preserve fallback key rather than truncating at %.
+	is.Equal("example.com%zz", normalizeEntityValue("example.com%zz", EntityNormalizeRegistrableDomain))
+	// registrable_domain collapses randomized subdomains while preserving PSL multi-tenant suffixes.
+	is.Equal("attacker-vps.net", normalizeEntityValue("https://acct1.attacker-vps.net/cb", EntityNormalizeRegistrableDomain))
+	is.Equal("attacker-vps.net", normalizeEntityValue("https://acct2.attacker-vps.net/cb", EntityNormalizeRegistrableDomain))
+	is.Equal("oastify.com", normalizeEntityValue("https://probe99.oastify.com/hit", EntityNormalizeRegistrableDomain))
+	is.Equal("evil.co.uk", normalizeEntityValue("https://a.b.evil.co.uk/hook", EntityNormalizeRegistrableDomain))
+	is.Equal("tenant1.github.io", normalizeEntityValue("https://tenant1.github.io/hook", EntityNormalizeRegistrableDomain))
+	is.Equal("tenant2.github.io", normalizeEntityValue("https://tenant2.github.io/hook", EntityNormalizeRegistrableDomain))
+	is.Equal("internal-meta", normalizeEntityValue("http://internal-meta:8090/latest/", EntityNormalizeRegistrableDomain))
+	// Unicode IDN and Punycode spellings collapse to the same ASCII registrable domain.
+	is.Equal("xn--bcher-kva.example", normalizeEntityValue("https://sub.bücher.example/cb", EntityNormalizeRegistrableDomain))
+	is.Equal("xn--bcher-kva.example", normalizeEntityValue("https://other.xn--bcher-kva.example/cb", EntityNormalizeRegistrableDomain))
+	// Malformed URL fallback must never pass path text into the PSL.
+	is.Equal("https://example.com:bad/report.example.org", normalizeEntityValue("https://example.com:bad/report.example.org", EntityNormalizeRegistrableDomain))
+	// Non-numeric ports and unmatched brackets preserve fallback keys; scheme-relative and query URLs parse host cleanly.
+	is.Equal("api.example.com:not-a-port", normalizeEntityValue("api.example.com:not-a-port", EntityNormalizeRegistrableDomain))
+	is.Equal("example.com", normalizeEntityValue("api.example.com?next=https://other.example/", EntityNormalizeRegistrableDomain))
+	is.Equal("example.com", normalizeEntityValue("//sub.example.com/callback", EntityNormalizeRegistrableDomain))
+	// Deprecated IPv4-compatible IPv6 [::2] must not merge with 0.0.0.2 in graph fan-in.
+	is.Equal("::2", normalizeEntityValue("http://[::2]/cb", EntityNormalizeRegistrableDomain))
 
 	// 5. Valkey writeWorker failure with lease schedules non-blocking release retry and shuts down race-free.
 	pol := newEntityGraphTestPolicy(t, EntityHoldObserve, "shared_destination.cedar")

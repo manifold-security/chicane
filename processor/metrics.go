@@ -57,6 +57,7 @@ var (
 		"scripted_site_walk",
 		"response_size_spike",
 		"upload_probe",
+		"ssrf_probe",
 		"header_anomaly",
 		"several_signs",
 		"swarm_breadth",

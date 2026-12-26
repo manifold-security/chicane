@@ -16,6 +16,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,6 +25,8 @@ import (
 
 	"github.com/cedar-policy/cedar-go"
 	"github.com/hashicorp/golang-lru/v2/simplelru"
+	"golang.org/x/net/idna"
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
@@ -96,11 +99,12 @@ func capHoldAction(requested, ceiling EntityHoldAction) EntityHoldAction {
 type EntityNormalizer string
 
 const (
-	EntityNormalizeNone       EntityNormalizer = "none"
-	EntityNormalizeLowercase  EntityNormalizer = "lowercase"
-	EntityNormalizeAlnumUpper EntityNormalizer = "alnum_upper"
-	EntityNormalizeURL        EntityNormalizer = "url"
-	EntityNormalizeDomain     EntityNormalizer = "domain"
+	EntityNormalizeNone              EntityNormalizer = "none"
+	EntityNormalizeLowercase         EntityNormalizer = "lowercase"
+	EntityNormalizeAlnumUpper        EntityNormalizer = "alnum_upper"
+	EntityNormalizeURL               EntityNormalizer = "url"
+	EntityNormalizeDomain            EntityNormalizer = "domain"
+	EntityNormalizeRegistrableDomain EntityNormalizer = "registrable_domain"
 )
 
 // EntityExclusivity documents whether cross-account fan-in on an extracted entity is high-signal
@@ -121,7 +125,7 @@ type EntityExtractor struct {
 	Path        string            `json:"path"`                // dot-separated JSON path when from=json
 	Index       int               `json:"index"`               // 1-based URL path segment index when from=path_segment
 	Exclusivity EntityExclusivity `json:"exclusivity"`         // optional: exclusive | shared
-	Normalize   EntityNormalizer  `json:"normalize,omitempty"` // optional: none | lowercase | alnum_upper | url | domain
+	Normalize   EntityNormalizer  `json:"normalize,omitempty"` // optional: none | lowercase | alnum_upper | url | domain | registrable_domain
 }
 
 // BoolExtractor declaratively extracts a boolean provenance flag (e.g. slsa_verified, ci_trusted).
@@ -799,6 +803,111 @@ func canonicalizeURLValue(raw string) string {
 	return out.String()
 }
 
+func hasLeadingURLScheme(s string) bool {
+	idx := strings.Index(s, "://")
+	if idx <= 0 {
+		return false
+	}
+	for i := range idx {
+		c := s[i]
+		isLetter := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+		isDigit := c >= '0' && c <= '9'
+		if i == 0 && !isLetter {
+			return false
+		}
+		if !isLetter && !isDigit && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidDecimalPort(port string) bool {
+	if port == "" || len(port) > 5 {
+		return false
+	}
+	for i := range len(port) {
+		if port[i] < '0' || port[i] > '9' {
+			return false
+		}
+	}
+	n, err := strconv.Atoi(port)
+	return err == nil && n >= 0 && n <= 65535
+}
+
+func extractCanonicalHost(raw string) (host string, extracted bool) {
+	candidate := collapseASCIIWhitespace(raw)
+	if candidate == "" {
+		return "", false
+	}
+	if hasLeadingURLScheme(candidate) || strings.HasPrefix(candidate, "//") {
+		u, err := url.Parse(candidate)
+		if err != nil || u.Hostname() == "" {
+			return "", false
+		}
+		if p := u.Port(); p != "" && !isValidDecimalPort(p) {
+			return "", false
+		}
+		return finalizeCanonicalHost(u.Hostname())
+	}
+	hostPart := candidate
+	if idx := strings.IndexAny(hostPart, "/?#"); idx >= 0 {
+		hostPart = hostPart[:idx]
+	}
+	if at := strings.LastIndexByte(hostPart, '@'); at >= 0 && at+1 < len(hostPart) {
+		hostPart = hostPart[at+1:]
+	}
+	if strings.HasPrefix(hostPart, "[") {
+		if strings.HasSuffix(hostPart, "]") {
+			inner := hostPart[1 : len(hostPart)-1]
+			if addr, _, ok := normalizeIPHostWithCompat(inner, false); ok && (addr.Is6() || strings.Contains(inner, ":")) {
+				return addr.String(), true
+			}
+			return "", false
+		}
+		h, p, err := net.SplitHostPort(hostPart)
+		if err != nil || h == "" || !isValidDecimalPort(p) {
+			return "", false
+		}
+		return finalizeCanonicalHost(h)
+	}
+	if strings.ContainsRune(hostPart, ':') {
+		h, p, err := net.SplitHostPort(hostPart)
+		if err != nil || h == "" || !isValidDecimalPort(p) {
+			return "", false
+		}
+		hostPart = h
+	}
+	if strings.ContainsAny(hostPart, "[]") {
+		return "", false
+	}
+	return finalizeCanonicalHost(strings.TrimSpace(hostPart))
+}
+
+func finalizeCanonicalHost(rawHost string) (string, bool) {
+	dom, _ := normalizeRawHostLabel(rawHost)
+	if dom == "" || strings.ContainsAny(dom, " \t\r\n/?#@\\[]") {
+		return "", false
+	}
+	// Collapse non-standard IPv4 encodings and IPv4-mapped IPv6 without rewriting deprecated
+	// IPv4-compatible IPv6 literals (so [::2] never merges with 0.0.0.2 in graph fan-in).
+	if addr, _, ok := normalizeIPHostWithCompat(dom, false); ok {
+		return addr.String(), true
+	}
+	if strings.ContainsAny(dom, ":%") {
+		return "", false
+	}
+	asciiHost, err := idna.Lookup.ToASCII(dom)
+	if err != nil || asciiHost == "" {
+		return "", false
+	}
+	asciiHost = strings.ToLower(strings.TrimSuffix(asciiHost, "."))
+	if asciiHost == "" || strings.ContainsAny(asciiHost, " \t\r\n/?#@\\:%[]") {
+		return "", false
+	}
+	return asciiHost, true
+}
+
 func canonicalizeDomainValue(raw string) string {
 	candidate := collapseASCIIWhitespace(raw)
 	if strings.Contains(candidate, "://") {
@@ -824,6 +933,25 @@ func canonicalizeDomainValue(raw string) string {
 		return strings.ToLower(candidate)
 	}
 	return dom
+}
+
+// canonicalizeRegistrableDomainValue extracts the Public Suffix List eTLD+1 for validated ASCII
+// hostnames (after IDNA ToASCII normalization, so Unicode and Punycode spellings collapse to the
+// same entity key and randomized subdomains like a1.attacker.example and a2.attacker.example merge
+// while multi-tenant PSL suffixes like github.io remain tenant-isolated). Malformed inputs that do
+// not yield a valid host preserve their fallback key instead of passing path text into the PSL.
+func canonicalizeRegistrableDomainValue(raw string) string {
+	host, ok := extractCanonicalHost(raw)
+	if !ok {
+		return strings.ToLower(collapseASCIIWhitespace(raw))
+	}
+	if _, _, isIP := normalizeIPHost(host); isIP {
+		return host
+	}
+	if etld1, err := publicsuffix.EffectiveTLDPlusOne(host); err == nil && etld1 != "" {
+		return etld1
+	}
+	return host
 }
 
 // normalizeEntityValue canonicalizes raw (a non-empty trimmed string <=512 bytes) before HMAC
@@ -857,6 +985,8 @@ func normalizeEntityValue(raw string, mode EntityNormalizer) string {
 		return canonicalizeURLValue(raw)
 	case EntityNormalizeDomain:
 		return canonicalizeDomainValue(raw)
+	case EntityNormalizeRegistrableDomain:
+		return canonicalizeRegistrableDomainValue(raw)
 	default:
 		return raw
 	}

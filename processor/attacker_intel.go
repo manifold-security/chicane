@@ -192,6 +192,7 @@ func classifyIntelConfidence(reason string, hitCount int64) string {
 		"near_miss_gate:",
 		"decoy_vhost_auth:",
 		"cel_rule:",
+		"ssrf_probe:",
 	} {
 		if strings.HasPrefix(reason, highPrefix) {
 			return intelConfidenceHigh
@@ -402,6 +403,8 @@ func formatHumanIntelReason(reason string) string {
 		return "matched exploit/deception CEL rule" + suffix
 	case "upload_probe":
 		return "sent suspicious multipart file upload probe" + suffix
+	case "ssrf_probe":
+		return "sent SSRF target probe in request body" + suffix
 	default:
 		return reason
 	}

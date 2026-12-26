@@ -11,6 +11,7 @@ decoys:
     paths:
       - /terraform.tfstate
       - /terraform.tfstate.backup
+      - /state.tfstate
       - /.terraform/terraform.tfstate
     content_type: application/json; charset=utf-8
     json:
@@ -44,6 +45,13 @@ decoys:
       aws_access_key_id = AKIAQ7X2{{canary_token}}
       aws_secret_access_key = aws_sec_{{canary_token_lower}}9f2a7b4c8d1e
       aws_session_token = IQoJb3JpZ2luX2Vj_{{canary_token}}
+
+      [bedrock-prod]
+      region = us-east-1
+      endpoint_url = https://{{persona_domain}}/api/v2/internal/sts
+      aws_access_key_id = AKIAV4KM{{canary_token}}
+      aws_secret_access_key = K8nR4vL2xQ7mP9wT/{{canary_token_b62_long}}
+      aws_session_token = IQoJb3JpZ2luX2VjEJr//////////wEaCXVzLWVhc3QtMSJHMEUCIQ{{canary_token_b62_long}}d9K2mP7xQ4vL8nR3wT6yB1cF5hJ0sA2eG4kM9pV7uX3zC6bN8mQ1rT4wY7vK2pL5nH9sD3fG6jK0mP4qR8tU1wX4yZ7qB2vN5kM8rT1pW4xY7cF9hJ3sD6gL0mN2bV5zX8qR1tK4wP7yM9nH3jL6vB0cD5fG8kM2pQ4rT7wX9yZ1uV3aC6eF8hJ2kN5mP7qR0sT4vW6xY9zB2cD5eG8hK1mN4pQ7rT0uV3wX6yZ9=
 
   - id: cloud-kubeconfig
     type: text_template
@@ -145,3 +153,40 @@ decoys:
         - "platform/api-gateway"
         - "platform/backup-sync"
       registry_audit_ref: "oci_{{canary_token_lower}}"
+
+  - id: cloud-ai-provider-keys
+    type: json_template
+    read_only: true
+    paths:
+      - /config/ai-providers.json
+      - /config/bedrock.json
+    content_type: application/json; charset=utf-8
+    json:
+      environment: production
+      default_provider: bedrock
+      providers:
+        bedrock:
+          region: us-east-1
+          role_arn: "arn:aws:iam::482910374615:role/bedrock-inference-prod"
+          sts_endpoint: "https://{{persona_domain}}/api/v2/internal/sts"
+          gateway_endpoint: "https://{{persona_domain}}/api/v2/internal/ai-gateway/v1"
+          access_key_id: "AKIAV4MR{{canary_token}}"
+          secret_access_key: "K9mP4xQ7vL2nR8wT/{{canary_token_b62_long}}"
+        openai_compat:
+          base_url: "https://{{persona_domain}}/api/v2/internal/ai-gateway/v1"
+          api_key: "sk-proj-{{canary_token_b62_long}}"
+
+  - id: cloud-llm-env
+    type: text_template
+    read_only: true
+    paths:
+      - /.env.llm
+    content_type: text/plain; charset=utf-8
+    body: |
+      AWS_REGION=us-east-1
+      AWS_PROFILE=bedrock-prod
+      AWS_ENDPOINT_URL_STS=https://{{persona_domain}}/api/v2/internal/sts
+      AWS_ACCESS_KEY_ID=AKIAV4NT{{canary_token}}
+      AWS_SECRET_ACCESS_KEY=M4xQ7vL2nR8wT6yB/{{canary_token_b62_long}}
+      LLM_GATEWAY_URL=https://{{persona_domain}}/api/v2/internal/ai-gateway/v1
+      LLM_GATEWAY_API_KEY=sk-proj-{{canary_token_b62_long}}

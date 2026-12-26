@@ -176,6 +176,10 @@ func (s *Server) incUploadProbe() {
 	s.metrics.incSignal("upload_probe")
 }
 
+func (s *Server) incSSRFProbe() {
+	s.metrics.incSignal("ssrf_probe")
+}
+
 func (s *Server) addPatientZeroVoided(n int) {
 	if n <= 0 {
 		return

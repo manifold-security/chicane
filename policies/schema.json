@@ -1522,7 +1522,7 @@
         },
         "normalize": {
           "type": "string",
-          "enum": ["none", "lowercase", "alnum_upper", "url", "domain"],
+          "enum": ["none", "lowercase", "alnum_upper", "url", "domain", "registrable_domain"],
           "description": "Optional canonicalization applied before HMAC-SHA256 pseudonymization (changing normalize changes the derived node key and acts as a rolling-window reset)."
         }
       }
