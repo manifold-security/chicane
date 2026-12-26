@@ -448,6 +448,8 @@ type Stats struct {
 	DecoyVHostHits               atomic.Int64
 	CrossPolicyTaints            atomic.Int64
 	DeceptionDelayShed           atomic.Int64
+	DripStreamsShed              atomic.Int64
+	JA4MutationDetections        atomic.Int64
 	ShibbolethDisclosures        atomic.Int64
 	WatermarkCollisions          atomic.Int64
 	OversizedBodies              atomic.Int64
@@ -556,9 +558,11 @@ type Server struct {
 	advisorySwarm            *swarmTracker
 	attackWave               *attackWaveTracker
 	ja4Campaign              *ja4CampaignTracker
+	ja4IPMutations           *ja4IPMutationStore
 	nearMissGateMu           sync.Mutex
 	nearMissGates            *ttlCache[string, nearMissGateState]
 	deceptionDelaySem        chan struct{}
+	dripSem                  chan struct{}
 	kyaNonces                *ttlCache[string, struct{}]
 
 	// mu guards stagedWrites and coordinates voidedSessions writes; policy indexes are immutable after NewServer.
@@ -748,7 +752,9 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 			return nil
 		}(),
 		nearMissGates:               mustNewTTLCache[string, nearMissGateState](maxTrackedNearMissGates, nearMissGateTTL),
+		ja4IPMutations:              newJA4IPMutationStore(maxJA4IPMutationEntries, ja4IPMutationTTL),
 		deceptionDelaySem:           make(chan struct{}, maxConcurrentDeceptionDelays),
+		dripSem:                     make(chan struct{}, maxConcurrentDripStreams),
 		kyaNonces:                   mustNewTTLCache[string, struct{}](maxTrackedKYANonces, kyaNonceTTL),
 		stagedWrites:                make([]*stagedEntry, 0, 64),
 		instanceNonce:               rand.Text(),
@@ -2038,6 +2044,8 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"intel_mirror_drops":           s.attackerIntel.DroppedMirrorWrites(),
 		"intel_valkey_corrupt_reads":   s.attackerIntel.CorruptReadCount(),
 		"deception_delay_shed":         s.stats.DeceptionDelayShed.Load(),
+		"drip_streams_shed":            s.stats.DripStreamsShed.Load(),
+		"ja4_mutation_detections":      s.stats.JA4MutationDetections.Load(),
 		"shibboleth_disclosures":       s.stats.ShibbolethDisclosures.Load(),
 		"watermark_collisions":         s.stats.WatermarkCollisions.Load(),
 		"oversized_bodies":             s.stats.OversizedBodies.Load(),

@@ -153,6 +153,16 @@ func (s *Server) incDeceptionDelayShed() {
 	s.metrics.incDeception("delay_shed")
 }
 
+func (s *Server) incDripStreamShed() {
+	s.stats.DripStreamsShed.Add(1)
+	s.metrics.incDeception("drip_shed")
+}
+
+func (s *Server) incJA4Mutation() {
+	s.stats.JA4MutationDetections.Add(1)
+	s.metrics.incSignal("ja4_mutation")
+}
+
 func (s *Server) incShibbolethDisclosure() {
 	s.stats.ShibbolethDisclosures.Add(1)
 	s.metrics.incSignal("shibboleth_disclosure")

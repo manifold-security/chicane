@@ -198,7 +198,8 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 
 	target := url.URL{Scheme: upstream.Scheme, Host: upstream.Host}
 	rp := &httputil.ReverseProxy{
-		Transport: requestBindingTransport{base: transport},
+		Transport:     requestBindingTransport{base: transport},
+		FlushInterval: 100 * time.Millisecond,
 		Rewrite: func(pr *httputil.ProxyRequest) {
 			// A rule on "x-debug-token" does not match "x_debug_token", so the origin must not
 			// get that spelling either. Rules still see it and can match it by its own name.
@@ -305,7 +306,11 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 							resp.Header.Del("Content-Length")
 							return nil
 						}
-						resp.Body = io.NopCloser(bytes.NewReader(imm.Body))
+						if imm.DripBytesPerSec > 0 && imm.DripMaxDuration > 0 && len(imm.Body) > 0 {
+							resp.Body = st.srv.NewDrippedReader(resp.Request.Context(), imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+						} else {
+							resp.Body = io.NopCloser(bytes.NewReader(imm.Body))
+						}
 						resp.ContentLength = int64(len(imm.Body))
 						resp.Header.Set("Content-Length", strconv.Itoa(len(imm.Body)))
 						return nil
@@ -538,14 +543,23 @@ func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w h
 	if h.serverHeader != "" {
 		w.Header().Set("Server", h.serverHeader)
 	}
+	if len(imm.Body) > 0 && w.Header().Get("Content-Length") == "" {
+		w.Header().Set("Content-Length", strconv.Itoa(len(imm.Body)))
+	}
 	code := imm.StatusCode
 	if code == 0 {
 		code = http.StatusOK
 	}
 	w.WriteHeader(code)
 	if len(imm.Body) > 0 {
-		if _, err := w.Write(imm.Body); err != nil {
-			h.logger.Debug("standalone proxy write immediate response failed", "err", err)
+		var writeErr error
+		if srv != nil && imm.DripBytesPerSec > 0 && imm.DripMaxDuration > 0 {
+			writeErr = srv.WriteDrippedBody(ctx, w, imm.Body, imm.DripBytesPerSec, imm.DripMaxDuration)
+		} else {
+			_, writeErr = w.Write(imm.Body)
+		}
+		if writeErr != nil {
+			h.logger.Debug("standalone proxy write immediate response failed", "err", writeErr)
 		}
 	}
 }

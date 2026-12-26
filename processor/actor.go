@@ -222,6 +222,7 @@ type SessionTelemetry struct {
 	repeatedPostCount          int
 	siteWalkSlots              *[siteWalkMaxSlots]siteWalkSlot
 	siteWalkCount              int
+	ja4Stacks                  ja4StackSet
 	uaCategory                 uaKind
 	DisclosedModel             string
 	DisclosedHarness           string

@@ -27,10 +27,12 @@ const (
 
 // HTTPImmediate represents a synthetic short-circuit response (decoy, labyrinth, 422 probe, shadow, 413).
 type HTTPImmediate struct {
-	StatusCode     int
-	Headers        map[string]string
-	Body           []byte
-	DeceptionDelay time.Duration
+	StatusCode      int
+	Headers         map[string]string
+	Body            []byte
+	DeceptionDelay  time.Duration
+	DripBytesPerSec int
+	DripMaxDuration time.Duration
 }
 
 // HTTPDecision is the transport-neutral decision returned by EvaluateHTTPHeaders and EvaluateHTTPBody.
@@ -448,10 +450,16 @@ func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.Pro
 	out := httpImmediateFromEnvoyForContext(rc, resp)
 	if out != nil && rc != nil {
 		delay := s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
-		if rc.DeceptionResponse && !rc.KYAVerified && !rc.IsScannerDeceptionExempt() && cmp.Or(rc.RawMethod, rc.Method) != http.MethodOptions && rc.TarpitDelay > delay {
+		wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+		eligible := rc.DeceptionResponse && !rc.KYAVerified && !rc.IsScannerDeceptionExempt() && wireMethod != http.MethodOptions
+		if eligible && rc.TarpitDelay > delay {
 			delay = min(rc.TarpitDelay, time.Duration(maxLabyrinthTarpitMs)*time.Millisecond)
 		}
 		out.DeceptionDelay = delay
+		if eligible && wireMethod != http.MethodHead && rc.DripBytesPerSec > 0 && rc.DripMaxDuration > 0 {
+			out.DripBytesPerSec = rc.DripBytesPerSec
+			out.DripMaxDuration = min(rc.DripMaxDuration, time.Duration(maxLabyrinthDripDurationMs)*time.Millisecond)
+		}
 	}
 	return out
 }

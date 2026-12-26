@@ -726,6 +726,34 @@ func (p *PolicySubset) Validate() error {
 			if d.Labyrinth.TarpitStartPage > 0 && d.Labyrinth.TarpitBaseMs == 0 {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_start_page requires labyrinth.tarpit_base_ms > 0 and labyrinth.tarpit_max_ms > 0", i, d.ID)
 			}
+			if d.Labyrinth.TarpitJA4MutationMs < 0 || d.Labyrinth.TarpitJA4MutationMs > maxLabyrinthTarpitMs {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_ja4_mutation_ms %d must be between 0 and %d", i, d.ID, d.Labyrinth.TarpitJA4MutationMs, maxLabyrinthTarpitMs)
+			}
+			if d.Labyrinth.TarpitJA4MutationMs > 0 && d.Labyrinth.TarpitBaseMs == 0 {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.tarpit_ja4_mutation_ms requires labyrinth.tarpit_base_ms > 0 and labyrinth.tarpit_max_ms > 0", i, d.ID)
+			}
+			if d.Labyrinth.DripBytesPerSec < 0 || d.Labyrinth.DripBytesPerSec > maxLabyrinthDripBytesPerSec {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.drip_bytes_per_sec %d must be between 0 and %d", i, d.ID, d.Labyrinth.DripBytesPerSec, maxLabyrinthDripBytesPerSec)
+			}
+			if d.Labyrinth.DripMinBytesPerSec < 0 || d.Labyrinth.DripMinBytesPerSec > maxLabyrinthDripBytesPerSec {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.drip_min_bytes_per_sec %d must be between 0 and %d", i, d.ID, d.Labyrinth.DripMinBytesPerSec, maxLabyrinthDripBytesPerSec)
+			}
+			if d.Labyrinth.DripJA4StepBytesPerSec < 0 || d.Labyrinth.DripJA4StepBytesPerSec > maxLabyrinthDripBytesPerSec {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.drip_ja4_step_bytes_per_sec %d must be between 0 and %d", i, d.ID, d.Labyrinth.DripJA4StepBytesPerSec, maxLabyrinthDripBytesPerSec)
+			}
+			if d.Labyrinth.DripMaxDurationMs < 0 || d.Labyrinth.DripMaxDurationMs > maxLabyrinthDripDurationMs {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.drip_max_duration_ms %d must be between 0 and %d", i, d.ID, d.Labyrinth.DripMaxDurationMs, maxLabyrinthDripDurationMs)
+			}
+			if d.Labyrinth.DripBytesPerSec > 0 {
+				if d.Labyrinth.DripMaxDurationMs < minLabyrinthDripDurationMs {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.drip_bytes_per_sec requires labyrinth.drip_max_duration_ms between %d and %d", i, d.ID, minLabyrinthDripDurationMs, maxLabyrinthDripDurationMs)
+				}
+				if d.Labyrinth.DripMinBytesPerSec > d.Labyrinth.DripBytesPerSec {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.drip_min_bytes_per_sec (%d) must not exceed labyrinth.drip_bytes_per_sec (%d)", i, d.ID, d.Labyrinth.DripMinBytesPerSec, d.Labyrinth.DripBytesPerSec)
+				}
+			} else if d.Labyrinth.DripMinBytesPerSec > 0 || d.Labyrinth.DripJA4StepBytesPerSec > 0 || d.Labyrinth.DripMaxDurationMs > 0 {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth drip_min_bytes_per_sec, drip_ja4_step_bytes_per_sec, and drip_max_duration_ms require labyrinth.drip_bytes_per_sec > 0", i, d.ID)
+			}
 			if d.Labyrinth.DeadEndPage < 0 || d.Labyrinth.DeadEndPage > maxLabyrinthPage {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_page %d must be between 0 and %d", i, d.ID, d.Labyrinth.DeadEndPage, maxLabyrinthPage)
 			}
@@ -737,9 +765,9 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status requires labyrinth.dead_end_page > 0", i, d.ID)
 				}
 				switch d.Labyrinth.DeadEndStatus {
-				case http.StatusOK, http.StatusGone, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+				case http.StatusOK, http.StatusGone, http.StatusUpgradeRequired, http.StatusTooManyRequests, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
 				default:
-					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status %d must be one of 200, 410, 503, 504", i, d.ID, d.Labyrinth.DeadEndStatus)
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_status %d must be one of 200, 410, 426, 429, 503, 504", i, d.ID, d.Labyrinth.DeadEndStatus)
 				}
 			}
 			if strings.TrimSpace(d.Labyrinth.DeadEndMessage) != "" {

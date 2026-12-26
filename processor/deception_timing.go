@@ -3,8 +3,11 @@ package processor
 import (
 	"cmp"
 	"context"
+	"errors"
+	"io"
 	"math/rand/v2"
 	"net/http"
+	"sync"
 	"time"
 )
 
@@ -17,6 +20,12 @@ const (
 	// maxConcurrentDeceptionDelays caps simultaneous delayed deception streams per Server so an
 	// attacker flood cannot tie up unbounded goroutines or file descriptors (sheds delay when saturated).
 	maxConcurrentDeceptionDelays = 256
+	// maxConcurrentDripStreams caps simultaneous slow-drip synthetic decoy responses per Server in
+	// standalone proxy mode so an attacker cannot induce socket/FD exhaustion; excess streams shed
+	// immediately and flush at full speed.
+	maxConcurrentDripStreams = 64
+	dripWriteHeadroom        = 250 * time.Millisecond
+	dripFastTickInterval     = 50 * time.Millisecond
 )
 
 // DeceptionTimingConfig configures optional bounded response-latency jitter applied exclusively
@@ -79,4 +88,248 @@ func (s *Server) WaitDeceptionDelay(ctx context.Context, d time.Duration) {
 	case <-timer.C:
 	case <-ctx.Done():
 	}
+}
+
+func dripChunkSchedule(bytesPerSec int) (chunkSize int, interval time.Duration) {
+	if bytesPerSec <= 0 {
+		return 0, 0
+	}
+	if bytesPerSec <= 20 {
+		return 1, time.Second / time.Duration(bytesPerSec)
+	}
+	chunkSize = max(1, bytesPerSec/20)
+	return chunkSize, dripFastTickInterval
+}
+
+func effectiveDripDuration(ctx context.Context, maxDuration time.Duration) time.Duration {
+	if maxDuration <= 0 {
+		return 0
+	}
+	eff := maxDuration
+	if ctx != nil {
+		if dl, hasDL := ctx.Deadline(); hasDL {
+			rem := time.Until(dl) - dripWriteHeadroom
+			if rem <= 0 {
+				return 0
+			}
+			if rem < eff {
+				eff = rem
+			}
+		}
+	}
+	return eff
+}
+
+// WriteDrippedBody writes body to w at a bounded slow-drip rate (standalone HTTP proxy mode only).
+// It enforces three strict safety bounds:
+//   - Acquires s.dripSem non-blockingly; when all slow-drip slots are busy, sheds immediately and
+//     writes body at full speed so floods cannot exhaust goroutines or sockets.
+//   - Honors ctx cancellation immediately (client disconnect / request timeout).
+//   - Honors maxDuration (and any tighter ctx deadline) by flushing remaining bytes cleanly once
+//     the drip window expires, never leaving a connection pinned indefinitely.
+func (s *Server) WriteDrippedBody(
+	ctx context.Context,
+	w http.ResponseWriter,
+	body []byte,
+	bytesPerSec int,
+	maxDuration time.Duration,
+) error {
+	if len(body) == 0 {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	effDur := effectiveDripDuration(ctx, maxDuration)
+	if s == nil || bytesPerSec <= 0 || effDur <= 0 {
+		_, err := w.Write(body)
+		return err
+	}
+	if s.dripSem != nil {
+		select {
+		case s.dripSem <- struct{}{}:
+			defer func() { <-s.dripSem }()
+		default:
+			s.incDripStreamShed()
+			_, err := w.Write(body)
+			return err
+		}
+	}
+
+	rc := http.NewResponseController(w)
+	flush := func() {
+		if err := rc.Flush(); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			_ = err
+		}
+	}
+
+	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	deadline := time.Now().Add(effDur)
+	timer := time.NewTimer(interval)
+	defer timer.Stop()
+
+	pos := 0
+	for pos < len(body) {
+		end := min(pos+chunkSize, len(body))
+		if _, err := w.Write(body[pos:end]); err != nil {
+			return err
+		}
+		flush()
+		pos = end
+		if pos >= len(body) {
+			return nil
+		}
+		rem := time.Until(deadline)
+		if rem <= 0 {
+			_, err := w.Write(body[pos:])
+			if err == nil {
+				flush()
+			}
+			return err
+		}
+		wait := min(interval, rem)
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+		timer.Reset(wait)
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+type drippedReadCloser struct {
+	ctx       context.Context
+	body      []byte
+	pos       int
+	chunkSize int
+	interval  time.Duration
+	deadline  time.Time
+	firstRead bool
+	sem       chan struct{}
+	closeOnce sync.Once
+}
+
+// NewDrippedReader returns an io.ReadCloser that paces reads of body at bytesPerSec up to
+// maxDuration (for ModifyResponse synthetic decoys in standalone HTTP proxy mode), shedding
+// immediately to an unthrottled reader if the Server's slow-drip semaphore is saturated.
+func (s *Server) NewDrippedReader(
+	ctx context.Context,
+	body []byte,
+	bytesPerSec int,
+	maxDuration time.Duration,
+) io.ReadCloser {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	effDur := effectiveDripDuration(ctx, maxDuration)
+	if len(body) == 0 || s == nil || bytesPerSec <= 0 || effDur <= 0 || ctx.Err() != nil {
+		return io.NopCloser(bytesReaderCopy(body))
+	}
+	var sem chan struct{}
+	if s.dripSem != nil {
+		select {
+		case s.dripSem <- struct{}{}:
+			sem = s.dripSem
+		default:
+			s.incDripStreamShed()
+			return io.NopCloser(bytesReaderCopy(body))
+		}
+	}
+	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	return &drippedReadCloser{
+		ctx:       ctx,
+		body:      body,
+		chunkSize: chunkSize,
+		interval:  interval,
+		deadline:  time.Now().Add(effDur),
+		firstRead: true,
+		sem:       sem,
+	}
+}
+
+func bytesReaderCopy(b []byte) io.Reader {
+	return &sliceReader{buf: b}
+}
+
+type sliceReader struct {
+	buf []byte
+	pos int
+}
+
+func (r *sliceReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.buf) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.buf[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func (d *drippedReadCloser) Read(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	if d.pos >= len(d.body) {
+		d.release()
+		return 0, io.EOF
+	}
+	if err := d.ctx.Err(); err != nil {
+		d.release()
+		return 0, err
+	}
+	if !d.firstRead {
+		rem := time.Until(d.deadline)
+		if rem <= 0 {
+			n := copy(p, d.body[d.pos:])
+			d.pos += n
+			if d.pos >= len(d.body) {
+				d.release()
+			}
+			return n, nil
+		}
+		timer := time.NewTimer(min(d.interval, rem))
+		select {
+		case <-timer.C:
+			timer.Stop()
+		case <-d.ctx.Done():
+			timer.Stop()
+			d.release()
+			return 0, d.ctx.Err()
+		}
+	}
+	d.firstRead = false
+	limit := d.chunkSize
+	if time.Now().After(d.deadline) {
+		limit = len(d.body) - d.pos
+	}
+	end := min(d.pos+limit, len(d.body))
+	n := copy(p, d.body[d.pos:end])
+	d.pos += n
+	if d.pos >= len(d.body) {
+		d.release()
+	}
+	return n, nil
+}
+
+func (d *drippedReadCloser) release() {
+	d.closeOnce.Do(func() {
+		if d.sem != nil {
+			<-d.sem
+		}
+	})
+}
+
+func (d *drippedReadCloser) Close() error {
+	d.release()
+	return nil
 }

@@ -27,6 +27,7 @@ const (
 	mediumSignalRepeatedPOSTBurst
 	mediumSignalScriptedSiteWalk
 	mediumSignalResponseSizeSpike
+	mediumSignalJA4Mutation
 	numMediumSignals
 )
 
@@ -205,6 +206,8 @@ func (m mediumSignal) String() string {
 		return "scripted_site_walk"
 	case mediumSignalResponseSizeSpike:
 		return "response_size_spike"
+	case mediumSignalJA4Mutation:
+		return "ja4_mutation"
 	default:
 		return "unknown"
 	}

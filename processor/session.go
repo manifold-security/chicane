@@ -117,6 +117,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	}
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
 	attestedJA4 := s.attestedSwarmJA4(rc)
+	ja4Sig := ja4StackSignature(attestedJA4)
 	rc.AttestedGoJA4 = isKnownGoJA4(attestedJA4, s.pol.Session.GoTLSJA4C)
 	rc.TLSNameMismatch = detectTLSNameMismatch(attestedJA4, ua, s.pol.Session.GoTLSJA4C)
 	rc.HandmadeMozillaUA = isHandmadeMozillaUA(ua)
@@ -253,6 +254,22 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 			}
 		}
 	}
+	var (
+		sessJA4Mutations int
+		ja4FirstMutated  bool
+	)
+	if rc.SessionCookieBound && ja4Sig != "" {
+		sessJA4Mutations, ja4FirstMutated = tel.ja4Stacks.record(ja4Sig)
+		if sessJA4Mutations > 0 {
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalJA4Mutation, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalJA4Mutation.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	rc.JA4Mutations = sessJA4Mutations
 	rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
 	anomalies.severalSigns = tel.SeveralSignsFlagged
 	if severalJustFired {
@@ -320,6 +337,25 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	sh.mu.Unlock()
+	if ja4Sig != "" && s.ja4IPMutations != nil {
+		if ipHash := s.HashIPForDecision(s.clientIPForContext(rc)); ipHash != "" {
+			ipMut, ipFirst := s.ja4IPMutations.LookupAndUpdateIfTracked(ipHash, ja4Sig, time.Unix(0, nowNano))
+			if ipMut > rc.JA4Mutations {
+				rc.JA4Mutations = ipMut
+			}
+			if ipFirst {
+				ja4FirstMutated = true
+			}
+		}
+	}
+	if ja4FirstMutated {
+		s.incJA4Mutation()
+		s.logTelemetry(
+			rc,
+			"ja4_mutation_detected",
+			slog.Int("defense.ja4_mutations", rc.JA4Mutations),
+		)
+	}
 	for _, sigName := range triggeredMedSignals {
 		s.incBehavioralSignal(sigName)
 	}

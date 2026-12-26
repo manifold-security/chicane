@@ -37,6 +37,9 @@ const (
 	defaultLabyrinthMetaNote       = "Shard {{shard}} partial export; follow next_url with cursor to retrieve active signing keys."
 	maxLabyrinthTarpitBaseMs       = 2000
 	maxLabyrinthTarpitMs           = 10000
+	maxLabyrinthDripBytesPerSec    = 4096
+	minLabyrinthDripDurationMs     = 100
+	maxLabyrinthDripDurationMs     = 15000
 	maxLabyrinthDeadEndMsgLen      = 512
 	defaultLabyrinthDeadEndMessage = "Archive partition sealed; cursor window expired or no additional shards remain."
 	labyrinthFormatJSON            = "json"
@@ -107,25 +110,30 @@ type wasterPayload struct {
 }
 
 type labyrinthProfile struct {
-	decoyID          string
-	format           string
-	hopPaths         []string
-	pageSize         int
-	rotateEvery      int
-	idPrefix         string
-	shardPrefix      string
-	keyPrefix        string
-	scopes           []string
-	statuses         []string
-	metaNoteTemplate string
-	omitCursorHeader bool
-	authAware        bool
-	tarpitBaseMs     int
-	tarpitMaxMs      int
-	tarpitStartPage  int
-	deadEndPage      int
-	deadEndStatus    int
-	deadEndMessage   string
+	decoyID                string
+	format                 string
+	hopPaths               []string
+	pageSize               int
+	rotateEvery            int
+	idPrefix               string
+	shardPrefix            string
+	keyPrefix              string
+	scopes                 []string
+	statuses               []string
+	metaNoteTemplate       string
+	omitCursorHeader       bool
+	authAware              bool
+	tarpitBaseMs           int
+	tarpitMaxMs            int
+	tarpitStartPage        int
+	tarpitJA4MutationMs    int
+	dripBytesPerSec        int
+	dripMinBytesPerSec     int
+	dripJA4StepBytesPerSec int
+	dripMaxDurationMs      int
+	deadEndPage            int
+	deadEndStatus          int
+	deadEndMessage         string
 }
 
 func defaultLabyrinthProfile() *labyrinthProfile {
@@ -190,6 +198,24 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 		if cfg.TarpitStartPage > 0 {
 			p.tarpitStartPage = min(cfg.TarpitStartPage, maxLabyrinthPage)
 		}
+		if cfg.TarpitJA4MutationMs > 0 {
+			p.tarpitJA4MutationMs = min(cfg.TarpitJA4MutationMs, maxLabyrinthTarpitMs)
+		}
+	}
+	if cfg.DripBytesPerSec > 0 && cfg.DripMaxDurationMs >= minLabyrinthDripDurationMs {
+		baseRate := min(cfg.DripBytesPerSec, maxLabyrinthDripBytesPerSec)
+		minRate := baseRate
+		if cfg.DripMinBytesPerSec > 0 {
+			minRate = min(cfg.DripMinBytesPerSec, baseRate)
+		} else if cfg.DripJA4StepBytesPerSec > 0 {
+			minRate = 1
+		}
+		p.dripBytesPerSec = baseRate
+		p.dripMinBytesPerSec = minRate
+		if cfg.DripJA4StepBytesPerSec > 0 {
+			p.dripJA4StepBytesPerSec = min(cfg.DripJA4StepBytesPerSec, baseRate)
+		}
+		p.dripMaxDurationMs = min(cfg.DripMaxDurationMs, maxLabyrinthDripDurationMs)
 	}
 	if cfg.DeadEndPage > 0 {
 		p.deadEndPage = min(cfg.DeadEndPage, maxLabyrinthPage)
@@ -199,18 +225,42 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 	return p
 }
 
-func tarpitDelayForPage(prof *labyrinthProfile, page int) time.Duration {
+func tarpitDelayForRequest(prof *labyrinthProfile, page, ja4Mutations int) time.Duration {
 	if prof == nil || prof.tarpitBaseMs <= 0 || prof.tarpitMaxMs <= 0 {
 		return 0
 	}
 	effPage := max(page, 1)
 	startPage := max(prof.tarpitStartPage, 1)
-	if effPage < startPage {
+	var delayMs int64
+	if effPage >= startPage {
+		step := int64(effPage - startPage + 1)
+		delayMs = int64(prof.tarpitBaseMs) * step
+	}
+	if ja4Mutations > 0 && prof.tarpitJA4MutationMs > 0 {
+		delayMs += int64(ja4Mutations) * int64(prof.tarpitJA4MutationMs)
+	}
+	if delayMs <= 0 {
 		return 0
 	}
-	step := int64(effPage - startPage + 1)
-	delayMs := min(int64(prof.tarpitBaseMs)*step, int64(prof.tarpitMaxMs))
+	delayMs = min(delayMs, int64(prof.tarpitMaxMs))
 	return time.Duration(delayMs) * time.Millisecond
+}
+
+func dripRateForRequest(prof *labyrinthProfile, ja4Mutations int) (int, time.Duration) {
+	if prof == nil || prof.dripBytesPerSec <= 0 || prof.dripMaxDurationMs <= 0 {
+		return 0, 0
+	}
+	rate := prof.dripBytesPerSec
+	if ja4Mutations > 0 && prof.dripJA4StepBytesPerSec > 0 {
+		floor := max(prof.dripMinBytesPerSec, 1)
+		reduced := int64(rate) - int64(ja4Mutations)*int64(prof.dripJA4StepBytesPerSec)
+		if reduced < int64(floor) {
+			rate = floor
+		} else {
+			rate = int(reduced)
+		}
+	}
+	return rate, time.Duration(prof.dripMaxDurationMs) * time.Millisecond
 }
 
 // TokenWasterStage implements economic & context-window exhaustion for confirmed AI agents
@@ -507,7 +557,8 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	rawDepth := autoindexDepth(matchedRoot, rc.Path)
 	depth := min(rawDepth, maxAutoindexDepth)
 	s.recordLabyrinthIntel(rc, prof.decoyID, depth, enforceRecon)
-	rc.TarpitDelay = tarpitDelayForPage(prof, depth)
+	rc.TarpitDelay = tarpitDelayForRequest(prof, depth, rc.JA4Mutations)
+	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	sessionSeed := s.srv.callerPersonaSeed(rc)
 	if (prof.deadEndPage > 0 && rawDepth >= prof.deadEndPage) || rawDepth > maxAutoindexDepth {
 		return s.serveAutoindexDeadEnd(rc, prof, depth, reason)
@@ -649,9 +700,19 @@ func (s *TokenWasterStage) serveAutoindexDeadEnd(rc *RequestContext, prof *labyr
 		statusCode = http.StatusOK
 	}
 	envoyStatus := typev3.StatusCode_OK
+	respHdrs := map[string]string{
+		"cache-control":          "no-store",
+		"x-content-type-options": "nosniff",
+	}
 	switch statusCode {
 	case http.StatusGone:
 		envoyStatus = typev3.StatusCode_Gone
+	case http.StatusUpgradeRequired:
+		envoyStatus = typev3.StatusCode_UpgradeRequired
+		respHdrs["upgrade"] = "TLS/1.3, HTTP/2.0"
+	case http.StatusTooManyRequests:
+		envoyStatus = typev3.StatusCode_TooManyRequests
+		respHdrs["retry-after"] = "30"
 	case http.StatusServiceUnavailable:
 		envoyStatus = typev3.StatusCode_ServiceUnavailable
 	case http.StatusGatewayTimeout:
@@ -699,10 +760,7 @@ func (s *TokenWasterStage) serveAutoindexDeadEnd(rc *RequestContext, prof *labyr
 			envoyStatus,
 			"text/html; charset=utf-8",
 			body,
-			map[string]string{
-				"cache-control":          "no-store",
-				"x-content-type-options": "nosniff",
-			},
+			respHdrs,
 			dbgHdrs,
 		),
 	}
@@ -915,7 +973,8 @@ func (s *TokenWasterStage) serveLabyrinthWithIntel(rc *RequestContext, prof *lab
 		}
 	}
 	s.recordLabyrinthIntel(rc, prof.decoyID, page, enforceRecon)
-	rc.TarpitDelay = tarpitDelayForPage(prof, page)
+	rc.TarpitDelay = tarpitDelayForRequest(prof, page, rc.JA4Mutations)
+	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	if prof.deadEndPage > 0 && page >= prof.deadEndPage {
 		return s.serveDeadEnd(rc, prof, sessionSeed, page, authState, reason)
 	}
@@ -981,6 +1040,24 @@ func (s *TokenWasterStage) buildDeadEndResponseData(
 			"message": msg,
 		})
 		return statusCode, typev3.StatusCode_Gone, body, map[string]string{"cache-control": "no-store"}
+	case http.StatusUpgradeRequired:
+		body, _ := json.Marshal(map[string]string{
+			"error":   "upgrade_required",
+			"message": msg,
+		})
+		return statusCode, typev3.StatusCode_UpgradeRequired, body, map[string]string{
+			"cache-control": "no-store",
+			"upgrade":       "TLS/1.3, HTTP/2.0",
+		}
+	case http.StatusTooManyRequests:
+		body, _ := json.Marshal(map[string]string{
+			"error":   "rate_limited",
+			"message": msg,
+		})
+		return statusCode, typev3.StatusCode_TooManyRequests, body, map[string]string{
+			"cache-control": "no-store",
+			"retry-after":   "30",
+		}
 	case http.StatusServiceUnavailable:
 		body, _ := json.Marshal(map[string]string{
 			"error":   "shard_unavailable",
