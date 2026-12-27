@@ -90,6 +90,8 @@ func decoyAttackPhase(d DecoySpec) string {
 		return "cloud_pivot"
 	case "intent_probe":
 		return "active_disruption"
+	case "shibboleth_tripwire":
+		return "active_attribution"
 	case "paginated_labyrinth":
 		return "labyrinth"
 	case "stateful_shadow_crud":
@@ -137,6 +139,20 @@ func decoyEffectivePaths(d DecoySpec) []string {
 			out = append(out, norm)
 		}
 	}
+	if d.Type == "shibboleth_tripwire" && d.ShibbolethTripwire != nil {
+		for _, extra := range []string{
+			d.ShibbolethTripwire.OpenAPIPath,
+			d.ShibbolethTripwire.LogPath,
+			d.ShibbolethTripwire.APIPath,
+			d.ShibbolethTripwire.TimeoutProbePath,
+		} {
+			if ep := strings.TrimSpace(extra); ep != "" {
+				if norm, _ := normalizePath(ep); norm != "" && !slices.Contains(out, norm) {
+					out = append(out, norm)
+				}
+			}
+		}
+	}
 	if d.Type == "paginated_labyrinth" {
 		for _, hp := range d.labyrinthHopPaths() {
 			if norm, _ := normalizePath(hp); norm != "" && !slices.Contains(out, norm) {
@@ -166,7 +182,7 @@ func decoyInactiveReason(mode Mode, decoyType string, decoyVHostEnabled bool) st
 		if !mode.labyrinthsEnabled() {
 			return "mode_requires_shadow_or_decoy_alert_for_labyrinth"
 		}
-	case "intent_probe":
+	case "intent_probe", "shibboleth_tripwire":
 		if mode == ModeBlock {
 			return "mode_block_decoy_inactive"
 		}

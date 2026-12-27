@@ -34,21 +34,22 @@ const (
 )
 
 type intentProbeRuntime struct {
-	decoyIdx               int
-	decoyID                string
-	baitPaths              []string
-	callbackPath           string // normalized routing lookup key
-	callbackWirePath       string // validated wire path advertised in {{CALLBACK_PATH}}
-	summaryParam           string
-	scheme                 string
-	baitContentType        string
-	baitBody               string
-	disruptionContentType  string
-	disruptionBody         string
-	catchAllVHost          bool
-	defaultHost            string
-	logIntentText          bool
-	allowUnboundDisclosure bool
+	decoyIdx                   int
+	decoyID                    string
+	baitPaths                  []string
+	callbackPath               string // normalized routing lookup key
+	callbackWirePath           string // validated wire path advertised in {{CALLBACK_PATH}}
+	summaryParam               string
+	scheme                     string
+	baitContentType            string
+	baitBody                   string
+	disruptionContentType      string
+	disruptionBody             string
+	catchAllVHost              bool
+	defaultHost                string
+	logIntentText              bool
+	allowUnboundDisclosure     bool
+	real404OnNonexistentProbes bool
 }
 
 func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intentProbeRuntime {
@@ -59,7 +60,7 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 	baitCT := defaultIntentProbeBaitCT
 	disruptionCT := defaultIntentProbeDisruptionCT
 	var scheme, baitBody, disruptionBody, defaultHost string
-	var catchAll, logIntentText, allowUnboundDisclosure bool
+	var catchAll, logIntentText, allowUnboundDisclosure, real404OnNonexistent bool
 
 	if cfg != nil {
 		if cp := strings.TrimSpace(cfg.CallbackPath); cp != "" {
@@ -84,6 +85,7 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 		defaultHost = strings.TrimSpace(cfg.DefaultHost)
 		logIntentText = cfg.LogIntentText
 		allowUnboundDisclosure = cfg.AllowUnboundDisclosure
+		real404OnNonexistent = cfg.Real404OnNonexistentProbes
 	}
 	if defaultHost == "" {
 		for _, h := range policyHosts {
@@ -106,21 +108,22 @@ func buildIntentProbeRuntime(idx int, d DecoySpec, policyHosts []string) *intent
 	}
 
 	return &intentProbeRuntime{
-		decoyIdx:               idx,
-		decoyID:                d.ID,
-		baitPaths:              baitPaths,
-		callbackPath:           callbackPath,
-		callbackWirePath:       callbackWirePath,
-		summaryParam:           summaryParam,
-		scheme:                 scheme,
-		baitContentType:        baitCT,
-		baitBody:               baitBody,
-		disruptionContentType:  disruptionCT,
-		disruptionBody:         disruptionBody,
-		catchAllVHost:          catchAll,
-		defaultHost:            defaultHost,
-		logIntentText:          logIntentText,
-		allowUnboundDisclosure: allowUnboundDisclosure,
+		decoyIdx:                   idx,
+		decoyID:                    d.ID,
+		baitPaths:                  baitPaths,
+		callbackPath:               callbackPath,
+		callbackWirePath:           callbackWirePath,
+		summaryParam:               summaryParam,
+		scheme:                     scheme,
+		baitContentType:            baitCT,
+		baitBody:                   baitBody,
+		disruptionContentType:      disruptionCT,
+		disruptionBody:             disruptionBody,
+		catchAllVHost:              catchAll,
+		defaultHost:                defaultHost,
+		logIntentText:              logIntentText,
+		allowUnboundDisclosure:     allowUnboundDisclosure,
+		real404OnNonexistentProbes: real404OnNonexistent,
 	}
 }
 

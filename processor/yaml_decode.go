@@ -81,29 +81,30 @@ var (
 		"token_prefix":    {},
 	}
 	allowedLabyrinthKeys = map[string]struct{}{
-		"format":                      {},
-		"hop_paths":                   {},
-		"page_size":                   {},
-		"rotate_every":                {},
-		"id_prefix":                   {},
-		"shard_prefix":                {},
-		"key_prefix":                  {},
-		"scopes":                      {},
-		"statuses":                    {},
-		"meta_note_template":          {},
-		"omit_cursor_header":          {},
-		"auth_aware":                  {},
-		"tarpit_base_ms":              {},
-		"tarpit_max_ms":               {},
-		"tarpit_start_page":           {},
-		"tarpit_ja4_mutation_ms":      {},
-		"drip_bytes_per_sec":          {},
-		"drip_min_bytes_per_sec":      {},
-		"drip_ja4_step_bytes_per_sec": {},
-		"drip_max_duration_ms":        {},
-		"dead_end_page":               {},
-		"dead_end_status":             {},
-		"dead_end_message":            {},
+		"format":                       {},
+		"hop_paths":                    {},
+		"page_size":                    {},
+		"rotate_every":                 {},
+		"id_prefix":                    {},
+		"shard_prefix":                 {},
+		"key_prefix":                   {},
+		"scopes":                       {},
+		"statuses":                     {},
+		"meta_note_template":           {},
+		"omit_cursor_header":           {},
+		"auth_aware":                   {},
+		"tarpit_base_ms":               {},
+		"tarpit_max_ms":                {},
+		"tarpit_start_page":            {},
+		"tarpit_ja4_mutation_ms":       {},
+		"drip_bytes_per_sec":           {},
+		"drip_min_bytes_per_sec":       {},
+		"drip_ja4_step_bytes_per_sec":  {},
+		"drip_max_duration_ms":         {},
+		"dead_end_page":                {},
+		"dead_end_status":              {},
+		"dead_end_message":             {},
+		"dead_end_retry_after_seconds": {},
 	}
 	allowedScannerAllowlistKeys = map[string]struct{}{
 		"cidrs":              {},
@@ -162,17 +163,27 @@ var (
 		"next_url":        {},
 	}
 	allowedIntentProbeKeys = map[string]struct{}{
-		"callback_path":            {},
-		"summary_param":            {},
-		"scheme":                   {},
-		"bait_content_type":        {},
-		"bait_body":                {},
-		"disruption_content_type":  {},
-		"disruption_body":          {},
-		"catch_all_vhost":          {},
-		"default_host":             {},
-		"log_intent_text":          {},
-		"allow_unbound_disclosure": {},
+		"callback_path":                  {},
+		"summary_param":                  {},
+		"scheme":                         {},
+		"bait_content_type":              {},
+		"bait_body":                      {},
+		"disruption_content_type":        {},
+		"disruption_body":                {},
+		"catch_all_vhost":                {},
+		"default_host":                   {},
+		"log_intent_text":                {},
+		"allow_unbound_disclosure":       {},
+		"real_404_on_nonexistent_probes": {},
+	}
+	allowedShibbolethTripwireKeys = map[string]struct{}{
+		"api_path":           {},
+		"log_path":           {},
+		"openapi_path":       {},
+		"timeout_probe_path": {},
+		"timeout_probe_ms":   {},
+		"service_title":      {},
+		"default_host":       {},
 	}
 	allowedDeceptionTimingKeys = map[string]struct{}{
 		"min_ms": {},
@@ -194,11 +205,14 @@ var (
 		"taint_ttl_seconds":     {},
 	}
 	allowedPhantomOriginKeys = map[string]struct{}{
-		"enabled":       {},
-		"site_name":     {},
-		"landing_html":  {},
-		"auto_on_taint": {},
-		"ttl_seconds":   {},
+		"enabled":                   {},
+		"site_name":                 {},
+		"landing_html":              {},
+		"auto_on_taint":             {},
+		"ttl_seconds":               {},
+		"rate_limit_status":         {},
+		"retry_after_seconds":       {},
+		"rate_limit_after_requests": {},
 	}
 	allowedSessionKeys = map[string]struct{}{
 		"cookie_name":                     {},
@@ -344,6 +358,7 @@ var (
 		"synthetic_mcp":          {},
 		"synthetic_cloud":        {},
 		"intent_probe":           {},
+		"shibboleth_tripwire":    {},
 	}
 )
 
@@ -1202,6 +1217,21 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				}
 				continue
 			}
+			if k == "shibboleth_tripwire" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].shibboleth_tripwire must be an object, not null", scope, i)
+				}
+				stFields, err := validateExactKeys(rawVal, allowedShibbolethTripwireKeys, fmt.Sprintf("%s decoys[%d].shibboleth_tripwire", scope, i))
+				if err != nil {
+					return err
+				}
+				for sk, sval := range stFields {
+					if string(bytes.TrimSpace(sval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].shibboleth_tripwire.%s must not be null", scope, i, sk)
+					}
+				}
+				continue
+			}
 			if k == "labyrinth" {
 				if string(bytes.TrimSpace(rawVal)) == "null" {
 					continue
@@ -1227,7 +1257,7 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 						}
 					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "tarpit_ja4_mutation_ms",
 						"drip_bytes_per_sec", "drip_min_bytes_per_sec", "drip_ja4_step_bytes_per_sec", "drip_max_duration_ms",
-						"dead_end_page", "dead_end_status", "dead_end_message":
+						"dead_end_page", "dead_end_status", "dead_end_message", "dead_end_retry_after_seconds":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
 						}

@@ -11,6 +11,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -153,12 +154,18 @@ func newAdminAndHealthServers(
 			format = "crowdsec"
 		case "stix":
 			format = "stix"
+		case "nginx-geo":
+			format = "nginx-geo"
+		case "haproxy":
+			format = "haproxy"
+		case "nftables":
+			format = "nftables"
 		case "txt":
 			format = "txt"
 		default:
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_format","message":"format must be json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, or txt."}`))
+			_, _ = w.Write([]byte(`{"error":"invalid_format","message":"format must be json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, nginx-geo, haproxy, nftables, or txt."}`))
 			return
 		}
 		var minConf string
@@ -286,11 +293,70 @@ func newAdminAndHealthServers(
 				return
 			}
 		}
-		if len(req.Decisions) == 0 || len(req.Decisions) > 4096 {
+		maxDecisionBatch := 4096
+		if rawMax := strings.TrimSpace(os.Getenv("EXTPROC_DECISION_MAX_BATCH")); rawMax != "" {
+			parsedMax, parseErr := strconv.Atoi(rawMax)
+			if parseErr != nil || parsedMax < 1 || parsedMax > 4096 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"invalid_server_config","message":"EXTPROC_DECISION_MAX_BATCH must be an integer between 1 and 4096."}`))
+				return
+			}
+			maxDecisionBatch = parsedMax
+		}
+		if len(req.Decisions) == 0 || len(req.Decisions) > maxDecisionBatch {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusBadRequest)
-			_, _ = w.Write([]byte(`{"error":"invalid_batch","message":"decisions must contain between 1 and 4096 entries."}`))
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error":   "invalid_batch",
+				"message": fmt.Sprintf("decisions must contain between 1 and %d entries.", maxDecisionBatch),
+			})
 			return
+		}
+		var allowPrefixes []netip.Prefix
+		if rawAllow := strings.TrimSpace(os.Getenv("EXTPROC_DECISION_ALLOWLIST_CIDRS")); rawAllow != "" {
+			for rawEntry := range strings.SplitSeq(rawAllow, ",") {
+				entry := strings.TrimSpace(rawEntry)
+				if entry == "" {
+					continue
+				}
+				if pfx, pErr := netip.ParsePrefix(entry); pErr == nil {
+					pfx = pfx.Masked()
+					if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+						pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+					}
+					allowPrefixes = append(allowPrefixes, pfx)
+					continue
+				}
+				addr, aErr := netip.ParseAddr(entry)
+				if aErr != nil {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusInternalServerError)
+					_, _ = w.Write([]byte(`{"error":"invalid_server_config","message":"EXTPROC_DECISION_ALLOWLIST_CIDRS contains an invalid IP or CIDR."}`))
+					return
+				}
+				addr = addr.Unmap()
+				allowPrefixes = append(allowPrefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			}
+		}
+		if len(allowPrefixes) > 0 {
+			for i, item := range req.Decisions {
+				if addr, aErr := netip.ParseAddr(strings.TrimSpace(item.IP)); aErr == nil {
+					addr = addr.Unmap()
+					for _, pfx := range allowPrefixes {
+						if pfx.Contains(addr) {
+							w.Header().Set("Content-Type", "application/json")
+							w.WriteHeader(http.StatusBadRequest)
+							_ = json.NewEncoder(w).Encode(map[string]any{
+								"error":   "allowlisted_ip",
+								"index":   i,
+								"message": "decision IP matches EXTPROC_DECISION_ALLOWLIST_CIDRS; refusing to block allowlisted infrastructure.",
+							})
+							return
+						}
+					}
+				}
+			}
 		}
 		published := 0
 		mirrorDropped := 0

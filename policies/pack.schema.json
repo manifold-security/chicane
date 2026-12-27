@@ -146,7 +146,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe"]
+            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe", "shibboleth_tripwire"]
           },
           "paths": {
             "type": "array",
@@ -296,7 +296,8 @@
               "drip_max_duration_ms": { "type": "integer", "minimum": 0, "maximum": 15000, "default": 0 },
               "dead_end_page": { "type": "integer", "minimum": 0, "maximum": 100000, "default": 0 },
               "dead_end_status": { "type": "integer", "enum": [200, 410, 429, 503, 504] },
-              "dead_end_message": { "type": "string", "minLength": 1, "maxLength": 512 }
+              "dead_end_message": { "type": "string", "minLength": 1, "maxLength": 512 },
+              "dead_end_retry_after_seconds": { "type": "integer", "minimum": 0, "maximum": 3600, "default": 0 }
             }
           },
           "param_probe": {
@@ -556,6 +557,58 @@
               "allow_unbound_disclosure": {
                 "type": "boolean",
                 "default": false
+              },
+              "real_404_on_nonexistent_probes": {
+                "type": "boolean",
+                "default": false
+              }
+            }
+          },
+          "shibboleth_tripwire": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["api_path", "log_path"],
+            "properties": {
+              "api_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "log_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "openapi_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "timeout_probe_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "timeout_probe_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 160000,
+                "default": 0
+              },
+              "service_title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "default_host": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+                "pattern": "^[A-Za-z0-9.\\-\\[\\]:]+$"
               }
             }
           }
@@ -640,6 +693,24 @@
             },
             "then": {
               "required": ["intent_probe"]
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "shibboleth_tripwire" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["shibboleth_tripwire"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "const": "shibboleth_tripwire" } },
+              "required": ["type"]
+            },
+            "then": {
+              "required": ["shibboleth_tripwire"]
             }
           },
           {

@@ -121,6 +121,45 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
 	attestedJA4 := s.attestedSwarmJA4(rc)
 	ja4Sig := ja4StackSignature(attestedJA4)
+	uaFamBit := classifyUAFamily(ua)
+	ipMultiToolTriggered := false
+	tlsManyUAsTriggered := false
+	pageReaderAttackTriggered := false
+	var observedUAFamCount int
+	if !rc.IsStatic {
+		ingNowNano := rc.RequestArrivedAt.UnixNano()
+		clientIP := s.clientIPForContext(rc)
+		ipHash := ""
+		if clientIP != "" {
+			ipHash = s.HashIPForDecision(clientIP)
+		}
+		if uaFamBit != 0 && ipHash != "" && s.ipUAFamilies != nil {
+			tot, nonBrowser := s.ipUAFamilies.Record(ipHash, uaFamBit, ingNowNano)
+			observedUAFamCount = tot
+			if tot >= 3 && nonBrowser >= 2 {
+				ipMultiToolTriggered = true
+			}
+		}
+		if uaFamBit != 0 && attestedJA4 != "" && s.ja4UAFamilies != nil {
+			tot, _ := s.ja4UAFamilies.Record(s.HashJA4ForDecision(attestedJA4), uaFamBit, ingNowNano)
+			if tot > observedUAFamCount {
+				observedUAFamCount = tot
+			}
+			if tot >= 3 {
+				tlsManyUAsTriggered = true
+			}
+		}
+		if ipHash != "" && s.pageReaders != nil {
+			hostKey := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+			readerKey := ipHash + "|" + hostKey
+			if isAIPageReaderUA(ua) {
+				s.pageReaders.MarkReader(readerKey, ingNowNano)
+			} else if s.pageReaders.HasReader(readerKey, ingNowNano) && isAttackToolOrPayloadForReader(ua, rc.RawPath) {
+				pageReaderAttackTriggered = true
+			}
+		}
+	}
+	rc.UAFamilyCount = observedUAFamCount
 	rc.AttestedGoJA4 = isKnownGoJA4(attestedJA4, s.pol.Session.GoTLSJA4C)
 	rc.TLSNameMismatch = detectTLSNameMismatch(attestedJA4, ua, s.pol.Session.GoTLSJA4C)
 	rc.HandmadeMozillaUA = isHandmadeMozillaUA(ua)
@@ -173,7 +212,34 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 				}
 			}
 		}
-		rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
+		if uaFamBit != 0 {
+			tel.uaFamilyMask |= uaFamBit
+		}
+		if ipMultiToolTriggered {
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalMultiToolUABurst, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalMultiToolUABurst.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+		if tlsManyUAsTriggered {
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalTLSManyUAs, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalTLSManyUAs.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+		if pageReaderAttackTriggered {
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalPageReaderPlusAttack, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalPageReaderPlusAttack.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+		syncBehavioralFlags(rc, tel)
 		anomalies.severalSigns = tel.SeveralSignsFlagged
 		if severalJustFired {
 			activeMedNames = tel.activeMediumSignalNames()
@@ -257,6 +323,33 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 			}
 		}
 	}
+	if uaFamBit != 0 {
+		tel.uaFamilyMask |= uaFamBit
+	}
+	if ipMultiToolTriggered {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalMultiToolUABurst, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalMultiToolUABurst.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	if tlsManyUAsTriggered {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalTLSManyUAs, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalTLSManyUAs.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	if pageReaderAttackTriggered {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalPageReaderPlusAttack, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalPageReaderPlusAttack.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
 	var (
 		sessJA4Mutations    int
 		sessJA4MutIncreased bool
@@ -284,7 +377,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	rc.JA4Mutations = sessJA4Mutations
-	rc.SeveralSignsFlagged = tel.SeveralSignsFlagged
+	syncBehavioralFlags(rc, tel)
 	anomalies.severalSigns = tel.SeveralSignsFlagged
 	if severalJustFired {
 		activeMedNames = tel.activeMediumSignalNames()

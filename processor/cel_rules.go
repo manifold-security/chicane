@@ -126,6 +126,17 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("ip_intel_tags", cel.ListType(cel.StringType)),
 		cel.Variable("ja4_mutations", cel.IntType),
 		cel.Variable("ja4_mutated", cel.BoolType),
+		cel.Variable("several_signs", cel.BoolType),
+		cel.Variable("medium_signal_count", cel.IntType),
+		cel.Variable("tls_name_mismatch", cel.BoolType),
+		cel.Variable("error_exploration", cel.BoolType),
+		cel.Variable("write_readback", cel.BoolType),
+		cel.Variable("spec_then_api", cel.BoolType),
+		cel.Variable("multi_tool_burst", cel.BoolType),
+		cel.Variable("tls_many_uas", cel.BoolType),
+		cel.Variable("page_reader_attack", cel.BoolType),
+		cel.Variable("link_no_referer", cel.BoolType),
+		cel.Variable("ua_family_count", cel.IntType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
 				[]*cel.Type{cel.StringType, cel.StringType},
@@ -407,6 +418,17 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"ip_intel_tags":                 nonNilStrings(rc.IPIntelTags),
 		"ja4_mutations":                 int64(rc.JA4Mutations),
 		"ja4_mutated":                   rc.JA4Mutations > 0,
+		"several_signs":                 rc.SeveralSignsFlagged,
+		"medium_signal_count":           int64(rc.MediumSignalCount),
+		"tls_name_mismatch":             rc.TLSNameMismatch,
+		"error_exploration":             rc.ErrorExplorationFlagged,
+		"write_readback":                rc.WriteReadbackFlagged,
+		"spec_then_api":                 rc.SpecThenAPIFlagged,
+		"multi_tool_burst":              rc.MultiToolBurstFlagged,
+		"tls_many_uas":                  rc.TLSManyUAsFlagged,
+		"page_reader_attack":            rc.PageReaderAttackFlagged,
+		"link_no_referer":               rc.LinkNoRefererFlagged,
+		"ua_family_count":               int64(rc.UAFamilyCount),
 	}
 }
 
@@ -479,7 +501,7 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isShibbolethTripwirePath(rc.Path) {
 		return false
 	}
 	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {
@@ -753,7 +775,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isShibbolethTripwirePath(rc.Path) {
 		return false
 	}
 	if s.waster != nil {
@@ -886,7 +908,7 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			if s.srv.isCanaryPath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
-			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) {
+			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isShibbolethTripwirePath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
 			if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {

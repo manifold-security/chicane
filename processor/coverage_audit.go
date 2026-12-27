@@ -62,6 +62,8 @@ func decoyTrapClasses(d DecoySpec) []string {
 		return []string{trapClassAct}
 	case "intent_probe":
 		return []string{trapClassDelegate}
+	case "shibboleth_tripwire":
+		return []string{trapClassReason, trapClassReport}
 	default:
 		return nil
 	}
@@ -105,6 +107,7 @@ type CoverageReport struct {
 	Phases             []CoveragePhaseStatus `json:"phases"`
 	TrapClasses        []TrapClassStatus     `json:"trap_classes"` // informational: not part of CoveragePercent
 	ProtectedWriteGaps []string              `json:"protected_write_gaps,omitempty"`
+	StealthWarnings    []string              `json:"stealth_warnings,omitempty"`
 	Suggestions        []CanarySuggestion    `json:"suggestions,omitempty"`
 }
 
@@ -210,6 +213,14 @@ func AuditPolicyCoverage(pol *PolicySubset) CoverageReport {
 		EntityGraphEnabled: pol.EntityGraph.Enabled,
 		Phases:             make([]CoveragePhaseStatus, 0, len(phaseOrder)),
 		TrapClasses:        auditTrapClasses(pol.Decoys),
+	}
+	for _, d := range pol.Decoys {
+		if d.Type == "intent_probe" && d.IntentProbe != nil && d.IntentProbe.CatchAllVHost && !d.IntentProbe.Real404OnNonexistentProbes {
+			rep.StealthWarnings = append(
+				rep.StealthWarnings,
+				fmt.Sprintf("decoy %q enables intent_probe.catch_all_vhost without real_404_on_nonexistent_probes: true; honeypot-aware agents probing nonexistent baseline paths will see 200 bait instead of 404", d.ID),
+			)
+		}
 	}
 
 	matchedShadowDecoyIDs := make([]string, 0, len(pol.Routing.ProtectedWrites))

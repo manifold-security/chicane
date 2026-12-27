@@ -28,6 +28,12 @@ const (
 	mediumSignalScriptedSiteWalk
 	mediumSignalResponseSizeSpike
 	mediumSignalJA4Mutation
+	mediumSignalWriteReadback
+	mediumSignalSpecThenAPI
+	mediumSignalMultiToolUABurst
+	mediumSignalTLSManyUAs
+	mediumSignalPageReaderPlusAttack
+	mediumSignalLinkFollowedNoReferer
 	numMediumSignals
 )
 
@@ -51,6 +57,20 @@ const (
 	siteWalkThreshold = 10
 	siteWalkWindowSec = 10.0
 	siteWalkMaxSlots  = 24
+
+	writeReadbackWindowSec  = 2.0
+	writeReadbackThreshold  = 2
+	writeReadbackMaxSlots   = 16
+	specThenAPIWindowSec    = 120.0
+	apiDiscoveryWindowSec   = 300.0
+	linkFollowMinSec        = 2.0
+	linkFollowMaxSec        = 60.0
+	linkFollowThreshold     = 3
+	linkFollowMaxSlots      = 24
+	maxSiteLinkGraphEntries = 4096
+	maxUAFamilyTrackerCap   = 4096
+	maxPageReaderCap        = 4096
+	maxPhantomHitCounterCap = 8192
 
 	routeSizeBaselineCap      = 256
 	routeSizeMinBaselineBytes = 256
@@ -116,6 +136,16 @@ type repeatedPostSlot struct {
 }
 
 type siteWalkSlot struct {
+	ts       float64
+	pathHash uint64
+}
+
+type writeReadbackSlot struct {
+	ts       float64
+	pathHash uint64
+}
+
+type linkPageSlot struct {
 	ts       float64
 	pathHash uint64
 }
@@ -208,6 +238,18 @@ func (m mediumSignal) String() string {
 		return "response_size_spike"
 	case mediumSignalJA4Mutation:
 		return "ja4_mutation"
+	case mediumSignalWriteReadback:
+		return "write_readback"
+	case mediumSignalSpecThenAPI:
+		return "spec_then_api"
+	case mediumSignalMultiToolUABurst:
+		return "multi_tool_ua_burst"
+	case mediumSignalTLSManyUAs:
+		return "tls_many_uas"
+	case mediumSignalPageReaderPlusAttack:
+		return "page_reader_plus_attack"
+	case mediumSignalLinkFollowedNoReferer:
+		return "link_followed_no_referer"
 	default:
 		return "unknown"
 	}
@@ -369,14 +411,14 @@ func (st *SessionTelemetry) pruneMediumSignals(nowSec float64) int {
 	}
 	evalNow := nowSec
 	for i := range numMediumSignals {
-		if st.mediumSignalMask&(uint16(1)<<i) != 0 && st.mediumSignalLastSec[i] > evalNow {
+		if st.mediumSignalMask&(uint32(1)<<i) != 0 && st.mediumSignalLastSec[i] > evalNow {
 			evalNow = st.mediumSignalLastSec[i]
 		}
 	}
 	cutoff := evalNow - severalSignsWindowSec
 	activeCount := 0
 	for i := range numMediumSignals {
-		bit := uint16(1) << i
+		bit := uint32(1) << i
 		if st.mediumSignalMask&bit == 0 {
 			continue
 		}
@@ -399,7 +441,7 @@ func (st *SessionTelemetry) recordMediumSignal(sig mediumSignal, nowSec float64)
 	if sig >= numMediumSignals {
 		return false, false, 0
 	}
-	mask := uint16(1) << sig
+	mask := uint32(1) << sig
 	prev := st.mediumSignalMask
 	prevTS := st.mediumSignalLastSec[sig]
 	if prev&mask == 0 || nowSec-prevTS > severalSignsWindowSec {
@@ -427,11 +469,28 @@ func (st *SessionTelemetry) activeMediumSignalNames() []string {
 	}
 	names := make([]string, 0, numMediumSignals)
 	for i := range numMediumSignals {
-		if st.mediumSignalMask&(uint16(1)<<i) != 0 {
+		if st.mediumSignalMask&(uint32(1)<<i) != 0 {
 			names = append(names, i.String())
 		}
 	}
 	return names
+}
+
+func (st *SessionTelemetry) hasMediumSignal(sig mediumSignal) bool {
+	return st != nil && sig < numMediumSignals && st.mediumSignalMask&(uint32(1)<<sig) != 0
+}
+
+func (st *SessionTelemetry) activeMediumSignalCount() int {
+	if st == nil || st.mediumSignalMask == 0 {
+		return 0
+	}
+	cnt := 0
+	for i := range numMediumSignals {
+		if st.mediumSignalMask&(uint32(1)<<i) != 0 {
+			cnt++
+		}
+	}
+	return cnt
 }
 
 // recordSPAPathSweep tracks GET 200 responses with body size >= spaSweepMinBytes across
@@ -708,19 +767,35 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	isRepeatedPostCandidate := rc.Method == http.MethodPost && !rc.IsStatic &&
 		((statusCode == http.StatusOK && rc.ResponseContentLength > 0) || statusCode == http.StatusFound)
 	isScriptedWalkCandidate := !rc.IsStatic && !rc.Actor.QuietElevatedLog && isScriptedWalkUA(rc.Headers["user-agent"])
+	isWriteReadbackCandidate := !rc.IsStatic &&
+		(((rc.Method == http.MethodPut || rc.Method == http.MethodPost || rc.Method == http.MethodPatch) && statusCode >= 200 && statusCode < 300) ||
+			rc.Method == http.MethodGet)
+	isSpecCandidate := !rc.IsStatic && rc.Method == http.MethodGet && statusCode > 0 && statusCode < 500
+	exactPathHash := hashExactPath(rc.Path)
+	hostKey := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+	hostHash := hashExactPath(hostKey)
+
+	// Learn site navigation links from benign browser Referer headers so zero-Referer follows
+	// by page-reading agents can be detected without static site maps.
+	rawReferer := strings.TrimSpace(rc.Headers["referer"])
+	hasReferer := rawReferer != "" && rawReferer != "-"
+	if isDynamicGetOK && hasReferer && rc.Headers["sec-fetch-site"] == "same-origin" && s.siteLinkGraph != nil {
+		if fromPath, ok := extractSameHostRefererPath(rawReferer, hostKey); ok {
+			s.siteLinkGraph.Learn(hostHash, hashExactPath(fromPath), exactPathHash)
+		}
+	}
 
 	if isDynamicGetOK || isRepeatedPostCandidate || isScriptedWalkCandidate ||
 		(rc.Method == http.MethodPost && (statusCode == http.StatusUnauthorized || statusCode == http.StatusForbidden)) {
 		pathHash = hashNormalizedNumericPath(rc.Path)
 	}
 
-	if !toolScript && pathHash == 0 {
+	if !toolScript && pathHash == 0 && !isWriteReadbackCandidate && !isSpecCandidate {
 		return
 	}
 
 	if isDynamicGetOK && rc.ResponseContentLength > 0 && s.routeSizeBaselines != nil {
 		suspectClient := rc.StaticCount == 0 && !rc.FormRendered && (rc.Actor.Class != ActorHuman || rc.HeadlessClientHints || isScriptedWalkCandidate)
-		hostKey := cmp.Or(rc.Headers[":authority"], rc.Headers["host"])
 		sizeSpike, sizeSpikeBase = s.routeSizeBaselines.observe(hashHostScopedPath(hostKey, rc.Path), rc.ResponseContentLength, suspectClient)
 	}
 
@@ -796,8 +871,44 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	} else {
 		sizeSpike = false
 	}
+	writeReadback := false
+	if isWriteReadbackCandidate && rc.Telemetry.StaticCount == 0 {
+		if rc.Telemetry.recordWriteReadback(nowSec, rc.Method, statusCode, exactPathHash) {
+			writeReadback = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalWriteReadback, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalWriteReadback.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	specThenAPI := false
+	if isSpecCandidate {
+		if rc.Telemetry.recordSpecAndDiscovery(nowSec, rc.Path, statusCode) {
+			specThenAPI = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalSpecThenAPI, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalSpecThenAPI.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
+	linkNoRef := false
+	if isDynamicGetOK && rc.Telemetry.StaticCount == 0 {
+		if rc.Telemetry.recordPageReadAndNoRefererFollow(nowSec, hostHash, exactPathHash, hasReferer, s.siteLinkGraph) {
+			linkNoRef = true
+			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalLinkFollowedNoReferer, nowSec); first {
+				triggeredSignals = append(triggeredSignals, mediumSignalLinkFollowedNoReferer.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
+	}
 	prevSeveral := rc.SeveralSignsFlagged
-	rc.SeveralSignsFlagged = rc.Telemetry.SeveralSignsFlagged
+	syncBehavioralFlags(rc, rc.Telemetry)
 	if severalJustFired {
 		activeNames = rc.Telemetry.activeMediumSignalNames()
 	}
@@ -835,7 +946,7 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 			)
 		}
 	}
-	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike {
+	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike || writeReadback || specThenAPI || linkNoRef {
 		if severalJustFired {
 			s.incSeveralSignsAlert()
 			s.logTelemetry(

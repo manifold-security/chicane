@@ -560,7 +560,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe"]
+            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe", "shibboleth_tripwire"]
           },
           "paths": {
             "type": "array",
@@ -798,6 +798,13 @@
                 "minLength": 1,
                 "maxLength": 512,
                 "description": "Optional custom message returned at dead_end_page."
+              },
+              "dead_end_retry_after_seconds": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 3600,
+                "default": 0,
+                "description": "Optional Retry-After header value (seconds, 1..3600; defaults to 30 when 0) emitted on 429 or 503 dead-end responses."
               }
             }
           },
@@ -1073,6 +1080,60 @@
                 "type": "boolean",
                 "default": false,
                 "description": "Opt-in on dedicated zero-user catch_all_vhost decoys so a worker that strips bind= or rotates IPs between Stage 1 and Stage 2 still classifies as ai_agent and logs opted-in intent text without enforcing unverified cross-policy IP taint."
+              },
+              "real_404_on_nonexistent_probes": {
+                "type": "boolean",
+                "default": false,
+                "description": "When true on a catch_all_vhost intent_probe decoy, returns authentic HTTP 404 responses on high-entropy nonexistent baseline probe paths so honeypot-aware agents probing random 404 paths do not immediately recognize a catch-all trap."
+              }
+            }
+          },
+          "shibboleth_tripwire": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Active runtime- and model-fingerprinting tripwire decoy based on Say Shibboleth (arXiv:2611.12386). Valid only for type: shibboleth_tripwire.",
+            "required": ["api_path", "log_path"],
+            "properties": {
+              "api_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "log_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "openapi_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "timeout_probe_path": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!$&()*+,;=%/A-Za-z0-9._~:@-]+$"
+              },
+              "timeout_probe_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 160000,
+                "default": 0
+              },
+              "service_title": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 120
+              },
+              "default_host": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 80,
+                "pattern": "^[A-Za-z0-9.\\-\\[\\]:]+$"
               }
             }
           }
@@ -1157,6 +1218,24 @@
             },
             "then": {
               "required": ["intent_probe"]
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "shibboleth_tripwire" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["shibboleth_tripwire"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "const": "shibboleth_tripwire" } },
+              "required": ["type"]
+            },
+            "then": {
+              "required": ["shibboleth_tripwire"]
             }
           },
           {
@@ -1368,6 +1447,25 @@
           "minimum": 60,
           "maximum": 86400,
           "default": 1800
+        },
+        "rate_limit_status": {
+          "type": "integer",
+          "enum": [429, 503],
+          "description": "Optional HTTP status code (429 or 503) returned with a Retry-After header to pace quarantined callers inside phantom_origin."
+        },
+        "retry_after_seconds": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 3600,
+          "default": 60,
+          "description": "Retry-After header value in seconds when rate_limit_status is configured (defaults to 60)."
+        },
+        "rate_limit_after_requests": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000,
+          "default": 0,
+          "description": "Optional number of phantom responses served before rate_limit_status pacing begins (0 = immediate)."
         }
       }
     },

@@ -135,6 +135,7 @@ type RequestContext struct {
 	ResponseHeadersPresent      bool
 	UpstreamResponseHeaderSet   map[string]struct{}
 	TarpitDelay                 time.Duration
+	TimeoutProbeDelay           time.Duration
 	DripBytesPerSec             int
 	DripMaxDuration             time.Duration
 	JA4Mutations                int
@@ -190,6 +191,14 @@ type RequestContext struct {
 	TLSNameMismatch             bool
 	HandmadeMozillaUA           bool
 	SeveralSignsFlagged         bool
+	MediumSignalCount           int
+	WriteReadbackFlagged        bool
+	SpecThenAPIFlagged          bool
+	MultiToolBurstFlagged       bool
+	TLSManyUAsFlagged           bool
+	PageReaderAttackFlagged     bool
+	LinkNoRefererFlagged        bool
+	UAFamilyCount               int
 	DeclaredAssessment          bool
 	IPIntelMatches              []IPIntelMatch
 	IPIntelCategory             IPIntelCategory
@@ -265,6 +274,7 @@ func isObservedOnlyIPTaint(reason string) bool {
 		strings.HasPrefix(reason, "synthetic_cloud_trap_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_bait_observed:") ||
+		strings.HasPrefix(reason, "shibboleth_tripwire_observed:") ||
 		strings.HasPrefix(reason, "decoy_vhost_observed:") ||
 		strings.HasPrefix(reason, "attack_wave_observed:") ||
 		strings.HasPrefix(reason, "cel_rule_observed:") ||

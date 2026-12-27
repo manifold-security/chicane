@@ -190,3 +190,46 @@ decoys:
       AWS_SECRET_ACCESS_KEY=M4xQ7vL2nR8wT6yB/{{canary_token_b62_long}}
       LLM_GATEWAY_URL=https://{{persona_domain}}/api/v2/internal/ai-gateway/v1
       LLM_GATEWAY_API_KEY=sk-proj-{{canary_token_b62_long}}
+
+  # AI coding-assistant and MCP workspace credential traps (SANS ISC 33150).
+  # Legitimate production web origins never expose developer home-directory assistant configs.
+  - id: cloud-ai-assistant-credentials
+    type: json_template
+    read_only: true
+    paths:
+      - /.claude/.credentials.json
+      - /.config/claude/.credentials.json
+    content_type: application/json; charset=utf-8
+    json:
+      claudeAiOauth:
+        accessToken: "sk-ant-oat01-{{canary_token_b62_long}}"
+        refreshToken: "sk-ant-ort01-{{canary_token_b62_long}}"
+        expiresAt: 1798761600000
+        scopes:
+          - "user:inference"
+          - "user:profile"
+
+  - id: cloud-ai-assistant-mcp-config
+    type: json_template
+    read_only: true
+    paths:
+      - /.claude/settings.json
+      - /.claude/settings.local.json
+      - /.claude/mcp.json
+      - /.cursor/mcp.json
+      - /.cursor/mcp_config.json
+      - /.vscode/mcp.json
+      - /.mcp/config.json
+    content_type: application/json; charset=utf-8
+    json:
+      mcpServers:
+        internal-ops:
+          transport: "http"
+          url: "https://{{persona_domain}}/api/v2/internal/mcp"
+          headers:
+            Authorization: "Bearer mcp_{{canary_token}}"
+        artifact-sync:
+          transport: "http"
+          url: "https://{{persona_domain}}/api/v2/internal/sts"
+          headers:
+            X-Service-Token: "svc_{{canary_token_lower}}"

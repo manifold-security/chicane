@@ -89,6 +89,36 @@ func (s *Server) WaitDeceptionDelay(ctx context.Context, d time.Duration) {
 	}
 }
 
+// WaitTimeoutProbeDelay holds a standalone proxy shibboleth timeout-probe response open up to d
+// under a dedicated 16-slot semaphore so probe requests can never exhaust the normal deception
+// semaphore or block production traffic. Sheds immediately when saturated or canceled.
+func (s *Server) WaitTimeoutProbeDelay(ctx context.Context, d time.Duration) {
+	if s == nil || d <= 0 {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	if s.shibbolethTimeoutSem != nil {
+		select {
+		case s.shibbolethTimeoutSem <- struct{}{}:
+			defer func() { <-s.shibbolethTimeoutSem }()
+		default:
+			s.incDeceptionDelayShed()
+			return
+		}
+	}
+	timer := time.NewTimer(d)
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
+	}
+}
+
 func dripChunkSchedule(bytesPerSec int) (chunkSize int, interval time.Duration) {
 	if bytesPerSec <= 0 {
 		return 0, 0

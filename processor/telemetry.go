@@ -117,6 +117,11 @@ func (s *Server) incIntentProbeDisclosure() {
 	s.metrics.incDeception("intent_probe_disclosure")
 }
 
+func (s *Server) incShibbolethTripwire() {
+	s.stats.ShibbolethTripwires.Add(1)
+	s.metrics.incDeception("shibboleth_tripwire")
+}
+
 func (s *Server) incDecoyVHostHit() {
 	s.stats.DecoyVHostHits.Add(1)
 	s.metrics.incDeception("decoy_vhost")

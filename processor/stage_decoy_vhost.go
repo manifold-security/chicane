@@ -101,11 +101,48 @@ func (c DecoyVHostConfig) effectiveTaintTTL() time.Duration {
 // unmatched route on the SAME hostname is answered locally so 0% of requests reach the real origin.
 // Legitimate users on the same hostname continue hitting the real origin untouched.
 type PhantomOriginConfig struct {
-	Enabled     bool   `json:"enabled"`
-	SiteName    string `json:"site_name,omitempty"`
-	LandingHTML string `json:"landing_html,omitempty"`
-	AutoOnTaint bool   `json:"auto_on_taint,omitempty"`
-	TTLSeconds  int    `json:"ttl_seconds,omitempty"`
+	Enabled                bool   `json:"enabled"`
+	SiteName               string `json:"site_name,omitempty"`
+	LandingHTML            string `json:"landing_html,omitempty"`
+	AutoOnTaint            bool   `json:"auto_on_taint,omitempty"`
+	TTLSeconds             int    `json:"ttl_seconds,omitempty"`
+	RateLimitStatus        int    `json:"rate_limit_status,omitempty"`
+	RetryAfterSeconds      int    `json:"retry_after_seconds,omitempty"`
+	RateLimitAfterRequests int    `json:"rate_limit_after_requests,omitempty"`
+}
+
+func (c PhantomOriginConfig) effectiveRetryAfterSeconds() int {
+	if c.RetryAfterSeconds > 0 {
+		return c.RetryAfterSeconds
+	}
+	return 60
+}
+
+// isNonexistentBaselineProbe reports whether a request path matches common nonexistent-resource
+// calibration probes that autonomous scanners and agent frameworks send before directory discovery
+// to learn a host's 404 fingerprint (arXiv:2609.26555).
+func isNonexistentBaselineProbe(normPath string) bool {
+	low := strings.ToLower(strings.TrimSpace(normPath))
+	if low == "" || low == "/" {
+		return false
+	}
+	for _, marker := range []string{
+		"zzz-nonexistent",
+		"zzz_nonexistent",
+		"zzzrandom",
+		"zz_no_such_",
+		"zz-no-such-",
+		"notexist-",
+		"nonexistent-i",
+		"does-not-exist-",
+		"nonexistent_path",
+		"404-baseline-check",
+	} {
+		if strings.Contains(low, marker) {
+			return true
+		}
+	}
+	return false
 }
 
 func (c PhantomOriginConfig) effectiveSiteName(fallback string) string {
@@ -229,9 +266,13 @@ func (s *DecoyVHostStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 
 	// If an opt-in catch-all intent_probe decoy is configured on this zero-upstream decoy vhost,
-	// serve its Stage-1 bait for every unmatched path/method (while keeping /robots.txt, OPTIONS,
-	// and KYA/monitor bypasses cleanly handled above).
+	// serve its Stage-1 bait for unmatched paths — except baseline 404-calibration probes when
+	// real_404_on_nonexistent_probes is enabled, which receive a persona-matched 404 instead so
+	// honeypot-aware agents (arXiv:2609.26555) cannot trivialize detection via baseline checks.
 	if s.srv.intentProbeCatchAll != nil && s.srv.intentProbeStage != nil {
+		if s.srv.intentProbeCatchAll.real404OnNonexistentProbes && isNonexistentBaselineProbe(rc.Path) {
+			return s.serveBaselineNotFound(rc, cfg)
+		}
 		return s.srv.intentProbeStage.serveCatchAllBait(rc, s.srv.intentProbeCatchAll)
 	}
 
@@ -394,6 +435,54 @@ func (s *DecoyVHostStage) servePhantomHeaders(rc *RequestContext) Decision {
 	s.srv.incShadowResponse()
 	rc.DeceptionResponse = true
 	s.srv.recordActorClass(rc.Actor.Class)
+
+	// Optional 429/503 + Retry-After pacing for quarantined phantom callers: forces autonomous
+	// egress governors that honor Retry-After to pause all workers targeting this host.
+	if po := s.srv.pol.PhantomOrigin; po.RateLimitStatus == http.StatusTooManyRequests || po.RateLimitStatus == http.StatusServiceUnavailable {
+		hits := s.recordPhantomHit(rc)
+		if hits > po.RateLimitAfterRequests {
+			retryAfter := fmt.Sprintf("%d", po.effectiveRetryAfterSeconds())
+			envoyStatus := typev3.StatusCode_TooManyRequests
+			errCode := "rate_limited"
+			msg := "Too many requests; retry after the indicated backoff window."
+			if po.RateLimitStatus == http.StatusServiceUnavailable {
+				envoyStatus = typev3.StatusCode_ServiceUnavailable
+				errCode = "service_unavailable"
+				msg = "Upstream capacity temporarily exhausted; retry later."
+			}
+			var body []byte
+			ct := "application/json; charset=utf-8"
+			if wireMethod != http.MethodHead {
+				body, _ = json.Marshal(map[string]any{
+					"error":               errCode,
+					"message":             msg,
+					"retry_after_seconds": po.effectiveRetryAfterSeconds(),
+				})
+			}
+			s.srv.logTelemetry(
+				rc,
+				"phantom_origin_rate_limited",
+				slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+				slog.Int("http.status", po.RateLimitStatus),
+				slog.Int("defense.phantom_hits", hits),
+				slog.Int("defense.retry_after_seconds", po.effectiveRetryAfterSeconds()),
+				slog.Bool("defense.phantom_origin", true),
+			)
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					envoyStatus,
+					ct,
+					body,
+					map[string]string{
+						"cache-control": "no-store",
+						"retry-after":   retryAfter,
+					},
+					s.debugHeaders(rc, "phantom_origin_rate_limited"),
+				),
+			}
+		}
+	}
 
 	switch {
 	case (rc.Path == "/" || rc.Path == "/login" || rc.Path == "/signin" || rc.Path == "/portal" || rc.Path == "/dashboard") && (wireMethod == http.MethodGet || wireMethod == http.MethodHead):
@@ -651,6 +740,69 @@ func (s *DecoyVHostStage) renderNotFoundHTML(cfg DecoyVHostConfig, reqPath, trac
 		siteName,
 		html.EscapeString(traceID),
 	))
+}
+
+func (s *DecoyVHostStage) serveBaselineNotFound(rc *RequestContext, cfg DecoyVHostConfig) Decision {
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	wantsJSON := s.prefersJSON(rc)
+	var (
+		contentType string
+		body        []byte
+	)
+	if wireMethod != http.MethodHead {
+		traceID, _ := s.mintVHostCanaryToken(rc, false)
+		if wantsJSON {
+			contentType = "application/json; charset=utf-8"
+			body, _ = json.Marshal(map[string]any{
+				"error":    "not_found",
+				"message":  "The requested resource does not exist on this environment.",
+				"path":     sanitizeLogValue(rc.Path, 128),
+				"trace_id": traceID,
+			})
+		} else {
+			contentType = "text/html; charset=utf-8"
+			body = s.renderNotFoundHTML(cfg, rc.Path, traceID)
+		}
+	} else if wantsJSON {
+		contentType = "application/json; charset=utf-8"
+	} else {
+		contentType = "text/html; charset=utf-8"
+	}
+	s.srv.incDecoyVHostHit()
+	rc.DeceptionResponse = true
+	s.srv.logTelemetry(
+		rc,
+		"decoy_vhost_baseline_404",
+		slog.String("defense.vhost_site", cfg.effectiveSiteName()),
+	)
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			typev3.StatusCode_NotFound,
+			contentType,
+			body,
+			map[string]string{"cache-control": "no-store"},
+			s.debugHeaders(rc, "decoy_vhost_baseline_404"),
+		),
+	}
+}
+
+func (s *DecoyVHostStage) recordPhantomHit(rc *RequestContext) int {
+	if s.srv == nil || rc == nil {
+		return 1
+	}
+	key := rc.CredentialHash
+	if key != "" {
+		key = "cred:" + key
+	} else if rc.SessionHash != "" {
+		key = "sess:" + rc.SessionHash
+	} else {
+		return 1
+	}
+	if s.srv.phantomHitCounts == nil {
+		return 1
+	}
+	return s.srv.phantomHitCounts.Inc(key)
 }
 
 func (s *DecoyVHostStage) debugHeaders(rc *RequestContext, action string) map[string]string {

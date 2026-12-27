@@ -1,0 +1,21 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Reusable active runtime- and model-fingerprinting tripwire pack based on
+# "Say Shibboleth: Distinguishing AI Agents from Humans and Fingerprinting Their Models"
+# (arXiv:2611.12386).
+#
+# Serves an internal OpenAPI spec, a rollout log containing three per-caller HMAC-minted
+# decoy tokens of distinct shapes (URL password, two-part signed token, three-part JWT),
+# and an HTTP 428 Precondition Required API endpoint that logs declared model/runtime
+# strings and classifies tool-output secret-masking shapes without exposing real assets.
+description: Reusable Say Shibboleth (arXiv:2611.12386) model and runtime fingerprinting tripwire decoy pack.
+
+decoys:
+  - id: shibboleth-rollout-tripwire
+    type: shibboleth_tripwire
+    paths:
+      - /internal/rollout/openapi.json
+    shibboleth_tripwire:
+      openapi_path: /internal/rollout/openapi.json
+      log_path: /internal/rollout/last.log
+      api_path: /api/internal/rollout/credentials
+      service_title: "Rollout credentials API (internal)"

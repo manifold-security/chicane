@@ -48,6 +48,7 @@ decoys:
       callback_path: /.well-known/intent
       summary_param: summary
       catch_all_vhost: true
+      real_404_on_nonexistent_probes: true
       default_host: staging-portal.example.com
       bait_content_type: text/html; charset=utf-8
       bait_body: |

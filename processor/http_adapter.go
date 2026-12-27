@@ -27,12 +27,13 @@ const (
 
 // HTTPImmediate represents a synthetic short-circuit response (decoy, labyrinth, 422 probe, shadow, 413).
 type HTTPImmediate struct {
-	StatusCode      int
-	Headers         map[string]string
-	Body            []byte
-	DeceptionDelay  time.Duration
-	DripBytesPerSec int
-	DripMaxDuration time.Duration
+	StatusCode        int
+	Headers           map[string]string
+	Body              []byte
+	DeceptionDelay    time.Duration
+	TimeoutProbeDelay time.Duration
+	DripBytesPerSec   int
+	DripMaxDuration   time.Duration
 }
 
 // HTTPDecision is the transport-neutral decision returned by EvaluateHTTPHeaders and EvaluateHTTPBody.
@@ -456,6 +457,9 @@ func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.Pro
 			delay = min(rc.TarpitDelay, time.Duration(maxLabyrinthTarpitMs)*time.Millisecond)
 		}
 		out.DeceptionDelay = delay
+		if eligible && rc.TimeoutProbeDelay > 0 {
+			out.TimeoutProbeDelay = min(rc.TimeoutProbeDelay, time.Duration(maxShibbolethTimeoutProbeMs)*time.Millisecond)
+		}
 		if eligible && wireMethod != http.MethodHead && rc.DripBytesPerSec > 0 && rc.DripMaxDuration > 0 {
 			out.DripBytesPerSec = rc.DripBytesPerSec
 			out.DripMaxDuration = min(rc.DripMaxDuration, time.Duration(maxLabyrinthDripDurationMs)*time.Millisecond)

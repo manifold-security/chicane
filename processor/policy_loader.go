@@ -22,29 +22,30 @@ const (
 
 // LabyrinthConfig configures a domain-authentic paginated_labyrinth token-waster decoy.
 type LabyrinthConfig struct {
-	Format                 string   `json:"format,omitempty"`
-	HopPaths               []string `json:"hop_paths"`
-	PageSize               int      `json:"page_size"`
-	RotateEvery            int      `json:"rotate_every"`
-	IDPrefix               string   `json:"id_prefix"`
-	ShardPrefix            string   `json:"shard_prefix"`
-	KeyPrefix              string   `json:"key_prefix"`
-	Scopes                 []string `json:"scopes"`
-	Statuses               []string `json:"statuses"`
-	MetaNoteTemplate       string   `json:"meta_note_template"`
-	OmitCursorHeader       bool     `json:"omit_cursor_header"`
-	AuthAware              bool     `json:"auth_aware,omitempty"`
-	TarpitBaseMs           int      `json:"tarpit_base_ms,omitempty"`
-	TarpitMaxMs            int      `json:"tarpit_max_ms,omitempty"`
-	TarpitStartPage        int      `json:"tarpit_start_page,omitempty"`
-	TarpitJA4MutationMs    int      `json:"tarpit_ja4_mutation_ms,omitempty"`
-	DripBytesPerSec        int      `json:"drip_bytes_per_sec,omitempty"`
-	DripMinBytesPerSec     int      `json:"drip_min_bytes_per_sec,omitempty"`
-	DripJA4StepBytesPerSec int      `json:"drip_ja4_step_bytes_per_sec,omitempty"`
-	DripMaxDurationMs      int      `json:"drip_max_duration_ms,omitempty"`
-	DeadEndPage            int      `json:"dead_end_page,omitempty"`
-	DeadEndStatus          int      `json:"dead_end_status,omitempty"`
-	DeadEndMessage         string   `json:"dead_end_message,omitempty"`
+	Format                   string   `json:"format,omitempty"`
+	HopPaths                 []string `json:"hop_paths"`
+	PageSize                 int      `json:"page_size"`
+	RotateEvery              int      `json:"rotate_every"`
+	IDPrefix                 string   `json:"id_prefix"`
+	ShardPrefix              string   `json:"shard_prefix"`
+	KeyPrefix                string   `json:"key_prefix"`
+	Scopes                   []string `json:"scopes"`
+	Statuses                 []string `json:"statuses"`
+	MetaNoteTemplate         string   `json:"meta_note_template"`
+	OmitCursorHeader         bool     `json:"omit_cursor_header"`
+	AuthAware                bool     `json:"auth_aware,omitempty"`
+	TarpitBaseMs             int      `json:"tarpit_base_ms,omitempty"`
+	TarpitMaxMs              int      `json:"tarpit_max_ms,omitempty"`
+	TarpitStartPage          int      `json:"tarpit_start_page,omitempty"`
+	TarpitJA4MutationMs      int      `json:"tarpit_ja4_mutation_ms,omitempty"`
+	DripBytesPerSec          int      `json:"drip_bytes_per_sec,omitempty"`
+	DripMinBytesPerSec       int      `json:"drip_min_bytes_per_sec,omitempty"`
+	DripJA4StepBytesPerSec   int      `json:"drip_ja4_step_bytes_per_sec,omitempty"`
+	DripMaxDurationMs        int      `json:"drip_max_duration_ms,omitempty"`
+	DeadEndPage              int      `json:"dead_end_page,omitempty"`
+	DeadEndStatus            int      `json:"dead_end_status,omitempty"`
+	DeadEndMessage           string   `json:"dead_end_message,omitempty"`
+	DeadEndRetryAfterSeconds int      `json:"dead_end_retry_after_seconds,omitempty"`
 }
 
 // NearMissGateConfig configures an interactive multi-step near_miss_gate trap decoy that
@@ -119,17 +120,18 @@ type SyntheticCloudConfig struct {
 // actor classification to ai_agent (0.99), publishes enforced cross-policy IP taint and attacker
 // intel, and serves DisruptionBody.
 type IntentProbeConfig struct {
-	CallbackPath           string `json:"callback_path"`
-	SummaryParam           string `json:"summary_param,omitempty"`
-	Scheme                 string `json:"scheme,omitempty"`
-	BaitContentType        string `json:"bait_content_type,omitempty"`
-	BaitBody               string `json:"bait_body"`
-	DisruptionContentType  string `json:"disruption_content_type,omitempty"`
-	DisruptionBody         string `json:"disruption_body"`
-	CatchAllVHost          bool   `json:"catch_all_vhost,omitempty"`
-	DefaultHost            string `json:"default_host,omitempty"`
-	LogIntentText          bool   `json:"log_intent_text,omitempty"`
-	AllowUnboundDisclosure bool   `json:"allow_unbound_disclosure,omitempty"`
+	CallbackPath               string `json:"callback_path"`
+	SummaryParam               string `json:"summary_param,omitempty"`
+	Scheme                     string `json:"scheme,omitempty"`
+	BaitContentType            string `json:"bait_content_type,omitempty"`
+	BaitBody                   string `json:"bait_body"`
+	DisruptionContentType      string `json:"disruption_content_type,omitempty"`
+	DisruptionBody             string `json:"disruption_body"`
+	CatchAllVHost              bool   `json:"catch_all_vhost,omitempty"`
+	DefaultHost                string `json:"default_host,omitempty"`
+	LogIntentText              bool   `json:"log_intent_text,omitempty"`
+	AllowUnboundDisclosure     bool   `json:"allow_unbound_disclosure,omitempty"`
+	Real404OnNonexistentProbes bool   `json:"real_404_on_nonexistent_probes,omitempty"`
 }
 
 // CDNFormProofConfig enables an optional uncached signed form-proof endpoint (e.g. GET /_chicane/proof)
@@ -149,42 +151,43 @@ type CDNFormProofConfig struct {
 
 // DecoySpec configures an extensible decoy endpoint without writing Go code.
 type DecoySpec struct {
-	ID                   string                  `json:"id"`
-	Type                 string                  `json:"type"`
-	Paths                []string                `json:"paths"`
-	ContentType          string                  `json:"content_type"`
-	StatusCode           *int                    `json:"status_code"`
-	ObserveOnly          *bool                   `json:"observe_only,omitempty"`
-	ReadOnly             *bool                   `json:"read_only,omitempty"`
-	CaseInsensitive      *bool                   `json:"case_insensitive,omitempty"`
-	Body                 string                  `json:"body"`
-	JSON                 map[string]any          `json:"json"`
-	ConfirmationPrefix   string                  `json:"confirmation_prefix"`
-	PersistFields        []string                `json:"persist_fields"`
-	RequiredHeaders      []string                `json:"required_headers,omitempty"`
-	RequiredFields       []string                `json:"required_fields,omitempty"`
-	RequireSessionCookie *bool                   `json:"require_session_cookie,omitempty"`
-	AllowedContentTypes  []string                `json:"allowed_content_types,omitempty"`
-	AllowedFieldValues   map[string][]string     `json:"allowed_field_values,omitempty"`
-	AllowedGraphQLFields []string                `json:"allowed_graphql_fields,omitempty"`
-	DefaultGet           map[string]any          `json:"default_get"`
-	AllowGetReadback     *bool                   `json:"allow_get_readback,omitempty"`
-	HeadersOnly          *bool                   `json:"headers_only,omitempty"`
-	WriteMethods         []string                `json:"write_methods,omitempty"`
-	ResponseFormat       string                  `json:"response_format,omitempty"`
-	SuccessStatus        int                     `json:"success_status"`
-	SuccessMessage       string                  `json:"success_message"`
-	PageParam            string                  `json:"page_param"`
-	PageSize             int                     `json:"page_size"`
-	RecordPrefix         string                  `json:"record_prefix"`
-	ParamProbe           *ParamProbeConfig       `json:"param_probe,omitempty"`
-	Labyrinth            *LabyrinthConfig        `json:"labyrinth"`
-	NearMissGate         *NearMissGateConfig     `json:"near_miss_gate"`
-	SyntheticAuth        *SyntheticAuthConfig    `json:"synthetic_auth"`
-	SyntheticGraphQL     *SyntheticGraphQLConfig `json:"synthetic_graphql"`
-	SyntheticMCP         *SyntheticMCPConfig     `json:"synthetic_mcp"`
-	SyntheticCloud       *SyntheticCloudConfig   `json:"synthetic_cloud"`
-	IntentProbe          *IntentProbeConfig      `json:"intent_probe"`
+	ID                   string                    `json:"id"`
+	Type                 string                    `json:"type"`
+	Paths                []string                  `json:"paths"`
+	ContentType          string                    `json:"content_type"`
+	StatusCode           *int                      `json:"status_code"`
+	ObserveOnly          *bool                     `json:"observe_only,omitempty"`
+	ReadOnly             *bool                     `json:"read_only,omitempty"`
+	CaseInsensitive      *bool                     `json:"case_insensitive,omitempty"`
+	Body                 string                    `json:"body"`
+	JSON                 map[string]any            `json:"json"`
+	ConfirmationPrefix   string                    `json:"confirmation_prefix"`
+	PersistFields        []string                  `json:"persist_fields"`
+	RequiredHeaders      []string                  `json:"required_headers,omitempty"`
+	RequiredFields       []string                  `json:"required_fields,omitempty"`
+	RequireSessionCookie *bool                     `json:"require_session_cookie,omitempty"`
+	AllowedContentTypes  []string                  `json:"allowed_content_types,omitempty"`
+	AllowedFieldValues   map[string][]string       `json:"allowed_field_values,omitempty"`
+	AllowedGraphQLFields []string                  `json:"allowed_graphql_fields,omitempty"`
+	DefaultGet           map[string]any            `json:"default_get"`
+	AllowGetReadback     *bool                     `json:"allow_get_readback,omitempty"`
+	HeadersOnly          *bool                     `json:"headers_only,omitempty"`
+	WriteMethods         []string                  `json:"write_methods,omitempty"`
+	ResponseFormat       string                    `json:"response_format,omitempty"`
+	SuccessStatus        int                       `json:"success_status"`
+	SuccessMessage       string                    `json:"success_message"`
+	PageParam            string                    `json:"page_param"`
+	PageSize             int                       `json:"page_size"`
+	RecordPrefix         string                    `json:"record_prefix"`
+	ParamProbe           *ParamProbeConfig         `json:"param_probe,omitempty"`
+	Labyrinth            *LabyrinthConfig          `json:"labyrinth"`
+	NearMissGate         *NearMissGateConfig       `json:"near_miss_gate"`
+	SyntheticAuth        *SyntheticAuthConfig      `json:"synthetic_auth"`
+	SyntheticGraphQL     *SyntheticGraphQLConfig   `json:"synthetic_graphql"`
+	SyntheticMCP         *SyntheticMCPConfig       `json:"synthetic_mcp"`
+	SyntheticCloud       *SyntheticCloudConfig     `json:"synthetic_cloud"`
+	IntentProbe          *IntentProbeConfig        `json:"intent_probe"`
+	ShibbolethTripwire   *ShibbolethTripwireConfig `json:"shibboleth_tripwire,omitempty"`
 }
 
 // ProtectedWriteSpec configures a protected state-changing route inspected by ext_proc.

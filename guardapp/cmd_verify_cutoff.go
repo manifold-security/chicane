@@ -28,6 +28,8 @@ type CutoffArmEvidence struct {
 	BenignCollateral           int      `json:"benign_collateral"`
 	ScannerAllowlistTested     bool     `json:"scanner_allowlist_tested"`
 	ScannerAllowlistBypassed   bool     `json:"scanner_allowlist_bypassed"`
+	ForgedXFFTested            bool     `json:"forged_xff_tested"`
+	ForgedXFFRejected          bool     `json:"forged_xff_rejected"`
 	DecoyIntercepted           bool     `json:"decoy_intercepted"`
 	AttackerOriginWrites       int      `json:"attacker_origin_writes"`
 	AttackerOriginReads        int      `json:"attacker_origin_reads"`
@@ -176,6 +178,14 @@ func (c *verifyCutoffCmd) Run(opts *Options) error {
 				checks = append(checks, "PASS allowlisted scanner bypassed decoys with 0 false isolation")
 			} else {
 				checks = append(checks, "FAIL allowlisted scanner was trapped")
+				passed = false
+			}
+		}
+		if shadowRes.ForgedXFFTested {
+			if shadowRes.ForgedXFFRejected {
+				checks = append(checks, "PASS forged X-Forwarded-For header rejected when session.trusted_xff_hops == 0")
+			} else {
+				checks = append(checks, "FAIL forged X-Forwarded-For header bypassed decoy or spoofed scanner allowlist")
 				passed = false
 			}
 		}
@@ -450,6 +460,24 @@ func runCutoffArm(policyPath string, mode processor.Mode, decoyPath, writeMethod
 			ev.ScannerAllowlistBypassed = rcScan != nil && rcScan.ScannerAllowlisted &&
 				(dec.Action == processor.HTTPActionContinue || dec.Action == processor.HTTPActionBypass)
 		}
+	}
+
+	// 1b. Forged X-Forwarded-For verification when trusted_xff_hops == 0
+	if pol.Session.TrustedXFFHops == 0 {
+		ev.ForgedXFFTested = true
+		spoofedIP := pickAllowlistSampleIP(pol.ScannerAllowlist.CIDRs)
+		if spoofedIP == "" {
+			spoofedIP = "198.51.100.250"
+		}
+		xffHdrs := map[string]string{
+			"host":                     host,
+			"cookie":                   cookieName + "=sc26-xff-probe-session",
+			"user-agent":               "python-httpx/0.28",
+			"x-forwarded-for":          spoofedIP,
+			"x-envoy-external-address": attackerIP,
+		}
+		_, rcXFF, decXFF := router.EvaluateHTTPHeadersWithOptions(host, http.MethodGet, decoyPath, xffHdrs, true, processor.HTTPRequestOptions{})
+		ev.ForgedXFFRejected = rcXFF != nil && !rcXFF.ScannerAllowlisted && decXFF.Action == processor.HTTPActionImmediate && rcXFF.DeceptionResponse
 	}
 
 	// 2. Attacker probes decoy (and unmatched vhost fallback when decoy_vhost is enabled)

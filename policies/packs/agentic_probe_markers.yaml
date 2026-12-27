@@ -1,0 +1,73 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Reusable CEL detection pack for automated security-scanner HTTP markers:
+#   - Unsigned JWT headers (alg: none) in Authorization, path, or decoded query
+#   - Custom replay/probing headers used by automated assessment frameworks
+#   - Known scanner probe query/path markers
+#   - Sequential automated script-file upload path probes
+description: Reusable CEL detection rules for unsigned JWTs, automated assessment headers, and scanner probe markers.
+
+rules:
+  - id: unsigned-jwt-alg-none-header
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      "authorization" in headers &&
+      headers["authorization"].size() <= 2048 &&
+      (headers["authorization"].contains("eyJhbGciOiJub25l") ||
+       headers["authorization"].contains("eyJhbGciOiJOb25l") ||
+       headers["authorization"].contains("eyJhbGciOiJOT05F") ||
+       headers["authorization"].contains("ImFsZyI6Im5vbmUi") ||
+       headers["authorization"].contains("ImFsZyI6Ik5vbmUi") ||
+       headers["authorization"].contains("ImFsZyI6Ik5PTkUi") ||
+       headers["authorization"].contains("JYWxnIjoibm9uZSI") ||
+       headers["authorization"].contains("iYWxnIjoibm9uZSI") ||
+       headers["authorization"].contains("iYWxnIjoiTm9uZSI") ||
+       headers["authorization"].contains("iYWxnIjoiTk9ORS"))
+
+  - id: unsigned-jwt-alg-none-url
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      raw_path.size() <= 2048 &&
+      (raw_path.contains("eyJhbGciOiJub25l") ||
+       raw_path.contains("eyJhbGciOiJOb25l") ||
+       raw_path.contains("eyJhbGciOiJOT05F") ||
+       decoded_query.contains("eyJhbGciOiJub25l") ||
+       decoded_query.contains("eyJhbGciOiJOb25l") ||
+       decoded_query.contains("eyJhbGciOiJOT05F"))
+
+  - id: agentic-custom-probe-headers
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      "x-artx-key" in headers ||
+      "x-artex-replay-nonce" in headers
+
+  - id: agentic-known-probe-markers
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      raw_path.size() <= 2048 &&
+      (decoded_query.lowerAscii().contains("state=notvalidb64!!") ||
+       raw_path.lowerAscii().contains("artex_write_probe") ||
+       raw_path.lowerAscii().contains("artx_persist_ok") ||
+       raw_path.lowerAscii().contains("artex_control_marker") ||
+       raw_path.lowerAscii().contains("osprobe_") ||
+       raw_path.lowerAscii().contains("hexstrikexsstest123"))
+
+  - id: agentic-sequential-script-probe
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      path.size() <= 512 &&
+      path.lowerAscii().matches(".*/(i[0-9]{3,5}|zz[0-9]{4,5}[a-z0-9]*)\\.(aspx?|ashx|jspx?|php)$")

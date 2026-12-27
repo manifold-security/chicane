@@ -78,6 +78,12 @@ func (c *auditCoverageCmd) Run(opts *Options) error {
 			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", g)
 		}
 	}
+	if len(rep.StealthWarnings) > 0 {
+		_, _ = fmt.Fprintln(eff.Stdout, "Stealth Warnings:")
+		for _, w := range rep.StealthWarnings {
+			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", w)
+		}
+	}
 	if len(rep.Suggestions) > 0 {
 		_, _ = fmt.Fprintln(eff.Stdout, "Collision-Free Suggestions:")
 		for _, s := range rep.Suggestions {
@@ -408,14 +414,17 @@ func (c *scaffoldDecoyCmd) Run(opts *Options) error {
 }
 
 type exportIntelCmd struct {
-	AdminURL      string `name:"admin-url" default:"http://127.0.0.1:9090" help:"Base admin HTTP URL exposing GET /_extproc/intel (uses EXTPROC_ADMIN_TOKEN env var)."`
-	FromFile      string `name:"from-file" help:"Optional JSON snapshot file from /_extproc/intel to convert offline without contacting the admin server."`
-	Format        string `name:"format" default:"json" help:"Export format: json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, or txt."`
-	MinConfidence string `name:"min-confidence" default:"high" help:"Minimum confidence filter: medium or high."`
-	MinHits       int64  `name:"min-hits" default:"1" help:"Minimum enforced hit count per attacker record."`
-	Policy        string `name:"policy" help:"Optional policy name filter."`
-	HashOnly      bool   `name:"hash-only" help:"Omit raw IP/CIDR fields (only valid for json format)."`
-	Out           string `name:"out" help:"Output file path (writes to stdout when omitted)."`
+	AdminURL      string   `name:"admin-url" default:"http://127.0.0.1:9090" help:"Base admin HTTP URL exposing GET /_extproc/intel (uses EXTPROC_ADMIN_TOKEN env var)."`
+	FromFile      string   `name:"from-file" help:"Optional JSON snapshot file from /_extproc/intel to convert offline without contacting the admin server."`
+	Format        string   `name:"format" default:"json" help:"Export format: json, cloudflare, aws-waf, envoy-rbac, crowdsec, stix, nginx-geo, haproxy, nftables, or txt."`
+	MinConfidence string   `name:"min-confidence" default:"high" help:"Minimum confidence filter: medium or high."`
+	MinHits       int64    `name:"min-hits" default:"1" help:"Minimum enforced hit count per attacker record."`
+	Policy        string   `name:"policy" help:"Optional policy name filter."`
+	Allow         []string `name:"allow" help:"Repeatable IP/CIDR allowlist excluded from exported enforcement lists."`
+	MaxNew        int      `name:"max-new" default:"0" help:"Circuit breaker: fail closed if the exported record count exceeds this cap (0 = disabled)."`
+	TTL           int      `name:"ttl" default:"0" help:"Optional TTL override in seconds (60..86400) applied to exported enforcement entries."`
+	HashOnly      bool     `name:"hash-only" help:"Omit raw IP/CIDR fields (only valid for json format)."`
+	Out           string   `name:"out" help:"Output file path (writes to stdout when omitted)."`
 }
 
 func writeOwnerOnlyAtomic(dest string, data []byte) error {
@@ -464,9 +473,17 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 	if c.MinHits < 0 {
 		return fmt.Errorf("--min-hits %d must be >= 0", c.MinHits)
 	}
+	if c.MaxNew < 0 {
+		return fmt.Errorf("--max-new %d must be >= 0", c.MaxNew)
+	}
+	if c.TTL != 0 && (c.TTL < 60 || c.TTL > 86400) {
+		return fmt.Errorf("--ttl %d must be between 60 and 86400 seconds", c.TTL)
+	}
 	if c.HashOnly && format != "json" {
 		return fmt.Errorf("--hash-only is only supported with --format json (got %q)", format)
 	}
+	overrideTTL := time.Duration(c.TTL) * time.Second
+	needsLocalPostFilter := len(c.Allow) > 0 || c.MaxNew > 0 || overrideTTL > 0
 
 	var body []byte
 	if strings.TrimSpace(c.FromFile) != "" {
@@ -531,6 +548,15 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 		snap.TotalRecords = len(filtered)
 		snap.HighCount = highCount
 		snap.MediumCount = medCount
+		if len(c.Allow) > 0 || overrideTTL > 0 {
+			snap, err = processor.FilterAttackerIntelByAllowlist(snap, c.Allow, overrideTTL)
+			if err != nil {
+				return err
+			}
+		}
+		if c.MaxNew > 0 && len(snap.Records) > c.MaxNew {
+			return fmt.Errorf("intel export circuit breaker tripped: %d records exceed --max-new %d", len(snap.Records), c.MaxNew)
+		}
 		_, formatted, err := processor.FormatAttackerIntel(snap, format)
 		if err != nil {
 			return err
@@ -554,7 +580,11 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 		}
 		base.Path = strings.TrimRight(base.Path, "/") + "/_extproc/intel"
 		q := base.Query()
-		q.Set("format", format)
+		fetchFormat := format
+		if needsLocalPostFilter {
+			fetchFormat = "json"
+		}
+		q.Set("format", fetchFormat)
 		if minConf != "" {
 			q.Set("min_confidence", minConf)
 		}
@@ -602,7 +632,28 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 		if resp.StatusCode != http.StatusOK {
 			return fmt.Errorf("GET /_extproc/intel returned HTTP %d: %s", resp.StatusCode, truncateErrorSnippet(raw, 256))
 		}
-		body = raw
+		if needsLocalPostFilter {
+			var snap processor.AttackerIntelSnapshot
+			if decErr := json.Unmarshal(raw, &snap); decErr != nil {
+				return fmt.Errorf("decode /_extproc/intel JSON snapshot: %w", decErr)
+			}
+			if len(c.Allow) > 0 || overrideTTL > 0 {
+				snap, err = processor.FilterAttackerIntelByAllowlist(snap, c.Allow, overrideTTL)
+				if err != nil {
+					return err
+				}
+			}
+			if c.MaxNew > 0 && len(snap.Records) > c.MaxNew {
+				return fmt.Errorf("intel export circuit breaker tripped: %d records exceed --max-new %d", len(snap.Records), c.MaxNew)
+			}
+			_, formatted, fmtErr := processor.FormatAttackerIntel(snap, format)
+			if fmtErr != nil {
+				return fmtErr
+			}
+			body = formatted
+		} else {
+			body = raw
+		}
 	}
 
 	if strings.TrimSpace(c.Out) != "" {

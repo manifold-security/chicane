@@ -556,7 +556,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w http.ResponseWriter, imm *processor.HTTPImmediate, closeConn bool) {
-	if srv != nil && imm.DeceptionDelay > 0 {
+	if srv != nil && imm.TimeoutProbeDelay > 0 {
+		srv.WaitTimeoutProbeDelay(ctx, imm.TimeoutProbeDelay)
+	} else if srv != nil && imm.DeceptionDelay > 0 {
 		srv.WaitDeceptionDelay(ctx, imm.DeceptionDelay)
 	}
 	if closeConn {

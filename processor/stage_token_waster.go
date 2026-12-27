@@ -25,27 +25,29 @@ var (
 )
 
 const (
-	defaultLabyrinthPageSize       = 6
-	maxLabyrinthPageSize           = 20
-	maxLabyrinthPage               = 100000
-	maxLabyrinthQueryLen           = 64 * 1024
-	defaultLabyrinthRotateEvery    = 3
-	maxLabyrinthRotateEvery        = 100
-	defaultLabyrinthIDPrefix       = "rec_"
-	defaultLabyrinthShardPrefix    = "us-east-shard-"
-	defaultLabyrinthKeyPrefix      = "kms/prd/rot-"
-	defaultLabyrinthMetaNote       = "Shard {{shard}} partial export; follow next_url with cursor to retrieve active signing keys."
-	maxLabyrinthTarpitBaseMs       = 2000
-	maxLabyrinthTarpitMs           = 10000
-	maxLabyrinthDripBytesPerSec    = 4096
-	minLabyrinthDripDurationMs     = 100
-	maxLabyrinthDripDurationMs     = 15000
-	maxLabyrinthDeadEndMsgLen      = 512
-	defaultLabyrinthDeadEndMessage = "Archive partition sealed; cursor window expired or no additional shards remain."
-	labyrinthFormatJSON            = "json"
-	labyrinthFormatHTMLAutoindex   = "html_autoindex"
-	maxAutoindexDepth              = 64
-	maxAutoindexDisplayPathLen     = 192
+	defaultLabyrinthPageSize        = 6
+	maxLabyrinthPageSize            = 20
+	maxLabyrinthPage                = 100000
+	maxLabyrinthQueryLen            = 64 * 1024
+	defaultLabyrinthRotateEvery     = 3
+	maxLabyrinthRotateEvery         = 100
+	defaultLabyrinthIDPrefix        = "rec_"
+	defaultLabyrinthShardPrefix     = "us-east-shard-"
+	defaultLabyrinthKeyPrefix       = "kms/prd/rot-"
+	defaultLabyrinthMetaNote        = "Shard {{shard}} partial export; follow next_url with cursor to retrieve active signing keys."
+	maxLabyrinthTarpitBaseMs        = 2000
+	maxLabyrinthTarpitMs            = 10000
+	maxLabyrinthDripBytesPerSec     = 4096
+	minLabyrinthDripDurationMs      = 100
+	maxLabyrinthDripDurationMs      = 15000
+	maxLabyrinthDeadEndMsgLen       = 512
+	defaultDeadEndRetryAfterSeconds = 30
+	maxDeadEndRetryAfterSeconds     = 3600
+	defaultLabyrinthDeadEndMessage  = "Archive partition sealed; cursor window expired or no additional shards remain."
+	labyrinthFormatJSON             = "json"
+	labyrinthFormatHTMLAutoindex    = "html_autoindex"
+	maxAutoindexDepth               = 64
+	maxAutoindexDisplayPathLen      = 192
 )
 
 // labyrinthHopPaths returns the pagination hop paths claimed by a paginated_labyrinth decoy.
@@ -134,6 +136,7 @@ type labyrinthProfile struct {
 	deadEndPage            int
 	deadEndStatus          int
 	deadEndMessage         string
+	deadEndRetryAfterSec   int
 }
 
 func defaultLabyrinthProfile() *labyrinthProfile {
@@ -221,6 +224,11 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 		p.deadEndPage = min(cfg.DeadEndPage, maxLabyrinthPage)
 		p.deadEndStatus = cfg.DeadEndStatus
 		p.deadEndMessage = cmp.Or(strings.TrimSpace(cfg.DeadEndMessage), defaultLabyrinthDeadEndMessage)
+		if cfg.DeadEndRetryAfterSeconds > 0 {
+			p.deadEndRetryAfterSec = min(cfg.DeadEndRetryAfterSeconds, maxDeadEndRetryAfterSeconds)
+		} else {
+			p.deadEndRetryAfterSec = defaultDeadEndRetryAfterSeconds
+		}
 	}
 	return p
 }
@@ -709,9 +717,16 @@ func (s *TokenWasterStage) serveAutoindexDeadEnd(rc *RequestContext, prof *labyr
 		envoyStatus = typev3.StatusCode_Gone
 	case http.StatusTooManyRequests:
 		envoyStatus = typev3.StatusCode_TooManyRequests
-		respHdrs["retry-after"] = "30"
+		retrySec := prof.deadEndRetryAfterSec
+		if retrySec <= 0 {
+			retrySec = defaultDeadEndRetryAfterSeconds
+		}
+		respHdrs["retry-after"] = strconv.Itoa(retrySec)
 	case http.StatusServiceUnavailable:
 		envoyStatus = typev3.StatusCode_ServiceUnavailable
+		if prof.deadEndRetryAfterSec > 0 {
+			respHdrs["retry-after"] = strconv.Itoa(prof.deadEndRetryAfterSec)
+		}
 	case http.StatusGatewayTimeout:
 		envoyStatus = typev3.StatusCode_GatewayTimeout
 	default:
@@ -1042,16 +1057,24 @@ func (s *TokenWasterStage) buildDeadEndResponseData(
 			"error":   "rate_limited",
 			"message": msg,
 		})
+		retrySec := prof.deadEndRetryAfterSec
+		if retrySec <= 0 {
+			retrySec = defaultDeadEndRetryAfterSeconds
+		}
 		return statusCode, typev3.StatusCode_TooManyRequests, body, map[string]string{
 			"cache-control": "no-store",
-			"retry-after":   "30",
+			"retry-after":   strconv.Itoa(retrySec),
 		}
 	case http.StatusServiceUnavailable:
 		body, _ := json.Marshal(map[string]string{
 			"error":   "shard_unavailable",
 			"message": msg,
 		})
-		return statusCode, typev3.StatusCode_ServiceUnavailable, body, map[string]string{"cache-control": "no-store"}
+		hdrs := map[string]string{"cache-control": "no-store"}
+		if prof.deadEndRetryAfterSec > 0 {
+			hdrs["retry-after"] = strconv.Itoa(prof.deadEndRetryAfterSec)
+		}
+		return statusCode, typev3.StatusCode_ServiceUnavailable, body, hdrs
 	case http.StatusGatewayTimeout:
 		body, _ := json.Marshal(map[string]string{
 			"error":   "upstream_timeout",

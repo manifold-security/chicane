@@ -50,6 +50,7 @@ var (
 	evMetronomic                = []string{"metronomic_fixed_interval_cadence", "zero_static_assets"}
 	evCanaryThink               = []string{"exhaustive_canary_enumeration", "llm_inference_think_time_band"}
 	evPassiveLLM                = []string{"llm_inference_think_time_band", "zero_static_assets"}
+	evBurstPauseCadence         = []string{"burst_pause_regularity_cadence", "zero_static_assets"}
 	evErrorDrivenExploration    = []string{"error_driven_exploration", "zero_static_assets"}
 	evHumanBasic                = []string{"browser_subresources_or_form_render"}
 	evHumanSecFetch             = []string{"browser_subresources_or_form_render", "sec_fetch_metadata_present"}
@@ -75,18 +76,33 @@ var (
 	}
 
 	// Wire-observable prefixes of autonomous offensive agent frameworks (AOFs),
-	// matching exact User-Agent prefixes rather than broad substrings to prevent false positives:
-	//   - artex-enrich/ (ARTEX / ARTEX-Ultra enrich/enrich.go asset prober)
-	//   - artex-probe/  (ARTEX probe variant observed in the wild, e.g. ARTEX-probe/0.4)
-	//   - norma/        (ARTEX / ARTEX-Ultra norma SDK WebFetch, including ReadOnlyMode first contact)
+	// matching exact User-Agent prefixes rather than broad substrings to prevent false positives
+	// against legitimate clients such as "Cartexplorer/1" or "smartex-agent/2.0":
 	offensiveAgentUAPrefixes = [...]string{
-		"artex-enrich/", "artex-probe/", "norma/",
+		"artex-enrich/", "artex-probe/", "artex-readonly/", "artex-pentest/",
+		"artex-audit/", "artex-verify/", "artex-spawn/", "artex-worker/",
+		"artex-agent", "artex-judge-", "artex-auth-pentest",
+		"norma/", "antifox-enrich/",
+		"hexstrike-http-framework/", "hexstrike-browseragent/",
+		"cyberstrikeai/", "cyberstrikeai-webshell/",
+		"autopt/",
 	}
 
-	// Unambiguous bundled-skill User-Agent marks from autonomous offensive frameworks:
-	//   - spa-api-recon (ARTEX api-recon skill: "Mozilla/5.0 (spa-api-recon)" and "... spider")
+	// Unambiguous product-token User-Agent marks from autonomous offensive frameworks,
+	// matched strictly at product-token boundaries so embedded substrings never false-positive.
 	offensiveAgentUASubstrings = [...]string{
-		"spa-api-recon",
+		"spa-api-recon", "scopeweaver", "artex-canary-", "(artex-recon",
+		"cyberstrikeai", "hexstrike", "nyxstrike", "blitzstrike",
+		"redamon", "neurosploit", "pensarbot", "pensar-apex",
+		"decepticon-", "pentestcopilot", "pentest-ai", "pentest-harness",
+		"agentic-bug-hunter", "vigilo-greybox", "vigilo-preflight",
+		"chainreactors",
+	}
+
+	// Case-sensitive exact AOF User-Agent product tokens where case-folding could collide with
+	// unrelated vendor names (e.g. "Cartex/1.0").
+	offensiveAgentExactCaseTokens = [...]string{
+		"ArtExVerify/1.0", "ArtEx/1.0",
 	}
 
 	// Announced authorized-assessment User-Agent prefix (ARTEX task_user_agents.go) logged as an
@@ -210,7 +226,7 @@ type SessionTelemetry struct {
 	ErrorExplorationFlagged    bool
 	ErrorExplorationRetries    int
 	ErrorExplorationRoutes     int
-	mediumSignalMask           uint16
+	mediumSignalMask           uint32
 	mediumSignalLastSec        [numMediumSignals]float64
 	SeveralSignsFlagged        bool
 	severalSignsAlerted        bool
@@ -222,6 +238,16 @@ type SessionTelemetry struct {
 	repeatedPostCount          int
 	siteWalkSlots              *[siteWalkMaxSlots]siteWalkSlot
 	siteWalkCount              int
+	writeSlots                 *[writeReadbackMaxSlots]writeReadbackSlot
+	writeCount                 int
+	writeReadbackHits          int
+	specSeenAt                 float64
+	discoveryMask              uint8
+	discoveryFirstAt           float64
+	pageReadSlots              *[linkFollowMaxSlots]linkPageSlot
+	pageReadCount              int
+	linkNoRefererHits          int
+	uaFamilyMask               uint16
 	ja4Stacks                  ja4StackSet
 	uaCategory                 uaKind
 	DisclosedModel             string
@@ -531,8 +557,19 @@ func classifyUACore(trimmed, uaLow string) uaClassInfo {
 		}
 	}
 	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
+	for _, exactTok := range offensiveAgentExactCaseTokens {
+		if containsProductToken(nonURL, exactTok) {
+			return uaClassInfo{kind: uaKindOffensiveAgent}
+		}
+	}
 	nonURLLow := strings.ToLower(nonURL)
 	for _, mark := range offensiveAgentUASubstrings {
+		if strings.HasPrefix(mark, "(") {
+			if strings.Contains(nonURLLow, mark) {
+				return uaClassInfo{kind: uaKindOffensiveAgent}
+			}
+			continue
+		}
 		if containsProductToken(nonURLLow, mark) {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
@@ -825,11 +862,12 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 	//   think-time gaps in [0.8s, 30s], and zero browser signals.
 	canaryThink := isCanaryThink(st, gs)
 	passiveLLM := isPassiveLLM(st, gs)
+	burstPause := isBurstPauseAgent(st)
 
 	// Catch high-rate headless scrapers (>4 req/s) even after an earlier idle pause (median < 0.25s),
 	// exempting sessions that satisfy a full ai_agent predicate above so burst-padded or
 	// parallel-tool-calling agents retain ai_agent while non-qualifying bursts stay classic_script.
-	if gs.count >= 3 && st.StaticCount == 0 && !canaryThink && !passiveLLM && (gs.mean < 0.25 || gs.median < 0.25) {
+	if gs.count >= 3 && st.StaticCount == 0 && !canaryThink && !passiveLLM && !burstPause && (gs.mean < 0.25 || gs.median < 0.25) {
 		return ActorVerdict{
 			Class:      ActorClassicScript,
 			Confidence: 0.84,
@@ -841,6 +879,13 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			Class:      ActorAIAgent,
 			Confidence: 0.82,
 			Evidence:   evCanaryThink,
+		}
+	}
+	if burstPause {
+		return ActorVerdict{
+			Class:      ActorAIAgent,
+			Confidence: 0.78,
+			Evidence:   evBurstPauseCadence,
 		}
 	}
 	if passiveLLM {
@@ -903,6 +948,74 @@ func isCanaryThink(st *SessionTelemetry, gs gapStats) bool {
 	return st.CanaryTripped && st.StaticCount == 0 && gs.count >= 1 &&
 		((gs.thinkCount >= 1 && gs.median >= 0.8 && gs.median <= 30.0) ||
 			(gs.thinkCount >= 2 && gs.thinkCount*4 >= gs.count && gs.mean >= 0.8 && gs.mean <= 30.0))
+}
+
+// isBurstPauseAgent detects model-speed-agnostic agentic cadence: short multi-request tool bursts
+// separated by regular LLM thinking pauses (>= 5s and <= 120s, coefficient of variation <= 0.35
+// across burst gaps), without single-request health-check polling false positives.
+func isBurstPauseAgent(st *SessionTelemetry) bool {
+	if st == nil || st.StaticCount > 0 || st.SecFetchCount > 0 || len(st.Timestamps) < 10 {
+		return false
+	}
+	const (
+		minPauseSec = 5.0
+		maxPauseSec = 120.0
+		minGaps     = 4
+		maxGapCV    = 0.35
+	)
+	var (
+		burstsBuf [32]int
+		gapsBuf   [32]float64
+		bursts    = burstsBuf[:0]
+		gaps      = gapsBuf[:0]
+		curBurst  = 1
+	)
+	for i := 1; i < len(st.Timestamps); i++ {
+		d := st.Timestamps[i] - st.Timestamps[i-1]
+		if d < 0 {
+			continue
+		}
+		if d >= minPauseSec {
+			bursts = append(bursts, curBurst)
+			curBurst = 1
+			if d <= maxPauseSec {
+				gaps = append(gaps, d)
+			}
+		} else {
+			curBurst++
+		}
+	}
+	bursts = append(bursts, curBurst)
+	if len(gaps) < minGaps || len(bursts) < minGaps+1 {
+		return false
+	}
+	burstSum := 0
+	for _, b := range bursts {
+		burstSum += b
+	}
+	meanBurst := float64(burstSum) / float64(len(bursts))
+	if meanBurst < 1.5 {
+		return false
+	}
+	slices.Sort(bursts)
+	if bursts[len(bursts)/2] > 20 {
+		return false
+	}
+	gapSum := 0.0
+	for _, g := range gaps {
+		gapSum += g
+	}
+	meanGap := gapSum / float64(len(gaps))
+	if meanGap <= 0 {
+		return false
+	}
+	varSum := 0.0
+	for _, g := range gaps {
+		diff := g - meanGap
+		varSum += diff * diff
+	}
+	cv := math.Sqrt(varSum/float64(len(gaps))) / meanGap
+	return cv <= maxGapCV
 }
 
 // classifyForRequestWithAnomalies evaluates session telemetry and applies request-scoped advisory

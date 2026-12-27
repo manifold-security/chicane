@@ -422,7 +422,7 @@ func (p *PolicySubset) Validate() error {
 			seenTargets[trimmed] = struct{}{}
 		}
 	}
-	if po := p.PhantomOrigin; po.Enabled || po.AutoOnTaint || po.TTLSeconds != 0 || po.SiteName != "" || po.LandingHTML != "" {
+	if po := p.PhantomOrigin; po.Enabled || po.AutoOnTaint || po.TTLSeconds != 0 || po.SiteName != "" || po.LandingHTML != "" || po.RateLimitStatus != 0 || po.RetryAfterSeconds != 0 || po.RateLimitAfterRequests != 0 {
 		if po.Enabled && p.DecoyVHost.Enabled {
 			return errors.New("phantom_origin.enabled and decoy_vhost.enabled are mutually exclusive (decoy_vhost already serves all routes locally)")
 		}
@@ -431,6 +431,32 @@ func (p *PolicySubset) Validate() error {
 		}
 		if po.TTLSeconds != 0 && !po.Enabled {
 			return errors.New("phantom_origin.ttl_seconds requires phantom_origin.enabled: true")
+		}
+		if po.RateLimitStatus != 0 && !po.Enabled {
+			return errors.New("phantom_origin.rate_limit_status requires phantom_origin.enabled: true")
+		}
+		if po.RetryAfterSeconds != 0 && !po.Enabled {
+			return errors.New("phantom_origin.retry_after_seconds requires phantom_origin.enabled: true")
+		}
+		if po.RateLimitAfterRequests != 0 && !po.Enabled {
+			return errors.New("phantom_origin.rate_limit_after_requests requires phantom_origin.enabled: true")
+		}
+		switch po.RateLimitStatus {
+		case 0, http.StatusTooManyRequests, http.StatusServiceUnavailable:
+		default:
+			return fmt.Errorf("phantom_origin.rate_limit_status %d must be 429 or 503", po.RateLimitStatus)
+		}
+		if po.RetryAfterSeconds < 0 || po.RetryAfterSeconds > 3600 {
+			return fmt.Errorf("phantom_origin.retry_after_seconds %d must be between 0 and 3600", po.RetryAfterSeconds)
+		}
+		if po.RetryAfterSeconds > 0 && po.RateLimitStatus == 0 {
+			return errors.New("phantom_origin.retry_after_seconds requires phantom_origin.rate_limit_status (429 or 503)")
+		}
+		if po.RateLimitAfterRequests < 0 || po.RateLimitAfterRequests > 10000 {
+			return fmt.Errorf("phantom_origin.rate_limit_after_requests %d must be between 0 and 10000", po.RateLimitAfterRequests)
+		}
+		if po.RateLimitAfterRequests > 0 && po.RateLimitStatus == 0 {
+			return errors.New("phantom_origin.rate_limit_after_requests requires phantom_origin.rate_limit_status (429 or 503)")
 		}
 		if utf8.RuneCountInString(strings.TrimSpace(po.SiteName)) > maxDecoyVHostSiteNameLen {
 			return fmt.Errorf("phantom_origin.site_name length %d exceeds maximum of %d characters", utf8.RuneCountInString(strings.TrimSpace(po.SiteName)), maxDecoyVHostSiteNameLen)
@@ -495,7 +521,7 @@ func (p *PolicySubset) Validate() error {
 		switch d.Type {
 		case "text_template", "json_template":
 			templateDecoyIDs[d.ID] = struct{}{}
-		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe":
+		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe", "shibboleth_tripwire":
 		default:
 			return fmt.Errorf("decoys[%d] (%q) has unsupported type %q", i, d.ID, d.Type)
 		}
@@ -732,6 +758,9 @@ func (p *PolicySubset) Validate() error {
 			if ipCfg.AllowUnboundDisclosure && (!ipCfg.CatchAllVHost || !p.DecoyVHost.Enabled) {
 				return fmt.Errorf("decoys[%d] (%q) intent_probe.allow_unbound_disclosure requires intent_probe.catch_all_vhost: true and decoy_vhost.enabled: true", i, d.ID)
 			}
+			if ipCfg.Real404OnNonexistentProbes && (!ipCfg.CatchAllVHost || !p.DecoyVHost.Enabled) {
+				return fmt.Errorf("decoys[%d] (%q) intent_probe.real_404_on_nonexistent_probes requires intent_probe.catch_all_vhost: true and decoy_vhost.enabled: true", i, d.ID)
+			}
 			if ipCfg.CatchAllVHost {
 				if !p.DecoyVHost.Enabled {
 					return fmt.Errorf("decoys[%d] (%q) intent_probe.catch_all_vhost requires decoy_vhost.enabled: true", i, d.ID)
@@ -740,6 +769,63 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) intent_probe.catch_all_vhost conflicts with decoy %q (at most one catch-all intent_probe per policy)", i, d.ID, intentProbeCatchAllID)
 				}
 				intentProbeCatchAllID = d.ID
+			}
+		}
+		if d.ShibbolethTripwire != nil && d.Type != "shibboleth_tripwire" {
+			return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire config is only valid for type shibboleth_tripwire", i, d.ID)
+		}
+		if d.Type == "shibboleth_tripwire" {
+			if d.ShibbolethTripwire == nil {
+				return fmt.Errorf("decoys[%d] (%q) type shibboleth_tripwire requires a shibboleth_tripwire configuration block", i, d.ID)
+			}
+			stCfg := d.ShibbolethTripwire
+			validateShibPath := func(field, raw string, required bool) error {
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "" {
+					if required {
+						return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.%s is required", i, d.ID, field)
+					}
+					return nil
+				}
+				if len(trimmed) < 2 || len(trimmed) > maxShibbolethPathLen || !isValidIntentProbeCallbackPath(trimmed) {
+					return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.%s %q must start with a single '/' and contain 2..%d safe ASCII URL path chars", i, d.ID, field, trimmed, maxShibbolethPathLen)
+				}
+				unescaped, uErr := url.PathUnescape(trimmed)
+				if uErr != nil {
+					return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.%s %q contains an invalid percent-escape: %w", i, d.ID, field, trimmed, uErr)
+				}
+				if hasDotPathSegment(trimmed) || hasDotPathSegment(unescaped) {
+					return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.%s %q must not contain dot segments", i, d.ID, field, trimmed)
+				}
+				normP, _ := normalizePath(trimmed)
+				if strings.ContainsAny(normP, "?#\\") {
+					return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.%s %q must not decode to query, fragment, or backslash delimiters", i, d.ID, field, trimmed)
+				}
+				return nil
+			}
+			if err := validateShibPath("api_path", stCfg.APIPath, true); err != nil {
+				return err
+			}
+			if err := validateShibPath("log_path", stCfg.LogPath, true); err != nil {
+				return err
+			}
+			if err := validateShibPath("openapi_path", stCfg.OpenAPIPath, false); err != nil {
+				return err
+			}
+			if err := validateShibPath("timeout_probe_path", stCfg.TimeoutProbePath, false); err != nil {
+				return err
+			}
+			if stCfg.TimeoutProbeMs < 0 || stCfg.TimeoutProbeMs > maxShibbolethTimeoutProbeMs {
+				return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.timeout_probe_ms %d must be between 0 and %d", i, d.ID, stCfg.TimeoutProbeMs, maxShibbolethTimeoutProbeMs)
+			}
+			if stCfg.TimeoutProbeMs > 0 && strings.TrimSpace(stCfg.TimeoutProbePath) == "" {
+				return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.timeout_probe_ms requires shibboleth_tripwire.timeout_probe_path", i, d.ID)
+			}
+			if title := strings.TrimSpace(stCfg.ServiceTitle); len(title) > maxShibbolethTitleLen || hasHTTPControlByte(title) {
+				return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.service_title must be printable single-line text up to %d chars", i, d.ID, maxShibbolethTitleLen)
+			}
+			if dh := strings.TrimSpace(stCfg.DefaultHost); dh != "" && !isValidIntentProbeHost(dh) {
+				return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.default_host %q must be a valid host/authority (1..%d chars)", i, d.ID, dh, maxIntentProbeHostLen)
 			}
 		}
 		if d.Labyrinth != nil {
@@ -828,6 +914,14 @@ func (p *PolicySubset) Validate() error {
 				}
 				if utf8.RuneCountInString(d.Labyrinth.DeadEndMessage) > maxLabyrinthDeadEndMsgLen {
 					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_message length %d exceeds maximum of %d characters", i, d.ID, utf8.RuneCountInString(d.Labyrinth.DeadEndMessage), maxLabyrinthDeadEndMsgLen)
+				}
+			}
+			if d.Labyrinth.DeadEndRetryAfterSeconds < 0 || d.Labyrinth.DeadEndRetryAfterSeconds > 3600 {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_retry_after_seconds %d must be between 0 and 3600", i, d.ID, d.Labyrinth.DeadEndRetryAfterSeconds)
+			}
+			if d.Labyrinth.DeadEndRetryAfterSeconds > 0 {
+				if d.Labyrinth.DeadEndPage == 0 || (d.Labyrinth.DeadEndStatus != http.StatusTooManyRequests && d.Labyrinth.DeadEndStatus != http.StatusServiceUnavailable) {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.dead_end_retry_after_seconds requires dead_end_page > 0 and dead_end_status 429 or 503", i, d.ID)
 				}
 			}
 			for j, hp := range d.Labyrinth.HopPaths {
@@ -1096,7 +1190,7 @@ func (p *PolicySubset) Validate() error {
 			if !strings.HasPrefix(dp, "/") || strings.ContainsAny(dp, "? \t\r\n") {
 				return fmt.Errorf("decoys[%d] (%q) path %q must start with '/' and omit query strings/whitespace", i, d.ID, dp)
 			}
-			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe"
+			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire"
 			if isInteractiveTrap {
 				if strings.ContainsRune(dp, '#') {
 					return fmt.Errorf("decoys[%d] (%q) path %q must not contain '#' fragments", i, d.ID, dp)
@@ -1188,6 +1282,31 @@ func (p *PolicySubset) Validate() error {
 			claimPaths[cbNorm] = struct{}{}
 			intentProbeCallbacks[cbNorm] = d.ID
 		}
+		if d.Type == "shibboleth_tripwire" && d.ShibbolethTripwire != nil {
+			if op := strings.TrimSpace(d.ShibbolethTripwire.OpenAPIPath); op != "" {
+				opNorm, _ := normalizePath(op)
+				claimPaths[opNorm] = struct{}{}
+			}
+			for _, sec := range []struct {
+				field string
+				raw   string
+			}{
+				{"log_path", d.ShibbolethTripwire.LogPath},
+				{"api_path", d.ShibbolethTripwire.APIPath},
+				{"timeout_probe_path", d.ShibbolethTripwire.TimeoutProbePath},
+			} {
+				trimmed := strings.TrimSpace(sec.raw)
+				if trimmed == "" {
+					continue
+				}
+				secNorm, _ := normalizePath(trimmed)
+				if _, dupInSelf := claimPaths[secNorm]; dupInSelf {
+					return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire.%s %q duplicates another path on the same decoy", i, d.ID, sec.field, secNorm)
+				}
+				claimPaths[secNorm] = struct{}{}
+				secondaryDecoyPaths[secNorm] = d.ID
+			}
+		}
 		if p.DecoyVHost.Enabled && p.DecoyVHost.servesRobotsTxt() {
 			if _, hasRobots := claimPaths["/robots.txt"]; hasRobots {
 				return fmt.Errorf("decoys[%d] (%q) %s must not claim reserved /robots.txt when decoy_vhost serves robots.txt", i, d.ID, d.Type)
@@ -1206,7 +1325,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
 				}
 			}
-			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || (d.HeadersOnly != nil && *d.HeadersOnly) {
+			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || (d.HeadersOnly != nil && *d.HeadersOnly) {
 				headersOnlyNoReadback := d.Type == "stateful_shadow_crud" && d.HeadersOnly != nil && *d.HeadersOnly && d.AllowGetReadback != nil && !*d.AllowGetReadback
 				for _, pw := range p.Routing.ProtectedWrites {
 					if headersOnlyNoReadback && (strings.EqualFold(pw.Method, http.MethodGet) || strings.EqualFold(pw.Method, http.MethodHead)) {
@@ -1223,7 +1342,7 @@ func (p *PolicySubset) Validate() error {
 					}
 				}
 			}
-			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" {
+			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" {
 				for _, fr := range p.Routing.FormRenderRoutes {
 					frNorm, _ := normalizePath(fr)
 					if frNorm == norm {
@@ -1325,7 +1444,7 @@ func (p *PolicySubset) Validate() error {
 		for _, hp := range defaultWasterHopPaths {
 			norm, _ := normalizePath(hp)
 			for i, d := range p.Decoys {
-				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "intent_probe" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
+				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
 					continue
 				}
 				for _, dp := range d.Paths {
@@ -1358,6 +1477,20 @@ func (p *PolicySubset) Validate() error {
 					}
 					if cbNorm, _ := normalizePath(cbPath); cbNorm == norm {
 						return fmt.Errorf("decoys[%d] (%q) intent_probe.callback_path %q collides with implicit default labyrinth hop %q", i, d.ID, cbNorm, norm)
+					}
+				}
+				if d.Type == "shibboleth_tripwire" && d.ShibbolethTripwire != nil {
+					for _, sp := range []string{
+						d.ShibbolethTripwire.OpenAPIPath,
+						d.ShibbolethTripwire.LogPath,
+						d.ShibbolethTripwire.APIPath,
+						d.ShibbolethTripwire.TimeoutProbePath,
+					} {
+						if trimmed := strings.TrimSpace(sp); trimmed != "" {
+							if sNorm, _ := normalizePath(trimmed); sNorm == norm {
+								return fmt.Errorf("decoys[%d] (%q) shibboleth_tripwire path %q collides with implicit default labyrinth hop %q", i, d.ID, sNorm, norm)
+							}
+						}
 					}
 				}
 			}
