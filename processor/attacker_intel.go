@@ -1396,9 +1396,9 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 			seen[rec.CIDR] = struct{}{}
 			safePolicy := sanitizeIntelCommentToken(rec.Policy)
 			if !rec.ExpiresAt.IsZero() {
-				fmt.Fprintf(&buf, "%s # policy=%s expires=%s\n", rec.CIDR, safePolicy, rec.ExpiresAt.UTC().Format(time.RFC3339))
+				fmt.Fprintf(&buf, "# policy=%s expires=%s\n%s\n", safePolicy, rec.ExpiresAt.UTC().Format(time.RFC3339), rec.CIDR)
 			} else {
-				fmt.Fprintf(&buf, "%s # policy=%s\n", rec.CIDR, safePolicy)
+				fmt.Fprintf(&buf, "# policy=%s\n%s\n", safePolicy, rec.CIDR)
 			}
 		}
 		return "text/plain; charset=utf-8", []byte(buf.String()), nil
@@ -1443,22 +1443,24 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 		buf.WriteString("  set blocked_v4 {\n")
 		buf.WriteString("    type ipv4_addr\n")
 		buf.WriteString("    flags timeout\n")
-		if len(v4) > 0 {
-			buf.WriteString("    elements = { ")
-			buf.WriteString(strings.Join(v4, ", "))
-			buf.WriteString(" }\n")
-		}
 		buf.WriteString("  }\n")
 		buf.WriteString("  set blocked_v6 {\n")
 		buf.WriteString("    type ipv6_addr\n")
 		buf.WriteString("    flags timeout\n")
+		buf.WriteString("  }\n")
+		buf.WriteString("}\n")
+		buf.WriteString("flush set inet chicane_block blocked_v4\n")
+		buf.WriteString("flush set inet chicane_block blocked_v6\n")
+		if len(v4) > 0 {
+			buf.WriteString("add element inet chicane_block blocked_v4 { ")
+			buf.WriteString(strings.Join(v4, ", "))
+			buf.WriteString(" }\n")
+		}
 		if len(v6) > 0 {
-			buf.WriteString("    elements = { ")
+			buf.WriteString("add element inet chicane_block blocked_v6 { ")
 			buf.WriteString(strings.Join(v6, ", "))
 			buf.WriteString(" }\n")
 		}
-		buf.WriteString("  }\n")
-		buf.WriteString("}\n")
 		return "text/plain; charset=utf-8", []byte(buf.String()), nil
 
 	default:
@@ -1488,8 +1490,12 @@ func sanitizeIntelCommentToken(raw string) string {
 }
 
 // ParseAllowlistPrefixes parses operator-supplied IP or CIDR allowlist entries into canonical
-// masked netip.Prefixes, rejecting zoned IPv6 addresses and invalid prefixes.
+// masked netip.Prefixes, rejecting zoned IPv6 addresses, invalid prefixes, and non-empty lists
+// that contain no usable entries.
 func ParseAllowlistPrefixes(entries []string) ([]netip.Prefix, error) {
+	if len(entries) == 0 {
+		return nil, nil
+	}
 	prefixes := make([]netip.Prefix, 0, len(entries))
 	for _, raw := range entries {
 		s := strings.TrimSpace(raw)
@@ -1522,7 +1528,32 @@ func ParseAllowlistPrefixes(entries []string) ([]netip.Prefix, error) {
 		}
 		prefixes = append(prefixes, pfx)
 	}
+	if len(prefixes) == 0 {
+		return nil, errors.New("allowlist contains no valid IP or CIDR entries")
+	}
 	return prefixes, nil
+}
+
+// AllowlistContainsAddr reports whether addr matches any prefix in prefixes, preserving
+// membership across IPv4-mapped IPv6 supernets (e.g. ::fffe:0:0/95).
+func AllowlistContainsAddr(prefixes []netip.Prefix, addr netip.Addr) bool {
+	if !addr.IsValid() || len(prefixes) == 0 {
+		return false
+	}
+	unmapped := addr.Unmap()
+	var mapped netip.Addr
+	if unmapped.Is4() {
+		mapped = netip.AddrFrom16(unmapped.As16())
+	}
+	for _, pfx := range prefixes {
+		if pfx.Contains(unmapped) {
+			return true
+		}
+		if mapped.IsValid() && pfx.Contains(mapped) {
+			return true
+		}
+	}
+	return false
 }
 
 // FilterAttackerIntelByAllowlist removes records whose IP falls inside any operator-supplied
@@ -1541,14 +1572,7 @@ func FilterAttackerIntelByAllowlist(snap AttackerIntelSnapshot, allowCIDRs []str
 		if len(prefixes) > 0 {
 			if rawHost := cmp.Or(strings.TrimSpace(rec.IP), strings.TrimSpace(rec.CIDR)); rawHost != "" {
 				if addr, parseErr := ParseExactHostIP(rawHost); parseErr == nil {
-					allowed := false
-					for _, pfx := range prefixes {
-						if pfx.Contains(addr) {
-							allowed = true
-							break
-						}
-					}
-					if allowed {
+					if AllowlistContainsAddr(prefixes, addr) {
 						continue
 					}
 				}

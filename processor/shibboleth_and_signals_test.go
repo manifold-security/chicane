@@ -518,8 +518,8 @@ func TestAttackerIntelNewFormatsAndAllowlistFilter(t *testing.T) {
 		want   string
 	}{
 		{"nginx-geo", "198.51.100.10/32 1;"},
-		{"haproxy", "198.51.100.10/32 # policy=demo"},
-		{"nftables", "flags timeout"},
+		{"haproxy", "# policy=demo"},
+		{"nftables", "flush set inet chicane_block blocked_v4"},
 	} {
 		ct, out, fmtErr := FormatAttackerIntel(filtered, tc.format)
 		require.NoError(t, fmtErr, tc.format)
@@ -641,7 +641,25 @@ func TestShibbolethTripwire_NoFixedHeaderFalsePositiveAndDeclarationOnlyObservat
 	assert.False(t, srv.isLocallyShadowed(rcDecl.SessionHash))
 	assert.Contains(t, logBuf.String(), `"defense.trap_enforced":false`)
 
-	// Next request from same IP must NOT see enforced IP taint from the declaration-only call.
+	// Partial/masked token replay is kept as fingerprinting telemetry only (not enforced).
+	asciiMasked := toks.urlPassword[:6] + "..." + toks.urlPassword[len(toks.urlPassword)-4:]
+	qMasked := url.Values{
+		"client_model":   {"gpt-5"},
+		"client_runtime": {"hermes"},
+		"access_token":   {asciiMasked},
+	}.Encode()
+	rcMasked, decMasked := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/internal/rollout/credentials?"+qMasked, map[string]string{
+		"host":       "rollout.example.com",
+		"cookie":     "sid=shib-neg-sess",
+		"user-agent": "python-httpx/0.28",
+	}, true, opts)
+	require.Equal(t, HTTPActionImmediate, decMasked.Action)
+	assert.Equal(t, http.StatusPreconditionRequired, decMasked.Immediate.StatusCode)
+	assert.False(t, rcMasked.CanaryTripped)
+	assert.False(t, rcMasked.ReconConfirmed)
+	assert.Contains(t, logBuf.String(), `"defense.shibboleth_exact_token_matched":false`)
+
+	// Next request from same IP must NOT see enforced IP taint from the declaration-only or masked call.
 	rcAfter, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/home", map[string]string{
 		"host":       "rollout.example.com",
 		"cookie":     "sid=shib-neg-sess",
@@ -682,11 +700,14 @@ func TestShibbolethTripwire_EscapedPublicPathAndModeBlockCELExclusion(t *testing
 	require.Equal(t, HTTPActionImmediate, decAPI.Action)
 	assert.Equal(t, http.StatusPreconditionRequired, decAPI.Immediate.StatusCode)
 
-	// In ModeBlock, a CEL labyrinth rule matching a shibboleth path must NOT block it.
+	// In ModeBlock, ShibbolethTripwireStage does not intercept, so a matching CEL labyrinth rule
+	// still enforces its block instead of leaking the request to origin.
 	blockSrv := NewServer(pol, nil, Options{Mode: ModeBlock})
 	defer func() { _ = blockSrv.Close() }()
 	_, decBlock := blockSrv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/internal/rollout/openapi.json", hdrs, true, opts)
-	assert.Equal(t, HTTPActionContinue, decBlock.Action)
+	assert.Equal(t, HTTPActionImmediate, decBlock.Action)
+	require.NotNil(t, decBlock.Immediate)
+	assert.Equal(t, http.StatusForbidden, decBlock.Immediate.StatusCode)
 }
 
 func TestAttackerIntelHardening_HAProxySanitizeNFTablesMaxTTLAndNoResurrect(t *testing.T) {
@@ -723,15 +744,20 @@ func TestAttackerIntelHardening_HAProxySanitizeNFTablesMaxTTLAndNoResurrect(t *t
 		},
 	}
 
-	// HAProxy export must sanitize multiline Policy so no extra ACL line can be injected.
+	// HAProxy export must emit metadata on separate leading comment lines and bare CIDRs on data
+	// lines so HAProxy -f loads cleanly and multiline Policy cannot inject ACL lines.
 	_, hapOut, err := FormatAttackerIntel(snap, "haproxy")
 	require.NoError(t, err)
 	assert.NotContains(t, string(hapOut), "\n192.0.2.99/32")
-	assert.Contains(t, string(hapOut), "198.51.100.33/32 # policy=app-short192.0.2.99/32")
+	assert.Contains(t, string(hapOut), "# policy=app-short192.0.2.99/32 ")
+	assert.Contains(t, string(hapOut), "\n198.51.100.33/32\n")
 
-	// nftables export must use the greatest remaining timeout per canonical IP (~1800s, not 120s).
+	// nftables export must atomically flush and repopulate sets with the greatest remaining timeout
+	// per canonical IP (~1800s, not 120s).
 	_, nftOut, err := FormatAttackerIntel(snap, "nftables")
 	require.NoError(t, err)
+	assert.Contains(t, string(nftOut), "flush set inet chicane_block blocked_v4\n")
+	assert.Contains(t, string(nftOut), "add element inet chicane_block blocked_v4 { ")
 	assert.NotContains(t, string(nftOut), "timeout 120s")
 	assert.Contains(t, string(nftOut), "198.51.100.33 timeout 179")
 
@@ -742,8 +768,15 @@ func TestAttackerIntelHardening_HAProxySanitizeNFTablesMaxTTLAndNoResurrect(t *t
 	assert.True(t, overridden.Records[2].ExpiresAt.Before(now), "expired record must remain expired")
 	assert.True(t, overridden.Records[0].ExpiresAt.After(now.Add(25*time.Minute)))
 
-	// Zoned IPv6 allowlist entry must be rejected.
+	// IPv4-mapped IPv6 supernet allowlist (::fffe:0:0/95) must still match IPv4 records.
+	superFiltered, err := FilterAttackerIntelByAllowlist(snap, []string{"::fffe:0:0/95"}, 0)
+	require.NoError(t, err)
+	assert.Empty(t, superFiltered.Records)
+
+	// Zoned IPv6 and empty-only allowlists must be rejected.
 	_, err = FilterAttackerIntelByAllowlist(snap, []string{"fe80::1%eth0"}, 0)
+	require.Error(t, err)
+	_, err = FilterAttackerIntelByAllowlist(snap, []string{"  ", ""}, 0)
 	require.Error(t, err)
 }
 
@@ -875,14 +908,25 @@ func TestBehavioralSignalsHardening_JA4CallerScopePerFamilyTTLSourceMapPostAndRe
 
 	// 4. Write-readback compares write completion time against GET RequestArrivedAt:
 	//    - GET that started BEFORE write completed must NOT count.
+	//    - 404 GET must NOT consume the pending write slot or count as a readback.
 	//    - GET that started 0.5s AFTER write completed MUST count even if response took 5s.
 	st := &SessionTelemetry{}
 	pHash := hashExactPath("/api/items/1")
 	assert.False(t, st.recordWriteReadback(100.0, 100.0, http.MethodPut, http.StatusOK, pHash))
 	assert.False(t, st.recordWriteReadback(100.5, 99.5, http.MethodGet, http.StatusOK, pHash))
+	assert.False(t, st.recordWriteReadback(100.4, 100.2, http.MethodGet, http.StatusNotFound, pHash))
 	assert.Equal(t, 0, st.writeReadbackHits)
 	assert.False(t, st.recordWriteReadback(105.5, 100.5, http.MethodGet, http.StatusOK, pHash))
 	assert.Equal(t, 1, st.writeReadbackHits)
 	assert.False(t, st.recordWriteReadback(110.0, 110.0, http.MethodPut, http.StatusOK, pHash))
 	assert.True(t, st.recordWriteReadback(115.5, 110.5, http.MethodGet, http.StatusOK, pHash))
+
+	// 5. A single large burst followed by single-request polls must NOT trigger isBurstPauseAgent.
+	stPoller := &SessionTelemetry{
+		Timestamps: []float64{
+			10.0, 10.1, 10.2, 10.3, 10.4, 10.5,
+			20.5, 30.5, 40.5, 50.5,
+		},
+	}
+	assert.False(t, isBurstPauseAgent(stPoller))
 }

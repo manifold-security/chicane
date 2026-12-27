@@ -327,17 +327,15 @@ func newAdminAndHealthServers(
 		if len(allowPrefixes) > 0 {
 			for i, item := range req.Decisions {
 				if addr, aErr := processor.ParseExactHostIP(item.IP); aErr == nil {
-					for _, pfx := range allowPrefixes {
-						if pfx.Contains(addr) {
-							w.Header().Set("Content-Type", "application/json")
-							w.WriteHeader(http.StatusBadRequest)
-							_ = json.NewEncoder(w).Encode(map[string]any{
-								"error":   "allowlisted_ip",
-								"index":   i,
-								"message": "decision IP matches EXTPROC_DECISION_ALLOWLIST_CIDRS; refusing to block allowlisted infrastructure.",
-							})
-							return
-						}
+					if processor.AllowlistContainsAddr(allowPrefixes, addr) {
+						w.Header().Set("Content-Type", "application/json")
+						w.WriteHeader(http.StatusBadRequest)
+						_ = json.NewEncoder(w).Encode(map[string]any{
+							"error":   "allowlisted_ip",
+							"index":   i,
+							"message": "decision IP matches EXTPROC_DECISION_ALLOWLIST_CIDRS; refusing to block allowlisted infrastructure.",
+						})
+						return
 					}
 				}
 			}

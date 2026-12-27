@@ -603,7 +603,9 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 		}
 		if c.HashOnly {
 			q.Set("include_raw_ip", "false")
-		} else if len(c.Allow) > 0 || (needsLocalPostFilter && format != "json") {
+		} else if format == "json" && len(c.Allow) > 0 && strings.EqualFold(strings.TrimSpace(q.Get("include_raw_ip")), "false") {
+			return errors.New("--allow cannot be combined with include_raw_ip=false in --admin-url (raw IP/CIDR addresses are required for allowlist filtering)")
+		} else if needsLocalPostFilter && format != "json" {
 			q.Set("include_raw_ip", "true")
 		}
 		base.RawQuery = q.Encode()
@@ -645,6 +647,9 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 			var snap processor.AttackerIntelSnapshot
 			if decErr := json.Unmarshal(raw, &snap); decErr != nil {
 				return fmt.Errorf("decode /_extproc/intel JSON snapshot: %w", decErr)
+			}
+			if snap.Records == nil {
+				return errors.New("invalid /_extproc/intel snapshot: expected a JSON records array")
 			}
 			if (format != "json" || len(c.Allow) > 0) && len(snap.Records) > 0 {
 				now := time.Now().UTC()

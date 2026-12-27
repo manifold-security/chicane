@@ -359,11 +359,17 @@ func (st *SessionTelemetry) recordWriteReadback(writeDoneSec, getArrivedSec floa
 			slots[st.writeCount] = entry
 			st.writeCount++
 		} else {
-			slots[0] = entry
+			oldest := 0
+			for i := 1; i < st.writeCount; i++ {
+				if slots[i].ts < slots[oldest].ts {
+					oldest = i
+				}
+			}
+			slots[oldest] = entry
 		}
 		return false
 	}
-	if method == http.MethodGet && st.writeSlots != nil && st.writeCount > 0 {
+	if method == http.MethodGet && statusCode >= 200 && statusCode < 300 && st.writeSlots != nil && st.writeCount > 0 {
 		slots := st.writeSlots
 		for i := range st.writeCount {
 			delta := getArrivedSec - slots[i].ts
@@ -509,7 +515,7 @@ func extractSameHostRefererPath(rawReferer, reqHost string) (string, bool) {
 	if reqHost != "" && !strings.EqualFold(normalizeHost(u.Host), normalizeHost(reqHost)) {
 		return "", false
 	}
-	norm, _ := normalizePath(u.Path)
+	norm, _ := normalizePath(u.EscapedPath())
 	if norm == "" {
 		norm = "/"
 	}

@@ -556,7 +556,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w http.ResponseWriter, imm *processor.HTTPImmediate, closeConn bool) {
-	if srv != nil && imm.TimeoutProbeDelay > 0 {
+	if srv != nil && imm.TimeoutProbeDelay > 0 && !closeConn {
 		const timeoutProbeWriteHeadroom = 5 * time.Second
 		rc := http.NewResponseController(w)
 		if err := rc.SetWriteDeadline(time.Now().Add(imm.TimeoutProbeDelay + timeoutProbeWriteHeadroom)); err != nil && !errors.Is(err, http.ErrNotSupported) {

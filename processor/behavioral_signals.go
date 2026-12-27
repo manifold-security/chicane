@@ -422,7 +422,6 @@ func (st *SessionTelemetry) pruneMediumSignals(nowSec float64) int {
 		}
 	}
 	cutoff := evalNow - severalSignsWindowSec
-	activeCount := 0
 	for i := range numMediumSignals {
 		bit := uint32(1) << i
 		if st.mediumSignalMask&bit == 0 {
@@ -431,12 +430,9 @@ func (st *SessionTelemetry) pruneMediumSignals(nowSec float64) int {
 		if st.mediumSignalLastSec[i] < cutoff {
 			st.mediumSignalMask &^= bit
 			st.mediumSignalLastSec[i] = 0
-			continue
-		}
-		if !i.isAdvisoryOnly() {
-			activeCount++
 		}
 	}
+	activeCount := st.activeMediumSignalCount()
 	st.SeveralSignsFlagged = activeCount >= severalSignsThreshold
 	return activeCount
 }
@@ -493,10 +489,20 @@ func (st *SessionTelemetry) activeMediumSignalCount() int {
 		return 0
 	}
 	cnt := 0
+	uaDiversityCounted := false
 	for i := range numMediumSignals {
-		if st.mediumSignalMask&(uint32(1)<<i) != 0 && !i.isAdvisoryOnly() {
-			cnt++
+		if st.mediumSignalMask&(uint32(1)<<i) == 0 || i.isAdvisoryOnly() {
+			continue
 		}
+		// multi_tool_ua_burst and tls_many_uas can both fire from the same UA observations on a
+		// single IP+JA4; count them as at most one independent signal toward several_signs.
+		if i == mediumSignalMultiToolUABurst || i == mediumSignalTLSManyUAs {
+			if uaDiversityCounted {
+				continue
+			}
+			uaDiversityCounted = true
+		}
+		cnt++
 	}
 	return cnt
 }

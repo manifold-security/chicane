@@ -537,9 +537,9 @@ func runCutoffArm(policyPath string, mode processor.Mode, decoyPath, writeMethod
 	}
 
 	// 1b. Forged X-Forwarded-For verification when trusted_xff_hops == 0.
-	// Run on an isolated fresh router so the untainted control arm (triggerDecoy=false) is never
-	// polluted with IP taint, and verify trusted client IP attribution as well as decoy outcome.
-	if pol.Session.TrustedXFFHops == 0 {
+	// Run only on the enforcing shadow arm using an isolated fresh router so the observe arm and
+	// untainted control arm (triggerDecoy=false) stay clean and accurate.
+	if pol.Session.TrustedXFFHops == 0 && mode == processor.ModeShadow && triggerDecoy {
 		ev.ForgedXFFTested = true
 		spoofedIP := pickAllowlistSampleIP(pol.ScannerAllowlist.CIDRs)
 		if spoofedIP == "" {

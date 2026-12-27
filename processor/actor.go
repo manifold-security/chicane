@@ -1016,11 +1016,15 @@ func isBurstPauseAgent(st *SessionTelemetry) bool {
 		return false
 	}
 	burstSum := 0
+	multiReqBursts := 0
 	for _, b := range bursts {
 		burstSum += b
+		if b >= 2 {
+			multiReqBursts++
+		}
 	}
 	meanBurst := float64(burstSum) / float64(len(bursts))
-	if meanBurst < 1.5 {
+	if meanBurst < 1.5 || multiReqBursts < 3 {
 		return false
 	}
 	slices.Sort(bursts)

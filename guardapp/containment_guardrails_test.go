@@ -154,6 +154,33 @@ func TestExportIntelCircuitBreakersAndNewFormats(t *testing.T) {
 	}).Run(&Options{Stdout: &out})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "no IP/CIDR address")
+
+	// Live mode: --format json --allow with include_raw_ip=false in --admin-url is rejected explicitly.
+	out.Reset()
+	err = (&exportIntelCmd{
+		AdminURL:      liveSrv.URL + "/?include_raw_ip=false",
+		Format:        "json",
+		MinConfidence: "high",
+		Allow:         []string{"198.51.100.12"},
+	}).Run(&Options{Stdout: &out})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "include_raw_ip=false")
+
+	// Live mode: nil records array ({}) fails closed instead of overwriting output with empty list.
+	nilRecsSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{}`))
+	}))
+	defer nilRecsSrv.Close()
+	out.Reset()
+	err = (&exportIntelCmd{
+		AdminURL:      nilRecsSrv.URL,
+		Format:        "nftables",
+		MinConfidence: "high",
+		MaxNew:        10,
+	}).Run(&Options{Stdout: &out})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "expected a JSON records array")
 }
 
 func TestAdminDecisionsAllowlistAndMaxBatchGuardrails(t *testing.T) {
@@ -204,14 +231,25 @@ func TestAdminDecisionsAllowlistAndMaxBatchGuardrails(t *testing.T) {
 		assert.Contains(t, allowRec.Body.String(), "allowlisted_ip", blockedInput)
 	}
 
-	// Zoned IPv6 literal in EXTPROC_DECISION_ALLOWLIST_CIDRS fails closed as invalid server config.
-	t.Setenv("EXTPROC_DECISION_ALLOWLIST_CIDRS", "fe80::1%eth0")
-	zonedReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"198.51.100.9","action":"shadow","ttl_seconds":300}]}`))
-	zonedReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
-	zonedRec := httptest.NewRecorder()
-	adminSrv.Handler.ServeHTTP(zonedRec, zonedReq)
-	assert.Equal(t, http.StatusInternalServerError, zonedRec.Code)
-	assert.Contains(t, zonedRec.Body.String(), "invalid_server_config")
+	// Zoned IPv6 literal and comma-only EXTPROC_DECISION_ALLOWLIST_CIDRS fail closed as invalid server config.
+	for _, badAllow := range []string{"fe80::1%eth0", ","} {
+		t.Setenv("EXTPROC_DECISION_ALLOWLIST_CIDRS", badAllow)
+		badReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"198.51.100.9","action":"shadow","ttl_seconds":300}]}`))
+		badReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
+		badRec := httptest.NewRecorder()
+		adminSrv.Handler.ServeHTTP(badRec, badReq)
+		assert.Equal(t, http.StatusInternalServerError, badRec.Code, badAllow)
+		assert.Contains(t, badRec.Body.String(), "invalid_server_config", badAllow)
+	}
+
+	// IPv4-mapped IPv6 supernet (::fffe:0:0/95) blocks IPv4 decisions.
+	t.Setenv("EXTPROC_DECISION_ALLOWLIST_CIDRS", "::fffe:0:0/95")
+	superReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"198.51.100.9","action":"shadow","ttl_seconds":300}]}`))
+	superReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
+	superRec := httptest.NewRecorder()
+	adminSrv.Handler.ServeHTTP(superRec, superReq)
+	assert.Equal(t, http.StatusBadRequest, superRec.Code)
+	assert.Contains(t, superRec.Body.String(), "allowlisted_ip")
 }
 
 func TestVerifyCutoffChecksForgedXFF(t *testing.T) {

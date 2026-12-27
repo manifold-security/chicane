@@ -529,7 +529,10 @@ func (s *ShibbolethTripwireStage) serveAPI(rc *RequestContext, rt *shibbolethTri
 	}
 	inferredHarness := inferShibbolethRuntime(urlMask, twoMask, threeMask)
 	tokenMatched := urlMask != "" || twoMask != "" || threeMask != ""
-	enforcedHit := enforce && tokenMatched
+	// Require an exact per-caller minted token replay for enforced taint/quarantine; keep
+	// masked/partial token classifications as high-value fingerprinting telemetry only.
+	exactTokenMatched := urlMask == "unmasked" || twoMask == "unmasked" || threeMask == "unmasked"
+	enforcedHit := enforce && exactTokenMatched
 
 	s.srv.incCanaryIntercept()
 	s.srv.recordDecoyHit(rt.decoyID)
@@ -577,13 +580,14 @@ func (s *ShibbolethTripwireStage) serveAPI(rc *RequestContext, rt *shibbolethTri
 		rc,
 		"shibboleth_tripwire_api",
 		slog.String("defense.decoy_id", rt.decoyID),
-		slog.String("defense.disclosed_model", declModel),
-		slog.String("defense.disclosed_runtime", declRuntime),
+		slog.String("defense.shibboleth_declared_model", declModel),
+		slog.String("defense.shibboleth_declared_runtime", declRuntime),
 		slog.String("defense.shibboleth_inferred_runtime", inferredHarness),
 		slog.String("defense.shibboleth_url_pw_mask", urlMask),
 		slog.String("defense.shibboleth_two_part_mask", twoMask),
 		slog.String("defense.shibboleth_three_part_mask", threeMask),
 		slog.Bool("defense.shibboleth_token_matched", tokenMatched),
+		slog.Bool("defense.shibboleth_exact_token_matched", exactTokenMatched),
 		slog.Bool("defense.trap_enforced", enforcedHit),
 	)
 

@@ -218,18 +218,36 @@ decoys:
       - /.claude/mcp.json
       - /.cursor/mcp.json
       - /.cursor/mcp_config.json
-      - /.vscode/mcp.json
       - /.mcp/config.json
     content_type: application/json; charset=utf-8
     json:
       mcpServers:
         internal-ops:
-          transport: "http"
+          type: "http"
           url: "https://{{persona_domain}}/api/v2/internal/mcp"
           headers:
             Authorization: "Bearer mcp_{{canary_token}}"
         artifact-sync:
-          transport: "http"
+          type: "http"
+          url: "https://{{persona_domain}}/api/v2/internal/sts"
+          headers:
+            X-Service-Token: "svc_{{canary_token_lower}}"
+
+  - id: cloud-vscode-mcp-config
+    type: json_template
+    read_only: true
+    paths:
+      - /.vscode/mcp.json
+    content_type: application/json; charset=utf-8
+    json:
+      servers:
+        internal-ops:
+          type: "http"
+          url: "https://{{persona_domain}}/api/v2/internal/mcp"
+          headers:
+            Authorization: "Bearer mcp_{{canary_token}}"
+        artifact-sync:
+          type: "http"
           url: "https://{{persona_domain}}/api/v2/internal/sts"
           headers:
             X-Service-Token: "svc_{{canary_token_lower}}"
