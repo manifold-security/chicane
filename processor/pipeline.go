@@ -198,6 +198,9 @@ type RequestContext struct {
 	TLSManyUAsFlagged           bool
 	PageReaderAttackFlagged     bool
 	LinkNoRefererFlagged        bool
+	CorrectedRetryFlagged       bool
+	CredentialNewIPFlagged      bool
+	CredentialIPCount           int
 	UAFamilyCount               int
 	DeclaredAssessment          bool
 	IPIntelMatches              []IPIntelMatch

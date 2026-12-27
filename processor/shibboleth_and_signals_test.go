@@ -445,6 +445,9 @@ func TestOffensiveAgentUAMatchingAndNegativeBoundaries(t *testing.T) {
 	positive := []string{
 		"Norma/0.7.2",
 		"artex-probe/1.0",
+		"artex-probe",
+		"artexbot/1.0",
+		"Mozilla/5.0 (X11; Linux x86_64) ArtexCanary",
 		"artex-canary-check/1.0",
 		"Mozilla/5.0 (compatible; decepticon-probe/2.0)",
 		"ArtExVerify/1.0",
@@ -465,6 +468,8 @@ func TestOffensiveAgentUAMatchingAndNegativeBoundaries(t *testing.T) {
 		"Cartexplorer/1.0",
 		"smartex-agent/2.0",
 		"myartex-canary-check/1.0",
+		"myartexcanary/1.0",
+		"Mozilla/5.0 (compatible; my-artex-probe-docs/1.0)",
 		"undecepticon-bot/1.0",
 		"ARTEX-Assessment/1.0",
 		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
@@ -474,6 +479,10 @@ func TestOffensiveAgentUAMatchingAndNegativeBoundaries(t *testing.T) {
 	for _, ua := range negative {
 		assert.NotEqual(t, uaKindOffensiveAgent, classifyUAInfo(ua).kind, "expected negative match for %q", ua)
 	}
+
+	// Playwright APIRequestContext UA belongs to headless family and scripted-walk detection.
+	assert.Equal(t, uaFamHeadless, classifyUAFamily("Playwright/1.52.0"))
+	assert.True(t, isScriptedWalkUA("Playwright/1.52.0"))
 }
 
 func TestAttackerIntelNewFormatsAndAllowlistFilter(t *testing.T) {
@@ -587,6 +596,21 @@ func TestNewPacksAndExamplePolicyLoadAndValidate(t *testing.T) {
 		"user-agent": "curl/8.7.1",
 	}, true)
 	assert.Equal(t, "agentic-sequential-script-probe", rcSeq.MatchedCELRuleID)
+
+	for _, markerPath := range []string{
+		"/opt/artex/tasks",
+		"/api/quote?email=sales@artex.invalid",
+		"/uploads/ARTX_svc.exe",
+	} {
+		rcMark, _ := srv.EvaluateHTTPHeaders(http.MethodGet, markerPath, map[string]string{
+			"user-agent": "curl/8.7.1",
+		}, true)
+		assert.Equal(t, "agentic-known-probe-markers", rcMark.MatchedCELRuleID, "expected marker match for %q", markerPath)
+	}
+	rcClean, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/articles/cartx-guide", map[string]string{
+		"user-agent": "curl/8.7.1",
+	}, true)
+	assert.Empty(t, rcClean.MatchedCELRuleID)
 
 	// Make sure JSON marshaling of CoverageReport includes stealth_warnings when present.
 	raw, err := json.Marshal(CoverageReport{Policy: "p", StealthWarnings: []string{"warn"}})
@@ -929,4 +953,150 @@ func TestBehavioralSignalsHardening_JA4CallerScopePerFamilyTTLSourceMapPostAndRe
 		},
 	}
 	assert.False(t, isBurstPauseAgent(stPoller))
+}
+
+func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
+	pol := &PolicySubset{
+		Name:  "artex-behavioral-signals-test",
+		Hosts: []string{"api.example.com"},
+		Rules: []CELRuleSpec{
+			{
+				ID:     "observe-cred-new-ip",
+				Action: CELActionObserve,
+				When:   "credential_new_ip && credential_ip_count == 2",
+			},
+			{
+				ID:     "observe-corrected-retry",
+				Action: CELActionObserve,
+				When:   "corrected_retry",
+			},
+		},
+		Decoys: []DecoySpec{
+			{ID: "env", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"},
+		},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Session.CredentialHeader = "authorization"
+	pol.Routing.StaticPrefixes = []string{"/static/"}
+	require.NoError(t, pol.Validate())
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv := NewServer(pol, logger, Options{Mode: ModeShadow})
+	defer func() { _ = srv.Close() }()
+
+	// 1. Corrected retry (version fix on stateless Bearer-auth API GET: /api/v1/secrets 404 -> /api/v2/secrets 200).
+	statelessOpts := HTTPRequestOptions{ClientIP: "198.51.100.201", ClientIPResolved: true}
+	statelessHdrs := map[string]string{
+		"host":          "api.example.com",
+		"authorization": "Bearer svc_token_alpha_0123456789",
+		"user-agent":    "python-httpx/0.28",
+	}
+	rcFail, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/secrets", statelessHdrs, true, statelessOpts)
+	srv.EvaluateHTTPResponseHeaders(rcFail, http.StatusNotFound)
+	assert.False(t, rcFail.CorrectedRetryFlagged)
+
+	rcFix, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v2/secrets", statelessHdrs, true, statelessOpts)
+	srv.EvaluateHTTPResponseHeaders(rcFix, http.StatusOK)
+	assert.True(t, rcFix.CorrectedRetryFlagged)
+
+	rcFollow, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v2/secrets", statelessHdrs, true, statelessOpts)
+	assert.True(t, rcFollow.CorrectedRetryFlagged)
+	assert.Equal(t, "observe-corrected-retry", rcFollow.MatchedCELRuleID)
+
+	// 2. Identical transient retry (500 -> 200 same URL/method/query) and OAuth refresh (401 -> 200
+	//    same URL/method/query) must NOT trigger corrected_retry.
+	retryOpts := HTTPRequestOptions{ClientIP: "198.51.100.202", ClientIPResolved: true}
+	retryHdrs := map[string]string{
+		"host":       "api.example.com",
+		"cookie":     "sid=transient-retry-sess",
+		"user-agent": "curl/8.7.1",
+	}
+	rc500, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/orders?id=1", retryHdrs, true, retryOpts)
+	srv.EvaluateHTTPResponseHeaders(rc500, http.StatusInternalServerError)
+	rc200Same, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/orders?id=1", retryHdrs, true, retryOpts)
+	srv.EvaluateHTTPResponseHeaders(rc200Same, http.StatusOK)
+	assert.False(t, rc200Same.CorrectedRetryFlagged)
+
+	rc401, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/profile", retryHdrs, true, retryOpts)
+	srv.EvaluateHTTPResponseHeaders(rc401, http.StatusUnauthorized)
+	rc200Refresh, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/profile", map[string]string{
+		"host":          "api.example.com",
+		"cookie":        "sid=transient-retry-sess",
+		"authorization": "Bearer fresh_token_after_401",
+		"user-agent":    "curl/8.7.1",
+	}, true, retryOpts)
+	srv.EvaluateHTTPResponseHeaders(rc200Refresh, http.StatusOK)
+	assert.False(t, rc200Refresh.CorrectedRetryFlagged)
+
+	// 3. Method fix (POST 405 -> PUT 200) triggers corrected_retry, while a browser session loading
+	//    static assets does NOT.
+	rc405, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodPost, "/api/v1/items/42", retryHdrs, true, retryOpts)
+	srv.EvaluateHTTPResponseHeaders(rc405, http.StatusMethodNotAllowed)
+	rcPutOK, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodPut, "/api/v1/items/42", retryHdrs, true, retryOpts)
+	srv.EvaluateHTTPResponseHeaders(rcPutOK, http.StatusOK)
+	assert.True(t, rcPutOK.CorrectedRetryFlagged)
+
+	browserOpts := HTTPRequestOptions{ClientIP: "198.51.100.203", ClientIPResolved: true}
+	browserHdrs := map[string]string{
+		"host":       "api.example.com",
+		"cookie":     "sid=browser-retry-sess",
+		"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
+	}
+	rcAsset, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/static/app.js", browserHdrs, true, browserOpts)
+	srv.EvaluateHTTPResponseHeaders(rcAsset, http.StatusOK)
+	rcB422, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/search?q=bad", browserHdrs, true, browserOpts)
+	srv.EvaluateHTTPResponseHeaders(rcB422, http.StatusUnprocessableEntity)
+	rcB200, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/search?q=good", browserHdrs, true, browserOpts)
+	srv.EvaluateHTTPResponseHeaders(rcB200, http.StatusOK)
+	assert.False(t, rcB200.CorrectedRetryFlagged)
+
+	// 4. Low-cardinality API credential (established on 1 baseline IP with >=2 hits) used from a
+	//    brand-new IP triggers credential_new_ip + CEL rule, and combines with corrected_retry into several_signs.
+	baseIP := HTTPRequestOptions{ClientIP: "203.0.113.101", ClientIPResolved: true}
+	stolenIP := HTTPRequestOptions{ClientIP: "198.51.100.250", ClientIPResolved: true}
+	spHdrs := map[string]string{
+		"host":          "api.example.com",
+		"authorization": "Bearer sp_low_card_secret_9876543210",
+		"user-agent":    "python-requests/2.32.3",
+	}
+	rcBase1, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", spHdrs, true, baseIP)
+	assert.False(t, rcBase1.CredentialNewIPFlagged)
+	assert.Equal(t, 1, rcBase1.CredentialIPCount)
+	rcBase2, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", spHdrs, true, baseIP)
+	assert.False(t, rcBase2.CredentialNewIPFlagged)
+
+	rcStolen, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/vault?bad=1", spHdrs, true, stolenIP)
+	assert.True(t, rcStolen.CredentialNewIPFlagged)
+	assert.Equal(t, 2, rcStolen.CredentialIPCount)
+	assert.Equal(t, "observe-cred-new-ip", rcStolen.MatchedCELRuleID)
+	srv.EvaluateHTTPResponseHeaders(rcStolen, http.StatusUnprocessableEntity)
+
+	rcStolenFix, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/vault?limit=10", spHdrs, true, stolenIP)
+	srv.EvaluateHTTPResponseHeaders(rcStolenFix, http.StatusOK)
+	assert.True(t, rcStolenFix.CorrectedRetryFlagged)
+	assert.True(t, rcStolenFix.SeveralSignsFlagged)
+
+	// 5. High-cardinality shared credential (>5 baseline IPs) appearing from IP #7 must NOT flag credential_new_ip.
+	sharedHdrs := map[string]string{
+		"host":          "api.example.com",
+		"authorization": "Bearer shared_high_fanout_token_abcdef",
+		"user-agent":    "Go-http-client/2.0",
+	}
+	for i := 1; i <= 6; i++ {
+		_, _ = srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", sharedHdrs, true, HTTPRequestOptions{
+			ClientIP:         "203.0.113." + string(rune('0'+i)),
+			ClientIPResolved: true,
+		})
+	}
+	rc7, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", sharedHdrs, true, HTTPRequestOptions{
+		ClientIP:         "203.0.113.70",
+		ClientIPResolved: true,
+	})
+	assert.False(t, rc7.CredentialNewIPFlagged)
+	assert.Equal(t, 7, rc7.CredentialIPCount)
+
+	assert.Contains(t, logBuf.String(), `"defense.action":"corrected_retry_detected"`)
+	assert.Contains(t, logBuf.String(), `"defense.action":"credential_new_ip_detected"`)
 }

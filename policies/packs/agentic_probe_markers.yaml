@@ -57,11 +57,16 @@ rules:
     when: >-
       raw_path.size() <= 2048 &&
       (decoded_query.lowerAscii().contains("state=notvalidb64!!") ||
+       raw_path.lowerAscii().contains("/opt/artex") ||
+       decoded_query.lowerAscii().contains("/opt/artex") ||
+       raw_path.lowerAscii().contains("@artex.invalid") ||
+       decoded_query.lowerAscii().contains("@artex.invalid") ||
        raw_path.lowerAscii().contains("artex_write_probe") ||
        raw_path.lowerAscii().contains("artx_persist_ok") ||
        raw_path.lowerAscii().contains("artex_control_marker") ||
        raw_path.lowerAscii().contains("osprobe_") ||
-       raw_path.lowerAscii().contains("hexstrikexsstest123"))
+       raw_path.lowerAscii().contains("hexstrikexsstest123") ||
+       path.lowerAscii().matches(".*/artx[_-][a-z0-9._-]+$"))
 
   - id: agentic-sequential-script-probe
     action: labyrinth

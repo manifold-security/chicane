@@ -81,7 +81,7 @@ var (
 	offensiveAgentUAPrefixes = [...]string{
 		"artex-enrich/", "artex-probe/", "artex-readonly/", "artex-pentest/",
 		"artex-audit/", "artex-verify/", "artex-spawn/", "artex-worker/",
-		"artex-agent", "artex-judge-", "artex-auth-pentest",
+		"artex-agent", "artex-judge-", "artex-auth-pentest", "artexbot/",
 		"norma/", "antifox-enrich/",
 		"hexstrike-http-framework/", "hexstrike-browseragent/",
 		"cyberstrikeai/", "cyberstrikeai-webshell/",
@@ -91,7 +91,8 @@ var (
 	// Unambiguous product-token User-Agent marks from autonomous offensive frameworks,
 	// matched strictly at product-token boundaries so embedded substrings never false-positive.
 	offensiveAgentUASubstrings = [...]string{
-		"spa-api-recon", "scopeweaver", "artex-canary-", "(artex-recon",
+		"spa-api-recon", "scopeweaver", "artex-canary-", "artexcanary",
+		"artex-probe", "artexbot", "(artex-recon",
 		"cyberstrikeai", "hexstrike", "nyxstrike", "blitzstrike",
 		"redamon", "neurosploit", "pensarbot", "pensar-apex",
 		"decepticon-", "pentestcopilot", "pentest-ai", "pentest-harness",
@@ -241,6 +242,8 @@ type SessionTelemetry struct {
 	writeSlots                 *[writeReadbackMaxSlots]writeReadbackSlot
 	writeCount                 int
 	writeReadbackHits          int
+	correctedRetrySlots        *[correctedRetryMaxSlots]correctedRetrySlot
+	correctedRetryCount        int
 	specSeenAt                 float64
 	discoveryMask              uint8
 	discoveryFirstAt           float64

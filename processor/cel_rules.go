@@ -136,6 +136,9 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("tls_many_uas", cel.BoolType),
 		cel.Variable("page_reader_attack", cel.BoolType),
 		cel.Variable("link_no_referer", cel.BoolType),
+		cel.Variable("corrected_retry", cel.BoolType),
+		cel.Variable("credential_new_ip", cel.BoolType),
+		cel.Variable("credential_ip_count", cel.IntType),
 		cel.Variable("ua_family_count", cel.IntType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
@@ -428,6 +431,9 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"tls_many_uas":                  rc.TLSManyUAsFlagged,
 		"page_reader_attack":            rc.PageReaderAttackFlagged,
 		"link_no_referer":               rc.LinkNoRefererFlagged,
+		"corrected_retry":               rc.CorrectedRetryFlagged,
+		"credential_new_ip":             rc.CredentialNewIPFlagged,
+		"credential_ip_count":           int64(rc.CredentialIPCount),
 		"ua_family_count":               int64(rc.UAFamilyCount),
 	}
 }

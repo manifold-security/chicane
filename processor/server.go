@@ -572,6 +572,7 @@ type Server struct {
 	ipUAFamilies             *uaFamilyStore
 	ja4UAFamilies            *uaFamilyStore
 	pageReaders              *pageReaderStore
+	credentialIPs            *credentialIPStore
 	siteLinkGraph            *siteLinkGraph
 	kyaNonces                *ttlCache[string, struct{}]
 
@@ -776,6 +777,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		ipUAFamilies:                newUAFamilyStore(maxUAFamilyTrackerCap, time.Hour),
 		ja4UAFamilies:               newUAFamilyStore(maxUAFamilyTrackerCap, time.Hour),
 		pageReaders:                 newPageReaderStore(maxPageReaderCap, time.Hour),
+		credentialIPs:               newCredentialIPStore(maxCredentialIPTrackerCap, credentialIPTTL),
 		siteLinkGraph:               newSiteLinkGraph(maxSiteLinkGraphEntries),
 		kyaNonces:                   mustNewTTLCache[string, struct{}](maxTrackedKYANonces, kyaNonceTTL),
 		stagedWrites:                make([]*stagedEntry, 0, 64),

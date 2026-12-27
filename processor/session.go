@@ -125,13 +125,18 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	ipMultiToolTriggered := false
 	tlsManyUAsTriggered := false
 	pageReaderAttackTriggered := false
+	credNewIPTriggered := false
 	var observedUAFamCount int
+	var observedCredIPCount int
 	if !rc.IsStatic {
 		ingNowNano := rc.RequestArrivedAt.UnixNano()
 		clientIP := s.clientIPForContext(rc)
 		ipHash := ""
 		if clientIP != "" {
 			ipHash = s.HashIPForDecision(clientIP)
+		}
+		if rc.CredentialHash != "" && ipHash != "" && s.credentialIPs != nil {
+			credNewIPTriggered, observedCredIPCount = s.credentialIPs.Observe(rc.CredentialHash, ipHash, ingNowNano)
 		}
 		if uaFamBit != 0 && ipHash != "" && s.ipUAFamilies != nil {
 			tot, nonBrowser := s.ipUAFamilies.Record(ipHash, uaFamBit, ingNowNano)
@@ -166,6 +171,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 	}
 	rc.UAFamilyCount = observedUAFamCount
+	rc.CredentialIPCount = observedCredIPCount
 	rc.AttestedGoJA4 = isKnownGoJA4(attestedJA4, s.pol.Session.GoTLSJA4C)
 	rc.TLSNameMismatch = detectTLSNameMismatch(attestedJA4, ua, s.pol.Session.GoTLSJA4C)
 	rc.HandmadeMozillaUA = isHandmadeMozillaUA(ua)
@@ -245,6 +251,14 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 				}
 			}
 		}
+		if credNewIPTriggered {
+			if first, sev, _ := tel.recordMediumSignal(mediumSignalCredentialNewIP, nowSec); first {
+				triggeredMedSignals = append(triggeredMedSignals, mediumSignalCredentialNewIP.String())
+				if sev {
+					severalJustFired = true
+				}
+			}
+		}
 		syncBehavioralFlags(rc, tel)
 		anomalies.severalSigns = tel.SeveralSignsFlagged
 		if severalJustFired {
@@ -270,6 +284,13 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 		for _, sigName := range triggeredMedSignals {
 			s.incBehavioralSignal(sigName)
+			if sigName == mediumSignalCredentialNewIP.String() {
+				s.logTelemetry(
+					rc,
+					"credential_new_ip_detected",
+					slog.Int("defense.credential_ip_count", rc.CredentialIPCount),
+				)
+			}
 		}
 		if severalJustFired {
 			s.incSeveralSignsAlert()
@@ -351,6 +372,14 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if pageReaderAttackTriggered {
 		if first, sev, _ := tel.recordMediumSignal(mediumSignalPageReaderPlusAttack, nowSec); first {
 			triggeredMedSignals = append(triggeredMedSignals, mediumSignalPageReaderPlusAttack.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
+	}
+	if credNewIPTriggered {
+		if first, sev, _ := tel.recordMediumSignal(mediumSignalCredentialNewIP, nowSec); first {
+			triggeredMedSignals = append(triggeredMedSignals, mediumSignalCredentialNewIP.String())
 			if sev {
 				severalJustFired = true
 			}
@@ -471,6 +500,13 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	}
 	for _, sigName := range triggeredMedSignals {
 		s.incBehavioralSignal(sigName)
+		if sigName == mediumSignalCredentialNewIP.String() {
+			s.logTelemetry(
+				rc,
+				"credential_new_ip_detected",
+				slog.Int("defense.credential_ip_count", rc.CredentialIPCount),
+			)
+		}
 	}
 	if severalJustFired {
 		s.incSeveralSignsAlert()
