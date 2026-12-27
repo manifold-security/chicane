@@ -88,8 +88,9 @@ type queuedClusterSnapshot struct {
 // behind admission + worker-side dispatch rate limiters, separate in-flight/cooldown dedup tracking,
 // an hourly Denial-of-Wallet budget, and a circuit breaker.
 type AsyncDecisionStage struct {
-	srv             *Server
-	ch              chan queuedClusterSnapshot
+	srv                   *Server
+	skipVerifiedProviders map[string]struct{}
+	ch                    chan queuedClusterSnapshot
 	admitLimiter    *rate.Limiter
 	dispatchLimiter *rate.Limiter
 	mu              sync.Mutex
@@ -128,9 +129,19 @@ func NewAsyncDecisionStageWithBudget(srv *Server, eval AsyncEvaluator, rps rate.
 			return err == nil || (errors.Is(err, context.Canceled) && ctx.Err() != nil)
 		},
 	})
+	var skipProvs map[string]struct{}
+	if srv != nil && srv.pol != nil && len(srv.pol.Thresholds.AsyncEvalSkipVerifiedProviders) > 0 {
+		skipProvs = make(map[string]struct{}, len(srv.pol.Thresholds.AsyncEvalSkipVerifiedProviders))
+		for _, prov := range srv.pol.Thresholds.AsyncEvalSkipVerifiedProviders {
+			if norm := strings.ToLower(strings.TrimSpace(prov)); norm != "" {
+				skipProvs[norm] = struct{}{}
+			}
+		}
+	}
 	st := &AsyncDecisionStage{
-		srv:             srv,
-		ch:              make(chan queuedClusterSnapshot, 512),
+		srv:                   srv,
+		skipVerifiedProviders: skipProvs,
+		ch:                    make(chan queuedClusterSnapshot, 512),
 		admitLimiter:    rate.NewLimiter(rps, burst),
 		dispatchLimiter: rate.NewLimiter(rps, burst),
 		inFlight:        make(map[string]uint64),
@@ -283,7 +294,7 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 	if rc.Actor.Class == ActorAIAgent {
 		return true
 	}
-	if rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions {
+	if rc.SessionSawWrite || (rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions) {
 		return true
 	}
 	if rc.ProtectedRoute != "" || rc.EntityHold || rc.SuspiciousPath || rc.UploadSuspicious || rc.SSRFSuspicious || rc.urlOverLimit {
@@ -321,6 +332,31 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.DeclaredAssessment
 }
 
+// matchesOnlySkipVerifiedProviders reports whether rc has at least one active IP-intel match
+// and EVERY active match belongs strictly to a non-swarm, non-proxy provider listed in skipSet.
+// Matching happens exclusively on IP-verified ip_intel matches (never User-Agent alone) and
+// fails closed whenever an IP overlaps with an unlisted provider (e.g. cloud agent egress),
+// known_swarm, or proxy feed.
+func matchesOnlySkipVerifiedProviders(rc *RequestContext, skipSet map[string]struct{}) bool {
+	if rc == nil || len(skipSet) == 0 || len(rc.IPIntelMatches) == 0 {
+		return false
+	}
+	for _, m := range rc.IPIntelMatches {
+		cat := normalizeIPIntelCategory(m.Category)
+		if cat == IPIntelCategoryKnownSwarm || cat == IPIntelCategoryProxy {
+			return false
+		}
+		prov := strings.ToLower(strings.TrimSpace(m.Provider))
+		if prov == "" {
+			return false
+		}
+		if _, ok := skipSet[prov]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
 	// Skip static assets and confirmed humans unless same-JA4 concurrent swarm breadth is elevated
 	// on a cookie-bound session (catching Strix-style parallel Playwright fleets sharing one
@@ -333,8 +369,13 @@ func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
 	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || (isConfirmedHuman && !ja4SwarmElevated) || rc.DynamicCount < 3 {
 		return
 	}
-	if s.srv != nil && s.srv.pol != nil && s.srv.pol.Thresholds.AsyncEvalRequireSignal && !hasAsyncEvalSignal(rc, nowMs) {
-		return
+	if s.srv != nil && s.srv.pol != nil {
+		if s.srv.pol.Thresholds.AsyncEvalRequireSignal && !hasAsyncEvalSignal(rc, nowMs) {
+			return
+		}
+		if len(s.skipVerifiedProviders) > 0 && matchesOnlySkipVerifiedProviders(rc, s.skipVerifiedProviders) && !hasAsyncEvalSignal(rc, nowMs) {
+			return
+		}
 	}
 	bucketKey := ""
 	advisoryOnly := false

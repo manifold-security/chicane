@@ -239,8 +239,9 @@ func (o OptionalString) MarshalJSON() ([]byte, error) {
 
 // PolicyThresholds loads per-policy runtime risk thresholds from top-level `thresholds:`.
 type PolicyThresholds struct {
-	Tier2Confirm           *float64 `json:"tier2_confirm,omitempty"`
-	AsyncEvalRequireSignal bool     `json:"async_eval_require_signal,omitempty"`
+	Tier2Confirm                   *float64 `json:"tier2_confirm,omitempty"`
+	AsyncEvalRequireSignal         bool     `json:"async_eval_require_signal,omitempty"`
+	AsyncEvalSkipVerifiedProviders []string `json:"async_eval_skip_verified_providers,omitempty"`
 }
 
 // StructuredRubricSpec models a structured rubric entry under `structured_rubrics` in a site policy YAML.

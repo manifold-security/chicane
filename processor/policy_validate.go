@@ -488,6 +488,14 @@ func (p *PolicySubset) Validate() error {
 			return fmt.Errorf("thresholds.tier2_confirm %v must be in (0.0, 1.0]", tc)
 		}
 	}
+	if len(p.Thresholds.AsyncEvalSkipVerifiedProviders) > 64 {
+		return fmt.Errorf("thresholds.async_eval_skip_verified_providers has %d entries (max 64)", len(p.Thresholds.AsyncEvalSkipVerifiedProviders))
+	}
+	for i, prov := range p.Thresholds.AsyncEvalSkipVerifiedProviders {
+		if strings.TrimSpace(prov) == "" {
+			return fmt.Errorf("thresholds.async_eval_skip_verified_providers[%d] must be a non-empty provider ID", i)
+		}
+	}
 	if err := validateEntityGraphConfig(&p.EntityGraph); err != nil {
 		return err
 	}

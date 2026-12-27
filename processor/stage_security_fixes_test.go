@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -678,6 +679,198 @@ func TestAsyncDecisionStageRequireSignalSkipsBenignReadOnlyCrawlers(t *testing.T
 		evalDefault.mu.Lock()
 		defer evalDefault.mu.Unlock()
 		return len(evalDefault.times) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
+func TestAsyncDecisionStageSkipVerifiedProviders(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	// 1. YAML decoding accepts string list and rejects null list, null elements, and empty strings.
+	var parsed PolicySubset
+	must.NoError(parsePolicyYAML([]byte("name: skip-prov\nthresholds:\n  async_eval_skip_verified_providers:\n    - openai.user\n    - google.common-crawlers\n"), &parsed, false))
+	is.Equal([]string{"openai.user", "google.common-crawlers"}, parsed.Thresholds.AsyncEvalSkipVerifiedProviders)
+
+	var badNull PolicySubset
+	must.Error(parsePolicyYAML([]byte("name: bad\nthresholds:\n  async_eval_skip_verified_providers: null\n"), &badNull, false))
+
+	var badElem PolicySubset
+	must.Error(parsePolicyYAML([]byte("name: bad\nthresholds:\n  async_eval_skip_verified_providers: [\"openai.user\", null]\n"), &badElem, false))
+
+	polBlank := newStageFixTestPolicy(t, false)
+	polBlank.Thresholds.AsyncEvalSkipVerifiedProviders = []string{"openai.user", "  "}
+	must.Error(polBlank.Validate())
+
+	// 2. Clean read-only verified providers skip Tier-2, while unverified IPs, spoofed UAs,
+	//    overlapping unlisted agent/swarm feeds, and flagged verified-provider requests DO enqueue.
+	pol := newStageFixTestPolicy(t, false)
+	pol.Thresholds.AsyncEvalSkipVerifiedProviders = []string{"openai.user", "google.common-crawlers"}
+	must.NoError(pol.Validate())
+
+	eval := &pacingCaptureEvaluator{}
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{
+		Mode:               ModeShadow,
+		Evaluator:          eval,
+		AsyncEvalRateLimit: rate.Limit(100),
+		AsyncEvalBurst:     10,
+	})
+	t.Cleanup(func() { _ = srv.Close() })
+	stage := srv.asyncStage
+	must.NotNil(stage)
+
+	// Skipped: clean read-only verified openai.user.
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:               "verified-openai-clean",
+		Method:                    http.MethodGet,
+		Path:                      "/blog/post-1",
+		DynamicCount:              4,
+		Headers:                   map[string]string{"user-agent": "ChatGPT-User/1.0"},
+		Actor:                     ActorVerdict{Class: ActorClassicScript, Confidence: 0.86},
+		IPIntelVerifiedAIProvider: true,
+		IPIntelCategory:           IPIntelCategoryAIProviderEgress,
+		IPIntelProvider:           "openai.user",
+		IPIntelMatches: []IPIntelMatch{
+			{Category: IPIntelCategoryAIProviderEgress, Provider: "openai.user", Group: "openai.user"},
+		},
+	})
+
+	// Skipped: clean read-only verified google.common-crawlers (Category=custom).
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:     "verified-google-clean",
+		Method:          http.MethodGet,
+		Path:            "/incidents",
+		DynamicCount:    4,
+		Headers:         map[string]string{"user-agent": "Googlebot/2.1"},
+		Actor:           ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+		IPIntelCategory: IPIntelCategoryCustom,
+		IPIntelProvider: "google.common-crawlers",
+		IPIntelMatches: []IPIntelMatch{
+			{Category: IPIntelCategoryCustom, Provider: "google.common-crawlers", Group: "google.common-crawlers"},
+		},
+	})
+
+	// Evaluated #1: unverified IP spoofing ChatGPT-User/1.0 (no IPIntelMatches).
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:        "spoofed-ua-unverified",
+		Method:             http.MethodGet,
+		Path:               "/blog/post-1",
+		DynamicCount:       4,
+		Headers:            map[string]string{"user-agent": "ChatGPT-User/1.0"},
+		Actor:              ActorVerdict{Class: ActorClassicScript, Confidence: 0.90},
+		IPIntelSpoofedAIUA: true,
+	})
+
+	// Evaluated #2: unverified slow-recon reader (no IPIntelMatches).
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:  "unverified-recon",
+		Method:       http.MethodGet,
+		Path:         "/pricing",
+		DynamicCount: 4,
+		Headers:      map[string]string{"user-agent": "python-httpx/0.28"},
+		Actor:        ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+	})
+
+	// Evaluated #3: IP overlapping verified google.common-crawlers AND unlisted google.agent (fail-closed).
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:     "overlap-google-agent",
+		Method:          http.MethodGet,
+		Path:            "/incidents",
+		DynamicCount:    4,
+		Headers:         map[string]string{"user-agent": "Googlebot/2.1"},
+		Actor:           ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+		IPIntelCategory: IPIntelCategoryAIProviderEgress,
+		IPIntelProvider: "google.agent",
+		IPIntelMatches: []IPIntelMatch{
+			{Category: IPIntelCategoryCustom, Provider: "google.common-crawlers"},
+			{Category: IPIntelCategoryAIProviderEgress, Provider: "google.agent"},
+		},
+	})
+
+	// Evaluated #4: verified openai.user sending a POST write.
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:               "verified-openai-post",
+		Method:                    http.MethodPost,
+		Path:                      "/api/forms/contact",
+		DynamicCount:              4,
+		Headers:                   map[string]string{"user-agent": "ChatGPT-User/1.0"},
+		Actor:                     ActorVerdict{Class: ActorClassicScript, Confidence: 0.86},
+		IPIntelVerifiedAIProvider: true,
+		IPIntelCategory:           IPIntelCategoryAIProviderEgress,
+		IPIntelProvider:           "openai.user",
+		IPIntelMatches: []IPIntelMatch{
+			{Category: IPIntelCategoryAIProviderEgress, Provider: "openai.user"},
+		},
+	})
+
+	// Evaluated #5: verified openai.user hitting a suspicious path.
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:               "verified-openai-suspicious",
+		Method:                    http.MethodGet,
+		Path:                      "/.env",
+		DynamicCount:              4,
+		Headers:                   map[string]string{"user-agent": "ChatGPT-User/1.0"},
+		Actor:                     ActorVerdict{Class: ActorClassicScript, Confidence: 0.86},
+		SuspiciousPath:            true,
+		IPIntelVerifiedAIProvider: true,
+		IPIntelCategory:           IPIntelCategoryAIProviderEgress,
+		IPIntelProvider:           "openai.user",
+		IPIntelMatches: []IPIntelMatch{
+			{Category: IPIntelCategoryAIProviderEgress, Provider: "openai.user"},
+		},
+	})
+
+	must.Eventually(func() bool {
+		eval.mu.Lock()
+		defer eval.mu.Unlock()
+		return len(eval.times) == 5
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	eval.mu.Lock()
+	gotCalls := len(eval.times)
+	eval.mu.Unlock()
+	is.Equal(5, gotCalls, "only unflagged read-only verified providers should skip Tier-2")
+
+	// 3. End-to-end session write retention: a verified provider that sends GET #1, POST #2
+	//    (below DynamicCount >= 3), then clean GET #3 MUST be evaluated on GET #3 because
+	//    SessionTelemetry.SawWrite retains the earlier write across the session.
+	e2ePol := newStageFixTestPolicy(t, false)
+	e2ePol.Thresholds.AsyncEvalSkipVerifiedProviders = []string{"openai.user"}
+	must.NoError(e2ePol.Validate())
+	ipStore, ipErr := NewPrefixIPClassifier("test-ai-providers", []PrefixIntelEntry{
+		{
+			Prefix: netip.MustParsePrefix("198.51.100.50/32"),
+			Match: IPIntelMatch{
+				Category: IPIntelCategoryAIProviderEgress,
+				Group:    "openai.user",
+				Provider: "openai.user",
+			},
+		},
+	})
+	must.NoError(ipErr)
+	e2eEval := &pacingCaptureEvaluator{}
+	e2eSrv := NewServer(e2ePol, slog.New(slog.DiscardHandler), Options{
+		Mode:               ModeShadow,
+		Evaluator:          e2eEval,
+		IPClassifiers:      []IPClassifier{ipStore},
+		AsyncEvalRateLimit: rate.Limit(100),
+		AsyncEvalBurst:     10,
+	})
+	t.Cleanup(func() { _ = e2eSrv.Close() })
+
+	e2eOpts := HTTPRequestOptions{ClientIP: "198.51.100.50", ClientIPResolved: true}
+	e2eHdrs := map[string]string{
+		"cookie":     "sid=verified-writer-sess",
+		"user-agent": "ChatGPT-User/1.0",
+	}
+	_, _ = e2eSrv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/", e2eHdrs, true, e2eOpts)
+	_, _ = e2eSrv.EvaluateHTTPHeadersWithOptions(http.MethodPost, "/submit", e2eHdrs, true, e2eOpts)
+	rc3, _ := e2eSrv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/blog", e2eHdrs, true, e2eOpts)
+	is.True(rc3.SessionSawWrite, "earlier POST must set SessionSawWrite on subsequent GET")
+	must.Eventually(func() bool {
+		e2eEval.mu.Lock()
+		defer e2eEval.mu.Unlock()
+		return len(e2eEval.times) == 1
 	}, 2*time.Second, 10*time.Millisecond)
 }
 

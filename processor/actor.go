@@ -200,6 +200,7 @@ type SessionTelemetry struct {
 	LastSeen                   float64
 	StaticCount                int
 	DynamicCount               int
+	SawWrite                   bool
 	SecFetchCount              int
 	FormRendered               bool
 	FormExpiresAt              time.Time

@@ -275,8 +275,12 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 			rc.samplePathSnap[0] = sampleEntry
 			rc.SamplePaths = rc.samplePathSnap[:1]
 		}
+		if rc.Method != "" && rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions {
+			tel.SawWrite = true
+		}
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
+		rc.SessionSawWrite = tel.SawWrite
 		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 		for _, sigName := range triggeredMedSignals {
 			s.incBehavioralSignal(sigName)
@@ -439,8 +443,12 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 			rc.SamplePaths = rc.samplePathSnap[:1]
 		}
 	}
+	if rc.Method != "" && rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions {
+		tel.SawWrite = true
+	}
 	rc.StaticCount = tel.StaticCount
 	rc.DynamicCount = tel.DynamicCount
+	rc.SessionSawWrite = tel.SawWrite
 	rc.FormRendered = tel.FormRendered
 	rc.FormExpiresAt = tel.FormExpiresAt
 	rc.CanaryTripped = tel.CanaryTripped

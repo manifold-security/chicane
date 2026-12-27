@@ -257,13 +257,14 @@ var (
 		"viewer_scheme":                 {},
 	}
 	allowedThresholdsKeys = map[string]struct{}{
-		"tier1_elevate":             {},
-		"tier1_hold":                {},
-		"tier2_confirm":             {},
-		"async_eval_require_signal": {},
-		"simhash_max_hamming":       {},
-		"cluster_min_accounts":      {},
-		"correlator_workers":        {},
+		"tier1_elevate":                      {},
+		"tier1_hold":                         {},
+		"tier2_confirm":                      {},
+		"async_eval_require_signal":          {},
+		"async_eval_skip_verified_providers": {},
+		"simhash_max_hamming":                {},
+		"cluster_min_accounts":               {},
+		"correlator_workers":                 {},
 	}
 	allowedStructuredRubricEntryKeys = map[string]struct{}{
 		"type":         {},
@@ -819,6 +820,24 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				var reqSigVal bool
 				if err := json.Unmarshal(rawReqSig, &reqSigVal); err != nil {
 					return fmt.Errorf("decode site policy thresholds.async_eval_require_signal: %w", err)
+				}
+			}
+			if rawSkipProv, hasSkipProv := thObj["async_eval_skip_verified_providers"]; hasSkipProv {
+				if string(bytes.TrimSpace(rawSkipProv)) == "null" {
+					return errors.New("site policy thresholds.async_eval_skip_verified_providers must be an array of strings, not null")
+				}
+				var rawElems []json.RawMessage
+				if err := json.Unmarshal(rawSkipProv, &rawElems); err != nil {
+					return fmt.Errorf("decode site policy thresholds.async_eval_skip_verified_providers: %w", err)
+				}
+				for i, elem := range rawElems {
+					if string(bytes.TrimSpace(elem)) == "null" {
+						return fmt.Errorf("site policy thresholds.async_eval_skip_verified_providers[%d] must be a string, not null", i)
+					}
+					var sVal string
+					if err := json.Unmarshal(elem, &sVal); err != nil {
+						return fmt.Errorf("decode site policy thresholds.async_eval_skip_verified_providers[%d]: %w", i, err)
+					}
 				}
 			}
 		}

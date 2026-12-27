@@ -430,6 +430,12 @@
         "async_eval_require_signal": {
           "type": "boolean",
           "description": "When true, require at least one corroborating write, taint, trap, or behavioral anomaly signal before enqueueing a session for Tier-2 async LLM evaluation, skipping clean read-only browsing and crawler sessions."
+        },
+        "async_eval_skip_verified_providers": {
+          "type": "array",
+          "maxItems": 64,
+          "items": { "type": "string", "minLength": 1 },
+          "description": "Optional list of IP-verified ip_intel provider IDs (e.g. openai.gptbot, openai.user, perplexity.bot, google.common-crawlers) whose clean read-only sessions without any corroborating write, taint, trap, or behavioral anomaly signal skip Tier-2 async LLM evaluation. Never matches User-Agent alone and fails closed if the IP also matches an unlisted provider, known_swarm, or proxy."
         }
       }
     },
