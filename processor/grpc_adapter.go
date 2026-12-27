@@ -96,19 +96,19 @@ func (s *Server) processStream(
 				dec := s.evaluateBufferedBody(rc, false, false)
 				s.metrics.durBody.Observe(time.Since(start).Seconds())
 				if dec.Kind == DecisionImmediate {
-					s.recordRequestDisposition(rc, true)
 					if err := s.sendImmediate(stream, rc, dec.ImmediateResponse); err != nil {
 						return fmt.Errorf("send request_trailers immediate: %w", err)
 					}
+					s.recordRequestDisposition(rc, true)
 					return nil
 				}
-				s.recordRequestDisposition(rc, false)
 			}
 			if err := stream.Send(&extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_RequestTrailers{RequestTrailers: &extprocv3.TrailersResponse{}},
 			}); err != nil {
 				return fmt.Errorf("send request_trailers: %w", err)
 			}
+			s.recordRequestDisposition(rc, false)
 		case *extprocv3.ProcessingRequest_ResponseTrailers:
 			if err := stream.Send(&extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_ResponseTrailers{ResponseTrailers: &extprocv3.TrailersResponse{}},
@@ -169,8 +169,11 @@ func (s *Server) handleRequestHeaders(
 			}
 			if !rc.KYAVerified {
 				if dec := s.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind == DecisionImmediate {
-					s.recordRequestDisposition(rc, true)
-					return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
+					err := s.sendImmediate(stream, rc, dec.ImmediateResponse)
+					if err == nil {
+						s.recordRequestDisposition(rc, true)
+					}
+					return true, err
 				}
 			}
 		}
@@ -183,8 +186,11 @@ func (s *Server) handleRequestHeaders(
 		if rc.ScannerAllowlisted && s.debugHeaders {
 			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
 		}
-		s.recordRequestDisposition(rc, false)
-		return false, stream.Send(continueHeadersMutation(staticHdrMut, s.baseRemoveHeaders(true)))
+		err := stream.Send(continueHeadersMutation(staticHdrMut, s.baseRemoveHeaders(true)))
+		if err == nil {
+			s.recordRequestDisposition(rc, false)
+		}
+		return false, err
 	}
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
 		s.recordOriginVerifyFailure()
@@ -200,22 +206,31 @@ func (s *Server) handleRequestHeaders(
 		}
 		switch dec.Kind {
 		case DecisionImmediate:
-			s.recordRequestDisposition(rc, true)
-			return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
+			err := s.sendImmediate(stream, rc, dec.ImmediateResponse)
+			if err == nil {
+				s.recordRequestDisposition(rc, true)
+			}
+			return true, err
 		case DecisionBypass:
 			if s.pol.DecoyVHost.Enabled {
-				s.recordRequestDisposition(rc, true)
-				return true, stream.Send(s.immediateResponse(
+				err := stream.Send(s.immediateResponse(
 					typev3.StatusCode_NoContent,
 					"",
 					nil,
 					map[string]string{"cache-control": "no-store"},
 					nil,
 				))
+				if err == nil {
+					s.recordRequestDisposition(rc, true)
+				}
+				return true, err
 			}
-			s.recordRequestDisposition(rc, false)
 			merged := mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
-			return false, stream.Send(continueHeadersMutation(merged, reqRemoveHdrs))
+			err := stream.Send(continueHeadersMutation(merged, reqRemoveHdrs))
+			if err == nil {
+				s.recordRequestDisposition(rc, false)
+			}
+			return false, err
 		default:
 			if len(dec.HeaderMutation) > 0 {
 				reqHeaderMut = mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
@@ -238,12 +253,18 @@ func (s *Server) handleRequestHeaders(
 			dec := stage.OnRequestBody(rc)
 			switch dec.Kind {
 			case DecisionImmediate:
-				s.recordRequestDisposition(rc, true)
-				return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
+				err := s.sendImmediate(stream, rc, dec.ImmediateResponse)
+				if err == nil {
+					s.recordRequestDisposition(rc, true)
+				}
+				return true, err
 			case DecisionBypass:
-				s.recordRequestDisposition(rc, false)
 				merged := mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
-				return false, stream.Send(continueHeadersMutation(merged, reqRemoveHdrs))
+				err := stream.Send(continueHeadersMutation(merged, reqRemoveHdrs))
+				if err == nil {
+					s.recordRequestDisposition(rc, false)
+				}
+				return false, err
 			default:
 				if len(dec.HeaderMutation) > 0 {
 					reqHeaderMut = mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
@@ -275,10 +296,11 @@ func (s *Server) handleRequestHeaders(
 			}
 		}
 	}
-	if !willInspectBody {
+	err := stream.Send(resp)
+	if err == nil && !willInspectBody {
 		s.recordRequestDisposition(rc, false)
 	}
-	return false, stream.Send(resp)
+	return false, err
 }
 
 func (s *Server) handleRequestBodyChunk(
@@ -287,10 +309,13 @@ func (s *Server) handleRequestBodyChunk(
 	bodyMsg *extprocv3.HttpBody,
 ) (bool, error) {
 	if rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
-		s.recordRequestDisposition(rc, false)
-		return false, stream.Send(&extprocv3.ProcessingResponse{
+		err := stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 		})
+		if err == nil {
+			s.recordRequestDisposition(rc, false)
+		}
+		return false, err
 	}
 
 	chunk := bodyMsg.GetBody()
@@ -317,15 +342,20 @@ func (s *Server) handleRequestBodyChunk(
 	dec := s.evaluateBufferedBody(rc, true, true)
 	switch dec.Kind {
 	case DecisionImmediate:
-		s.recordRequestDisposition(rc, true)
-		return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
+		err := s.sendImmediate(stream, rc, dec.ImmediateResponse)
+		if err == nil {
+			s.recordRequestDisposition(rc, true)
+		}
+		return true, err
 	case DecisionBypass:
-		s.recordRequestDisposition(rc, false)
-		return false, stream.Send(&extprocv3.ProcessingResponse{
+		err := stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 		})
+		if err == nil {
+			s.recordRequestDisposition(rc, false)
+		}
+		return false, err
 	case DecisionMutateBody:
-		s.recordRequestDisposition(rc, false)
 		common := &extprocv3.CommonResponse{
 			BodyMutation: &extprocv3.BodyMutation{
 				Mutation: &extprocv3.BodyMutation_Body{Body: dec.MutatedBody},
@@ -334,15 +364,18 @@ func (s *Server) handleRequestBodyChunk(
 		// Envoy validates Content-Length against the rewritten buffered body.
 		headers := mergeHeaderMaps(dec.HeaderMutation, map[string]string{"content-length": strconv.Itoa(len(dec.MutatedBody))})
 		common.HeaderMutation = buildOverwriteHeaderMutation(headers, nil)
-		return false, stream.Send(&extprocv3.ProcessingResponse{
+		err := stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{
 				RequestBody: &extprocv3.BodyResponse{Response: common},
 			},
 		})
+		if err == nil {
+			s.recordRequestDisposition(rc, false)
+		}
+		return false, err
 	}
-	s.recordRequestDisposition(rc, false)
 	if len(dec.HeaderMutation) > 0 {
-		return false, stream.Send(&extprocv3.ProcessingResponse{
+		err := stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{
 				RequestBody: &extprocv3.BodyResponse{
 					Response: &extprocv3.CommonResponse{
@@ -351,10 +384,18 @@ func (s *Server) handleRequestBodyChunk(
 				},
 			},
 		})
+		if err == nil {
+			s.recordRequestDisposition(rc, false)
+		}
+		return false, err
 	}
-	return false, stream.Send(&extprocv3.ProcessingResponse{
+	err := stream.Send(&extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 	})
+	if err == nil {
+		s.recordRequestDisposition(rc, false)
+	}
+	return false, err
 }
 
 func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, allowHeaderMutation bool) Decision {

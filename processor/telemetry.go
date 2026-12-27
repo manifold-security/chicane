@@ -351,10 +351,17 @@ func (s *Server) recordRequestDisposition(rc *RequestContext, immediate bool) {
 		s.metrics.incDisposition("contained_phantom")
 	case rc.ShadowRouted:
 		s.metrics.incDisposition("contained_shadow")
-	default:
+	case rc.DeceptionResponse || rc.CanaryTripped:
 		s.metrics.incDisposition("contained_decoy")
+	default:
+		s.metrics.incDisposition("contained_reject")
 	}
-	if rc.IsProtected && rc.ProtectedRoute != "" {
+	// On graphql_mutations_only routes, IsProtected is provisional until the buffered body is
+	// evaluated and confirmed non-read-only; avoid counting header-phase blocks on queries as
+	// prevented mutations.
+	confirmedMutation := rc.IsProtected && rc.ProtectedRoute != "" &&
+		(!rc.GraphQLMutationsOnly || (rc.BodyEvaluated && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) != graphqlReadOnly))
+	if confirmedMutation {
 		s.metrics.incOriginMutationPrevented(rc.ProtectedRoute)
 	}
 }

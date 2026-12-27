@@ -528,10 +528,8 @@ func (s *Server) isLocallyShadowed(sessionHash string) bool {
 	if _, ok := s.shadowed.Get(sessionHash); ok {
 		return true
 	}
-	if s.voidedSessions != nil {
-		if _, voided := s.voidedSessions.Get(sessionHash); voided {
-			return true
-		}
+	if s.isVoidedSession(sessionHash) {
+		return true
 	}
 	return false
 }
@@ -547,10 +545,8 @@ func (s *Server) isShadowed(sessionHash string) bool {
 		}
 		return true
 	}
-	if s.voidedSessions != nil {
-		if _, voided := s.voidedSessions.Get(sessionHash); voided {
-			return true
-		}
+	if s.isVoidedSession(sessionHash) {
+		return true
 	}
 	if val, ok := s.redis.Get(s.redisKey("shadow:" + sessionHash)); ok && val == "1" {
 		s.markShadowed(sessionHash)

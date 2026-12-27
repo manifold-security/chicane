@@ -156,7 +156,7 @@ decoys:
 		assert.False(t, rcBenign.PhantomRouted)
 	})
 
-	t.Run("cookieless session without credential falls back safely to ActionShadow", func(t *testing.T) {
+	t.Run("cookieless session even with credential falls back safely to ActionShadow without credential phantom", func(t *testing.T) {
 		t.Parallel()
 		pol, err := ParsePolicyBytes([]byte(`
 name: phantom-async-cookieless
@@ -164,6 +164,7 @@ hosts: ["app.example.test"]
 session:
   cookie_name: sid
   hash_salt: 0123456789abcdef0123456789abcdef
+  credential_header: Authorization
 routing:
   protected_writes:
     - method: POST
@@ -190,9 +191,10 @@ phantom_origin:
 		})
 		t.Cleanup(func() { _ = srv.Close() })
 
-		// Cookieless script traffic (no cookie, no credential).
+		// Cookieless script traffic behind shared NAT with a credential header.
 		hdrs := map[string]string{
 			"user-agent":      "curl/8.7.1",
+			"authorization":   "Bearer sk-live-shared-nat-peer-token",
 			"x-forwarded-for": "198.51.100.55",
 		}
 		for _, p := range []string{"/a", "/b", "/c"} {
@@ -205,7 +207,8 @@ phantom_origin:
 			t.Fatal("timed out waiting for async evaluator call")
 		}
 
-		// Session is shadowed on protected writes, NOT phantom-cut-off on GET (NAT-safe).
+		// Session is shadowed on protected writes, NOT phantom-cut-off on GET (NAT-safe),
+		// and the credential on the cookieless request is NOT placed into ScopeCredential phantom.
 		require.Eventually(t, func() bool {
 			rc, dec := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/v1/orders", hdrs, true)
 			return dec.Action == HTTPActionImmediate && rc.ShadowRouted
@@ -214,6 +217,42 @@ phantom_origin:
 		rcGet, decGet := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/public", hdrs, true)
 		assert.Equal(t, HTTPActionContinue, decGet.Action)
 		assert.False(t, rcGet.PhantomRouted)
+
+		peerHdrs := map[string]string{
+			"user-agent":      "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+			"authorization":   "Bearer sk-live-shared-nat-peer-token",
+			"x-forwarded-for": "203.0.113.99",
+		}
+		rcPeer, decPeer := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/public", peerHdrs, true)
+		assert.Equal(t, HTTPActionContinue, decPeer.Action)
+		assert.False(t, rcPeer.PhantomRouted)
+	})
+
+	t.Run("voidSessionWithTTL honors short phantom TTL expiry", func(t *testing.T) {
+		t.Parallel()
+		pol, err := ParsePolicyBytes([]byte(`
+name: phantom-void-ttl
+hosts: ["app.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /api/v1/orders
+      require_form_render: false
+`))
+		require.NoError(t, err)
+		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		t.Cleanup(func() { _ = srv.Close() })
+
+		srv.voidSessionWithTTL("sess-short-ttl", "test", 40*time.Millisecond)
+		assert.True(t, srv.isVoidedSession("sess-short-ttl"))
+		assert.False(t, srv.stageWriteIfActive("sess-short-ttl", "/api/v1/orders"))
+		require.Eventually(t, func() bool {
+			return !srv.isVoidedSession("sess-short-ttl")
+		}, time.Second, 15*time.Millisecond)
+		assert.True(t, srv.stageWriteIfActive("sess-short-ttl", "/api/v1/orders"))
 	})
 }
 
@@ -324,4 +363,58 @@ decoys:
 	assert.Contains(t, scrapeBlock, `extproc_request_dispositions_total{disposition="origin_pass",policy="uptime-metrics-site"} 1`)
 	assert.Contains(t, scrapeBlock, `extproc_request_dispositions_total{disposition="contained_block",policy="uptime-metrics-site"} 1`)
 	assert.Contains(t, scrapeBlock, `extproc_origin_mutations_prevented_total{policy="uptime-metrics-site",route="/api/v1/orders"} 1`)
+
+	// 6. Oversized protected write rejection (413) classifies as contained_reject, not contained_decoy.
+	rcOversized, decOversized := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/v1/orders", map[string]string{
+		"user-agent":      humanHdrs["user-agent"],
+		"cookie":          humanHdrs["cookie"],
+		"content-type":    "application/json",
+		"x-forwarded-for": humanHdrs["x-forwarded-for"],
+	}, false)
+	require.Equal(t, HTTPActionContinue, decOversized.Action)
+	decOversizedBody := srv.EvaluateHTTPBody(rcOversized, nil, true)
+	require.Equal(t, HTTPActionImmediate, decOversizedBody.Action)
+	assert.Equal(t, http.StatusRequestEntityTooLarge, decOversizedBody.Immediate.StatusCode)
+	scrapeAfterReject := srv.PrometheusMetrics()
+	assert.Contains(t, scrapeAfterReject, `extproc_request_dispositions_total{disposition="contained_reject",policy="uptime-metrics-site"} 1`)
+	assert.Contains(t, scrapeAfterReject, `extproc_request_dispositions_total{disposition="contained_decoy",policy="uptime-metrics-site"} 1`)
+
+	// 7. Provisional graphql_mutations_only route blocked at headers does NOT count as a prevented mutation.
+	gqlPol, err := ParsePolicyBytes([]byte(`
+name: gql-disposition-site
+hosts: ["gql.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /graphql
+      graphql_mutations_only: true
+      require_form_render: false
+phantom_origin:
+  enabled: true
+`))
+	require.NoError(t, err)
+	gqlSrv := NewServer(gqlPol, slog.New(slog.DiscardHandler), Options{Mode: ModeBlock})
+	t.Cleanup(func() { _ = gqlSrv.Close() })
+	gqlHdrs := map[string]string{
+		"user-agent":      "curl/8.7.1",
+		"cookie":          "sid=gql-blocked",
+		"content-type":    "application/json",
+		"x-forwarded-for": "198.51.100.77",
+	}
+	rcGqlSeed, _ := gqlSrv.EvaluateHTTPHeaders(http.MethodGet, "/", gqlHdrs, true)
+	gqlSrv.PublishDecision(ActiveDecision{
+		Scope:  ScopeSession,
+		Value:  rcGqlSeed.SessionHash,
+		Action: ActionPhantom,
+		Reason: "test",
+		Source: "test",
+	})
+	_, decGqlBlk := gqlSrv.EvaluateHTTPHeaders(http.MethodPost, "/graphql", gqlHdrs, false)
+	require.Equal(t, HTTPActionImmediate, decGqlBlk.Action)
+	gqlScrape := gqlSrv.PrometheusMetrics()
+	assert.Contains(t, gqlScrape, `extproc_request_dispositions_total{disposition="contained_block",policy="gql-disposition-site"} 1`)
+	assert.Contains(t, gqlScrape, `extproc_origin_mutations_prevented_total{policy="gql-disposition-site",route="/graphql"} 0`)
 }

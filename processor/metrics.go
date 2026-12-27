@@ -53,6 +53,7 @@ var (
 		"contained_phantom",
 		"contained_decoy",
 		"contained_block",
+		"contained_reject",
 	}
 	knownSignals = []string{
 		"tls_name_mismatch",
@@ -272,12 +273,12 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 		}),
 		requestDispositionsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "extproc_request_dispositions_total",
-			Help:        "Terminal request dispositions labeled by disposition (origin_pass vs contained_shadow, contained_phantom, contained_decoy, contained_block) for measuring legitimate uptime under active attack.",
+			Help:        "Processor request dispositions labeled by disposition (origin_pass vs contained_shadow, contained_phantom, contained_decoy, contained_block, contained_reject) for measuring legitimate pass-through ratio under active attack.",
 			ConstLabels: policyLabels,
 		}, []string{"disposition"}),
 		originMutationsPreventedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "extproc_origin_mutations_prevented_total",
-			Help:        "Protected origin write mutations intercepted before reaching upstream, labeled by configured protected route template.",
+			Help:        "Protected origin write mutations intercepted by ext_proc before forwarding upstream, labeled by configured protected route template.",
 			ConstLabels: policyLabels,
 		}, []string{"route"}),
 		requestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{

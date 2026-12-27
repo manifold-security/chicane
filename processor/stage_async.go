@@ -734,7 +734,11 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 			source := "async_evaluator:" + verdict.Source
 			enforcedAction := ActionShadow
 			phantomAuto := s.srv.pol.PhantomOrigin.Enabled && s.srv.pol.PhantomOrigin.AutoOnAsyncEnforce
-			if phantomAuto && (snap.SessionCookieBound || item.credentialHash != "") {
+			var voided int
+			// Require a cookie-bound session before promoting either ScopeSession or ScopeCredential
+			// to ActionPhantom so shared NAT IP+UA cookieless traffic can never quarantine a peer's
+			// credential or cut off unrelated NAT users on read routes.
+			if phantomAuto && snap.SessionCookieBound && snap.ClusterKey != "" {
 				enforcedAction = ActionPhantom
 				now := time.Now()
 				ttl := s.srv.pol.PhantomOrigin.effectiveTTL()
@@ -742,27 +746,19 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 				if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
 					expUnix++
 				}
-				if snap.SessionCookieBound && snap.ClusterKey != "" {
-					_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
-						Scope:     ScopeSession,
-						Value:     snap.ClusterKey,
-						Action:    ActionPhantom,
-						ActorType: actorType,
-						Reason:    "async_evaluator_confirmed",
-						Source:    source,
-						ExpiresAt: expUnix,
-					}, now)
-				} else if snap.ClusterKey != "" {
-					s.srv.markShadowed(snap.ClusterKey)
-					s.srv.PublishDecision(ActiveDecision{
-						Scope:     ScopeSession,
-						Value:     snap.ClusterKey,
-						Action:    ActionShadow,
-						ActorType: actorType,
-						Reason:    "async_evaluator_confirmed",
-						Source:    source,
-					})
-				}
+				// Install the local settlement guard with the exact phantom TTL BEFORE any Valkey
+				// round-trip in PublishPreservingPhantom so concurrent writes cannot race past
+				// settlement during a cold/stale cache lookup, and short TTLs are honored.
+				voided = s.srv.voidSessionWithTTL(snap.ClusterKey, source, ttl)
+				_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
+					Scope:     ScopeSession,
+					Value:     snap.ClusterKey,
+					Action:    ActionPhantom,
+					ActorType: actorType,
+					Reason:    "async_evaluator_confirmed",
+					Source:    source,
+					ExpiresAt: expUnix,
+				}, now)
 				if item.credentialHash != "" {
 					_, _ = s.srv.decisions.PublishPreservingPhantom(ActiveDecision{
 						Scope:     ScopeCredential,
@@ -776,6 +772,7 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 				}
 			} else {
 				s.srv.markShadowed(snap.ClusterKey)
+				voided = s.srv.voidSession(snap.ClusterKey, source)
 				s.srv.PublishDecision(ActiveDecision{
 					Scope:     ScopeSession,
 					Value:     snap.ClusterKey,
@@ -785,7 +782,6 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 					Source:    source,
 				})
 			}
-			voided := s.srv.voidSession(snap.ClusterKey, source)
 			s.srv.addPatientZeroVoided(voided)
 			if s.srv.logger != nil {
 				s.srv.logger.Info(

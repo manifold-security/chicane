@@ -54,6 +54,7 @@ func TestConsolidatedPrometheusMetricsSchema(t *testing.T) {
 			`extproc_request_dispositions_total{disposition="contained_phantom",policy="saas-scanner-example"} 0`,
 			`extproc_request_dispositions_total{disposition="contained_decoy",policy="saas-scanner-example"} 0`,
 			`extproc_request_dispositions_total{disposition="contained_block",policy="saas-scanner-example"} 0`,
+			`extproc_request_dispositions_total{disposition="contained_reject",policy="saas-scanner-example"} 0`,
 			`extproc_origin_mutations_prevented_total{policy="saas-scanner-example",route="/api/submissions"} 0`,
 			`extproc_actor_class_total{class="ai_agent",policy="saas-scanner-example"} 0`,
 			`extproc_bypasses_total{kind="kya",policy="saas-scanner-example"} 0`,
