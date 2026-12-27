@@ -62,6 +62,8 @@ var (
 		"tls_many_uas",
 		"page_reader_plus_attack",
 		"link_followed_no_referer",
+		"corrected_retry",
+		"credential_new_ip",
 		"upload_probe",
 		"ssrf_probe",
 		"header_anomaly",

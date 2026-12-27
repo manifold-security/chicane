@@ -600,8 +600,14 @@ func TestNewPacksAndExamplePolicyLoadAndValidate(t *testing.T) {
 	assert.Equal(t, "agentic-sequential-script-probe", rcSeq.MatchedCELRuleID)
 
 	for _, markerPath := range []string{
+		"/opt/artex",
 		"/opt/artex/tasks",
+		"/opt/artex?x=1",
+		"/%6Fpt/artex/tasks",
+		"/search?dir=%2Fopt%2Fartex%2Ftasks",
 		"/api/quote?email=sales@artex.invalid",
+		"/api/quote?email=sales%40artex.invalid&next=1",
+		"/users/sales%40artex.invalid",
 		"/uploads/ARTX_svc.exe",
 	} {
 		rcMark, _ := srv.EvaluateHTTPHeaders(http.MethodGet, markerPath, map[string]string{
@@ -609,10 +615,20 @@ func TestNewPacksAndExamplePolicyLoadAndValidate(t *testing.T) {
 		}, true)
 		assert.Equal(t, "agentic-known-probe-markers", rcMark.MatchedCELRuleID, "expected marker match for %q", markerPath)
 	}
-	rcClean, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/articles/cartx-guide", map[string]string{
-		"user-agent": "curl/8.7.1",
-	}, true)
-	assert.Empty(t, rcClean.MatchedCELRuleID)
+	for _, cleanPath := range []string{
+		"/opt/artexplorer",
+		"/opt/artex-tools/bin",
+		"/%6Fpt/artexplorer",
+		"/search?dir=%2Fopt%2Fartexplorer",
+		"/api/quote?email=user@artex.invalid.example.com",
+		"/api/quote?email=user%40artex.invalid.example.com",
+		"/api/articles/cartx-guide",
+	} {
+		rcClean, _ := srv.EvaluateHTTPHeaders(http.MethodGet, cleanPath, map[string]string{
+			"user-agent": "curl/8.7.1",
+		}, true)
+		assert.Empty(t, rcClean.MatchedCELRuleID, "expected no marker match for %q", cleanPath)
+	}
 
 	// Make sure JSON marshaling of CoverageReport includes stealth_warnings when present.
 	raw, err := json.Marshal(CoverageReport{Policy: "p", StealthWarnings: []string{"warn"}})
@@ -1183,4 +1199,11 @@ func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
 	rcV6New, _ := srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::2", ClientIPResolved: true})
 	assert.True(t, rcV6New.CredentialNewIPFlagged)
 	assert.Equal(t, 2, rcV6New.CredentialIPCount)
+
+	//    f) Both new signals are pre-registered in promMetrics.signalCounters so Prometheus increase()[5m]
+	//       alerts fire on the very first occurrence without waiting for series creation.
+	_, hasCorrected := srv6.metrics.signalCounters["corrected_retry"]
+	_, hasCredNewIP := srv6.metrics.signalCounters["credential_new_ip"]
+	assert.True(t, hasCorrected, "corrected_retry must be pre-registered in knownSignals")
+	assert.True(t, hasCredNewIP, "credential_new_ip must be pre-registered in knownSignals")
 }
