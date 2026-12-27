@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../pack.schema.json
 # Scanner traps for sites that run Ruby on Rails. Rails serves only public/, so config/ and log/
 # are never reachable over HTTP. /rails/info/* is left out: developers open it in development.
-# If the site does not run Rails, import non_python_rails_stack.yaml instead; both claim /config/*.yml.
+# If the site does not run Rails, import non_python_rails_stack.yaml instead; both claim /config/database.yml, /config/secrets.yml, and /config/master.key.
 description: Rails database, secrets, storage, and production log traps for sites that run Ruby on Rails.
 
 decoys:
@@ -55,7 +55,7 @@ decoys:
         region: us-east-1
         bucket: app-production-{{persona_shard}}
         access_key_id: AKIAW8TN{{canary_token}}
-        secret_access_key: {{canary_token_b62_long}}
+        secret_access_key: K8nR4vL/{{canary_token_b62_long}}
 
   - id: rails-production-log
     type: text_template
@@ -64,5 +64,5 @@ decoys:
       - /log/production.log
     content_type: text/plain; charset=utf-8
     body: |
-      I, [2026-11-14T04:12:09.114208 #18]  INFO -- : Started POST "/api/v2/exports" for 10.0.4.17 at 2026-11-14 04:12:09 +0000
-      E, [2026-11-14T04:12:11.902377 #18] ERROR -- : PG::ConnectionBad (could not connect to {{persona_db_host}}:5432) url=postgresql://app:{{canary_token_b62_long}}@{{persona_db_host}}/app_production
+      I, [{{persona_now_rfc3339}} #18]  INFO -- : Started POST "/api/v2/exports" for 10.0.4.17
+      E, [{{persona_now_rfc3339}} #18] ERROR -- : PG::ConnectionBad (could not connect to {{persona_db_host}}:5432) url=postgresql://app:{{canary_token_b62_long}}@{{persona_db_host}}/app_production

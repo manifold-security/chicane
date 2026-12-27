@@ -1,7 +1,7 @@
 # yaml-language-server: $schema=../pack.schema.json
 # Scanner traps for sites that run Django. Django never serves its own source tree, so a request for
 # a settings module is a probe. /__debug__/ is left out: django-debug-toolbar uses it in development.
-# If the site does not run Django, import non_python_rails_stack.yaml instead; both claim /settings.py.
+# If the site does not run Django, import non_python_rails_stack.yaml instead; both claim /settings.py and /config/settings.py.
 description: Django settings module and local settings backup traps for sites that run Django.
 
 decoys:

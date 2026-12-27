@@ -38,5 +38,5 @@ decoys:
       - /laravel.log
     content_type: text/plain; charset=utf-8
     body: |
-      [2026-11-14 04:12:09] production.INFO: Processing: App\Jobs\ExportAccounts
-      [2026-11-14 04:12:11] production.ERROR: SQLSTATE[08006] [7] timeout expired {"exception":"[object] (PDOException(code: 7): pgsql:host={{persona_db_host}};dbname=portal user=portal password={{canary_token_b62}})"}
+      [{{persona_now_rfc3339}}] production.INFO: Processing: App\Jobs\ExportAccounts
+      [{{persona_now_rfc3339}}] production.ERROR: SQLSTATE[08006] [7] timeout expired {"exception":"[object] (PDOException(code: 7): pgsql:host={{persona_db_host}};dbname=portal user=portal password={{canary_token_b62}})"}
