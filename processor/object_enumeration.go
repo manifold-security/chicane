@@ -92,6 +92,7 @@ type objectEnumTracker struct {
 	shards         [numObjectEnumShards]objectEnumShard
 	minDistinctIDs int
 	windowMs       int64
+	cooldownMs     int64
 	pathPrefixes   []string
 	exemptPrefixes []string
 }
@@ -101,9 +102,15 @@ func newObjectEnumTracker(cfg ObjectEnumerationConfig, apiPrefixes []string) *ob
 	if len(prefixes) == 0 && len(apiPrefixes) > 0 {
 		prefixes = apiPrefixes
 	}
+	windowMs := cfg.effectiveWindow().Milliseconds()
+	cooldownMs := windowMs
+	if ttlMs := cfg.effectiveTTL().Milliseconds(); ttlMs > 0 && ttlMs < cooldownMs {
+		cooldownMs = ttlMs
+	}
 	t := &objectEnumTracker{
 		minDistinctIDs: cfg.effectiveMinDistinctIDs(),
-		windowMs:       cfg.effectiveWindow().Milliseconds(),
+		windowMs:       windowMs,
+		cooldownMs:     cooldownMs,
 		pathPrefixes:   normalizePrefixList(prefixes),
 		exemptPrefixes: normalizePrefixList(cfg.ExemptPrefixes),
 	}
@@ -216,7 +223,7 @@ func (t *objectEnumTracker) record(actorKey, tmpl string, idHash uint64, nowMs i
 	b.seen[idHash] = nowMs
 	distinctCount = len(b.seen)
 	if distinctCount >= t.minDistinctIDs && nowMs >= b.cooldownUntilMs {
-		b.cooldownUntilMs = nowMs + t.windowMs
+		b.cooldownUntilMs = nowMs + t.cooldownMs
 		return true, distinctCount
 	}
 	return false, distinctCount
@@ -380,7 +387,7 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
 		return
 	}
-	if rc.Method != http.MethodGet || statusCode != http.StatusOK {
+	if rc.Method != http.MethodGet || statusCode != http.StatusOK || isCrossOriginRequest(rc) {
 		return
 	}
 	if !s.objectEnum.matchesPath(rc.Path) {
@@ -434,8 +441,7 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 			if sessAction == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
 				sessAction = ActionShadow
 			}
-			enforcedAction = sessAction
-			_, _ = s.decisions.PublishPreservingPhantom(ActiveDecision{
+			if pub, _ := s.decisions.PublishPreservingPhantom(ActiveDecision{
 				Scope:     ScopeSession,
 				Value:     rc.SessionHash,
 				Action:    sessAction,
@@ -443,7 +449,9 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 				Reason:    "object_enumeration",
 				Source:    "object_enumeration",
 				ExpiresAt: expUnix,
-			}, now)
+			}, now); pub {
+				enforcedAction = sessAction
+			}
 		}
 		// Credential-scoped containment fires ONLY when the credential itself crossed min_distinct_ids,
 		// preventing shared NAT peers from tainting an innocent credential.
@@ -452,8 +460,7 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 			if credAction == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
 				credAction = ActionShadow
 			}
-			enforcedAction = credAction
-			_, _ = s.decisions.PublishPreservingPhantom(ActiveDecision{
+			if pub, _ := s.decisions.PublishPreservingPhantom(ActiveDecision{
 				Scope:     ScopeCredential,
 				Value:     rc.CredentialHash,
 				Action:    credAction,
@@ -461,7 +468,9 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 				Reason:    "object_enumeration",
 				Source:    "object_enumeration",
 				ExpiresAt: expUnix,
-			}, now)
+			}, now); pub {
+				enforcedAction = credAction
+			}
 		}
 	}
 
@@ -481,6 +490,6 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 		slog.String("defense.enum_template_hash", tmplHash),
 		slog.Int("defense.enum_distinct_ids", distinct),
 		slog.String("defense.enum_scope", scope),
-		slog.String("defense.action", string(enforcedAction)),
+		slog.String("defense.enum_action", string(enforcedAction)),
 	)
 }
