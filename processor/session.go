@@ -141,12 +141,18 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 			}
 		}
 		if uaFamBit != 0 && attestedJA4 != "" && s.ja4UAFamilies != nil {
-			tot, _ := s.ja4UAFamilies.Record(s.HashJA4ForDecision(attestedJA4), uaFamBit, ingNowNano)
-			if tot > observedUAFamCount {
-				observedUAFamCount = tot
+			callerKey := ipHash
+			if callerKey == "" {
+				callerKey = rc.SessionHash
 			}
-			if tot >= 3 {
-				tlsManyUAsTriggered = true
+			if callerKey != "" {
+				tot, _ := s.ja4UAFamilies.Record(callerKey+":"+s.HashJA4ForDecision(attestedJA4), uaFamBit, ingNowNano)
+				if tot > observedUAFamCount {
+					observedUAFamCount = tot
+				}
+				if tot >= 3 {
+					tlsManyUAsTriggered = true
+				}
 			}
 		}
 		if ipHash != "" && s.pageReaders != nil {

@@ -570,6 +570,12 @@ func classifyUACore(trimmed, uaLow string) uaClassInfo {
 			}
 			continue
 		}
+		if strings.HasSuffix(mark, "-") {
+			if containsProductPrefix(nonURLLow, mark) {
+				return uaClassInfo{kind: uaKindOffensiveAgent}
+			}
+			continue
+		}
 		if containsProductToken(nonURLLow, mark) {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
@@ -646,6 +652,26 @@ func aiProviderFamilyForToken(tok string) string {
 	default:
 		return ""
 	}
+}
+
+// containsProductPrefix reports whether prefix (e.g. "artex-canary-", "decepticon-") appears
+// in a lowercased User-Agent string starting at a valid left-hand product-token boundary so
+// suffixed product names like "artex-canary-check/1.0" match without embedded-substring FPs.
+func containsProductPrefix(uaLow, prefix string) bool {
+	offset := 0
+	for offset <= len(uaLow)-len(prefix) {
+		rel := strings.Index(uaLow[offset:], prefix)
+		if rel < 0 {
+			return false
+		}
+		start := offset + rel
+		leftOK := start == 0 || uaLow[start-1] == ' ' || uaLow[start-1] == '\t' || uaLow[start-1] == '(' || uaLow[start-1] == ';'
+		if leftOK {
+			return true
+		}
+		offset = start + 1
+	}
+	return false
 }
 
 // containsProductToken reports whether tok appears in a lowercased User-Agent string as an

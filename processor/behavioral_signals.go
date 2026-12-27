@@ -216,6 +216,12 @@ func isScriptedWalkUA(ua string) bool {
 	return containsProductToken(trimmed, "headlesschrome") || strings.Contains(trimmed, "powershell/")
 }
 
+// isAdvisoryOnly reports whether a medium signal is strictly advisory telemetry (exposed via logs,
+// metrics, and explicit CEL variables) rather than contributing to SeveralSignsFlagged auto-elevation.
+func (m mediumSignal) isAdvisoryOnly() bool {
+	return m == mediumSignalLinkFollowedNoReferer
+}
+
 func (m mediumSignal) String() string {
 	switch m {
 	case mediumSignalTLSNameMismatch:
@@ -427,7 +433,9 @@ func (st *SessionTelemetry) pruneMediumSignals(nowSec float64) int {
 			st.mediumSignalLastSec[i] = 0
 			continue
 		}
-		activeCount++
+		if !i.isAdvisoryOnly() {
+			activeCount++
+		}
 	}
 	st.SeveralSignsFlagged = activeCount >= severalSignsThreshold
 	return activeCount
@@ -486,7 +494,7 @@ func (st *SessionTelemetry) activeMediumSignalCount() int {
 	}
 	cnt := 0
 	for i := range numMediumSignals {
-		if st.mediumSignalMask&(uint32(1)<<i) != 0 {
+		if st.mediumSignalMask&(uint32(1)<<i) != 0 && !i.isAdvisoryOnly() {
 			cnt++
 		}
 	}
@@ -770,18 +778,31 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	isWriteReadbackCandidate := !rc.IsStatic &&
 		(((rc.Method == http.MethodPut || rc.Method == http.MethodPost || rc.Method == http.MethodPatch) && statusCode >= 200 && statusCode < 300) ||
 			rc.Method == http.MethodGet)
-	isSpecCandidate := !rc.IsStatic && rc.Method == http.MethodGet && statusCode > 0 && statusCode < 500
+	isSourceMapSpec := rc.Method == http.MethodGet && statusCode > 0 && statusCode < 400 && strings.HasSuffix(strings.ToLower(rc.Path), ".js.map")
+	isSpecOrDiscoveryGet := (!rc.IsStatic || isSourceMapSpec) && rc.Method == http.MethodGet && statusCode > 0 && statusCode < 500
+	isFollowupAPICall := !rc.IsStatic && statusCode > 0 && statusCode < 500 && isAPIRoutePath(rc.Path) && !isAPISpecPath(rc.Path)
+	isSpecCandidate := isSpecOrDiscoveryGet || isFollowupAPICall
 	exactPathHash := hashExactPath(rc.Path)
 	hostKey := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	hostHash := hashExactPath(hostKey)
 
-	// Learn site navigation links from benign browser Referer headers so zero-Referer follows
-	// by page-reading agents can be detected without static site maps.
 	rawReferer := strings.TrimSpace(rc.Headers["referer"])
 	hasReferer := rawReferer != "" && rawReferer != "-"
-	if isDynamicGetOK && hasReferer && rc.Headers["sec-fetch-site"] == "same-origin" && s.siteLinkGraph != nil {
+	isBrowserNavGetOK := rc.Method == http.MethodGet && statusCode == http.StatusOK && !rc.IsStatic &&
+		isBrowserNavigationHeaders(rc.Headers) &&
+		!rc.HeaderIdentityConflict && !rc.FetchMetadataConflict &&
+		!rc.TLSNameMismatch && !rc.HandmadeMozillaUA && !rc.HeadlessClientHints
+	canLearnSiteLink := isDynamicGetOK && isBrowserNavGetOK && hasReferer &&
+		rc.Headers["sec-fetch-site"] == "same-origin" &&
+		s.siteLinkGraph != nil
+	var learnFromHash uint64
+	var learnObserverHash string
+	if canLearnSiteLink {
 		if fromPath, ok := extractSameHostRefererPath(rawReferer, hostKey); ok {
-			s.siteLinkGraph.Learn(hostHash, hashExactPath(fromPath), exactPathHash)
+			if clientIP := s.clientIPForContext(rc); clientIP != "" {
+				learnFromHash = hashExactPath(fromPath)
+				learnObserverHash = s.HashIPForDecision(clientIP)
+			}
 		}
 	}
 
@@ -873,7 +894,11 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	}
 	writeReadback := false
 	if isWriteReadbackCandidate && rc.Telemetry.StaticCount == 0 {
-		if rc.Telemetry.recordWriteReadback(nowSec, rc.Method, statusCode, exactPathHash) {
+		getArrivedSec := nowSec
+		if !rc.RequestArrivedAt.IsZero() {
+			getArrivedSec = float64(rc.RequestArrivedAt.UnixNano()) / 1e9
+		}
+		if rc.Telemetry.recordWriteReadback(nowSec, getArrivedSec, rc.Method, statusCode, exactPathHash) {
 			writeReadback = true
 			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalWriteReadback, nowSec); first {
 				triggeredSignals = append(triggeredSignals, mediumSignalWriteReadback.String())
@@ -885,7 +910,7 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	}
 	specThenAPI := false
 	if isSpecCandidate {
-		if rc.Telemetry.recordSpecAndDiscovery(nowSec, rc.Path, statusCode) {
+		if rc.Telemetry.recordSpecAndDiscovery(nowSec, rc.Method, rc.Path, statusCode) {
 			specThenAPI = true
 			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalSpecThenAPI, nowSec); first {
 				triggeredSignals = append(triggeredSignals, mediumSignalSpecThenAPI.String())
@@ -896,15 +921,27 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		}
 	}
 	linkNoRef := false
-	if isDynamicGetOK && rc.Telemetry.StaticCount == 0 {
-		if rc.Telemetry.recordPageReadAndNoRefererFollow(nowSec, hostHash, exactPathHash, hasReferer, s.siteLinkGraph) {
-			linkNoRef = true
-			if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalLinkFollowedNoReferer, nowSec); first {
-				triggeredSignals = append(triggeredSignals, mediumSignalLinkFollowedNoReferer.String())
-				if sev {
-					severalJustFired = true
+	if isDynamicGetOK || isBrowserNavGetOK {
+		// Learn site navigation edges only from verified browser sessions (static subresources or
+		// rendered form) that actually loaded the referer page earlier in the same session, and
+		// require multi-observer quorum in siteLinkGraph before exposing the edge.
+		if learnFromHash != 0 && learnObserverHash != "" &&
+			(rc.Telemetry.StaticCount > 0 || rc.Telemetry.FormRendered) &&
+			rc.Telemetry.hasRecentPageRead(learnFromHash, nowSec) {
+			s.siteLinkGraph.Learn(hostHash, learnFromHash, exactPathHash, learnObserverHash)
+		}
+		if isDynamicGetOK && rc.Telemetry.StaticCount == 0 {
+			if rc.Telemetry.recordPageReadAndNoRefererFollow(nowSec, hostHash, exactPathHash, hasReferer, s.siteLinkGraph) {
+				linkNoRef = true
+				if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalLinkFollowedNoReferer, nowSec); first {
+					triggeredSignals = append(triggeredSignals, mediumSignalLinkFollowedNoReferer.String())
+					if sev {
+						severalJustFired = true
+					}
 				}
 			}
+		} else if isBrowserNavGetOK && (rc.Telemetry.StaticCount > 0 || rc.Telemetry.FormRendered) {
+			rc.Telemetry.recordPageRead(nowSec, exactPathHash)
 		}
 	}
 	prevSeveral := rc.SeveralSignsFlagged

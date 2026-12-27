@@ -665,6 +665,33 @@ func isHexPseudonym24(s string) bool {
 	return true
 }
 
+// ParseExactHostIP parses either a bare IP address (without an IPv6 zone) or a single-host
+// /32 or /128 CIDR (unmapping IPv4-in-IPv6 addresses) and returns the canonical netip.Addr.
+func ParseExactHostIP(raw string) (netip.Addr, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return netip.Addr{}, errors.New("ip is required")
+	}
+	if strings.ContainsRune(trimmed, '/') {
+		pfx, parseErr := netip.ParsePrefix(trimmed)
+		if parseErr != nil {
+			return netip.Addr{}, fmt.Errorf("invalid ip/cidr %q: %w", raw, parseErr)
+		}
+		if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
+			pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+		}
+		if !pfx.IsValid() || !pfx.IsSingleIP() {
+			return netip.Addr{}, fmt.Errorf("decision bus requires a single host IP (/32 or /128), got %q", raw)
+		}
+		return pfx.Addr().Unmap(), nil
+	}
+	parsed, parseErr := netip.ParseAddr(trimmed)
+	if parseErr != nil || parsed.Zone() != "" {
+		return netip.Addr{}, fmt.Errorf("invalid ip %q", raw)
+	}
+	return parsed.Unmap(), nil
+}
+
 func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDropped bool, err error) {
 	if s == nil || s.decisions == nil {
 		return false, false, errors.New("decision store unavailable")
@@ -691,25 +718,9 @@ func (s *Server) PublishIPDecision(in IPDecisionInput) (published bool, mirrorDr
 		scope = ScopeCredential
 		value = rawCredHash
 	} else {
-		var addr netip.Addr
-		if strings.ContainsRune(raw, '/') {
-			pfx, parseErr := netip.ParsePrefix(raw)
-			if parseErr != nil {
-				return false, false, fmt.Errorf("invalid ip/cidr %q: %w", in.IP, parseErr)
-			}
-			if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
-				pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
-			}
-			if !pfx.IsSingleIP() {
-				return false, false, fmt.Errorf("decision bus requires a single host IP (/32 or /128), got %q", in.IP)
-			}
-			addr = pfx.Addr().Unmap()
-		} else {
-			parsed, parseErr := netip.ParseAddr(raw)
-			if parseErr != nil || parsed.Zone() != "" {
-				return false, false, fmt.Errorf("invalid ip %q", in.IP)
-			}
-			addr = parsed.Unmap()
+		addr, parseErr := ParseExactHostIP(raw)
+		if parseErr != nil {
+			return false, false, parseErr
 		}
 		if !in.AllowPrivate {
 			hostPfx := netip.PrefixFrom(addr, addr.BitLen())

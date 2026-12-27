@@ -479,8 +479,14 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 	if c.TTL != 0 && (c.TTL < 60 || c.TTL > 86400) {
 		return fmt.Errorf("--ttl %d must be between 60 and 86400 seconds", c.TTL)
 	}
+	if c.TTL != 0 && !intelExportFormatSupportsTTL(format) {
+		return fmt.Errorf("--ttl is not supported for static enforcement format %q (supported with --ttl: json, nftables, crowdsec, stix)", format)
+	}
 	if c.HashOnly && format != "json" {
 		return fmt.Errorf("--hash-only is only supported with --format json (got %q)", format)
+	}
+	if c.HashOnly && len(c.Allow) > 0 {
+		return errors.New("--allow cannot be combined with --hash-only (raw IP/CIDR addresses are required for allowlist filtering)")
 	}
 	overrideTTL := time.Duration(c.TTL) * time.Second
 	needsLocalPostFilter := len(c.Allow) > 0 || c.MaxNew > 0 || overrideTTL > 0
@@ -530,7 +536,8 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 				rec.IP = ""
 				rec.CIDR = ""
 			} else {
-				if format != "json" && strings.TrimSpace(rec.IP) == "" && strings.TrimSpace(rec.CIDR) == "" {
+				needsRawIP := format != "json" || (len(c.Allow) > 0 && (rec.ExpiresAt.IsZero() || rec.ExpiresAt.After(now)))
+				if needsRawIP && strings.TrimSpace(rec.IP) == "" && strings.TrimSpace(rec.CIDR) == "" {
 					return fmt.Errorf("record in %q has no IP/CIDR address (cannot export hash-only snapshot to %q format)", c.FromFile, format)
 				}
 				if valErr := processor.ValidateAndCanonicalizeIntelAddress(&rec); valErr != nil {
@@ -596,6 +603,8 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 		}
 		if c.HashOnly {
 			q.Set("include_raw_ip", "false")
+		} else if len(c.Allow) > 0 || (needsLocalPostFilter && format != "json") {
+			q.Set("include_raw_ip", "true")
 		}
 		base.RawQuery = q.Encode()
 
@@ -637,6 +646,17 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 			if decErr := json.Unmarshal(raw, &snap); decErr != nil {
 				return fmt.Errorf("decode /_extproc/intel JSON snapshot: %w", decErr)
 			}
+			if (format != "json" || len(c.Allow) > 0) && len(snap.Records) > 0 {
+				now := time.Now().UTC()
+				for _, rec := range snap.Records {
+					if !rec.ExpiresAt.IsZero() && !rec.ExpiresAt.After(now) {
+						continue
+					}
+					if strings.TrimSpace(rec.IP) == "" && strings.TrimSpace(rec.CIDR) == "" {
+						return fmt.Errorf("GET /_extproc/intel returned a live record with no IP/CIDR address (cannot export redacted snapshot to %q format)", format)
+					}
+				}
+			}
 			if len(c.Allow) > 0 || overrideTTL > 0 {
 				snap, err = processor.FilterAttackerIntelByAllowlist(snap, c.Allow, overrideTTL)
 				if err != nil {
@@ -665,6 +685,15 @@ func (c *exportIntelCmd) Run(opts *Options) error {
 	}
 	_, err := eff.Stdout.Write(body)
 	return err
+}
+
+func intelExportFormatSupportsTTL(format string) bool {
+	switch format {
+	case "json", "nftables", "crowdsec", "stix":
+		return true
+	default:
+		return false
+	}
 }
 
 func truncateErrorSnippet(raw []byte, maxBytes int) string {

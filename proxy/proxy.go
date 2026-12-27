@@ -557,6 +557,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w http.ResponseWriter, imm *processor.HTTPImmediate, closeConn bool) {
 	if srv != nil && imm.TimeoutProbeDelay > 0 {
+		const timeoutProbeWriteHeadroom = 5 * time.Second
+		rc := http.NewResponseController(w)
+		if err := rc.SetWriteDeadline(time.Now().Add(imm.TimeoutProbeDelay + timeoutProbeWriteHeadroom)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			h.logger.Debug("standalone proxy set timeout probe write deadline failed", "err", err)
+		}
 		srv.WaitTimeoutProbeDelay(ctx, imm.TimeoutProbeDelay)
 	} else if srv != nil && imm.DeceptionDelay > 0 {
 		srv.WaitDeceptionDelay(ctx, imm.DeceptionDelay)

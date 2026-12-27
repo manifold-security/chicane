@@ -791,15 +791,23 @@ func (s *DecoyVHostStage) recordPhantomHit(rc *RequestContext) int {
 	if s.srv == nil || rc == nil {
 		return 1
 	}
+	if s.srv.phantomHitCounts == nil {
+		return 1
+	}
+	if rc.ActiveDecision != nil && rc.ActiveDecision.Value != "" {
+		key := string(rc.ActiveDecision.Scope) + ":" + rc.ActiveDecision.Value
+		var expiresAtNano int64
+		if rc.ActiveDecision.ExpiresAt > 0 {
+			expiresAtNano = time.Unix(rc.ActiveDecision.ExpiresAt, 0).UnixNano()
+		}
+		return s.srv.phantomHitCounts.IncForDecision(key, rc.ActiveDecision.ID, expiresAtNano)
+	}
 	key := rc.CredentialHash
 	if key != "" {
 		key = "cred:" + key
 	} else if rc.SessionHash != "" {
 		key = "sess:" + rc.SessionHash
 	} else {
-		return 1
-	}
-	if s.srv.phantomHitCounts == nil {
 		return 1
 	}
 	return s.srv.phantomHitCounts.Inc(key)

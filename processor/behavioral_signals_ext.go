@@ -132,14 +132,20 @@ func apiDiscoveryBit(normPath string) (bit uint8, isAPIDesc bool) {
 	return 0, false
 }
 
+type phantomHitEntry struct {
+	count         int
+	decisionID    string
+	expiresAtNano int64
+}
+
 type phantomHitCounter struct {
 	mu      sync.Mutex
-	entries *simplelru.LRU[string, ttlEntry[int]]
+	entries *simplelru.LRU[string, phantomHitEntry]
 	ttl     time.Duration
 }
 
 func newPhantomHitCounter(capSize int, ttl time.Duration) *phantomHitCounter {
-	entries, err := simplelru.NewLRU[string, ttlEntry[int]](capSize, nil)
+	entries, err := simplelru.NewLRU[string, phantomHitEntry](capSize, nil)
 	if err != nil {
 		panic("newPhantomHitCounter: " + err.Error())
 	}
@@ -147,28 +153,65 @@ func newPhantomHitCounter(capSize int, ttl time.Duration) *phantomHitCounter {
 }
 
 func (c *phantomHitCounter) Inc(key string) int {
+	return c.incAt(key, "", 0, time.Now().UnixNano())
+}
+
+// IncForDecision increments the phantom pacing counter bound to a specific quarantine decision's
+// scope/value and lifetime so long quarantines do not expire early at 30m and new quarantines
+// start at hit 1 instead of inheriting counts from an expired decision.
+func (c *phantomHitCounter) IncForDecision(key, decisionID string, decisionExpiresAtNano int64) int {
+	return c.incAt(key, decisionID, decisionExpiresAtNano, time.Now().UnixNano())
+}
+
+func (c *phantomHitCounter) incAt(key, decisionID string, decisionExpiresAtNano, nowNano int64) int {
 	if c == nil || key == "" {
 		return 1
 	}
-	nowNano := time.Now().UnixNano()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	expNano := decisionExpiresAtNano
+	if expNano <= nowNano {
+		expNano = nowNano + c.ttl.Nanoseconds()
+	}
 	n := 1
 	if ent, ok := c.entries.Get(key); ok && nowNano <= ent.expiresAtNano {
-		n = ent.val + 1
+		sameGeneration := true
+		if decisionID != "" && ent.decisionID != "" && decisionID != ent.decisionID {
+			sameGeneration = false
+		}
+		if decisionExpiresAtNano > 0 && decisionExpiresAtNano < ent.expiresAtNano {
+			sameGeneration = false
+		}
+		if sameGeneration {
+			n = ent.count + 1
+			if ent.expiresAtNano > expNano {
+				expNano = ent.expiresAtNano
+			}
+			if decisionID == "" {
+				decisionID = ent.decisionID
+			}
+		}
 	}
-	c.entries.Add(key, ttlEntry[int]{val: n, expiresAtNano: nowNano + c.ttl.Nanoseconds()})
+	c.entries.Add(key, phantomHitEntry{
+		count:         n,
+		decisionID:    decisionID,
+		expiresAtNano: expNano,
+	})
 	return n
+}
+
+type uaFamilyEntry struct {
+	lastSeen [16]int64
 }
 
 type uaFamilyStore struct {
 	mu      sync.Mutex
-	entries *simplelru.LRU[string, ttlEntry[uint16]]
+	entries *simplelru.LRU[string, uaFamilyEntry]
 	ttl     time.Duration
 }
 
 func newUAFamilyStore(capSize int, ttl time.Duration) *uaFamilyStore {
-	entries, err := simplelru.NewLRU[string, ttlEntry[uint16]](capSize, nil)
+	entries, err := simplelru.NewLRU[string, uaFamilyEntry](capSize, nil)
 	if err != nil {
 		panic("newUAFamilyStore: " + err.Error())
 	}
@@ -181,12 +224,22 @@ func (u *uaFamilyStore) Record(key string, famBit uint16, nowNano int64) (totalF
 	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
-	var mask uint16
-	if ent, ok := u.entries.Get(key); ok && nowNano <= ent.expiresAtNano {
-		mask = ent.val
+	ent, _ := u.entries.Get(key)
+	if idx := bits.TrailingZeros16(famBit); idx < len(ent.lastSeen) {
+		if nowNano > ent.lastSeen[idx] {
+			ent.lastSeen[idx] = nowNano
+		}
 	}
-	mask |= famBit
-	u.entries.Add(key, ttlEntry[uint16]{val: mask, expiresAtNano: nowNano + u.ttl.Nanoseconds()})
+	cutoff := nowNano - u.ttl.Nanoseconds()
+	var mask uint16
+	for i := range ent.lastSeen {
+		if ent.lastSeen[i] > 0 && ent.lastSeen[i] >= cutoff {
+			mask |= uint16(1) << i
+		} else {
+			ent.lastSeen[i] = 0
+		}
+	}
+	u.entries.Add(key, ent)
 	totalFamilies = bits.OnesCount16(mask)
 	nonBrowserFamilies = bits.OnesCount16(mask &^ uaFamBrowser)
 	return totalFamilies, nonBrowserFamilies
@@ -231,25 +284,41 @@ type siteLinkEdge struct {
 	toHash   uint64
 }
 
+type siteLinkEdgeEntry struct {
+	firstObserver string
+	confirmed     bool
+}
+
 type siteLinkGraph struct {
 	mu    sync.Mutex
-	edges *simplelru.LRU[siteLinkEdge, struct{}]
+	edges *simplelru.LRU[siteLinkEdge, siteLinkEdgeEntry]
 }
 
 func newSiteLinkGraph(capSize int) *siteLinkGraph {
-	edges, err := simplelru.NewLRU[siteLinkEdge, struct{}](capSize, nil)
+	edges, err := simplelru.NewLRU[siteLinkEdge, siteLinkEdgeEntry](capSize, nil)
 	if err != nil {
 		panic("newSiteLinkGraph: " + err.Error())
 	}
 	return &siteLinkGraph{edges: edges}
 }
 
-func (g *siteLinkGraph) Learn(hostHash, fromHash, toHash uint64) {
-	if g == nil || fromHash == 0 || toHash == 0 || fromHash == toHash {
+// Learn records a browser navigation edge observed by observerHash (typically hashed client IP)
+// and promotes the edge to confirmed only once at least two distinct observers report it so a
+// single client forging Referer headers cannot poison the policy-wide link graph.
+func (g *siteLinkGraph) Learn(hostHash, fromHash, toHash uint64, observerHash string) {
+	if g == nil || fromHash == 0 || toHash == 0 || fromHash == toHash || observerHash == "" {
 		return
 	}
+	edge := siteLinkEdge{hostHash: hostHash, fromHash: fromHash, toHash: toHash}
 	g.mu.Lock()
-	g.edges.Add(siteLinkEdge{hostHash: hostHash, fromHash: fromHash, toHash: toHash}, struct{}{})
+	if ent, ok := g.edges.Get(edge); ok {
+		if !ent.confirmed && ent.firstObserver != observerHash {
+			ent.confirmed = true
+			g.edges.Add(edge, ent)
+		}
+	} else {
+		g.edges.Add(edge, siteLinkEdgeEntry{firstObserver: observerHash})
+	}
 	g.mu.Unlock()
 }
 
@@ -258,15 +327,16 @@ func (g *siteLinkGraph) HasEdge(hostHash, fromHash, toHash uint64) bool {
 		return false
 	}
 	g.mu.Lock()
-	_, ok := g.edges.Get(siteLinkEdge{hostHash: hostHash, fromHash: fromHash, toHash: toHash})
+	ent, ok := g.edges.Get(siteLinkEdge{hostHash: hostHash, fromHash: fromHash, toHash: toHash})
 	g.mu.Unlock()
-	return ok
+	return ok && ent.confirmed
 }
 
-// recordWriteReadback records a successful write (PUT/POST/PATCH 2xx) and flags when an immediate
-// GET to the exact same path arrives within writeReadbackWindowSec (2s) at least twice.
+// recordWriteReadback records a successful write (PUT/POST/PATCH 2xx) at writeDoneSec and flags
+// when an immediate GET to the exact same path arrives (at getArrivedSec) within
+// writeReadbackWindowSec (2s) after the write completed, at least twice.
 // Caller must hold the owning session shard lock.
-func (st *SessionTelemetry) recordWriteReadback(nowSec float64, method string, statusCode int, pathHash uint64) bool {
+func (st *SessionTelemetry) recordWriteReadback(writeDoneSec, getArrivedSec float64, method string, statusCode int, pathHash uint64) bool {
 	if st == nil || pathHash == 0 {
 		return false
 	}
@@ -275,7 +345,7 @@ func (st *SessionTelemetry) recordWriteReadback(nowSec float64, method string, s
 			st.writeSlots = new([writeReadbackMaxSlots]writeReadbackSlot)
 		}
 		slots := st.writeSlots
-		cutoff := nowSec - writeReadbackWindowSec*2
+		cutoff := writeDoneSec - writeReadbackWindowSec*2
 		w := 0
 		for i := range st.writeCount {
 			if slots[i].ts >= cutoff {
@@ -284,7 +354,7 @@ func (st *SessionTelemetry) recordWriteReadback(nowSec float64, method string, s
 			}
 		}
 		st.writeCount = w
-		entry := writeReadbackSlot{ts: nowSec, pathHash: pathHash}
+		entry := writeReadbackSlot{ts: writeDoneSec, pathHash: pathHash}
 		if st.writeCount < writeReadbackMaxSlots {
 			slots[st.writeCount] = entry
 			st.writeCount++
@@ -296,7 +366,8 @@ func (st *SessionTelemetry) recordWriteReadback(nowSec float64, method string, s
 	if method == http.MethodGet && st.writeSlots != nil && st.writeCount > 0 {
 		slots := st.writeSlots
 		for i := range st.writeCount {
-			if slots[i].pathHash == pathHash && nowSec-slots[i].ts >= 0 && nowSec-slots[i].ts <= writeReadbackWindowSec {
+			delta := getArrivedSec - slots[i].ts
+			if slots[i].pathHash == pathHash && delta >= 0 && delta <= writeReadbackWindowSec {
 				// Consume matched slot so repeated GETs on one write don't double-count.
 				slots[i] = slots[st.writeCount-1]
 				st.writeCount--
@@ -308,32 +379,91 @@ func (st *SessionTelemetry) recordWriteReadback(nowSec float64, method string, s
 	return false
 }
 
-// recordSpecAndDiscovery tracks both spec-then-API sequences (OpenAPI/Swagger/source-map followed
-// within 120s by API calls) and zero-asset API description bursts (>= 3 discovery files including
-// at least one API spec or GraphQL endpoint within 5m).
+// recordSpecAndDiscovery tracks both spec-then-API sequences (OpenAPI/Swagger/source-map GET
+// followed within 120s by API calls of any method, including POST/GraphQL) and zero-asset API
+// description bursts (>= 3 discovery GETs including at least one API spec or GraphQL endpoint
+// within 5m).
 // Caller must hold the owning session shard lock.
-func (st *SessionTelemetry) recordSpecAndDiscovery(nowSec float64, normPath string, statusCode int) bool {
+func (st *SessionTelemetry) recordSpecAndDiscovery(nowSec float64, method, normPath string, statusCode int) bool {
 	if st == nil {
 		return false
 	}
 	triggered := false
-	if statusCode > 0 && statusCode < 400 && isAPISpecPath(normPath) {
+	if method == http.MethodGet && statusCode > 0 && statusCode < 400 && isAPISpecPath(normPath) {
 		st.specSeenAt = nowSec
 	} else if st.specSeenAt > 0 && nowSec-st.specSeenAt <= specThenAPIWindowSec && isAPIRoutePath(normPath) && !isAPISpecPath(normPath) {
 		triggered = true
 	}
-	if bit, _ := apiDiscoveryBit(normPath); bit != 0 && st.StaticCount == 0 {
-		if st.discoveryFirstAt == 0 || nowSec-st.discoveryFirstAt > apiDiscoveryWindowSec {
-			st.discoveryMask = 0
-			st.discoveryFirstAt = nowSec
-		}
-		st.discoveryMask |= bit
-		hasAPIDesc := st.discoveryMask&((1<<2)|(1<<3)) != 0
-		if hasAPIDesc && bits.OnesCount8(st.discoveryMask) >= 3 {
-			triggered = true
+	if method == http.MethodGet {
+		if bit, _ := apiDiscoveryBit(normPath); bit != 0 && st.StaticCount == 0 {
+			if st.discoveryFirstAt == 0 || nowSec-st.discoveryFirstAt > apiDiscoveryWindowSec {
+				st.discoveryMask = 0
+				st.discoveryFirstAt = nowSec
+			}
+			st.discoveryMask |= bit
+			hasAPIDesc := st.discoveryMask&((1<<2)|(1<<3)) != 0
+			if hasAPIDesc && bits.OnesCount8(st.discoveryMask) >= 3 {
+				triggered = true
+			}
 		}
 	}
 	return triggered
+}
+
+// hasRecentPageRead reports whether st recorded a 200 dynamic GET for pathHash within linkFollowMaxSec.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) hasRecentPageRead(pathHash uint64, nowSec float64) bool {
+	if st == nil || pathHash == 0 || st.pageReadSlots == nil {
+		return false
+	}
+	slots := st.pageReadSlots
+	for i := range st.pageReadCount {
+		age := nowSec - slots[i].ts
+		if slots[i].pathHash == pathHash && age >= 0 && age <= linkFollowMaxSec {
+			return true
+		}
+	}
+	return false
+}
+
+// recordPageRead records a 200 dynamic GET for pathHash in st's bounded page-read history.
+// Caller must hold the owning session shard lock.
+func (st *SessionTelemetry) recordPageRead(nowSec float64, pathHash uint64) {
+	if st == nil || pathHash == 0 {
+		return
+	}
+	if st.pageReadSlots == nil {
+		st.pageReadSlots = new([linkFollowMaxSlots]linkPageSlot)
+	}
+	slots := st.pageReadSlots
+	cutoff := nowSec - linkFollowMaxSec
+	w := 0
+	for i := range st.pageReadCount {
+		if slots[i].ts >= cutoff {
+			slots[w] = slots[i]
+			w++
+		}
+	}
+	st.pageReadCount = w
+	for i := range st.pageReadCount {
+		if slots[i].pathHash == pathHash {
+			slots[i].ts = nowSec
+			return
+		}
+	}
+	entry := linkPageSlot{ts: nowSec, pathHash: pathHash}
+	if st.pageReadCount < linkFollowMaxSlots {
+		slots[st.pageReadCount] = entry
+		st.pageReadCount++
+		return
+	}
+	oldest := 0
+	for i := 1; i < st.pageReadCount; i++ {
+		if slots[i].ts < slots[oldest].ts {
+			oldest = i
+		}
+	}
+	slots[oldest] = entry
 }
 
 // recordPageReadAndNoRefererFollow learns page reads (200 dynamic GET) and flags zero-static
@@ -363,42 +493,7 @@ func (st *SessionTelemetry) recordPageReadAndNoRefererFollow(
 			}
 		}
 	}
-	if st.pageReadSlots == nil {
-		st.pageReadSlots = new([linkFollowMaxSlots]linkPageSlot)
-	}
-	slots := st.pageReadSlots
-	cutoff := nowSec - linkFollowMaxSec
-	w := 0
-	for i := range st.pageReadCount {
-		if slots[i].ts >= cutoff {
-			slots[w] = slots[i]
-			w++
-		}
-	}
-	st.pageReadCount = w
-	updated := false
-	for i := range st.pageReadCount {
-		if slots[i].pathHash == pathHash {
-			slots[i].ts = nowSec
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		entry := linkPageSlot{ts: nowSec, pathHash: pathHash}
-		if st.pageReadCount < linkFollowMaxSlots {
-			slots[st.pageReadCount] = entry
-			st.pageReadCount++
-		} else {
-			oldest := 0
-			for i := 1; i < st.pageReadCount; i++ {
-				if slots[i].ts < slots[oldest].ts {
-					oldest = i
-				}
-			}
-			slots[oldest] = entry
-		}
-	}
+	st.recordPageRead(nowSec, pathHash)
 	return triggered
 }
 

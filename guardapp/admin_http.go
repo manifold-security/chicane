@@ -315,34 +315,18 @@ func newAdminAndHealthServers(
 		}
 		var allowPrefixes []netip.Prefix
 		if rawAllow := strings.TrimSpace(os.Getenv("EXTPROC_DECISION_ALLOWLIST_CIDRS")); rawAllow != "" {
-			for rawEntry := range strings.SplitSeq(rawAllow, ",") {
-				entry := strings.TrimSpace(rawEntry)
-				if entry == "" {
-					continue
-				}
-				if pfx, pErr := netip.ParsePrefix(entry); pErr == nil {
-					pfx = pfx.Masked()
-					if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
-						pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
-					}
-					allowPrefixes = append(allowPrefixes, pfx)
-					continue
-				}
-				addr, aErr := netip.ParseAddr(entry)
-				if aErr != nil {
-					w.Header().Set("Content-Type", "application/json")
-					w.WriteHeader(http.StatusInternalServerError)
-					_, _ = w.Write([]byte(`{"error":"invalid_server_config","message":"EXTPROC_DECISION_ALLOWLIST_CIDRS contains an invalid IP or CIDR."}`))
-					return
-				}
-				addr = addr.Unmap()
-				allowPrefixes = append(allowPrefixes, netip.PrefixFrom(addr, addr.BitLen()))
+			parsedAllow, parseErr := processor.ParseAllowlistPrefixes(strings.Split(rawAllow, ","))
+			if parseErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusInternalServerError)
+				_, _ = w.Write([]byte(`{"error":"invalid_server_config","message":"EXTPROC_DECISION_ALLOWLIST_CIDRS contains an invalid IP or CIDR."}`))
+				return
 			}
+			allowPrefixes = parsedAllow
 		}
 		if len(allowPrefixes) > 0 {
 			for i, item := range req.Decisions {
-				if addr, aErr := netip.ParseAddr(strings.TrimSpace(item.IP)); aErr == nil {
-					addr = addr.Unmap()
+				if addr, aErr := processor.ParseExactHostIP(item.IP); aErr == nil {
 					for _, pfx := range allowPrefixes {
 						if pfx.Contains(addr) {
 							w.Header().Set("Content-Type", "application/json")

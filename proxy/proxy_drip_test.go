@@ -123,3 +123,68 @@ decoys:
 	is.Equal(http.StatusOK, respHead.StatusCode)
 	is.Empty(bodyHead)
 }
+
+func TestProxyShibbolethTimeoutProbeExtendsWriteDeadline(t *testing.T) {
+	is := assert.New(t)
+	must := require.New(t)
+
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("origin-ok"))
+	}))
+	defer origin.Close()
+
+	pol := &processor.PolicySubset{
+		Name:  "shibboleth-timeout-deadline-test",
+		Hosts: []string{"rollout.example.test"},
+		Decoys: []processor.DecoySpec{
+			{
+				ID:    "rollout-shib",
+				Type:  "shibboleth_tripwire",
+				Paths: []string{"/internal/rollout/openapi.json"},
+				ShibbolethTripwire: &processor.ShibbolethTripwireConfig{
+					OpenAPIPath:      "/internal/rollout/openapi.json",
+					LogPath:          "/internal/rollout/last.log",
+					APIPath:          "/api/internal/rollout/credentials",
+					TimeoutProbePath: "/api/internal/rollout/sync-status",
+					TimeoutProbeMs:   250,
+				},
+			},
+		},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	must.NoError(pol.Validate())
+
+	router, err := processor.NewRouter([]*processor.PolicySubset{pol}, nil, processor.Options{Mode: processor.ModeShadow})
+	must.NoError(err)
+	defer func() { _ = router.Close() }()
+
+	originURL, err := url.Parse(origin.URL)
+	must.NoError(err)
+	handler, err := proxy.NewHandler(router, originURL, nil, proxy.Options{PreserveHost: true})
+	must.NoError(err)
+
+	// Set a server WriteTimeout strictly shorter than TimeoutProbeMs (250ms) to prove
+	// writeImmediate extends the per-response write deadline via http.ResponseController.
+	edge := httptest.NewUnstartedServer(handler)
+	edge.Config.WriteTimeout = 100 * time.Millisecond
+	edge.Start()
+	defer edge.Close()
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, edge.URL+"/api/internal/rollout/sync-status", nil)
+	must.NoError(err)
+	req.Host = "rollout.example.test"
+	req.Header.Set("User-Agent", "curl/8.7.1")
+
+	t0 := time.Now()
+	resp, err := edge.Client().Do(req)
+	must.NoError(err)
+	body, err := io.ReadAll(resp.Body)
+	must.NoError(err)
+	must.NoError(resp.Body.Close())
+
+	is.Equal(http.StatusOK, resp.StatusCode)
+	is.Contains(string(body), `"status":"completed"`)
+	is.GreaterOrEqual(time.Since(t0), 220*time.Millisecond)
+}

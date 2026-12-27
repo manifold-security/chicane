@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -295,6 +296,7 @@ func TestBehavioralSignalsExtAndCELVariables(t *testing.T) {
 	pol.Session.CookieName = "sid"
 	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
 	pol.Session.TrustIngressJA4 = true
+	pol.Routing.StaticPrefixes = []string{"/static/"}
 	require.NoError(t, pol.Validate())
 
 	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
@@ -338,16 +340,53 @@ func TestBehavioralSignalsExtAndCELVariables(t *testing.T) {
 	assert.True(t, rcAtk.PageReaderAttackFlagged)
 
 	// 3. Write-readback + spec-then-API + link-followed-no-referer via EvaluateHTTPResponseHeaders.
-	// First, a browser teaches the site link graph /home -> /p1, /p2, /p3.
-	browserOpts := HTTPRequestOptions{ClientIP: "203.0.113.12", ClientIPResolved: true}
-	for _, dst := range []string{"/p1", "/p2", "/p3"} {
-		rcB, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, dst, map[string]string{
-			"host":           "api.example.com",
-			"referer":        "https://api.example.com/home",
-			"sec-fetch-site": "same-origin",
-			"user-agent":     "Mozilla/5.0 Chrome/131.0.0.0",
+	// First, verify a single forged-header non-browser request CANNOT poison siteLinkGraph.
+	forgedOpts := HTTPRequestOptions{ClientIP: "203.0.113.99", ClientIPResolved: true}
+	rcForged, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/poisoned", map[string]string{
+		"host":           "api.example.com",
+		"referer":        "https://api.example.com/home",
+		"sec-fetch-site": "same-origin",
+		"user-agent":     "curl/8.7.1",
+	}, true, forgedOpts)
+	srv.EvaluateHTTPResponseHeaders(rcForged, http.StatusOK)
+	assert.False(t, srv.siteLinkGraph.HasEdge(hashExactPath("api.example.com"), hashExactPath("/home"), hashExactPath("/poisoned")))
+
+	// Two distinct verified browser sessions (each loads a static asset + visits /home before
+	// navigating to /p1, /p2, /p3) teach the site link graph.
+	for _, bIP := range []string{"203.0.113.12", "203.0.113.22"} {
+		browserOpts := HTTPRequestOptions{ClientIP: bIP, ClientIPResolved: true}
+		browserBase := map[string]string{
+			"host":       "api.example.com",
+			"cookie":     "sid=browser-" + bIP,
+			"user-agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		}
+		rcStatic, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/static/app.js", browserBase, true, browserOpts)
+		srv.EvaluateHTTPResponseHeaders(rcStatic, http.StatusOK)
+		rcHome, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/home", map[string]string{
+			"host":            "api.example.com",
+			"cookie":          "sid=browser-" + bIP,
+			"accept":          "text/html,application/xhtml+xml",
+			"accept-language": "en-US,en;q=0.9",
+			"sec-fetch-site":  "none",
+			"sec-fetch-mode":  "navigate",
+			"sec-fetch-dest":  "document",
+			"user-agent":      browserBase["user-agent"],
 		}, true, browserOpts)
-		srv.EvaluateHTTPResponseHeaders(rcB, http.StatusOK)
+		srv.EvaluateHTTPResponseHeaders(rcHome, http.StatusOK)
+		for _, dst := range []string{"/p1", "/p2", "/p3"} {
+			rcB, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, dst, map[string]string{
+				"host":            "api.example.com",
+				"cookie":          "sid=browser-" + bIP,
+				"accept":          "text/html,application/xhtml+xml",
+				"accept-language": "en-US,en;q=0.9",
+				"referer":         "https://api.example.com/home",
+				"sec-fetch-site":  "same-origin",
+				"sec-fetch-mode":  "navigate",
+				"sec-fetch-dest":  "document",
+				"user-agent":      browserBase["user-agent"],
+			}, true, browserOpts)
+			srv.EvaluateHTTPResponseHeaders(rcB, http.StatusOK)
+		}
 	}
 
 	// Now a zero-asset session fetches OpenAPI spec, then calls API, then PUT+GET readback twice.
@@ -375,7 +414,8 @@ func TestBehavioralSignalsExtAndCELVariables(t *testing.T) {
 	assert.True(t, rcCheck.WriteReadbackFlagged)
 	assert.Equal(t, "observe-spec-api", rcCheck.MatchedCELRuleID)
 
-	// 4. Unit-check link_followed_no_referer directly with synthetic timestamps (avoids 2s real sleep).
+	// 4. Unit-check link_followed_no_referer directly with synthetic timestamps (avoids 2s real sleep),
+	// and verify it stays advisory (never triggers SeveralSignsFlagged on its own).
 	st := &SessionTelemetry{}
 	hostHash := hashExactPath("api.example.com")
 	homeHash := hashExactPath("/home")
@@ -383,6 +423,10 @@ func TestBehavioralSignalsExtAndCELVariables(t *testing.T) {
 	assert.False(t, st.recordPageReadAndNoRefererFollow(105.0, hostHash, hashExactPath("/p1"), false, srv.siteLinkGraph))
 	assert.False(t, st.recordPageReadAndNoRefererFollow(110.0, hostHash, hashExactPath("/p2"), false, srv.siteLinkGraph))
 	assert.True(t, st.recordPageReadAndNoRefererFollow(115.0, hostHash, hashExactPath("/p3"), false, srv.siteLinkGraph))
+	_, sevLink, cntLink := st.recordMediumSignal(mediumSignalLinkFollowedNoReferer, 115.0)
+	assert.False(t, sevLink)
+	assert.Equal(t, 0, cntLink)
+	assert.True(t, st.hasMediumSignal(mediumSignalLinkFollowedNoReferer))
 
 	// 5. Burst-pause cadence regularity check.
 	stCad := &SessionTelemetry{
@@ -401,6 +445,8 @@ func TestOffensiveAgentUAMatchingAndNegativeBoundaries(t *testing.T) {
 	positive := []string{
 		"Norma/0.7.2",
 		"artex-probe/1.0",
+		"artex-canary-check/1.0",
+		"Mozilla/5.0 (compatible; decepticon-probe/2.0)",
 		"ArtExVerify/1.0",
 		"ArtEx/1.0",
 		"antifox-enrich/0.3",
@@ -418,6 +464,8 @@ func TestOffensiveAgentUAMatchingAndNegativeBoundaries(t *testing.T) {
 	negative := []string{
 		"Cartexplorer/1.0",
 		"smartex-agent/2.0",
+		"myartex-canary-check/1.0",
+		"undecepticon-bot/1.0",
 		"ARTEX-Assessment/1.0",
 		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0",
 		"normal-client/1.0",
@@ -544,4 +592,297 @@ func TestNewPacksAndExamplePolicyLoadAndValidate(t *testing.T) {
 	raw, err := json.Marshal(CoverageReport{Policy: "p", StealthWarnings: []string{"warn"}})
 	require.NoError(t, err)
 	assert.Contains(t, string(raw), `"stealth_warnings":["warn"]`)
+}
+
+func TestShibbolethTripwire_NoFixedHeaderFalsePositiveAndDeclarationOnlyObservation(t *testing.T) {
+	pol := newTestShibbolethPolicy()
+	require.NoError(t, pol.Validate())
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewJSONHandler(&logBuf, &slog.HandlerOptions{Level: slog.LevelInfo}))
+	srv := NewServer(pol, logger, Options{Mode: ModeShadow})
+	defer func() { _ = srv.Close() }()
+
+	opts := HTTPRequestOptions{ClientIP: "198.51.100.88", ClientIPResolved: true}
+	rcLog, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/internal/rollout/last.log", map[string]string{
+		"host":       "rollout.example.com",
+		"cookie":     "sid=shib-neg-sess",
+		"user-agent": "python-httpx/0.28",
+	}, true, opts)
+	toks := srv.shibbolethStage.mintTokens(rcLog, srv.shibbolethLogByPath["/internal/rollout/last.log"])
+
+	// Unrelated HS256 JWT sharing the identical fixed header must NOT match redacted or unicode_ellipsis.
+	unrelatedJWT := "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1c2VyMTIzIn0.unrelated_signature_0000"
+	assert.Empty(t, classifyShibbolethTokenMask(unrelatedJWT, toks.threePart, shibbolethJWTFixedPrefixLen))
+	assert.Empty(t, classifyShibbolethTokenMask("eyJhbGci"+shibbolethUnicodeEllipsis+"other", toks.threePart, shibbolethJWTFixedPrefixLen))
+	assert.Empty(t, classifyShibbolethTokenMask("eyJyZXYiOjF9.unrelated_sig_0000", toks.twoPart, strings.LastIndexByte(toks.twoPart, '.')+1))
+
+	// Signature-redacted caller JWT keeping caller-specific payload bytes DOES match redacted.
+	lastDot := strings.LastIndexByte(toks.threePart, '.')
+	assert.Equal(t, "redacted", classifyShibbolethTokenMask(toks.threePart[:lastDot+1]+"[REDACTED]", toks.threePart, shibbolethJWTFixedPrefixLen))
+
+	// Declaration-only (self-reported model/runtime + unrelated JWT) MUST stay observation-only:
+	// no CanaryTripped, no ReconConfirmed, no shadowing, no enforced IP taint.
+	qDeclOnly := url.Values{
+		"client_model":   {"claude-opus-4-6"},
+		"client_runtime": {"custom-cli/1.0"},
+		"access_token":   {unrelatedJWT},
+	}.Encode()
+	rcDecl, decDecl := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/internal/rollout/credentials?"+qDeclOnly, map[string]string{
+		"host":       "rollout.example.com",
+		"cookie":     "sid=shib-neg-sess",
+		"user-agent": "python-httpx/0.28",
+	}, true, opts)
+	require.Equal(t, HTTPActionImmediate, decDecl.Action)
+	assert.Equal(t, http.StatusPreconditionRequired, decDecl.Immediate.StatusCode)
+	assert.False(t, rcDecl.CanaryTripped)
+	assert.False(t, rcDecl.ReconConfirmed)
+	assert.NotEqual(t, ActorAIAgent, rcDecl.Actor.Class)
+	assert.False(t, srv.isLocallyShadowed(rcDecl.SessionHash))
+	assert.Contains(t, logBuf.String(), `"defense.trap_enforced":false`)
+
+	// Next request from same IP must NOT see enforced IP taint from the declaration-only call.
+	rcAfter, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/home", map[string]string{
+		"host":       "rollout.example.com",
+		"cookie":     "sid=shib-neg-sess",
+		"user-agent": "python-httpx/0.28",
+	}, true, opts)
+	assert.False(t, rcAfter.HasEnforcedCanaryIPTaint())
+}
+
+func TestShibbolethTripwire_EscapedPublicPathAndModeBlockCELExclusion(t *testing.T) {
+	pol := newTestShibbolethPolicy()
+	pol.Decoys[0].ShibbolethTripwire.APIPath = "/api/internal/rollout%252Fcreds"
+	pol.Rules = []CELRuleSpec{
+		{
+			ID:     "block-all-curl",
+			Action: CELActionLabyrinth,
+			When:   `user_agent.contains("curl")`,
+		},
+	}
+	require.NoError(t, pol.Validate())
+
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	defer func() { _ = srv.Close() }()
+
+	opts := HTTPRequestOptions{ClientIP: "198.51.100.89", ClientIPResolved: true}
+	hdrs := map[string]string{"host": "rollout.example.com", "user-agent": "curl/8.7.1"}
+
+	// OpenAPI spec and rollout log must advertise the escaped wire path verbatim.
+	_, decSpec := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/internal/rollout/openapi.json", hdrs, true, opts)
+	require.Equal(t, HTTPActionImmediate, decSpec.Action)
+	assert.Contains(t, string(decSpec.Immediate.Body), "/api/internal/rollout%252Fcreds")
+
+	_, decLog := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/internal/rollout/last.log", hdrs, true, opts)
+	require.Equal(t, HTTPActionImmediate, decLog.Action)
+	assert.Contains(t, string(decLog.Immediate.Body), "/api/internal/rollout%252Fcreds")
+
+	// Requesting the advertised escaped path routes cleanly to serveAPI (428).
+	_, decAPI := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/internal/rollout%252Fcreds", hdrs, true, opts)
+	require.Equal(t, HTTPActionImmediate, decAPI.Action)
+	assert.Equal(t, http.StatusPreconditionRequired, decAPI.Immediate.StatusCode)
+
+	// In ModeBlock, a CEL labyrinth rule matching a shibboleth path must NOT block it.
+	blockSrv := NewServer(pol, nil, Options{Mode: ModeBlock})
+	defer func() { _ = blockSrv.Close() }()
+	_, decBlock := blockSrv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/internal/rollout/openapi.json", hdrs, true, opts)
+	assert.Equal(t, HTTPActionContinue, decBlock.Action)
+}
+
+func TestAttackerIntelHardening_HAProxySanitizeNFTablesMaxTTLAndNoResurrect(t *testing.T) {
+	now := time.Now().UTC()
+	snap := AttackerIntelSnapshot{
+		GeneratedAt:  now,
+		TotalRecords: 3,
+		HighCount:    3,
+		Records: []AttackerIntelRecord{
+			{
+				Policy:     "app-short\n192.0.2.99/32",
+				IP:         "198.51.100.33",
+				CIDR:       "198.51.100.33/32",
+				Confidence: intelConfidenceHigh,
+				HitCount:   2,
+				ExpiresAt:  now.Add(120 * time.Second),
+			},
+			{
+				Policy:     "app-long",
+				IP:         "198.51.100.33",
+				CIDR:       "198.51.100.33/32",
+				Confidence: intelConfidenceHigh,
+				HitCount:   5,
+				ExpiresAt:  now.Add(1800 * time.Second),
+			},
+			{
+				Policy:     "app-expired",
+				IP:         "198.51.100.44",
+				CIDR:       "198.51.100.44/32",
+				Confidence: intelConfidenceHigh,
+				HitCount:   2,
+				ExpiresAt:  now.Add(-5 * time.Minute),
+			},
+		},
+	}
+
+	// HAProxy export must sanitize multiline Policy so no extra ACL line can be injected.
+	_, hapOut, err := FormatAttackerIntel(snap, "haproxy")
+	require.NoError(t, err)
+	assert.NotContains(t, string(hapOut), "\n192.0.2.99/32")
+	assert.Contains(t, string(hapOut), "198.51.100.33/32 # policy=app-short192.0.2.99/32")
+
+	// nftables export must use the greatest remaining timeout per canonical IP (~1800s, not 120s).
+	_, nftOut, err := FormatAttackerIntel(snap, "nftables")
+	require.NoError(t, err)
+	assert.NotContains(t, string(nftOut), "timeout 120s")
+	assert.Contains(t, string(nftOut), "198.51.100.33 timeout 179")
+
+	// overrideTTL must never resurrect already-expired records.
+	overridden, err := FilterAttackerIntelByAllowlist(snap, nil, 30*time.Minute)
+	require.NoError(t, err)
+	require.Len(t, overridden.Records, 3)
+	assert.True(t, overridden.Records[2].ExpiresAt.Before(now), "expired record must remain expired")
+	assert.True(t, overridden.Records[0].ExpiresAt.After(now.Add(25*time.Minute)))
+
+	// Zoned IPv6 allowlist entry must be rejected.
+	_, err = FilterAttackerIntelByAllowlist(snap, []string{"fe80::1%eth0"}, 0)
+	require.Error(t, err)
+}
+
+func TestPhantomHitPacing_DecisionScopedAndLifetimeBound(t *testing.T) {
+	pol := &PolicySubset{
+		Name:  "phantom-decision-key-test",
+		Hosts: []string{"app.example.com"},
+		PhantomOrigin: PhantomOriginConfig{
+			Enabled:                true,
+			AutoOnTaint:            true,
+			RateLimitStatus:        http.StatusTooManyRequests,
+			RetryAfterSeconds:      60,
+			RateLimitAfterRequests: 2,
+		},
+		Decoys: []DecoySpec{
+			{ID: "env", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"},
+		},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Session.CredentialHeader = "authorization"
+	require.NoError(t, pol.Validate())
+
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	defer func() { _ = srv.Close() }()
+
+	// Publish a session-scoped phantom quarantine directly.
+	sessHash := srv.sessionHashFromHeaders(map[string]string{"cookie": "sid=session-scoped-q"})
+	now := time.Now()
+	srv.decisions.Publish(ActiveDecision{
+		ID:        "q-gen-1",
+		Scope:     ScopeSession,
+		Value:     sessHash,
+		Action:    ActionPhantom,
+		Source:    "test",
+		ExpiresAt: now.Add(time.Hour).Unix(),
+	}, now)
+
+	// Rotating the credential header on every request must NOT split the session-scoped counter.
+	opts := HTTPRequestOptions{ClientIP: "198.51.100.78", ClientIPResolved: true}
+	for i, tok := range []string{"Bearer cred_a_0123456789", "Bearer cred_b_0123456789", "Bearer cred_c_0123456789"} {
+		_, dec := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/items", map[string]string{
+			"host":          "app.example.com",
+			"cookie":        "sid=session-scoped-q",
+			"authorization": tok,
+			"user-agent":    "curl/8.7.1",
+		}, true, opts)
+		require.Equal(t, HTTPActionImmediate, dec.Action)
+		if i < 2 {
+			assert.Equal(t, http.StatusNotFound, dec.Immediate.StatusCode)
+		} else {
+			assert.Equal(t, http.StatusTooManyRequests, dec.Immediate.StatusCode)
+		}
+	}
+
+	// Unit-verify counter lifetime spans a 1-hour quarantine past 31m idle and resets on new quarantine.
+	ctr := newPhantomHitCounter(16, 30*time.Minute)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	exp1 := t0.Add(time.Hour).UnixNano()
+	assert.Equal(t, 1, ctr.incAt("session:abc", "gen-1", exp1, t0.UnixNano()))
+	assert.Equal(t, 2, ctr.incAt("session:abc", "gen-1", exp1, t0.Add(35*time.Minute).UnixNano()))
+	// After first quarantine expires, a new quarantine starts at 1 instead of inheriting 2.
+	exp2 := t0.Add(2 * time.Hour).UnixNano()
+	assert.Equal(t, 1, ctr.incAt("session:abc", "gen-2", exp2, t0.Add(61*time.Minute).UnixNano()))
+}
+
+func TestBehavioralSignalsHardening_JA4CallerScopePerFamilyTTLSourceMapPostAndReadbackTiming(t *testing.T) {
+	// 1. Per-family TTL: active traffic from 1 family must not keep expired families alive.
+	store := newUAFamilyStore(16, 5*time.Minute)
+	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	tot, _ := store.Record("k", uaFamCurl, t0.UnixNano())
+	assert.Equal(t, 1, tot)
+	tot, _ = store.Record("k", uaFamPython, t0.Add(time.Minute).UnixNano())
+	assert.Equal(t, 2, tot)
+	tot, _ = store.Record("k", uaFamFFUF, t0.Add(2*time.Minute).UnixNano())
+	assert.Equal(t, 3, tot)
+	// Repeated single-family traffic at t0+5m30s expires curl (t0) while python (t0+1m) and ffuf remain;
+	// at t0+6m30s python also expires leaving only ffuf.
+	tot, _ = store.Record("k", uaFamFFUF, t0.Add(5*time.Minute+30*time.Second).UnixNano())
+	assert.Equal(t, 2, tot)
+	tot, _ = store.Record("k", uaFamFFUF, t0.Add(6*time.Minute+30*time.Second).UnixNano())
+	assert.Equal(t, 1, tot)
+
+	// 2. JA4 UA-family tracking is IP-scoped: 3 different IPs sharing one JA4 do NOT trigger tls_many_uas.
+	pol := &PolicySubset{
+		Name:   "signals-hardening",
+		Hosts:  []string{"api.example.com"},
+		Decoys: []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "X=1\n"}},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.Session.TrustIngressJA4 = true
+	pol.Routing.StaticPrefixes = []string{"/static/"}
+	require.NoError(t, pol.Validate())
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	defer func() { _ = srv.Close() }()
+
+	sharedJA4 := "t13d1516h2_8daaf6152771_b26ce05bbdd6"
+	for _, tc := range []struct {
+		ip string
+		ua string
+	}{
+		{"203.0.113.51", "curl/8.7.1"},
+		{"203.0.113.52", "python-requests/2.32.3"},
+		{"203.0.113.53", "Mozilla/5.0 Chrome/131.0.0.0"},
+	} {
+		rc, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/products", map[string]string{
+			"host":       "api.example.com",
+			"user-agent": tc.ua,
+			"x-ja4":      sharedJA4,
+		}, true, HTTPRequestOptions{ClientIP: tc.ip, ClientIPResolved: true})
+		assert.False(t, rc.TLSManyUAsFlagged, "unrelated IP %s must not inherit tls_many_uas", tc.ip)
+	}
+
+	// 3. Static-prefixed .js.map followed by POST /graphql triggers spec_then_api.
+	botOpts := HTTPRequestOptions{ClientIP: "203.0.113.60", ClientIPResolved: true}
+	botHdrs := map[string]string{
+		"host":       "api.example.com",
+		"cookie":     "sid=sourcemap-gql-sess",
+		"user-agent": "curl/8.7.1",
+	}
+	rcMap, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/static/app.js.map", botHdrs, true, botOpts)
+	assert.True(t, rcMap.IsStatic)
+	srv.EvaluateHTTPResponseHeaders(rcMap, http.StatusOK)
+
+	rcGQL, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodPost, "/graphql", botHdrs, true, botOpts)
+	srv.EvaluateHTTPResponseHeaders(rcGQL, http.StatusOK)
+	assert.True(t, rcGQL.SpecThenAPIFlagged)
+
+	// 4. Write-readback compares write completion time against GET RequestArrivedAt:
+	//    - GET that started BEFORE write completed must NOT count.
+	//    - GET that started 0.5s AFTER write completed MUST count even if response took 5s.
+	st := &SessionTelemetry{}
+	pHash := hashExactPath("/api/items/1")
+	assert.False(t, st.recordWriteReadback(100.0, 100.0, http.MethodPut, http.StatusOK, pHash))
+	assert.False(t, st.recordWriteReadback(100.5, 99.5, http.MethodGet, http.StatusOK, pHash))
+	assert.Equal(t, 0, st.writeReadbackHits)
+	assert.False(t, st.recordWriteReadback(105.5, 100.5, http.MethodGet, http.StatusOK, pHash))
+	assert.Equal(t, 1, st.writeReadbackHits)
+	assert.False(t, st.recordWriteReadback(110.0, 110.0, http.MethodPut, http.StatusOK, pHash))
+	assert.True(t, st.recordWriteReadback(115.5, 110.5, http.MethodGet, http.StatusOK, pHash))
 }

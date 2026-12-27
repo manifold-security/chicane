@@ -893,6 +893,9 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 			s.taintIP(rc, r.spec)
 			return Decision{Kind: DecisionContinue}
 		}
+		if s.srv.isShibbolethTripwirePath(rc.Path) {
+			return Decision{Kind: DecisionContinue}
+		}
 		if rc.Mode == ModeBlock {
 			dec := s.blockLabyrinthMatch(rc, r.spec.ID)
 			if dec.Kind == DecisionImmediate {
@@ -965,11 +968,12 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 }
 
 // blockLabyrinthMatch refuses, in ModeBlock, what a labyrinth rule matched. ShadowRouterStage
-// refuses protected and shadow routes itself, and the CDN proof endpoint stays reachable.
+// refuses protected and shadow routes itself, and the CDN proof and shibboleth tripwire endpoints
+// stay reachable.
 func (s *CELRuleStage) blockLabyrinthMatch(rc *RequestContext, ruleID string) Decision {
 	_, isShadowRoute := s.srv.shadowPaths[rc.Path]
 	isProofMint := s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath
-	if rc.IsProtected || isShadowRoute || isProofMint {
+	if rc.IsProtected || isShadowRoute || isProofMint || s.srv.isShibbolethTripwirePath(rc.Path) {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.srv.recordActorClass(rc.Actor.Class)

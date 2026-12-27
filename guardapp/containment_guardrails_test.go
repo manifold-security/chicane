@@ -80,11 +80,85 @@ func TestExportIntelCircuitBreakersAndNewFormats(t *testing.T) {
 	require.NoError(t, cmdOK.Run(&Options{Stdout: &out}))
 	assert.Contains(t, out.String(), "198.51.100.11 timeout")
 	assert.NotContains(t, out.String(), "198.51.100.12")
+
+	// --ttl is rejected for static enforcement formats that cannot enforce per-entry expiry.
+	for _, staticFmt := range []string{"nginx-geo", "haproxy", "txt", "envoy-rbac", "cloudflare", "aws-waf"} {
+		out.Reset()
+		err = (&exportIntelCmd{
+			FromFile:      snapFile,
+			Format:        staticFmt,
+			MinConfidence: "high",
+			TTL:           600,
+		}).Run(&Options{Stdout: &out})
+		require.Error(t, err, "expected --ttl rejection for %s", staticFmt)
+		assert.Contains(t, err.Error(), "--ttl is not supported")
+	}
+
+	// --allow combined with --hash-only is rejected explicitly.
+	out.Reset()
+	err = (&exportIntelCmd{
+		FromFile:      snapFile,
+		Format:        "json",
+		MinConfidence: "high",
+		Allow:         []string{"198.51.100.12/32"},
+		HashOnly:      true,
+	}).Run(&Options{Stdout: &out})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "--allow cannot be combined with --hash-only")
+
+	// Live mode: needsLocalPostFilter overrides include_raw_ip=false in --admin-url for non-JSON formats.
+	t.Setenv("EXTPROC_ADMIN_TOKEN", "live-export-token")
+	var gotIncludeRawIP string
+	liveSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotIncludeRawIP = r.URL.Query().Get("include_raw_ip")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(raw)
+	}))
+	defer liveSrv.Close()
+
+	out.Reset()
+	err = (&exportIntelCmd{
+		AdminURL:      liveSrv.URL + "/?include_raw_ip=false",
+		Format:        "nftables",
+		MinConfidence: "high",
+		Allow:         []string{"198.51.100.12"},
+	}).Run(&Options{Stdout: &out})
+	require.NoError(t, err)
+	assert.Equal(t, "true", gotIncludeRawIP)
+	assert.Contains(t, out.String(), "198.51.100.11 timeout")
+	assert.NotContains(t, out.String(), "198.51.100.12")
+
+	// Live mode: nonempty snapshot with missing raw IP/CIDR errors instead of emitting empty deny list.
+	redactedSnap := snap
+	redactedSnap.Records = []processor.AttackerIntelRecord{{
+		Policy:     "app",
+		IPHash:     "0123456789abcdef01234567",
+		Confidence: "high",
+		HitCount:   2,
+		ExpiresAt:  now.Add(10 * time.Minute),
+	}}
+	redactedRaw, err := json.Marshal(redactedSnap)
+	require.NoError(t, err)
+	redactedSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write(redactedRaw)
+	}))
+	defer redactedSrv.Close()
+
+	out.Reset()
+	err = (&exportIntelCmd{
+		AdminURL:      redactedSrv.URL,
+		Format:        "nftables",
+		MinConfidence: "high",
+		MaxNew:        10,
+	}).Run(&Options{Stdout: &out})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "no IP/CIDR address")
 }
 
 func TestAdminDecisionsAllowlistAndMaxBatchGuardrails(t *testing.T) {
 	t.Setenv("EXTPROC_ADMIN_TOKEN", "test-admin-secret-token")
-	t.Setenv("EXTPROC_DECISION_ALLOWLIST_CIDRS", "203.0.113.0/24")
+	t.Setenv("EXTPROC_DECISION_ALLOWLIST_CIDRS", "203.0.113.0/24,2001:db8:cafe::/48")
 	t.Setenv("EXTPROC_DECISION_MAX_BATCH", "2")
 
 	pol := &processor.PolicySubset{
@@ -108,20 +182,36 @@ func TestAdminDecisionsAllowlistAndMaxBatchGuardrails(t *testing.T) {
 	defer func() { _ = adminLis.Close() }()
 
 	// Exceeding EXTPROC_DECISION_MAX_BATCH fails closed with 400.
-	batchReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"198.51.100.1","action":"block","ttl_seconds":300},{"ip":"198.51.100.2","action":"block","ttl_seconds":300},{"ip":"198.51.100.3","action":"block","ttl_seconds":300}]}`))
+	batchReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"198.51.100.1","action":"shadow","ttl_seconds":300},{"ip":"198.51.100.2","action":"shadow","ttl_seconds":300},{"ip":"198.51.100.3","action":"shadow","ttl_seconds":300}]}`))
 	batchReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
 	batchRec := httptest.NewRecorder()
 	adminSrv.Handler.ServeHTTP(batchRec, batchReq)
 	assert.Equal(t, http.StatusBadRequest, batchRec.Code)
 	assert.Contains(t, batchRec.Body.String(), "invalid_batch")
 
-	// Decision matching EXTPROC_DECISION_ALLOWLIST_CIDRS fails closed with 400.
-	allowReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"203.0.113.44","action":"block","ttl_seconds":300}]}`))
-	allowReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
-	allowRec := httptest.NewRecorder()
-	adminSrv.Handler.ServeHTTP(allowRec, allowReq)
-	assert.Equal(t, http.StatusBadRequest, allowRec.Code)
-	assert.Contains(t, allowRec.Body.String(), "allowlisted_ip")
+	// Decisions matching EXTPROC_DECISION_ALLOWLIST_CIDRS fail closed with 400 for bare IPs and /32, /128, IPv4-in-IPv6 CIDRs.
+	for _, blockedInput := range []string{
+		"203.0.113.44",
+		"203.0.113.44/32",
+		"::ffff:203.0.113.44/128",
+		"2001:db8:cafe::1/128",
+	} {
+		allowReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"`+blockedInput+`","action":"shadow","ttl_seconds":300}]}`))
+		allowReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
+		allowRec := httptest.NewRecorder()
+		adminSrv.Handler.ServeHTTP(allowRec, allowReq)
+		assert.Equal(t, http.StatusBadRequest, allowRec.Code, blockedInput)
+		assert.Contains(t, allowRec.Body.String(), "allowlisted_ip", blockedInput)
+	}
+
+	// Zoned IPv6 literal in EXTPROC_DECISION_ALLOWLIST_CIDRS fails closed as invalid server config.
+	t.Setenv("EXTPROC_DECISION_ALLOWLIST_CIDRS", "fe80::1%eth0")
+	zonedReq := httptest.NewRequest(http.MethodPost, "/_extproc/decisions", strings.NewReader(`{"decisions":[{"ip":"198.51.100.9","action":"shadow","ttl_seconds":300}]}`))
+	zonedReq.Header.Set("Authorization", "Bearer test-admin-secret-token")
+	zonedRec := httptest.NewRecorder()
+	adminSrv.Handler.ServeHTTP(zonedRec, zonedReq)
+	assert.Equal(t, http.StatusInternalServerError, zonedRec.Code)
+	assert.Contains(t, zonedRec.Body.String(), "invalid_server_config")
 }
 
 func TestVerifyCutoffChecksForgedXFF(t *testing.T) {
@@ -138,4 +228,6 @@ func TestVerifyCutoffChecksForgedXFF(t *testing.T) {
 	assert.True(t, rep.Passed)
 	assert.True(t, rep.Shadow.ForgedXFFTested)
 	assert.True(t, rep.Shadow.ForgedXFFRejected)
+	// Decoy vhost policies must also evaluate and report the forged-XFF check in Checks.
+	assert.Contains(t, strings.Join(rep.Checks, "\n"), "forged X-Forwarded-For")
 }

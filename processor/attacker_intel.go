@@ -1394,10 +1394,11 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 				continue
 			}
 			seen[rec.CIDR] = struct{}{}
+			safePolicy := sanitizeIntelCommentToken(rec.Policy)
 			if !rec.ExpiresAt.IsZero() {
-				fmt.Fprintf(&buf, "%s # policy=%s expires=%s\n", rec.CIDR, rec.Policy, rec.ExpiresAt.UTC().Format(time.RFC3339))
+				fmt.Fprintf(&buf, "%s # policy=%s expires=%s\n", rec.CIDR, safePolicy, rec.ExpiresAt.UTC().Format(time.RFC3339))
 			} else {
-				fmt.Fprintf(&buf, "%s # policy=%s\n", rec.CIDR, rec.Policy)
+				fmt.Fprintf(&buf, "%s # policy=%s\n", rec.CIDR, safePolicy)
 			}
 		}
 		return "text/plain; charset=utf-8", []byte(buf.String()), nil
@@ -1407,24 +1408,30 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 		if err != nil {
 			return "", nil, err
 		}
-		v4 := make([]string, 0, len(recs))
-		v6 := make([]string, 0)
-		seen := make(map[string]struct{}, len(recs))
+		maxTTLByIP := make(map[string]int64, len(recs))
+		order := make([]string, 0, len(recs))
 		for _, rec := range recs {
-			if _, dup := seen[rec.IP]; dup {
-				continue
-			}
-			seen[rec.IP] = struct{}{}
 			ttlSec := int64(defaultAttackerIntelTTL / time.Second)
 			if !rec.ExpiresAt.IsZero() {
-				rem := int64(time.Until(rec.ExpiresAt).Seconds())
+				rem := int64(rec.ExpiresAt.Sub(now) / time.Second)
 				if rem <= 0 {
 					continue
 				}
 				ttlSec = rem
 			}
-			entry := fmt.Sprintf("%s timeout %ds", rec.IP, ttlSec)
-			if strings.Contains(rec.IP, ":") {
+			prev, exists := maxTTLByIP[rec.IP]
+			if !exists {
+				order = append(order, rec.IP)
+				maxTTLByIP[rec.IP] = ttlSec
+			} else if ttlSec > prev {
+				maxTTLByIP[rec.IP] = ttlSec
+			}
+		}
+		v4 := make([]string, 0, len(order))
+		v6 := make([]string, 0)
+		for _, ip := range order {
+			entry := fmt.Sprintf("%s timeout %ds", ip, maxTTLByIP[ip])
+			if strings.Contains(ip, ":") {
 				v6 = append(v6, entry)
 			} else {
 				v4 = append(v4, entry)
@@ -1459,29 +1466,71 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 	}
 }
 
-// FilterAttackerIntelByAllowlist removes records whose IP falls inside any operator-supplied
-// allowlist CIDR/IP and optionally overrides the expiration TTL for enforcement exports.
-func FilterAttackerIntelByAllowlist(snap AttackerIntelSnapshot, allowCIDRs []string, overrideTTL time.Duration) (AttackerIntelSnapshot, error) {
-	prefixes := make([]netip.Prefix, 0, len(allowCIDRs))
-	for _, raw := range allowCIDRs {
+func sanitizeIntelCommentToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "unknown"
+	}
+	var b strings.Builder
+	b.Grow(min(len(trimmed), 128))
+	for i := 0; i < len(trimmed) && b.Len() < 128; i++ {
+		c := trimmed[i]
+		if c >= 0x21 && c <= 0x7e {
+			b.WriteByte(c)
+		} else if c == ' ' || c == '\t' {
+			b.WriteByte('_')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
+}
+
+// ParseAllowlistPrefixes parses operator-supplied IP or CIDR allowlist entries into canonical
+// masked netip.Prefixes, rejecting zoned IPv6 addresses and invalid prefixes.
+func ParseAllowlistPrefixes(entries []string) ([]netip.Prefix, error) {
+	prefixes := make([]netip.Prefix, 0, len(entries))
+	for _, raw := range entries {
 		s := strings.TrimSpace(raw)
 		if s == "" {
 			continue
 		}
-		if pfx, err := netip.ParsePrefix(s); err == nil {
+		if strings.ContainsRune(s, '/') {
+			pfx, err := netip.ParsePrefix(s)
+			if err != nil {
+				return nil, fmt.Errorf("invalid allowlist IP/CIDR %q: %w", raw, err)
+			}
 			pfx = pfx.Masked()
 			if pfx.Addr().Is4In6() && pfx.Bits() >= 96 {
 				pfx = netip.PrefixFrom(pfx.Addr().Unmap(), pfx.Bits()-96).Masked()
+			}
+			if !pfx.IsValid() {
+				return nil, fmt.Errorf("invalid allowlist IP/CIDR %q", raw)
 			}
 			prefixes = append(prefixes, pfx)
 			continue
 		}
 		addr, err := netip.ParseAddr(s)
-		if err != nil {
-			return AttackerIntelSnapshot{}, fmt.Errorf("invalid allowlist IP/CIDR %q: %w", raw, err)
+		if err != nil || addr.Zone() != "" {
+			return nil, fmt.Errorf("invalid allowlist IP/CIDR %q", raw)
 		}
 		addr = addr.Unmap()
-		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+		pfx := netip.PrefixFrom(addr, addr.BitLen())
+		if !pfx.IsValid() {
+			return nil, fmt.Errorf("invalid allowlist IP/CIDR %q", raw)
+		}
+		prefixes = append(prefixes, pfx)
+	}
+	return prefixes, nil
+}
+
+// FilterAttackerIntelByAllowlist removes records whose IP falls inside any operator-supplied
+// allowlist CIDR/IP and optionally overrides the expiration TTL for still-live records.
+func FilterAttackerIntelByAllowlist(snap AttackerIntelSnapshot, allowCIDRs []string, overrideTTL time.Duration) (AttackerIntelSnapshot, error) {
+	prefixes, err := ParseAllowlistPrefixes(allowCIDRs)
+	if err != nil {
+		return AttackerIntelSnapshot{}, err
 	}
 
 	now := time.Now().UTC()
@@ -1489,23 +1538,24 @@ func FilterAttackerIntelByAllowlist(snap AttackerIntelSnapshot, allowCIDRs []str
 	filtered := make([]AttackerIntelRecord, 0, len(snap.Records))
 	highCount, medCount := 0, 0
 	for _, rec := range snap.Records {
-		if len(prefixes) > 0 && rec.IP != "" {
-			if addr, err := netip.ParseAddr(strings.TrimSpace(rec.IP)); err == nil {
-				addr = addr.Unmap()
-				allowed := false
-				for _, pfx := range prefixes {
-					if pfx.Contains(addr) {
-						allowed = true
-						break
+		if len(prefixes) > 0 {
+			if rawHost := cmp.Or(strings.TrimSpace(rec.IP), strings.TrimSpace(rec.CIDR)); rawHost != "" {
+				if addr, parseErr := ParseExactHostIP(rawHost); parseErr == nil {
+					allowed := false
+					for _, pfx := range prefixes {
+						if pfx.Contains(addr) {
+							allowed = true
+							break
+						}
 					}
-				}
-				if allowed {
-					continue
+					if allowed {
+						continue
+					}
 				}
 			}
 		}
 		cp := cloneIntelRecord(rec)
-		if overrideTTL > 0 {
+		if overrideTTL > 0 && (cp.ExpiresAt.IsZero() || cp.ExpiresAt.After(now)) {
 			cp.ExpiresAt = now.Add(overrideTTL)
 		}
 		if cp.Confidence == intelConfidenceHigh {
