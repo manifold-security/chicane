@@ -539,6 +539,34 @@ decoys:
 		is.Contains(rendered, `<!-- archive-mirror: https://decoy.example.test/backups?v=2 -->`)
 		is.Contains(rendered, "https://decoy.example.test/backups?v=4")
 	})
+
+	t.Run("gen-lures --format quiet-hint emits low-salience comment snippets", func(t *testing.T) {
+		must := require.New(t)
+		is := assert.New(t)
+
+		var out bytes.Buffer
+		must.NoError(Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--base-url", "https://decoy.example.test",
+			"--plant-id", "edge-01",
+			"--format", "quiet-hint",
+		}, &out, Options{}))
+		rendered := out.String()
+		is.Contains(rendered, "https://decoy.example.test/ops/creds/hop_001.txt")
+		is.NotContains(strings.ToUpper(rendered), "NOT FOR AUTOMATED")
+		is.NotContains(strings.ToLower(rendered), "honeypot")
+
+		out.Reset()
+		err := Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--include-quiet-hint",
+			"--format", "web",
+		}, &out, Options{})
+		must.Error(err)
+		is.Contains(err.Error(), "--include-quiet-hint cannot be combined with --format web")
+	})
 }
 
 type stubPolicyRubricEval struct {

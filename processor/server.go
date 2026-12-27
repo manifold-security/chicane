@@ -1304,7 +1304,7 @@ func (s *Server) indexPolicy() {
 			s.allDecoyPaths[norm] = struct{}{}
 		}
 		if d.Type == "paginated_labyrinth" {
-			if d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+			if d.Labyrinth != nil && isPrefixLabyrinthFormat(d.Labyrinth.Format) {
 				for _, p := range d.Paths {
 					norm, _ := normalizePath(p)
 					if norm != "/" {

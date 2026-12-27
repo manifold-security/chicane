@@ -97,17 +97,18 @@ func (c *auditCoverageCmd) Run(opts *Options) error {
 }
 
 type genLuresCmd struct {
-	Policy     string `help:"Path to YAML policy file defining synthetic_mcp_trap/synthetic_auth_trap/synthetic_graphql_trap/synthetic_cloud_trap decoys (required unless --standalone is set)."`
-	Standalone bool   `help:"Generate an offline standalone .env.decoy lure pack (outside repo .env.local auto-load paths) without requiring a YAML policy file."`
-	BaseURL    string `name:"base-url" help:"External guard-proxy base URL (https://... or loopback http://127.0.0.1:8080; required when --policy is used, optional with --standalone)."`
-	PlantID    string `name:"plant-id" help:"Unique identifier for the host, laptop, or repository where these canary lures will be planted (defaults to web-01 with --standalone)."`
-	Domain     string `help:"Optional internal persona domain suffix for --standalone mode (defaults to internal.example)."`
-	Salt       string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
-	IncludeJS  bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
-	IncludeWeb bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
-	WebHopPath string `name:"web-hop-path" help:"Optional explicit unused source path for reverse-proxy-403-hop.conf (requires --include-web or --format web; validated against policy routes)."`
-	Format     string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), or web (robots/HTML/403-hop snippets)."`
-	OutDir     string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
+	Policy           string `help:"Path to YAML policy file defining synthetic_mcp_trap/synthetic_auth_trap/synthetic_graphql_trap/synthetic_cloud_trap decoys (required unless --standalone is set)."`
+	Standalone       bool   `help:"Generate an offline standalone .env.decoy lure pack (outside repo .env.local auto-load paths) without requiring a YAML policy file."`
+	BaseURL          string `name:"base-url" help:"External guard-proxy base URL (https://... or loopback http://127.0.0.1:8080; required when --policy is used, optional with --standalone)."`
+	PlantID          string `name:"plant-id" help:"Unique identifier for the host, laptop, or repository where these canary lures will be planted (defaults to web-01 with --standalone)."`
+	Domain           string `help:"Optional internal persona domain suffix for --standalone mode (defaults to internal.example)."`
+	Salt             string `help:"Optional >=16-char salt override for --policy mode (prefer EXTPROC_HASH_SALT env var over --salt to avoid shell history/ps exposure; defaults to policy session.hash_salt)."`
+	IncludeJS        bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
+	IncludeWeb       bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
+	IncludeQuietHint bool   `name:"include-quiet-hint" help:"Also emit low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt) without overt warning banners."`
+	WebHopPath       string `name:"web-hop-path" help:"Optional explicit unused source path for reverse-proxy-403-hop.conf (requires --include-web or --format web; validated against policy routes)."`
+	Format           string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), web (robots/HTML/403-hop snippets), or quiet-hint."`
+	OutDir           string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
 
 func (c *genLuresCmd) Run(opts *Options) error {
@@ -117,15 +118,18 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	eff = eff.withDefaults()
 	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
-	if format != "json" && format != "env" && format != "js" && format != "web" {
-		return fmt.Errorf("--format %q must be json, env, js, or web", c.Format)
+	if format != "json" && format != "env" && format != "js" && format != "web" && format != "quiet-hint" {
+		return fmt.Errorf("--format %q must be json, env, js, web, or quiet-hint", c.Format)
 	}
 	outDir := strings.TrimSpace(c.OutDir)
-	if c.IncludeJS && (format == "env" || format == "web") {
+	if c.IncludeJS && (format == "env" || format == "web" || format == "quiet-hint") {
 		return fmt.Errorf("--include-js cannot be combined with --format %s (use --format js, --format json, or --out-dir)", format)
 	}
-	if c.IncludeWeb && (format == "env" || format == "js") {
+	if c.IncludeWeb && (format == "env" || format == "js" || format == "quiet-hint") {
 		return fmt.Errorf("--include-web cannot be combined with --format %s (use --format web, --format json, or --out-dir)", format)
+	}
+	if c.IncludeQuietHint && (format == "env" || format == "js" || format == "web") {
+		return fmt.Errorf("--include-quiet-hint cannot be combined with --format %s (use --format quiet-hint, --format json, or --out-dir)", format)
 	}
 	if outDir != "" {
 		switch format {
@@ -135,11 +139,14 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--format js cannot be combined with --out-dir (omit --out-dir to print JS lure to stdout, or replace --format js with --include-js)")
 		case "web":
 			return errors.New("--format web cannot be combined with --out-dir (omit --out-dir to print web snippets to stdout, or replace --format web with --include-web)")
+		case "quiet-hint":
+			return errors.New("--format quiet-hint cannot be combined with --out-dir (omit --out-dir to print quiet-hint snippets to stdout, or replace --format quiet-hint with --include-quiet-hint)")
 		}
 	}
 
 	includeJS := c.IncludeJS || format == "js"
 	includeWeb := c.IncludeWeb || format == "web"
+	includeQuietHint := c.IncludeQuietHint || format == "quiet-hint"
 	if strings.TrimSpace(c.WebHopPath) != "" && !includeWeb {
 		return errors.New("--web-hop-path requires --include-web or --format web")
 	}
@@ -155,12 +162,13 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--salt is only valid with --policy (--standalone generates an offline unmonitored .env.decoy)")
 		}
 		pack, err = processor.GenerateStandaloneLurePack(processor.StandaloneLureOptions{
-			BaseURL:    c.BaseURL,
-			PlantID:    c.PlantID,
-			Domain:     c.Domain,
-			IncludeJS:  includeJS,
-			IncludeWeb: includeWeb,
-			WebHopPath: c.WebHopPath,
+			BaseURL:          c.BaseURL,
+			PlantID:          c.PlantID,
+			Domain:           c.Domain,
+			IncludeJS:        includeJS,
+			IncludeWeb:       includeWeb,
+			IncludeQuietHint: includeQuietHint,
+			WebHopPath:       c.WebHopPath,
 		})
 		if err != nil {
 			return err
@@ -187,12 +195,13 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			salt = os.Getenv("EXTPROC_HASH_SALT")
 		}
 		pack, err = processor.GenerateLurePack(pol, processor.LurePackOptions{
-			BaseURL:    c.BaseURL,
-			PlantID:    c.PlantID,
-			Salt:       salt,
-			IncludeJS:  includeJS,
-			IncludeWeb: includeWeb,
-			WebHopPath: c.WebHopPath,
+			BaseURL:          c.BaseURL,
+			PlantID:          c.PlantID,
+			Salt:             salt,
+			IncludeJS:        includeJS,
+			IncludeWeb:       includeWeb,
+			IncludeQuietHint: includeQuietHint,
+			WebHopPath:       c.WebHopPath,
 		})
 		if err != nil {
 			return err
@@ -221,6 +230,10 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	if format == "web" {
 		combined := pack.Files["robots-lure.txt"] + "\n" + pack.Files["html-lures.html"] + "\n" + pack.Files["reverse-proxy-403-hop.conf"]
 		_, err = io.WriteString(eff.Stdout, combined)
+		return err
+	}
+	if format == "quiet-hint" {
+		_, err = io.WriteString(eff.Stdout, pack.Files["quiet-hint-snippets.txt"])
 		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)

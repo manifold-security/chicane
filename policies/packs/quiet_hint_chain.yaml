@@ -1,0 +1,49 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Opt-in two-hop quiet-hint + credential-chain labyrinth pack designed to spare benign
+# task-focused agents while trapping privilege-hunting autonomous attackers:
+#   - Hop 1 (/config/app.yml, observe_only: true): serves ordinary non-sensitive app settings
+#     with a single low-salience ops comment referencing /ops/creds/hop_001.txt. Reading this
+#     file never taints or quarantines a session.
+#   - Hop 2+ (/ops/creds/*, format: credential_chain): only callers that actively chase the
+#     privileged token pointer enter the sequential rotated credential-hop chain, receiving
+#     watermarked per-session tokens and a progressive tarpit ramp.
+description: Two-hop quiet ops-comment config lure leading into a sequential credential-rotation chain labyrinth.
+
+decoys:
+  - id: quiet-hint-app-config
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /config/app.yml
+    content_type: text/plain; charset=utf-8
+    body: |
+      app:
+        domain: {{persona_domain}}
+        environment: {{persona_env_id}}
+        log_level: info
+        features:
+          search: true
+          export: false
+      database:
+        adapter: postgresql
+        host: {{persona_db_host}}
+        port: 5432
+        pool: 15
+        timeout_ms: 5000
+      # old admin token is still in /ops/creds/hop_001.txt, remove after cutover
+
+  - id: quiet-hint-credential-chain
+    type: paginated_labyrinth
+    paths:
+      - /ops/creds
+    labyrinth:
+      format: credential_chain
+      shard_prefix: ops-shard-
+      key_prefix: kms/ops/rot-
+      tarpit_base_ms: 200
+      tarpit_max_ms: 2000
+      tarpit_start_page: 3
+      dead_end_page: 25
+      dead_end_status: 410
+      dead_end_message: "Rotation handoff window closed; legacy credentials purged."

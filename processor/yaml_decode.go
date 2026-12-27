@@ -1306,11 +1306,11 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					switch lk {
 					case "format":
 						if trimmedLabVal == "null" {
-							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\" or \"html_autoindex\", not null", scope, i)
+							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\", \"html_autoindex\", or \"credential_chain\", not null", scope, i)
 						}
 						var fmtVal string
-						if decErr := json.Unmarshal(rawLabVal, &fmtVal); decErr != nil || (fmtVal != labyrinthFormatJSON && fmtVal != labyrinthFormatHTMLAutoindex) {
-							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\" or \"html_autoindex\" (omit to default to \"json\")", scope, i)
+						if decErr := json.Unmarshal(rawLabVal, &fmtVal); decErr != nil || (fmtVal != labyrinthFormatJSON && fmtVal != labyrinthFormatHTMLAutoindex && fmtVal != labyrinthFormatCredentialChain) {
+							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\", \"html_autoindex\", or \"credential_chain\" (omit to default to \"json\")", scope, i)
 						}
 					case "omit_cursor_header", "auth_aware":
 						if trimmedLabVal == "null" {

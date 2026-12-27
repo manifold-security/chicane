@@ -260,7 +260,7 @@
             "properties": {
               "format": {
                 "type": "string",
-                "enum": ["json", "html_autoindex"],
+                "enum": ["json", "html_autoindex", "credential_chain"],
                 "default": "json"
               },
               "hop_paths": {

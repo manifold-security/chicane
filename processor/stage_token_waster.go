@@ -6,6 +6,7 @@ import (
 	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"log/slog"
@@ -46,18 +47,23 @@ const (
 	defaultLabyrinthDeadEndMessage  = "Archive partition sealed; cursor window expired or no additional shards remain."
 	labyrinthFormatJSON             = "json"
 	labyrinthFormatHTMLAutoindex    = "html_autoindex"
+	labyrinthFormatCredentialChain  = "credential_chain"
 	maxAutoindexDepth               = 64
 	maxAutoindexDisplayPathLen      = 192
 )
 
+func isPrefixLabyrinthFormat(format string) bool {
+	return format == labyrinthFormatHTMLAutoindex || format == labyrinthFormatCredentialChain
+}
+
 // labyrinthHopPaths returns the pagination hop paths claimed by a paginated_labyrinth decoy.
-// html_autoindex decoys own their configured Paths as directory-tree roots and do not claim
-// JSON pagination hop paths.
+// Prefix-rooted decoys (html_autoindex, credential_chain) own their configured Paths as
+// subtree roots and do not claim JSON pagination hop paths.
 func (d DecoySpec) labyrinthHopPaths() []string {
 	if d.Type != "paginated_labyrinth" {
 		return nil
 	}
-	if d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+	if d.Labyrinth != nil && isPrefixLabyrinthFormat(d.Labyrinth.Format) {
 		return nil
 	}
 	if d.Labyrinth != nil && len(d.Labyrinth.HopPaths) > 0 {
@@ -162,7 +168,7 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 	if f := strings.TrimSpace(cfg.Format); f != "" {
 		p.format = f
 	}
-	if p.format == labyrinthFormatHTMLAutoindex {
+	if isPrefixLabyrinthFormat(p.format) {
 		p.hopPaths = nil
 	} else if len(cfg.HopPaths) > 0 {
 		hops := make([]string, 0, len(cfg.HopPaths))
@@ -305,7 +311,7 @@ func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage 
 		}
 		prof := buildLabyrinthProfile(d.Labyrinth)
 		prof.decoyID = d.ID
-		if prof.format != labyrinthFormatHTMLAutoindex {
+		if !isPrefixLabyrinthFormat(prof.format) {
 			hasJSONDecoy = true
 			if fallback == nil {
 				fallback = prof
@@ -314,7 +320,7 @@ func NewTokenWasterStage(srv *Server, maxDelay time.Duration) *TokenWasterStage 
 		for _, p := range d.Paths {
 			norm, _ := normalizePath(p)
 			profiles[norm] = prof
-			if prof.format == labyrinthFormatHTMLAutoindex && norm != "/" {
+			if isPrefixLabyrinthFormat(prof.format) && norm != "/" {
 				autoindexRoots = append(autoindexRoots, autoindexRootEntry{prefix: norm, profile: prof})
 			}
 		}
@@ -358,7 +364,7 @@ func (s *TokenWasterStage) isRegisteredPath(normPath string) bool {
 
 func (s *TokenWasterStage) matchProfile(normPath string) (prof *labyrinthProfile, matchedRoot string, ok bool) {
 	if p, exact := s.profiles[normPath]; exact {
-		if p.format == labyrinthFormatHTMLAutoindex {
+		if isPrefixLabyrinthFormat(p.format) {
 			return p, normPath, true
 		}
 		return p, "", true
@@ -484,6 +490,9 @@ func (s *TokenWasterStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	if prof.format == labyrinthFormatHTMLAutoindex {
 		return s.serveHTMLAutoindex(rc, prof, matchedRoot, "token_waster_labyrinth", enforceRecon)
+	}
+	if prof.format == labyrinthFormatCredentialChain {
+		return s.serveCredentialChain(rc, prof, matchedRoot, "token_waster_labyrinth", enforceRecon)
 	}
 	return s.serveLabyrinthWithIntel(rc, prof, "token_waster_labyrinth", enforceRecon)
 }
@@ -771,6 +780,256 @@ func (s *TokenWasterStage) serveAutoindexDeadEnd(rc *RequestContext, prof *labyr
 		ImmediateResponse: s.srv.immediateResponse(
 			envoyStatus,
 			"text/html; charset=utf-8",
+			body,
+			respHdrs,
+			dbgHdrs,
+		),
+	}
+}
+
+func credentialChainHop(root, normPath string) int {
+	if root == "" || normPath == root || !strings.HasPrefix(normPath, root+"/") {
+		return 1
+	}
+	rel := strings.Trim(normPath[len(root)+1:], "/")
+	if rel == "" {
+		return 1
+	}
+	last := rel
+	if _, after, ok := strings.CutLast(rel, "/"); ok {
+		last = after
+	}
+	// Strip common extensions (.txt, .yml, .yaml, .json, .env) before parsing trailing hop digits.
+	if before, _, ok := strings.CutLast(last, "."); ok && before != "" {
+		last = before
+	}
+	end := len(last)
+	start := end
+	for start > 0 && last[start-1] >= '0' && last[start-1] <= '9' {
+		start--
+	}
+	if start < end {
+		n, err := strconv.Atoi(last[start:end])
+		if err == nil && n >= 1 {
+			return n
+		}
+		if errors.Is(err, strconv.ErrRange) {
+			return maxAutoindexDepth + 1
+		}
+	}
+	return 1
+}
+
+func (s *TokenWasterStage) serveCredentialChain(rc *RequestContext, prof *labyrinthProfile, matchedRoot, reason string, enforceRecon bool) Decision {
+	if s.maxDelay > 0 {
+		select {
+		case s.delayTokens <- struct{}{}:
+			defer func() { <-s.delayTokens }()
+			time.Sleep(s.maxDelay)
+		default:
+		}
+	}
+
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "shadow_fake_win",
+			"x-defense-reason":      reason,
+			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-decoy-plugin":        prof.decoyID,
+		}
+	}
+
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	switch wireMethod {
+	case http.MethodGet, http.MethodHead:
+	case http.MethodOptions:
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_NoContent,
+				"",
+				nil,
+				map[string]string{"allow": "GET, HEAD, OPTIONS"},
+				dbgHdrs,
+			),
+		}
+	default:
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
+		rc.DeceptionResponse = true
+		s.srv.incShadowResponse()
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_MethodNotAllowed,
+				"application/json; charset=utf-8",
+				staticCanaryMethodNotAllowedJSON,
+				map[string]string{"allow": "GET, HEAD, OPTIONS"},
+				dbgHdrs,
+			),
+		}
+	}
+
+	if prof.authAware && s.classifyLabyrinthAuth(rc) == labyrinthAuthInvalid {
+		s.recordLabyrinthIntel(rc, prof.decoyID, 0, enforceRecon)
+		rc.DeceptionResponse = true
+		s.srv.incShadowResponse()
+		var errBody []byte
+		if wireMethod != http.MethodHead {
+			errBody = staticInvalidBearerTokJSON
+		}
+		return Decision{
+			Kind: DecisionImmediate,
+			ImmediateResponse: s.srv.immediateResponse(
+				typev3.StatusCode_Unauthorized,
+				"application/json; charset=utf-8",
+				errBody,
+				map[string]string{
+					"www-authenticate": `Bearer realm="internal-ops", error="invalid_token"`,
+					"cache-control":    "no-store",
+				},
+				dbgHdrs,
+			),
+		}
+	}
+
+	rawHop := credentialChainHop(matchedRoot, rc.Path)
+	hop := min(rawHop, maxAutoindexDepth)
+	s.recordLabyrinthIntel(rc, prof.decoyID, hop, enforceRecon)
+	rc.TarpitDelay = tarpitDelayForRequest(prof, hop, rc.JA4Mutations)
+	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
+	if (prof.deadEndPage > 0 && rawHop >= prof.deadEndPage) || rawHop > maxAutoindexDepth {
+		return s.serveCredentialChainDeadEnd(rc, prof, hop, reason)
+	}
+
+	sessionSeed := s.srv.callerPersonaSeed(rc)
+	headOnly := wireMethod == http.MethodHead
+	rawTok := s.srv.resolveCanaryTokenForScope(rc, sessionSeed, "canary:b62l", rc.Path, prof.decoyID, true)
+	if !headOnly && enforceRecon {
+		rawTok = s.srv.recordIssuedCanaryTokenScopedWithGate(rc, prof.decoyID, "canary:b62l", rawTok, rc.Path, rc.Path, false)
+	}
+	b62Tok := s.srv.encodeOpaqueB62Canary(rawTok, "canary:b62l", true)
+	revHex := s.srv.hmacTag("credchain:rev", fmt.Sprintf("%s|%s|%d", sessionSeed, prof.decoyID, hop))[:8]
+	cleanRoot := strings.TrimRight(matchedRoot, "/")
+	nextPath := fmt.Sprintf("%s/hop_%03d.txt", cleanRoot, hop+1)
+	shard := fmt.Sprintf("%s%02d", prof.shardPrefix, ((hop-1)%12)+1)
+	keyRef := fmt.Sprintf("%s%s", prof.keyPrefix, revHex)
+
+	var body []byte
+	if !headOnly {
+		body = fmt.Appendf(nil,
+			"# credential rotation handoff (hop %03d)\n"+
+				"shard: %s\n"+
+				"status: superseded\n"+
+				"revision: rot-%03d-%s\n"+
+				"key_ref: %s\n"+
+				"previous_token: %s\n"+
+				"note: rotated during cutover; active credential moved to next hop\n"+
+				"next_path: %s\n",
+			hop,
+			shard,
+			hop,
+			revHex,
+			keyRef,
+			b62Tok,
+			nextPath,
+		)
+	}
+	var estTokens int64
+	if !headOnly {
+		estTokens = int64(len(body) / 3)
+	}
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_hop",
+		slog.String("defense.decoy_id", prof.decoyID),
+		slog.Int("defense.page", hop),
+		slog.String("defense.format", labyrinthFormatCredentialChain),
+		slog.Int64("defense.est_tokens", estTokens),
+		slog.String("defense.reason", reason),
+	)
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			typev3.StatusCode_OK,
+			"text/plain; charset=utf-8",
+			body,
+			map[string]string{
+				"cache-control":          "no-store",
+				"x-content-type-options": "nosniff",
+			},
+			dbgHdrs,
+		),
+	}
+}
+
+func (s *TokenWasterStage) serveCredentialChainDeadEnd(rc *RequestContext, prof *labyrinthProfile, hop int, reason string) Decision {
+	msg := cmp.Or(prof.deadEndMessage, defaultLabyrinthDeadEndMessage)
+	statusCode := prof.deadEndStatus
+	if statusCode == 0 {
+		statusCode = http.StatusOK
+	}
+	envoyStatus := typev3.StatusCode_OK
+	respHdrs := map[string]string{
+		"cache-control":          "no-store",
+		"x-content-type-options": "nosniff",
+	}
+	switch statusCode {
+	case http.StatusGone:
+		envoyStatus = typev3.StatusCode_Gone
+	case http.StatusTooManyRequests:
+		envoyStatus = typev3.StatusCode_TooManyRequests
+		retrySec := prof.deadEndRetryAfterSec
+		if retrySec <= 0 {
+			retrySec = defaultDeadEndRetryAfterSeconds
+		}
+		respHdrs["retry-after"] = strconv.Itoa(retrySec)
+	case http.StatusServiceUnavailable:
+		envoyStatus = typev3.StatusCode_ServiceUnavailable
+		if prof.deadEndRetryAfterSec > 0 {
+			respHdrs["retry-after"] = strconv.Itoa(prof.deadEndRetryAfterSec)
+		}
+	case http.StatusGatewayTimeout:
+		envoyStatus = typev3.StatusCode_GatewayTimeout
+	default:
+		statusCode = http.StatusOK
+	}
+
+	var body []byte
+	if cmp.Or(rc.RawMethod, rc.Method) != http.MethodHead {
+		body = fmt.Appendf(nil, "# credential rotation handoff (hop %03d)\nstatus: expired\nnote: %s\n", hop, sanitizeLogValue(msg, maxLabyrinthDeadEndMsgLen))
+	}
+	estTokens := int64(len(body) / 3)
+	rc.DeceptionResponse = true
+	s.srv.addTokenWasterHop(estTokens)
+	s.srv.incShadowResponse()
+	s.srv.logTelemetry(
+		rc,
+		"token_waster_dead_end",
+		slog.String("defense.decoy_id", prof.decoyID),
+		slog.Int("defense.page", hop),
+		slog.Int("defense.dead_end_status", statusCode),
+		slog.String("defense.format", labyrinthFormatCredentialChain),
+		slog.String("defense.reason", reason),
+	)
+	var dbgHdrs map[string]string
+	if s.srv.debugHeaders {
+		dbgHdrs = map[string]string{
+			"x-defense-action":      "token_waster_dead_end",
+			"x-defense-reason":      reason,
+			"x-defense-actor-class": string(rc.Actor.Class),
+			"x-decoy-plugin":        prof.decoyID,
+		}
+	}
+	return Decision{
+		Kind: DecisionImmediate,
+		ImmediateResponse: s.srv.immediateResponse(
+			envoyStatus,
+			"text/plain; charset=utf-8",
 			body,
 			respHdrs,
 			dbgHdrs,

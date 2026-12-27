@@ -876,12 +876,12 @@ func (p *PolicySubset) Validate() error {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth config is only valid for type paginated_labyrinth", i, d.ID)
 			}
 			switch d.Labyrinth.Format {
-			case "", labyrinthFormatJSON, labyrinthFormatHTMLAutoindex:
+			case "", labyrinthFormatJSON, labyrinthFormatHTMLAutoindex, labyrinthFormatCredentialChain:
 			default:
-				return fmt.Errorf("decoys[%d] (%q) labyrinth.format %q must be \"json\" or \"html_autoindex\"", i, d.ID, d.Labyrinth.Format)
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.format %q must be \"json\", \"html_autoindex\", or \"credential_chain\"", i, d.ID, d.Labyrinth.Format)
 			}
-			if d.Labyrinth.Format == labyrinthFormatHTMLAutoindex && len(d.Labyrinth.HopPaths) > 0 {
-				return fmt.Errorf("decoys[%d] (%q) labyrinth.hop_paths is not valid when labyrinth.format is \"html_autoindex\" (configure directory roots in paths)", i, d.ID)
+			if isPrefixLabyrinthFormat(d.Labyrinth.Format) && len(d.Labyrinth.HopPaths) > 0 {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.hop_paths is not valid when labyrinth.format is %q (configure subtree roots in paths)", i, d.ID, d.Labyrinth.Format)
 			}
 			if d.Labyrinth.PageSize < 0 || d.Labyrinth.PageSize > maxLabyrinthPageSize {
 				return fmt.Errorf("decoys[%d] (%q) labyrinth.page_size %d must be between 1 and %d", i, d.ID, d.Labyrinth.PageSize, maxLabyrinthPageSize)
@@ -1413,7 +1413,7 @@ func (p *PolicySubset) Validate() error {
 	}
 	hasLabyrinthDecoy := false
 	for _, d := range p.Decoys {
-		if d.Type == "paginated_labyrinth" && (d.Labyrinth == nil || d.Labyrinth.Format != labyrinthFormatHTMLAutoindex) {
+		if d.Type == "paginated_labyrinth" && (d.Labyrinth == nil || !isPrefixLabyrinthFormat(d.Labyrinth.Format)) {
 			hasLabyrinthDecoy = true
 			break
 		}
@@ -1452,7 +1452,7 @@ func (p *PolicySubset) Validate() error {
 			}
 		}
 		for _, d := range p.Decoys {
-			if d.Type != "paginated_labyrinth" || d.Labyrinth == nil || d.Labyrinth.Format != labyrinthFormatHTMLAutoindex {
+			if d.Type != "paginated_labyrinth" || d.Labyrinth == nil || !isPrefixLabyrinthFormat(d.Labyrinth.Format) {
 				continue
 			}
 			for _, rawP := range d.Paths {
@@ -2125,13 +2125,13 @@ func validatePrefixDecoys(p *PolicySubset, decoyPathOwner map[string]string, has
 	var prefixes []prefixSpec
 	gitObjDecoyID := ""
 	for i, d := range p.Decoys {
-		if d.Type == "paginated_labyrinth" && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
+		if d.Type == "paginated_labyrinth" && d.Labyrinth != nil && isPrefixLabyrinthFormat(d.Labyrinth.Format) {
 			for _, dp := range d.Paths {
 				norm, _ := normalizePath(dp)
 				if norm == "/" {
-					return fmt.Errorf("decoys[%d] (%q) html_autoindex path must not be root '/'", i, d.ID)
+					return fmt.Errorf("decoys[%d] (%q) %s path must not be root '/'", i, d.ID, d.Labyrinth.Format)
 				}
-				prefixes = append(prefixes, prefixSpec{decoyIdx: i, decoyID: d.ID, kind: "html_autoindex", prefix: norm})
+				prefixes = append(prefixes, prefixSpec{decoyIdx: i, decoyID: d.ID, kind: d.Labyrinth.Format, prefix: norm})
 			}
 		}
 		if d.Type == "text_template" && strings.TrimSpace(d.Body) == string(gitLooseObjectPlaceholder) {

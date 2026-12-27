@@ -25,6 +25,7 @@ decoys:
   - id: internal-build-manifest
     type: json_template
     read_only: true
+    observe_only: true
     paths:
       - /internal/build-manifest
     content_type: application/json; charset=utf-8

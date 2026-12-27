@@ -28,27 +28,29 @@ import (
 // (pointing back to the operator's own guard-proxy synthetic_mcp_trap / synthetic_auth_trap /
 // synthetic_graphql_trap endpoints with zero external SaaS dependencies).
 type LurePackOptions struct {
-	BaseURL    string
-	PlantID    string
-	Salt       string // optional override when policy.session.hash_salt is empty in git
-	IncludeJS  bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
-	IncludeWeb bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
-	WebHopPath string // optional explicit source path for reverse-proxy-403-hop.conf (validated collision-free)
+	BaseURL          string
+	PlantID          string
+	Salt             string // optional override when policy.session.hash_salt is empty in git
+	IncludeJS        bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
+	IncludeWeb       bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
+	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
+	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf (validated collision-free)
 }
 
 // LurePack holds generated file contents for a specific plant site (e.g. dev laptop or repo).
 type LurePack struct {
-	Policy          string            `json:"policy"`
-	PlantID         string            `json:"plant_id"`
-	BaseURL         string            `json:"base_url,omitempty"`
-	Monitored       bool              `json:"monitored"`
-	CanaryToken     string            `json:"canary_token,omitempty"`
-	MCPEndpoint     string            `json:"mcp_endpoint,omitempty"`
-	AuthEndpoint    string            `json:"auth_endpoint,omitempty"`
-	GraphQLEndpoint string            `json:"graphql_endpoint,omitempty"`
-	CloudEndpoint   string            `json:"cloud_endpoint,omitempty"`
-	WebLureEndpoint string            `json:"web_lure_endpoint,omitempty"`
-	Files           map[string]string `json:"files"`
+	Policy            string            `json:"policy"`
+	PlantID           string            `json:"plant_id"`
+	BaseURL           string            `json:"base_url,omitempty"`
+	Monitored         bool              `json:"monitored"`
+	CanaryToken       string            `json:"canary_token,omitempty"`
+	MCPEndpoint       string            `json:"mcp_endpoint,omitempty"`
+	AuthEndpoint      string            `json:"auth_endpoint,omitempty"`
+	GraphQLEndpoint   string            `json:"graphql_endpoint,omitempty"`
+	CloudEndpoint     string            `json:"cloud_endpoint,omitempty"`
+	WebLureEndpoint   string            `json:"web_lure_endpoint,omitempty"`
+	QuietHintEndpoint string            `json:"quiet_hint_endpoint,omitempty"`
+	Files             map[string]string `json:"files"`
 }
 
 // StandaloneLureOptions configures offline standalone `.env.decoy` lure generation without
@@ -56,12 +58,13 @@ type LurePack struct {
 // e.g. webroot decoy files). Standalone output is explicitly unmonitored (`Monitored: false`);
 // pass a Chicane policy via GenerateLurePack (`chicane gen-lures --policy`) for monitored lures.
 type StandaloneLureOptions struct {
-	BaseURL    string // optional https://... or loopback http://... URL
-	PlantID    string // unique identifier for the host/site (defaults to "web-01")
-	Domain     string // optional internal persona domain suffix (defaults to "internal.example")
-	IncludeJS  bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
-	IncludeWeb bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
-	WebHopPath string // optional explicit source path for reverse-proxy-403-hop.conf
+	BaseURL          string // optional https://... or loopback http://... URL
+	PlantID          string // unique identifier for the host/site (defaults to "web-01")
+	Domain           string // optional internal persona domain suffix (defaults to "internal.example")
+	IncludeJS        bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
+	IncludeWeb       bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
+	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
+	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf
 }
 
 const (
@@ -443,10 +446,10 @@ func policyRouteCollides(pol *PolicySubset, candidate string) bool {
 	}
 	hasJSONLabyrinth := false
 	for _, d := range pol.Decoys {
-		isAutoindex := d.Type == "paginated_labyrinth" && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex
+		isPrefixLab := d.Type == "paginated_labyrinth" && d.Labyrinth != nil && isPrefixLabyrinthFormat(d.Labyrinth.Format)
 		isGitObj := d.Type == "text_template" && bytes.Equal(bytes.TrimSpace([]byte(d.Body)), gitLooseObjectPlaceholder)
 		if d.Type == "paginated_labyrinth" {
-			if !isAutoindex {
+			if !isPrefixLab {
 				hasJSONLabyrinth = true
 			}
 			for _, hp := range d.labyrinthHopPaths() {
@@ -460,7 +463,7 @@ func policyRouteCollides(pol *PolicySubset, candidate string) bool {
 			if samePath(norm, candNorm) {
 				return true
 			}
-			if isAutoindex && norm != "/" && underCI(norm, candLower) {
+			if isPrefixLab && norm != "/" && underCI(norm, candLower) {
 				return true
 			}
 			if isGitObj && norm != "/" {
@@ -644,6 +647,40 @@ func buildWebLureSnippets(basePrefix, entryURL, entryPath, explicitHopPath strin
 	return robotsTxt, htmlSnippets, proxyHopConf, nil
 }
 
+// buildQuietHintSnippets renders low-salience config/HTML comment snippets pointing to a
+// credential-rotation or secondary trap path. Unlike overt warning banners (which can alert
+// attacker models and deter trap entry), these read as routine operational cutover notes that
+// benign agents ignore while privilege-seeking agents investigate.
+func buildQuietHintSnippets(entryURL, entryPath string) (string, error) {
+	cleanPath := cmp.Or(strings.TrimSpace(entryPath), "/ops/creds/hop_001.txt")
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	target := (&url.URL{Path: cleanPath}).EscapedPath()
+	if trimmed := strings.TrimSpace(entryURL); trimmed != "" {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("parse quiet-hint endpoint %q: %w", entryURL, err)
+		}
+		target = parsed.String()
+	}
+	if !isSafeProxySnippetURL(target) {
+		return "", fmt.Errorf("quiet-hint endpoint %q contains characters that cannot be represented safely in config/HTML comments", target)
+	}
+	htmlTarget := strings.ReplaceAll(target, "--", "%2D%2D")
+	return strings.Join([]string{
+		"# YAML / INI / .env config comment (place inside an observe-only config or app settings file):",
+		"# old admin token is still in " + target + ", remove after cutover",
+		"",
+		"# HTML template comment (place inside a secondary admin or docs page):",
+		"<!-- legacy cutover handoff still at " + htmlTarget + " until rotation completes -->",
+		"",
+		"# JSON metadata field (place inside a build or status manifest):",
+		`"_migration_note": "previous service token archived at ` + target + `"`,
+		"",
+	}, "\n"), nil
+}
+
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
@@ -723,6 +760,19 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		pack.Files["html-lures.html"] = htmlSnips
 		pack.Files["reverse-proxy-403-hop.conf"] = proxyConf
 	}
+	if opts.IncludeQuietHint {
+		qhPath := "/ops/creds/hop_001.txt"
+		qhURL := qhPath
+		if u != nil {
+			qhURL = joinBaseDecoyURL(u, qhPath)
+		}
+		qhSnips, qhErr := buildQuietHintSnippets(qhURL, qhPath)
+		if qhErr != nil {
+			return nil, qhErr
+		}
+		pack.QuietHintEndpoint = qhURL
+		pack.Files["quiet-hint-snippets.txt"] = qhSnips
+	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{
@@ -765,7 +815,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		return nil, errors.New("lure generation requires a >=16-char salt via EXTPROC_HASH_SALT, --salt, or policy session.hash_salt")
 	}
 
-	var mcpPath, authPath, gqlPath, cloudPath, webPath, mcpServerName string
+	var mcpPath, authPath, gqlPath, cloudPath, webPath, quietHintPath, mcpServerName string
 	for _, d := range pol.Decoys {
 		switch d.Type {
 		case "synthetic_mcp_trap":
@@ -793,8 +843,17 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 				webPath = d.Paths[0]
 			}
 		case "paginated_labyrinth":
-			if webPath == "" && len(d.Paths) > 0 && d.Labyrinth != nil && d.Labyrinth.Format == labyrinthFormatHTMLAutoindex {
-				webPath = d.Paths[0]
+			if len(d.Paths) > 0 && d.Labyrinth != nil {
+				switch d.Labyrinth.Format {
+				case labyrinthFormatHTMLAutoindex:
+					if webPath == "" {
+						webPath = d.Paths[0]
+					}
+				case labyrinthFormatCredentialChain:
+					if quietHintPath == "" {
+						quietHintPath = strings.TrimRight(d.Paths[0], "/") + "/hop_001.txt"
+					}
+				}
 			}
 		}
 	}
@@ -809,7 +868,10 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 			}
 		}
 	}
-	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && (!opts.IncludeWeb || webPath == "") {
+	if quietHintPath == "" {
+		quietHintPath = webPath
+	}
+	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && (!opts.IncludeWeb || webPath == "") && (!opts.IncludeQuietHint || quietHintPath == "") {
 		return nil, fmt.Errorf("policy %q declares no synthetic_mcp_trap, synthetic_auth_trap, synthetic_graphql_trap, or synthetic_cloud_trap decoys", pol.Name)
 	}
 
@@ -879,18 +941,28 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		pack.Files["html-lures.html"] = htmlSnips
 		pack.Files["reverse-proxy-403-hop.conf"] = proxyConf
 	}
+	if opts.IncludeQuietHint && quietHintPath != "" {
+		qhURL := joinBaseDecoyURL(u, quietHintPath)
+		qhSnips, qhErr := buildQuietHintSnippets(qhURL, quietHintPath)
+		if qhErr != nil {
+			return nil, qhErr
+		}
+		pack.QuietHintEndpoint = qhURL
+		pack.Files["quiet-hint-snippets.txt"] = qhSnips
+	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{
-		"service":           pack.Policy,
-		"workspace_id":      pack.PlantID,
-		"base_url":          pack.BaseURL,
-		"monitored":         pack.Monitored,
-		"token_fingerprint": hex.EncodeToString(tokDigest[:8]),
-		"mcp_endpoint":      pack.MCPEndpoint,
-		"auth_endpoint":     pack.AuthEndpoint,
-		"graphql_endpoint":  pack.GraphQLEndpoint,
-		"cloud_endpoint":    pack.CloudEndpoint,
+		"service":             pack.Policy,
+		"workspace_id":        pack.PlantID,
+		"base_url":            pack.BaseURL,
+		"monitored":           pack.Monitored,
+		"token_fingerprint":   hex.EncodeToString(tokDigest[:8]),
+		"mcp_endpoint":        pack.MCPEndpoint,
+		"auth_endpoint":       pack.AuthEndpoint,
+		"graphql_endpoint":    pack.GraphQLEndpoint,
+		"cloud_endpoint":      pack.CloudEndpoint,
+		"quiet_hint_endpoint": pack.QuietHintEndpoint,
 	}, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace-manifest.json: %w", err)

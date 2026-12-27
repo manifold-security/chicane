@@ -691,9 +691,9 @@
             "properties": {
               "format": {
                 "type": "string",
-                "enum": ["json", "html_autoindex"],
+                "enum": ["json", "html_autoindex", "credential_chain"],
                 "default": "json",
-                "description": "Response format for the labyrinth: json (paginated API records) or html_autoindex (infinite nginx-style HTML directory tree rooted at paths)."
+                "description": "Response format for the labyrinth: json (paginated API records), html_autoindex (infinite nginx-style HTML directory tree rooted at paths), or credential_chain (plain-text sequential credential-rotation hop files rooted at paths)."
               },
               "hop_paths": {
                 "type": "array",
