@@ -814,7 +814,7 @@ func credentialChainHop(root, normPath string) int {
 			return n
 		}
 		if errors.Is(err, strconv.ErrRange) {
-			return maxAutoindexDepth + 1
+			return maxLabyrinthPage + 1
 		}
 	}
 	return 1
@@ -895,11 +895,11 @@ func (s *TokenWasterStage) serveCredentialChain(rc *RequestContext, prof *labyri
 	}
 
 	rawHop := credentialChainHop(matchedRoot, rc.Path)
-	hop := min(rawHop, maxAutoindexDepth)
+	hop := min(rawHop, maxLabyrinthPage)
 	s.recordLabyrinthIntel(rc, prof.decoyID, hop, enforceRecon)
 	rc.TarpitDelay = tarpitDelayForRequest(prof, hop, rc.JA4Mutations)
 	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
-	if (prof.deadEndPage > 0 && rawHop >= prof.deadEndPage) || rawHop > maxAutoindexDepth {
+	if (prof.deadEndPage > 0 && rawHop >= prof.deadEndPage) || rawHop > maxLabyrinthPage {
 		return s.serveCredentialChainDeadEnd(rc, prof, hop, reason)
 	}
 
@@ -911,7 +911,7 @@ func (s *TokenWasterStage) serveCredentialChain(rc *RequestContext, prof *labyri
 	}
 	b62Tok := s.srv.encodeOpaqueB62Canary(rawTok, "canary:b62l", true)
 	revHex := s.srv.hmacTag("credchain:rev", fmt.Sprintf("%s|%s|%d", sessionSeed, prof.decoyID, hop))[:8]
-	cleanRoot := strings.TrimRight(matchedRoot, "/")
+	cleanRoot := (&url.URL{Path: strings.TrimRight(matchedRoot, "/")}).EscapedPath()
 	nextPath := fmt.Sprintf("%s/hop_%03d.txt", cleanRoot, hop+1)
 	shard := fmt.Sprintf("%s%02d", prof.shardPrefix, ((hop-1)%12)+1)
 	keyRef := fmt.Sprintf("%s%s", prof.keyPrefix, revHex)

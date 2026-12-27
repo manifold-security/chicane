@@ -250,12 +250,60 @@ func TestGenerateLurePack_IncludeQuietHint(t *testing.T) {
 	assert.NotContains(t, strings.ToUpper(snips), "NOT FOR AUTOMATED")
 	assert.NotContains(t, strings.ToLower(snips), "honeypot")
 
-	// Standalone mode also emits quiet-hint-snippets.txt cleanly.
+	// Standalone mode also emits quiet-hint-snippets.txt cleanly, including hostnames with "--".
 	standalone, err := GenerateStandaloneLurePack(StandaloneLureOptions{
-		BaseURL:          "https://edge.example.test",
+		BaseURL:          "https://guard--staging.example.test",
 		PlantID:          "web-01",
 		IncludeQuietHint: true,
 	})
 	require.NoError(t, err)
-	assert.Contains(t, standalone.Files["quiet-hint-snippets.txt"], "https://edge.example.test/ops/creds/hop_001.txt")
+	assert.Contains(t, standalone.Files["quiet-hint-snippets.txt"], "https://guard--staging.example.test/ops/creds/hop_001.txt")
+}
+
+func TestCredentialChainHighDeadEndAndEscapedRoot(t *testing.T) {
+	t.Parallel()
+
+	pol := &PolicySubset{
+		Name: "cred-chain-high-hop",
+		Decoys: []DecoySpec{
+			{
+				ID:    "high-chain",
+				Type:  "paginated_labyrinth",
+				Paths: []string{"/ops%23creds"},
+				Labyrinth: &LabyrinthConfig{
+					Format:          labyrinthFormatCredentialChain,
+					TarpitBaseMs:    100,
+					TarpitMaxMs:     1000,
+					TarpitStartPage: 80,
+					DeadEndPage:     85,
+					DeadEndStatus:   http.StatusGone,
+				},
+			},
+		},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	require.NoError(t, pol.Validate())
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	hdrs := map[string]string{
+		"user-agent":      "python-httpx/0.28.1",
+		"cookie":          "sid=attacker-high-hop",
+		"x-forwarded-for": "198.51.100.90",
+	}
+
+	// Hop 80 honors tarpit_start_page=80 (> 64) and URL-escapes matchedRoot in next_path.
+	rc80, dec80 := srv.EvaluateHTTPHeaders(http.MethodGet, "/ops%23creds/hop_080.txt", hdrs, true)
+	require.Equal(t, HTTPActionImmediate, dec80.Action)
+	assert.Equal(t, http.StatusOK, dec80.Immediate.StatusCode)
+	assert.Equal(t, 80, rc80.TrapDepth)
+	assert.GreaterOrEqual(t, rc80.TarpitDelay.Milliseconds(), int64(100))
+	assert.Contains(t, string(dec80.Immediate.Body), "next_path: /ops%23creds/hop_081.txt")
+
+	// Hop 85 hits configured dead_end_page=85 (> 64).
+	_, dec85 := srv.EvaluateHTTPHeaders(http.MethodGet, "/ops%23creds/hop_085.txt", hdrs, true)
+	require.Equal(t, HTTPActionImmediate, dec85.Action)
+	assert.Equal(t, http.StatusGone, dec85.Immediate.StatusCode)
 }

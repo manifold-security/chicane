@@ -647,6 +647,19 @@ func buildWebLureSnippets(basePrefix, entryURL, entryPath, explicitHopPath strin
 	return robotsTxt, htmlSnippets, proxyHopConf, nil
 }
 
+func isSafeQuietHintURL(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if c <= 0x20 || c >= 0x7f || c == '<' || c == '>' || c == '"' || c == '\'' || c == '`' || c == '\\' {
+			return false
+		}
+	}
+	return true
+}
+
 // buildQuietHintSnippets renders low-salience config/HTML comment snippets pointing to a
 // credential-rotation or secondary trap path. Unlike overt warning banners (which can alert
 // attacker models and deter trap entry), these read as routine operational cutover notes that
@@ -664,19 +677,22 @@ func buildQuietHintSnippets(entryURL, entryPath string) (string, error) {
 		}
 		target = parsed.String()
 	}
-	if !isSafeProxySnippetURL(target) {
+	if !isSafeQuietHintURL(target) {
 		return "", fmt.Errorf("quiet-hint endpoint %q contains characters that cannot be represented safely in config/HTML comments", target)
 	}
-	htmlTarget := strings.ReplaceAll(target, "--", "%2D%2D")
+	jsonVal, err := json.Marshal("previous service token archived at " + target)
+	if err != nil {
+		return "", fmt.Errorf("marshal quiet-hint JSON note: %w", err)
+	}
 	return strings.Join([]string{
 		"# YAML / INI / .env config comment (place inside an observe-only config or app settings file):",
 		"# old admin token is still in " + target + ", remove after cutover",
 		"",
 		"# HTML template comment (place inside a secondary admin or docs page):",
-		"<!-- legacy cutover handoff still at " + htmlTarget + " until rotation completes -->",
+		"<!-- legacy cutover handoff still at " + target + " until rotation completes -->",
 		"",
 		"# JSON metadata field (place inside a build or status manifest):",
-		`"_migration_note": "previous service token archived at ` + target + `"`,
+		`"_migration_note": ` + string(jsonVal),
 		"",
 	}, "\n"), nil
 }
