@@ -121,8 +121,15 @@ func (s *Server) isVoidedSession(sessionHash string) bool {
 	if sessionHash == "" || s.voidedSessions == nil {
 		return false
 	}
-	expNano, ok := s.voidedSessions.Get(sessionHash)
-	return ok && time.Now().UnixNano() < expNano
+	expNano, ok := s.voidedSessions.Peek(sessionHash)
+	if !ok {
+		return false
+	}
+	if time.Now().UnixNano() >= expNano {
+		s.voidedSessions.Remove(sessionHash)
+		return false
+	}
+	return true
 }
 
 func (s *Server) appendStagedWriteLocked(sessionHash string, path string) {

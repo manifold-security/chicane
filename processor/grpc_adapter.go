@@ -213,6 +213,7 @@ func (s *Server) handleRequestHeaders(
 			return true, err
 		case DecisionBypass:
 			if s.pol.DecoyVHost.Enabled {
+				rc.DeceptionResponse = true
 				err := stream.Send(s.immediateResponse(
 					typev3.StatusCode_NoContent,
 					"",
@@ -288,8 +289,9 @@ func (s *Server) handleRequestHeaders(
 		} else if rc.TrackedActionNeedsBody {
 			// Use STREAMED mode for passive tracking-only routes so Envoy never rejects large
 			// legitimate uploads with 413 due to Envoy's request buffer cap; handleRequestBodyChunk
-			// accumulates up to maxInspectBodyBytes and fails open if oversized.
-			willInspectBody = true
+			// accumulates up to maxInspectBodyBytes and fails open if oversized. Envoy forwards
+			// streamed headers to upstream immediately, so leave willInspectBody=false to record
+			// origin_pass even if upstream replies early before final body/trailers arrive.
 			resp.ModeOverride = &extprocfilterv3.ProcessingMode{
 				RequestBodyMode:    extprocfilterv3.ProcessingMode_STREAMED,
 				RequestTrailerMode: extprocfilterv3.ProcessingMode_SEND,

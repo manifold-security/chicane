@@ -272,6 +272,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 			}
 		case DecisionBypass:
 			if s.pol.DecoyVHost.Enabled {
+				rc.DeceptionResponse = true
 				s.recordRequestDisposition(rc, true)
 				return rc, HTTPDecision{
 					Action: HTTPActionImmediate,
