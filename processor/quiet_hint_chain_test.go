@@ -258,6 +258,36 @@ func TestGenerateLurePack_IncludeQuietHint(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, standalone.Files["quiet-hint-snippets.txt"], "https://guard--staging.example.test/ops/creds/hop_001.txt")
+
+	// Reject policy with only an observe-only decoy or a dead_end_page: 1 credential chain when quiet-hint is requested.
+	obsTrue := true
+	unusablePol := &PolicySubset{
+		Name: "unusable-quiet-hint",
+		Decoys: []DecoySpec{
+			{
+				ID:          "obs-only",
+				Type:        "text_template",
+				Paths:       []string{"/config/app.yml"},
+				ObserveOnly: &obsTrue,
+				Body:        "ok",
+			},
+			{
+				ID:        "expired-at-hop-1",
+				Type:      "paginated_labyrinth",
+				Paths:     []string{"/ops/creds"},
+				Labyrinth: &LabyrinthConfig{Format: labyrinthFormatCredentialChain, DeadEndPage: 1},
+			},
+		},
+	}
+	unusablePol.Session.CookieName = "sid"
+	unusablePol.Session.HashSalt = "quiet-lure-test-salt-at-least-32-bytes"
+	_, err = GenerateLurePack(unusablePol, LurePackOptions{
+		BaseURL:          "https://app.example.test",
+		PlantID:          "repo-01",
+		IncludeQuietHint: true,
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "enforcing secondary trap")
 }
 
 func TestCredentialChainHighDeadEndAndEscapedRoot(t *testing.T) {

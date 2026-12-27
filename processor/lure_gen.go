@@ -866,7 +866,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 						webPath = d.Paths[0]
 					}
 				case labyrinthFormatCredentialChain:
-					if quietHintPath == "" {
+					if quietHintPath == "" && d.Labyrinth.DeadEndPage != 1 {
 						quietHintPath = strings.TrimRight(d.Paths[0], "/") + "/hop_001.txt"
 					}
 				}
@@ -885,7 +885,22 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		}
 	}
 	if quietHintPath == "" {
-		quietHintPath = webPath
+		quietHintPath = cmp.Or(authPath, gqlPath, mcpPath, cloudPath)
+		if quietHintPath == "" {
+			for _, d := range pol.Decoys {
+				if len(d.Paths) == 0 || d.Type == "stateful_shadow_crud" || (d.ObserveOnly != nil && *d.ObserveOnly) {
+					continue
+				}
+				if d.Type == "paginated_labyrinth" && d.Labyrinth != nil && d.Labyrinth.DeadEndPage == 1 {
+					continue
+				}
+				quietHintPath = d.Paths[0]
+				break
+			}
+		}
+	}
+	if opts.IncludeQuietHint && quietHintPath == "" {
+		return nil, fmt.Errorf("policy %q declares no enforcing secondary trap decoy usable for quiet-hint lures", pol.Name)
 	}
 	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && (!opts.IncludeWeb || webPath == "") && (!opts.IncludeQuietHint || quietHintPath == "") {
 		return nil, fmt.Errorf("policy %q declares no synthetic_mcp_trap, synthetic_auth_trap, synthetic_graphql_trap, or synthetic_cloud_trap decoys", pol.Name)
