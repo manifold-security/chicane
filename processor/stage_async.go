@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"runtime/debug"
 	"slices"
 	"strings"
@@ -273,15 +274,66 @@ func (s *AsyncDecisionStage) OnRequestHeaders(rc *RequestContext) Decision {
 	return Decision{Kind: DecisionContinue}
 }
 
+// hasAsyncEvalSignal reports whether rc carries any corroborating suspicion signal beyond
+// clean read-only browsing/crawling, used when thresholds.async_eval_require_signal is set.
+func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
+	if rc == nil {
+		return false
+	}
+	if rc.Actor.Class == ActorAIAgent {
+		return true
+	}
+	if rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions {
+		return true
+	}
+	if rc.ProtectedRoute != "" || rc.EntityHold || rc.SuspiciousPath || rc.UploadSuspicious || rc.SSRFSuspicious || rc.urlOverLimit {
+		return true
+	}
+	if rc.CanaryTripped ||
+		rc.ReconConfirmed ||
+		rc.CanaryReplayObserved ||
+		rc.HasSessionConfirmedReconTaint() ||
+		rc.HasEnforcedCanaryIPTaint() ||
+		rc.AttackWaveTainted ||
+		rc.AttackWaveFlagged ||
+		(rc.MatchedCELRuleID != "" && rc.MatchedCELAction != CELActionAllow) ||
+		rc.Trajectory.Score > 0 ||
+		rc.SchemaRepair {
+		return true
+	}
+	return rc.EffectiveSwarmElevated(nowMs) ||
+		rc.ErrorExplorationFlagged ||
+		rc.SeveralSignsFlagged ||
+		rc.HeaderIdentityConflict ||
+		rc.FetchMetadataConflict ||
+		rc.HeadlessClientHints ||
+		rc.TLSNameMismatch ||
+		rc.IPIntelKnownSwarm ||
+		rc.IPIntelSpoofedAIUA ||
+		rc.JA4Mutations > 0 ||
+		rc.WriteReadbackFlagged ||
+		rc.SpecThenAPIFlagged ||
+		rc.MultiToolBurstFlagged ||
+		rc.TLSManyUAsFlagged ||
+		rc.PageReaderAttackFlagged ||
+		rc.CorrectedRetryFlagged ||
+		rc.CredentialNewIPFlagged ||
+		rc.DeclaredAssessment
+}
+
 func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
 	// Skip static assets and confirmed humans unless same-JA4 concurrent swarm breadth is elevated
 	// on a cookie-bound session (catching Strix-style parallel Playwright fleets sharing one
 	// Chromium JA4 while never allowing a cookie-less IP+UA fallback session to be shadowed/voided
 	// across unrelated NAT peers). Every confirmed-human admission via the swarm override shares
 	// a per-bucket 5m cooldown so a managed-browser corporate NAT cannot drain the hourly budget.
-	ja4SwarmElevated := rc.EffectiveSwarmElevated(time.Now().UnixMilli()) && rc.SwarmScope == "ip_ja4" && rc.SessionCookieBound
+	nowMs := time.Now().UnixMilli()
+	ja4SwarmElevated := rc.EffectiveSwarmElevated(nowMs) && rc.SwarmScope == "ip_ja4" && rc.SessionCookieBound
 	isConfirmedHuman := rc.Actor.Class == ActorHuman && !rc.Actor.AdvisoryOnly
 	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || (isConfirmedHuman && !ja4SwarmElevated) || rc.DynamicCount < 3 {
+		return
+	}
+	if s.srv != nil && s.srv.pol != nil && s.srv.pol.Thresholds.AsyncEvalRequireSignal && !hasAsyncEvalSignal(rc, nowMs) {
 		return
 	}
 	bucketKey := ""

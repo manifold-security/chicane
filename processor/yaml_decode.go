@@ -257,12 +257,13 @@ var (
 		"viewer_scheme":                 {},
 	}
 	allowedThresholdsKeys = map[string]struct{}{
-		"tier1_elevate":        {},
-		"tier1_hold":           {},
-		"tier2_confirm":        {},
-		"simhash_max_hamming":  {},
-		"cluster_min_accounts": {},
-		"correlator_workers":   {},
+		"tier1_elevate":             {},
+		"tier1_hold":                {},
+		"tier2_confirm":             {},
+		"async_eval_require_signal": {},
+		"simhash_max_hamming":       {},
+		"cluster_min_accounts":      {},
+		"correlator_workers":        {},
 	}
 	allowedStructuredRubricEntryKeys = map[string]struct{}{
 		"type":         {},
@@ -809,6 +810,15 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				var t2Val float64
 				if err := json.Unmarshal(rawT2, &t2Val); err != nil {
 					return fmt.Errorf("decode site policy thresholds.tier2_confirm: %w", err)
+				}
+			}
+			if rawReqSig, hasReqSig := thObj["async_eval_require_signal"]; hasReqSig {
+				if string(bytes.TrimSpace(rawReqSig)) == "null" {
+					return errors.New("site policy thresholds.async_eval_require_signal must be a boolean, not null")
+				}
+				var reqSigVal bool
+				if err := json.Unmarshal(rawReqSig, &reqSigVal); err != nil {
+					return fmt.Errorf("decode site policy thresholds.async_eval_require_signal: %w", err)
 				}
 			}
 		}

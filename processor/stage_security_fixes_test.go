@@ -550,6 +550,137 @@ func TestAsyncDecisionStageEnforcesWorkerDispatchRateAndTokenScopedRelease(t *te
 	is.GreaterOrEqual(span, 80*time.Millisecond)
 }
 
+func TestAsyncDecisionStageRequireSignalSkipsBenignReadOnlyCrawlers(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	// 1. YAML parser accepts thresholds.async_eval_require_signal and rejects explicit null.
+	var parsed PolicySubset
+	rawYAML := []byte("name: req-sig\nthresholds:\n  tier2_confirm: 0.7\n  async_eval_require_signal: true\n")
+	must.NoError(parsePolicyYAML(rawYAML, &parsed, false))
+	is.True(parsed.Thresholds.AsyncEvalRequireSignal)
+
+	var nullParsed PolicySubset
+	errNull := parsePolicyYAML([]byte("name: req-sig-null\nthresholds:\n  async_eval_require_signal: null\n"), &nullParsed, false)
+	must.Error(errNull)
+	is.Contains(errNull.Error(), "async_eval_require_signal")
+
+	// 2. With async_eval_require_signal=true, passive read-only crawlers (even after 3+ GETs or
+	//    an explicit CEL allow rule) do NOT burn Tier-2 LLM evaluations, while writes, ai_agent,
+	//    or behavioral/taint signals DO enqueue.
+	pol := newStageFixTestPolicy(t, false)
+	pol.Thresholds.AsyncEvalRequireSignal = true
+	eval := &pacingCaptureEvaluator{}
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{
+		Mode:               ModeShadow,
+		Evaluator:          eval,
+		AsyncEvalRateLimit: rate.Limit(100),
+		AsyncEvalBurst:     10,
+	})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	stage := srv.asyncStage
+	must.NotNil(stage)
+
+	// Clean read-only GET crawler with DynamicCount >= 3 -> skipped.
+	cleanCrawler := &RequestContext{
+		SessionHash:  "crawler-clean",
+		Method:       http.MethodGet,
+		Path:         "/blog/post-3",
+		DynamicCount: 5,
+		Headers:      map[string]string{"user-agent": "Feedly/1.0"},
+		Actor:        ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+	}
+	stage.enqueueIfEligible(cleanCrawler)
+
+	// Clean read-only GET matching an allow-only CEL rule -> still skipped.
+	allowCEL := &RequestContext{
+		SessionHash:      "crawler-allow-cel",
+		Method:           http.MethodGet,
+		Path:             "/blog/post-4",
+		DynamicCount:     4,
+		Headers:          map[string]string{"user-agent": "ExaUser/1.0"},
+		Actor:            ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+		MatchedCELRuleID: "allow-blog",
+		MatchedCELAction: CELActionAllow,
+	}
+	stage.enqueueIfEligible(allowCEL)
+
+	// Corroborated sessions: POST write, ActorAIAgent, and behavioral signal (corrected_retry).
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:  "writer-post",
+		Method:       http.MethodPost,
+		Path:         "/api/forms/contact",
+		DynamicCount: 3,
+		Headers:      map[string]string{"user-agent": "python-httpx/0.28"},
+		Actor:        ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+	})
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:  "agent-session",
+		Method:       http.MethodGet,
+		Path:         "/pricing",
+		DynamicCount: 3,
+		Headers:      map[string]string{"user-agent": "ArtExVerify/1.0"},
+		Actor:        ActorVerdict{Class: ActorAIAgent, Confidence: 0.95},
+	})
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:           "retry-session",
+		Method:                http.MethodGet,
+		Path:                  "/api/v2/items",
+		DynamicCount:          3,
+		Headers:               map[string]string{"user-agent": "curl/8.7.1"},
+		Actor:                 ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+		CorrectedRetryFlagged: true,
+	})
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:     "tls-mismatch-session",
+		Method:          http.MethodGet,
+		Path:            "/platform",
+		DynamicCount:    3,
+		Headers:         map[string]string{"user-agent": "Mozilla/5.0 Chrome/131.0"},
+		Actor:           ActorVerdict{Class: ActorClassicScript, Confidence: 0.86},
+		TLSNameMismatch: true,
+	})
+	stage.enqueueIfEligible(&RequestContext{
+		SessionHash:    "suspicious-path-session",
+		Method:         http.MethodGet,
+		Path:           "/wp-config.php",
+		DynamicCount:   3,
+		Headers:        map[string]string{"user-agent": "curl/8.7.1"},
+		Actor:          ActorVerdict{Class: ActorClassicScript, Confidence: 0.88},
+		SuspiciousPath: true,
+	})
+
+	must.Eventually(func() bool {
+		eval.mu.Lock()
+		defer eval.mu.Unlock()
+		return len(eval.times) == 5
+	}, 2*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	eval.mu.Lock()
+	gotCalls := len(eval.times)
+	eval.mu.Unlock()
+	is.Equal(5, gotCalls, "clean read-only crawlers must be skipped when async_eval_require_signal=true")
+
+	// 3. Default (async_eval_require_signal=false) preserves backwards-compatible enqueueing.
+	polDefault := newStageFixTestPolicy(t, false)
+	evalDefault := &pacingCaptureEvaluator{}
+	srvDefault := NewServer(polDefault, slog.New(slog.DiscardHandler), Options{
+		Mode:               ModeShadow,
+		Evaluator:          evalDefault,
+		AsyncEvalRateLimit: rate.Limit(100),
+		AsyncEvalBurst:     10,
+	})
+	t.Cleanup(func() { _ = srvDefault.Close() })
+	srvDefault.asyncStage.enqueueIfEligible(cleanCrawler)
+	must.Eventually(func() bool {
+		evalDefault.mu.Lock()
+		defer evalDefault.mu.Unlock()
+		return len(evalDefault.times) == 1
+	}, 2*time.Second, 10*time.Millisecond)
+}
+
 func TestMalformedFormPairFailsClosedAndDetectsForeignWatermark(t *testing.T) {
 	t.Parallel()
 	is := assert.New(t)

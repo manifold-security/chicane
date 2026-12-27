@@ -426,7 +426,11 @@
       "description": "Runtime Tier-2 async evaluator and forensics scoring thresholds.",
       "additionalProperties": true,
       "properties": {
-        "tier2_confirm": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 }
+        "tier2_confirm": { "type": "number", "exclusiveMinimum": 0, "maximum": 1 },
+        "async_eval_require_signal": {
+          "type": "boolean",
+          "description": "When true, require at least one corroborating write, taint, trap, or behavioral anomaly signal before enqueueing a session for Tier-2 async LLM evaluation, skipping clean read-only browsing and crawler sessions."
+        }
       }
     },
     "kya_keys": {
