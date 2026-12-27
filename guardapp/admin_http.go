@@ -475,7 +475,7 @@ func newAdminAndHealthServers(
 		policyName := strings.TrimSpace(q.Get("policy"))
 		shieldID := strings.TrimSpace(q.Get("id"))
 		pathPrefix := strings.TrimSpace(q.Get("path_prefix"))
-		if shieldID == "" && pathPrefix == "" && r.Body != nil {
+		if r.Body != nil {
 			const maxDelBodyBytes = 16 << 10
 			body, readErr := io.ReadAll(io.LimitReader(r.Body, maxDelBodyBytes+1))
 			if readErr != nil {
@@ -504,9 +504,20 @@ func newAdminAndHealthServers(
 					_, _ = w.Write([]byte(`{"error":"invalid_json","message":"Expected JSON object with id or path_prefix."}`))
 					return
 				}
-				policyName = cmp.Or(policyName, strings.TrimSpace(req.Policy))
-				shieldID = cmp.Or(shieldID, strings.TrimSpace(req.ID))
-				pathPrefix = cmp.Or(pathPrefix, strings.TrimSpace(req.PathPrefix))
+				bodyPolicy := strings.TrimSpace(req.Policy)
+				bodyID := strings.TrimSpace(req.ID)
+				bodyPath := strings.TrimSpace(req.PathPrefix)
+				if (policyName != "" && bodyPolicy != "" && policyName != bodyPolicy) ||
+					(shieldID != "" && bodyID != "" && shieldID != bodyID) ||
+					(pathPrefix != "" && bodyPath != "" && pathPrefix != bodyPath) {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"conflicting_selectors","message":"Query parameters and JSON body specify conflicting shield selectors."}`))
+					return
+				}
+				policyName = cmp.Or(policyName, bodyPolicy)
+				shieldID = cmp.Or(shieldID, bodyID)
+				pathPrefix = cmp.Or(pathPrefix, bodyPath)
 			}
 		}
 		removed, mirrorDropped, err := router.DeleteRouteShield(policyName, shieldID, pathPrefix)

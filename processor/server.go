@@ -867,7 +867,11 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		s.entityGraphStage = &EntityGraphStage{srv: s}
 	}
 	s.decisions = NewDecisionStore(s.redis, s.redisPrefix, cfg.DecisionTTL)
-	s.routeShields = newRouteShieldStore(s.redis, s.redisPrefix, pol.Name)
+	shieldPrefix := s.redisPrefix
+	if shieldPrefix == "" && pol.Name != "" {
+		shieldPrefix = "p:" + pol.Name + ":"
+	}
+	s.routeShields = newRouteShieldStore(s.redis, shieldPrefix, pol.Name)
 	s.hmacPool = sync.Pool{
 		New: func() any { return hmac.New(sha256.New, s.hashSaltBytes) },
 	}

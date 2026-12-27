@@ -86,6 +86,8 @@ type RouteShieldStore struct {
 
 	mu             sync.Mutex
 	shields        map[string]RouteShield
+	localDirty     map[string]RouteShield // local shields whose Valkey HSET failed; preserved across syncs until expiry/delete
+	syncGen        uint64                 // incremented on every local Set/Delete so stale in-flight refreshes never clobber concurrent mutations
 	hasActive      atomic.Bool
 	nextSyncMs     atomic.Int64
 	backoffUntilMs atomic.Int64
@@ -98,6 +100,7 @@ func newRouteShieldStore(redis *RedisMirror, prefix, policyName string) *RouteSh
 		prefix:     prefix,
 		policyName: policyName,
 		shields:    make(map[string]RouteShield),
+		localDirty: make(map[string]RouteShield),
 	}
 }
 
@@ -129,26 +132,34 @@ func (st *RouteShieldStore) pruneExpiredLocked(nowUnix int64) {
 			delete(st.shields, id)
 		}
 	}
+	for id, sh := range st.localDirty {
+		if sh.ExpiresAt <= nowUnix {
+			delete(st.localDirty, id)
+		}
+	}
 	st.hasActive.Store(len(st.shields) > 0)
 }
 
-func (st *RouteShieldStore) parseRemoteHash(vals map[string]string, nowUnix int64) map[string]RouteShield {
+func (st *RouteShieldStore) parseRemoteHash(vals map[string]string, nowUnix int64) (map[string]RouteShield, []string) {
 	next := make(map[string]RouteShield, min(len(vals), maxRouteShields))
-	for _, raw := range vals {
-		if len(next) >= maxRouteShields {
-			break
-		}
+	var expiredFields []string
+	for field, raw := range vals {
 		var sh RouteShield
 		if err := json.Unmarshal([]byte(raw), &sh); err != nil {
+			expiredFields = append(expiredFields, field)
 			continue
 		}
 		if sh.ID == "" || sh.PathPrefix == "" || sh.ExpiresAt <= nowUnix {
+			expiredFields = append(expiredFields, field)
+			continue
+		}
+		if len(next) >= maxRouteShields {
 			continue
 		}
 		sh.Policy = st.policyName
 		next[sh.ID] = sh
 	}
-	return next
+	return next, expiredFields
 }
 
 func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time, force bool) {
@@ -169,15 +180,34 @@ func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time, force bool) {
 			return
 		}
 	}
+	st.mu.Lock()
+	startGen := st.syncGen
+	st.mu.Unlock()
+
 	vals, ok := st.redis.HGetAllRouteShields(st.redisKey())
 	if !ok {
 		st.backoffUntilMs.Store(nowMs + routeShieldBackoff.Milliseconds())
 		return
 	}
-	next := st.parseRemoteHash(vals, now.Unix())
+	nowUnix := now.Unix()
+	next, expiredFields := st.parseRemoteHash(vals, nowUnix)
+	if len(expiredFields) > 0 {
+		_ = st.redis.HDelRouteShields(st.redisKey(), expiredFields)
+	}
 	st.mu.Lock()
-	st.shields = next
-	st.hasActive.Store(len(next) > 0)
+	if st.syncGen == startGen {
+		for id, sh := range st.localDirty {
+			if sh.ExpiresAt <= nowUnix {
+				delete(st.localDirty, id)
+				continue
+			}
+			if _, exists := next[id]; !exists && len(next) < maxRouteShields {
+				next[id] = sh
+			}
+		}
+		st.shields = next
+		st.hasActive.Store(len(next) > 0)
+	}
 	st.mu.Unlock()
 	if force {
 		st.nextSyncMs.Store(nowMs + routeShieldSyncWindow.Milliseconds())
@@ -314,6 +344,8 @@ func (st *RouteShieldStore) Set(in RouteShieldInput, now time.Time) (RouteShield
 	stored := shield
 	stored.Methods = slices.Clone(shield.Methods)
 	st.shields[shield.ID] = stored
+	delete(st.localDirty, shield.ID)
+	st.syncGen++
 	st.hasActive.Store(true)
 	st.mu.Unlock()
 
@@ -324,6 +356,9 @@ func (st *RouteShieldStore) Set(in RouteShieldInput, now time.Time) (RouteShield
 			if hErr := st.redis.HSetRouteShield(st.redisKey(), shield.ID, string(payload), ttlSec); hErr != nil {
 				st.droppedWrites.Add(1)
 				dropped = true
+				st.mu.Lock()
+				st.localDirty[shield.ID] = stored
+				st.mu.Unlock()
 			}
 		}
 	}
@@ -368,10 +403,12 @@ func (st *RouteShieldStore) Delete(id, pathPrefix string, now time.Time) (remove
 			continue
 		}
 		delete(st.shields, k)
+		delete(st.localDirty, k)
 		deletedIDs = append(deletedIDs, k)
 		removed++
 	}
 	if removed > 0 {
+		st.syncGen++
 		st.hasActive.Store(len(st.shields) > 0)
 	}
 	st.mu.Unlock()
@@ -610,7 +647,9 @@ func (s *RouteShieldStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if s == nil || s.srv == nil || s.srv.routeShields == nil || rc == nil {
 		return Decision{Kind: DecisionContinue}
 	}
-	if rc.IsStatic || rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
+	// Keep static exemption strictly limited to requests eligible for the static fast path
+	// (never exempting configured protected_writes that sit under a static prefix).
+	if (rc.IsStatic && !rc.IsProtected) || rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
 		return Decision{Kind: DecisionContinue}
 	}
 	shield, ok := s.srv.routeShields.Match(rc.Method, rc.Path, time.Now())
@@ -664,6 +703,30 @@ func (s *RouteShieldStage) OnRequestBody(rc *RequestContext) Decision {
 			return Decision{
 				Kind:              DecisionImmediate,
 				ImmediateResponse: s.srv.immediateResponse(typev3.StatusCode_PayloadTooLarge, "application/json", staticPayloadTooLargeJSON, nil, nil),
+			}
+		}
+		if rc.BodyTooManyKeys {
+			s.srv.metrics.incAction("route_shield", "enforced")
+			s.srv.logTelemetry(rc, "too_many_body_fields")
+			return Decision{
+				Kind:              DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(typev3.StatusCode_UnprocessableEntity, "application/json", staticTooManyFieldsJSON, nil, nil),
+			}
+		}
+		if rc.BodyDuplicateKey || rc.BodyTooDeep || (rc.BodyMalformedForm && !s.srv.shadowRouteAllowsForm(rc.Path)) {
+			s.srv.metrics.incAction("route_shield", "enforced")
+			errPayload := staticInvalidJSONJSON
+			action := "duplicate_json_key"
+			if rc.BodyTooDeep {
+				action = "json_depth_exceeded"
+			} else if rc.BodyMalformedForm {
+				action = "malformed_form_encoding"
+				errPayload = staticInvalidFormJSON
+			}
+			s.srv.logTelemetry(rc, action)
+			return Decision{
+				Kind:              DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(typev3.StatusCode_UnprocessableEntity, "application/json", errPayload, nil, nil),
 			}
 		}
 		s.srv.metrics.incAction("route_shield", "enforced")

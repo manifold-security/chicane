@@ -760,7 +760,11 @@ func (r *RedisMirror) HSetRouteShield(key, field, value string, ttlSeconds int) 
 	pipe := r.client.Pipeline()
 	pipe.HSet(ctx, key, field, value)
 	if ttlSeconds > 0 {
-		pipe.ExpireGT(ctx, key, time.Duration(ttlSeconds)*time.Second)
+		ttl := time.Duration(ttlSeconds) * time.Second
+		// ExpireNX initializes TTL on a newly created hash (ExpireGT is a no-op when no TTL exists),
+		// and ExpireGT extends TTL on an existing hash without shortening longer-lived entries.
+		pipe.ExpireNX(ctx, key, ttl)
+		pipe.ExpireGT(ctx, key, ttl)
 	}
 	_, err := pipe.Exec(ctx)
 	r.metrics.observe("hset_route_shield", start, err)
