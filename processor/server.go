@@ -561,6 +561,7 @@ type Server struct {
 	swarm                    *swarmTracker
 	advisorySwarm            *swarmTracker
 	attackWave               *attackWaveTracker
+	objectEnum               *objectEnumTracker
 	ja4Campaign              *ja4CampaignTracker
 	ja4IPMutations           *ja4IPMutationStore
 	nearMissGateMu           sync.Mutex
@@ -863,6 +864,9 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		}
 		s.entityGraph = newEntityGraphStore(pol.EntityGraph, egRedis, s.redisPrefix, pol.Name)
 		s.entityGraphStage = &EntityGraphStage{srv: s}
+	}
+	if pol.ObjectEnumeration.Enabled {
+		s.objectEnum = newObjectEnumTracker(pol.ObjectEnumeration, pol.Routing.APIPrefixes)
 	}
 	s.decisions = NewDecisionStore(s.redis, s.redisPrefix, cfg.DecisionTTL)
 	s.hmacPool = sync.Pool{

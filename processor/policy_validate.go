@@ -471,6 +471,46 @@ func (p *PolicySubset) Validate() error {
 			return fmt.Errorf("phantom_origin.ttl_seconds %d must be between %d and %d", po.TTLSeconds, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL)
 		}
 	}
+	if oe := p.ObjectEnumeration; oe.isConfigured() {
+		if !oe.Enabled {
+			return errors.New("object_enumeration settings require object_enumeration.enabled: true")
+		}
+		switch strings.ToLower(strings.TrimSpace(oe.Action)) {
+		case "", string(ActionObserve), string(ActionShadow):
+		case string(ActionPhantom):
+			if !p.PhantomOrigin.Enabled {
+				return errors.New("object_enumeration.action \"phantom\" requires phantom_origin.enabled: true")
+			}
+		default:
+			return fmt.Errorf("object_enumeration.action %q must be observe, shadow, or phantom", oe.Action)
+		}
+		if oe.MinDistinctIDs != 0 && (oe.MinDistinctIDs < minObjectEnumMinIDs || oe.MinDistinctIDs > maxObjectEnumMinIDs) {
+			return fmt.Errorf("object_enumeration.min_distinct_ids %d must be between %d and %d", oe.MinDistinctIDs, minObjectEnumMinIDs, maxObjectEnumMinIDs)
+		}
+		if oe.WindowSeconds != 0 && (oe.WindowSeconds < minObjectEnumWindowSec || oe.WindowSeconds > maxObjectEnumWindowSec) {
+			return fmt.Errorf("object_enumeration.window_seconds %d must be between %d and %d", oe.WindowSeconds, minObjectEnumWindowSec, maxObjectEnumWindowSec)
+		}
+		if oe.TTLSeconds != 0 && (oe.TTLSeconds < minDecoyVHostTaintTTL || oe.TTLSeconds > maxDecoyVHostTaintTTL) {
+			return fmt.Errorf("object_enumeration.ttl_seconds %d must be between %d and %d", oe.TTLSeconds, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL)
+		}
+		for _, field := range []struct {
+			name string
+			vals []string
+		}{
+			{"path_prefixes", oe.PathPrefixes},
+			{"exempt_prefixes", oe.ExemptPrefixes},
+		} {
+			if len(field.vals) > maxObjectEnumPathPrefixes {
+				return fmt.Errorf("object_enumeration.%s has %d entries (max %d)", field.name, len(field.vals), maxObjectEnumPathPrefixes)
+			}
+			for i, raw := range field.vals {
+				trimmed := strings.TrimSpace(raw)
+				if trimmed == "" || !strings.HasPrefix(trimmed, "/") || strings.ContainsAny(trimmed, "?#\r\n \t") {
+					return fmt.Errorf("object_enumeration.%s[%d] %q must be a clean leading-slash path prefix", field.name, i, raw)
+				}
+			}
+		}
+	}
 	if !p.PhantomOrigin.Enabled {
 		for i, r := range p.Rules {
 			if r.Quarantine == CELQuarantinePhantom {

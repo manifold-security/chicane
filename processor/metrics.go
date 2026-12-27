@@ -72,6 +72,7 @@ var (
 		"link_followed_no_referer",
 		"corrected_retry",
 		"credential_new_ip",
+		"object_enumeration",
 		"upload_probe",
 		"ssrf_probe",
 		"header_anomaly",

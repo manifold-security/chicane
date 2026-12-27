@@ -687,6 +687,7 @@ func (s *Server) evaluateResponseCore(
 		s.entityGraphStage.OnResponseStatus(rc, statusCode)
 	}
 	s.recordMediumSignalsOnResponse(rc, statusCode, now)
+	s.evaluateObjectEnumerationResponse(rc, statusCode, now)
 	// Apply deferred StaticCount/DynamicCount credit for static-prefixed .map requests only once
 	// upstream confirms the status code (2xx or 304 Not Modified revalidation -> static; 4xx/5xx -> dynamic)
 	// so concurrent session requests never observe provisional human credit from a missing *.js.map probe.

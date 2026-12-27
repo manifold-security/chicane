@@ -1478,6 +1478,48 @@
         }
       }
     },
+    "object_enumeration": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "Live 200-OK object/IDOR enumeration detector tracking distinct resource IDs fetched per session or credential against parameterized API path templates within a rolling window.",
+      "properties": {
+        "enabled": { "type": "boolean", "default": false },
+        "action": {
+          "type": "string",
+          "enum": ["observe", "shadow", "phantom"],
+          "default": "observe",
+          "description": "Containment action once a session or credential crosses min_distinct_ids (phantom requires phantom_origin.enabled: true and cookie-bound session or credential trigger)."
+        },
+        "min_distinct_ids": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1000,
+          "default": 25
+        },
+        "window_seconds": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 3600,
+          "default": 60
+        },
+        "ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "maximum": 86400,
+          "default": 900
+        },
+        "path_prefixes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "pattern": "^/[^?#\\s]*$" }
+        },
+        "exempt_prefixes": {
+          "type": "array",
+          "maxItems": 32,
+          "items": { "type": "string", "pattern": "^/[^?#\\s]*$" }
+        }
+      }
+    },
     "entity_graph": {
       "type": "object",
       "additionalProperties": false,

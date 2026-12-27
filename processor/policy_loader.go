@@ -301,6 +301,7 @@ type PolicySubset struct {
 	DeceptionHeaders        DeceptionHeadersConfig   `json:"deception_headers"`
 	DecoyVHost              DecoyVHostConfig         `json:"decoy_vhost"`
 	PhantomOrigin           PhantomOriginConfig      `json:"phantom_origin"`
+	ObjectEnumeration       ObjectEnumerationConfig  `json:"object_enumeration"`
 	// MaxURLLength caps the request path plus query, in bytes as forwarded to the origin,
 	// before any rule runs. 0 means defaultURLLengthLimit.
 	MaxURLLength int `json:"max_url_length,omitempty"`

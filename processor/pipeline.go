@@ -165,6 +165,8 @@ type RequestContext struct {
 	ErrorExplorationFlagged     bool
 	ErrorExplorationRetries     int
 	ErrorExplorationRoutes      int
+	ObjectEnumerationFlagged    bool
+	ObjectEnumerationCount      int
 	SwarmSessionCount           int
 	SwarmScope                  string
 	SwarmBucketKey              string

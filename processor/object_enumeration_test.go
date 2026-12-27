@@ -1,0 +1,253 @@
+package processor
+
+import (
+	"fmt"
+	"log/slog"
+	"net/http"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestExtractObjectEnumTemplate(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		path     string
+		wantTmpl string
+		wantOK   bool
+	}{
+		{path: "/api/v1/invoices/1001", wantTmpl: "/api/v1/invoices/{id}", wantOK: true},
+		{path: "/api/v2/users/550e8400-e29b-41d4-a716-446655440000/orders", wantTmpl: "/api/v2/users/{id}/orders", wantOK: true},
+		{path: "/api/records/507f1f77bcf86cd799439011", wantTmpl: "/api/records/{id}", wantOK: true},
+		{path: "/api/invoices/inv_8f3a92c1", wantTmpl: "/api/invoices/{id}", wantOK: true},
+		{path: "/api/orders/01ARZ3NDEKTSV4RRFFQ69G5FAV", wantTmpl: "/api/orders/{id}", wantOK: true},
+		// Non-IDs that must NOT trigger template extraction:
+		{path: "/", wantOK: false},
+		{path: "/1001", wantOK: false},
+		{path: "/api/v1/users", wantOK: false},
+		{path: "/docs/getting-started", wantOK: false},
+		{path: "/blog/2026/my-post-title", wantOK: false},
+	}
+	for _, tc := range cases {
+		tmpl, _, ok := extractObjectEnumTemplate(tc.path)
+		assert.Equal(t, tc.wantOK, ok, "path=%s", tc.path)
+		if tc.wantOK {
+			assert.Equal(t, tc.wantTmpl, tmpl, "path=%s", tc.path)
+		}
+	}
+}
+
+func TestObjectEnumerationConfigValidation(t *testing.T) {
+	t.Parallel()
+
+	badCases := []struct {
+		name    string
+		yaml    string
+		wantErr string
+	}{
+		{
+			name: "settings without enabled",
+			yaml: `
+name: bad-oe-disabled
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  min_distinct_ids: 10
+`,
+			wantErr: "object_enumeration settings require object_enumeration.enabled: true",
+		},
+		{
+			name: "phantom action without phantom_origin.enabled",
+			yaml: `
+name: bad-oe-phantom
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  enabled: true
+  action: phantom
+`,
+			wantErr: `object_enumeration.action "phantom" requires phantom_origin.enabled: true`,
+		},
+		{
+			name: "min_distinct_ids below minimum",
+			yaml: `
+name: bad-oe-min
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  enabled: true
+  min_distinct_ids: 2
+`,
+			wantErr: "object_enumeration.min_distinct_ids",
+		},
+		{
+			name: "unknown YAML field rejected",
+			yaml: `
+name: bad-oe-key
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  enabled: true
+  bogus_field: 1
+`,
+			wantErr: "unknown field",
+		},
+	}
+	for _, tc := range badCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			_, err := ParsePolicyBytes([]byte(tc.yaml))
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), tc.wantErr)
+		})
+	}
+}
+
+func TestObjectEnumerationDetectionAndContainment(t *testing.T) {
+	t.Parallel()
+
+	pol, err := ParsePolicyBytes([]byte(`
+name: idor-guard-site
+hosts: ["app.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+  credential_header: Authorization
+routing:
+  static_prefixes: ["/static/"]
+  api_prefixes: ["/api/"]
+  protected_writes:
+    - method: POST
+      path: /api/v1/orders
+      require_form_render: false
+phantom_origin:
+  enabled: true
+  ttl_seconds: 600
+object_enumeration:
+  enabled: true
+  action: phantom
+  min_distinct_ids: 5
+  window_seconds: 60
+  ttl_seconds: 600
+  exempt_prefixes: ["/api/public/"]
+`))
+	require.NoError(t, err)
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 1. Repeatedly fetching the SAME invoice ID must NOT trigger object_enumeration.
+	sameIDHdrs := map[string]string{
+		"user-agent":      "Mozilla/5.0",
+		"cookie":          "sid=same-id-user",
+		"x-forwarded-for": "198.51.100.11",
+	}
+	for range 10 {
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/1001", sameIDHdrs, true)
+		require.Equal(t, HTTPActionContinue, dec.Action)
+		srv.EvaluateHTTPResponse(rc, http.StatusOK)
+		assert.False(t, rc.ObjectEnumerationFlagged)
+	}
+
+	// 2. Exempt prefix (/api/public/) and non-200 responses must NOT trigger object_enumeration.
+	exemptHdrs := map[string]string{
+		"user-agent":      "Mozilla/5.0",
+		"cookie":          "sid=exempt-user",
+		"x-forwarded-for": "198.51.100.12",
+	}
+	for i := 1; i <= 7; i++ {
+		rcEx, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/public/items/%d", i), exemptHdrs, true)
+		srv.EvaluateHTTPResponse(rcEx, http.StatusOK)
+		assert.False(t, rcEx.ObjectEnumerationFlagged)
+
+		rc404, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 5000+i), exemptHdrs, true)
+		srv.EvaluateHTTPResponse(rc404, http.StatusNotFound)
+		assert.False(t, rc404.ObjectEnumerationFlagged)
+	}
+
+	// 3. Cookie-bound session enumerating 5 distinct 200-OK invoices -> ActionPhantom cutoff on next GET!
+	scraperHdrs := map[string]string{
+		"user-agent":      "python-httpx/0.28.1",
+		"cookie":          "sid=idor-scraper-1",
+		"x-forwarded-for": "198.51.100.20",
+	}
+	for i := 1; i <= 5; i++ {
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 1000+i), scraperHdrs, true)
+		require.Equal(t, HTTPActionContinue, dec.Action)
+		srv.EvaluateHTTPResponse(rc, http.StatusOK)
+		if i < 5 {
+			assert.False(t, rc.ObjectEnumerationFlagged)
+		} else {
+			assert.True(t, rc.ObjectEnumerationFlagged)
+			assert.Equal(t, 5, rc.ObjectEnumerationCount)
+		}
+	}
+	// Next real GET from the scraper is immediately cut off by Phantom Origin!
+	rcCut, decCut := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/1006", scraperHdrs, true)
+	require.Equal(t, HTTPActionImmediate, decCut.Action)
+	assert.True(t, rcCut.PhantomRouted)
+
+	// Benign customer still reaches origin uninterrupted.
+	benignHdrs := map[string]string{
+		"user-agent":      "Mozilla/5.0",
+		"cookie":          "sid=benign-customer",
+		"x-forwarded-for": "198.51.100.21",
+	}
+	rcBenign, decBenign := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/1006", benignHdrs, true)
+	assert.Equal(t, HTTPActionContinue, decBenign.Action)
+	assert.False(t, rcBenign.PhantomRouted)
+
+	// 4. Stolen API key rotating cookies & IPs across every request still crosses min_distinct_ids on
+	// ScopeCredential and gets cut off with ActionPhantom!
+	const stolenKey = "Bearer sk-live-stolen-idor-key"
+	for i := 1; i <= 5; i++ {
+		rotHdrs := map[string]string{
+			"user-agent":      "curl/8.7.1",
+			"cookie":          fmt.Sprintf("sid=rot-%d", i),
+			"authorization":   stolenKey,
+			"x-forwarded-for": fmt.Sprintf("203.0.113.%d", i),
+		}
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 2000+i), rotHdrs, true)
+		require.Equal(t, HTTPActionContinue, dec.Action)
+		srv.EvaluateHTTPResponse(rc, http.StatusOK)
+		if i == 5 {
+			assert.True(t, rc.ObjectEnumerationFlagged)
+		}
+	}
+	rcCredCut, decCredCut := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/2006", map[string]string{
+		"user-agent":      "Mozilla/5.0",
+		"authorization":   stolenKey,
+		"x-forwarded-for": "203.0.113.99",
+	}, true)
+	require.Equal(t, HTTPActionImmediate, decCredCut.Action)
+	assert.True(t, rcCredCut.PhantomRouted)
+	require.NotNil(t, rcCredCut.ActiveDecision)
+	assert.Equal(t, ScopeCredential, rcCredCut.ActiveDecision.Scope)
+
+	// 5. Cookieless session without credential falls back safely to ActionShadow (not IP-wide phantom).
+	cookielessHdrs := map[string]string{
+		"user-agent":      "curl/8.7.1",
+		"x-forwarded-for": "198.51.100.88",
+	}
+	for i := 1; i <= 5; i++ {
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 3000+i), cookielessHdrs, true)
+		require.Equal(t, HTTPActionContinue, dec.Action)
+		srv.EvaluateHTTPResponse(rc, http.StatusOK)
+	}
+	// GET still passes (NAT-safe), protected POST is shadowed.
+	rcCLGet, decCLGet := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/3006", cookielessHdrs, true)
+	assert.Equal(t, HTTPActionContinue, decCLGet.Action)
+	assert.False(t, rcCLGet.PhantomRouted)
+	rcCLPost, decCLPost := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/v1/orders", cookielessHdrs, true)
+	require.Equal(t, HTTPActionImmediate, decCLPost.Action)
+	assert.True(t, rcCLPost.ShadowRouted)
+
+	scrape := srv.PrometheusMetrics()
+	assert.Contains(t, scrape, `extproc_signals_total{policy="idor-guard-site",signal="object_enumeration"} 3`)
+}
