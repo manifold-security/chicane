@@ -102,6 +102,8 @@ type RequestContext struct {
 	DisallowBodyHeaderMutation  bool // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool
+	RouteShieldPending          bool
+	RouteShieldMatched          *RouteShield
 	PhantomRouted               bool // true when a confirmed session/credential decision cuts this caller off from real origin via local phantom responses
 	BlockRouted                 bool // true when ModeBlock returned a 403 via blockDecision
 	dispositionRecorded         bool // ensures extproc_request_dispositions_total increments at most once per request

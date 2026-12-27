@@ -91,7 +91,7 @@ func (s *Server) processStream(
 			// finalize any pending body inspection before acknowledging trailers. Because Envoy's
 			// TrailersResponse cannot rewrite an already-acknowledged body, pass allowBodyMutation=false
 			// so watermark alias rewrites fail closed BEFORE SettlementStage runs.
-			if !rc.BypassFurther && (rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.BodyEvaluated {
+			if !rc.BypassFurther && (rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.BodyEvaluated {
 				start := time.Now()
 				dec := s.evaluateBufferedBody(rc, false, false)
 				s.metrics.durBody.Observe(time.Since(start).Seconds())
@@ -280,7 +280,7 @@ func (s *Server) handleRequestHeaders(
 	resp := continueHeadersMutation(reqHeaderMut, reqRemoveHdrs)
 	willInspectBody := false
 	if !rc.EndOfStream {
-		if rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+		if rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
 			willInspectBody = true
 			resp.ModeOverride = &extprocfilterv3.ProcessingMode{
 				RequestBodyMode:    extprocfilterv3.ProcessingMode_BUFFERED,
@@ -310,7 +310,7 @@ func (s *Server) handleRequestBodyChunk(
 	rc *RequestContext,
 	bodyMsg *extprocv3.HttpBody,
 ) (bool, error) {
-	if rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
+	if rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
 		err := stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 		})
@@ -448,7 +448,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	// Envoy's request buffer cap. Extract JSON entities for the universal entity graph, check
 	// canary token replays, and record SSRF telemetry/session taint for subsequent requests
 	// without attempting to block or shadow an already-streamed current request.
-	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending {
+	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending {
 		if rc.KYABodySHA256 == "" && s.canaryReplayStage != nil {
 			_ = s.canaryReplayStage.OnRequestBody(rc)
 			if rc.Mode == ModeShadow && rc.CanaryReplayEnforced && s.shadowStage != nil && s.isShadowableRoute(rc.Path, false) {

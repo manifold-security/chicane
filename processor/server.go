@@ -535,6 +535,7 @@ type Server struct {
 	scannerAllowlistStage *ScannerAllowlistStage
 	canaryReplayStage     *CanaryReplayStage
 	decisionBusStage      *DecisionBusStage
+	routeShieldStage      *RouteShieldStage
 	decoyVHostStage       *DecoyVHostStage
 	ssrfProbeStage        *SSRFProbeStage
 	shadowStage           *ShadowRouterStage
@@ -542,6 +543,7 @@ type Server struct {
 	wasterStage           *TokenWasterStage
 	asyncStage            *AsyncDecisionStage
 	decisions             *DecisionStore
+	routeShields          *RouteShieldStore
 
 	// O(1) bounded LRU+TTL state tables backed by hashicorp/golang-lru/v2/simplelru (zero background goroutines).
 	shards                   *[numSessionShards]sessionShard
@@ -865,6 +867,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		s.entityGraphStage = &EntityGraphStage{srv: s}
 	}
 	s.decisions = NewDecisionStore(s.redis, s.redisPrefix, cfg.DecisionTTL)
+	s.routeShields = newRouteShieldStore(s.redis, s.redisPrefix, pol.Name)
 	s.hmacPool = sync.Pool{
 		New: func() any { return hmac.New(sha256.New, s.hashSaltBytes) },
 	}
@@ -882,6 +885,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		stateGauges: []stateGaugeSource{
 			{store: "tracked_sessions", fn: func() float64 { return float64(s.trackedSessionCount()) }},
 			{store: "active_decisions", fn: func() float64 { return float64(s.decisions.Count()) }},
+			{store: "route_shields", fn: func() float64 { return float64(s.routeShields.Count()) }},
 			{store: "attacker_intel", fn: func() float64 { return float64(s.attackerIntel.LocalEntryCount()) }},
 			{store: "entity_graph_nodes", fn: func() float64 {
 				if s.entityGraph == nil {
@@ -898,6 +902,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		},
 		storageCounters: []storageCounterSource{
 			{subsystem: "mirror_drop", kind: "decision", fn: func() float64 { return float64(s.decisions.DroppedWrites()) }},
+			{subsystem: "mirror_drop", kind: "route_shield", fn: func() float64 { return float64(s.routeShields.DroppedWrites()) }},
 			{subsystem: "mirror_drop", kind: "entity_graph", fn: func() float64 {
 				if s.entityGraph == nil {
 					return 0
@@ -995,6 +1000,8 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	}
 	decoyVHostStage := &DecoyVHostStage{srv: s}
 	s.decoyVHostStage = decoyVHostStage
+	routeShieldStage := &RouteShieldStage{srv: s}
+	s.routeShieldStage = routeShieldStage
 	s.headerStages = append(s.headerStages,
 		wasterStage,
 		canaryStage,
@@ -1005,6 +1012,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		syntheticCloudStage,
 		intentProbeStage,
 		shibbolethStage,
+		routeShieldStage,
 		shadowStage,
 		decoyVHostStage,
 	)
@@ -1039,6 +1047,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		kyaStage,
 		decisionBusStage,
 		canaryReplayStage,
+		routeShieldStage,
 		&UploadProbeStage{srv: s},
 		ssrfProbeStage,
 		nearMissGateStage,

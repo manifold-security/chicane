@@ -331,7 +331,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 
 	s.markHTMLBreadcrumbEligibility(rc)
 
-	bufferBody := (rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.EndOfStream
+	bufferBody := (rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.EndOfStream
 	if !bufferBody {
 		s.recordRequestDisposition(rc, false)
 	}
@@ -351,7 +351,7 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 		s.metrics.durBody.Observe(time.Since(start).Seconds())
 	}()
 
-	if rc == nil || rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
+	if rc == nil || rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
 		s.recordRequestDisposition(rc, false)
 		return HTTPDecision{Action: HTTPActionContinue}
 	}

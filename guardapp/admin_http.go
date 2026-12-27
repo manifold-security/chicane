@@ -1,6 +1,8 @@
 package guardapp
 
 import (
+	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -364,6 +366,163 @@ func newAdminAndHealthServers(
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"accepted":       len(req.Decisions),
 			"published":      published,
+			"mirror_dropped": mirrorDropped,
+		})
+	})
+	mux.HandleFunc("GET /_extproc/shields", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "route_shields_disabled", "/_extproc/shields") {
+			return
+		}
+		q, queryErr := url.ParseQuery(r.URL.RawQuery)
+		if queryErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_query","message":"Malformed query string."}`))
+			return
+		}
+		shields, err := router.ListRouteShields(strings.TrimSpace(q.Get("policy")))
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "invalid_policy",
+				"message": err.Error(),
+			})
+			return
+		}
+		if shields == nil {
+			shields = []processor.RouteShield{}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"shields": shields,
+		})
+	})
+	mux.HandleFunc("POST /_extproc/shields", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "route_shields_disabled", "/_extproc/shields") {
+			return
+		}
+		const maxShieldBodyBytes = 64 << 10
+		body, readErr := io.ReadAll(io.LimitReader(r.Body, maxShieldBodyBytes+1))
+		if readErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"read_failed","message":"Failed to read request body."}`))
+			return
+		}
+		if len(body) > maxShieldBodyBytes {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			_, _ = w.Write([]byte(`{"error":"body_too_large","message":"Request body exceeds 64 KiB limit."}`))
+			return
+		}
+		var req struct {
+			Policy     string                    `json:"policy,omitempty"`
+			ID         string                    `json:"id,omitempty"`
+			PathPrefix string                    `json:"path_prefix"`
+			Methods    []string                  `json:"methods,omitempty"`
+			Mode       processor.RouteShieldMode `json:"mode"`
+			Reason     string                    `json:"reason,omitempty"`
+			Source     string                    `json:"source,omitempty"`
+			TTLSeconds *int64                    `json:"ttl_seconds,omitempty"`
+		}
+		dec := json.NewDecoder(strings.NewReader(string(body)))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_json","message":"Expected JSON route shield object."}`))
+			return
+		}
+		shield, published, mirrorDropped, err := router.SetRouteShield(req.Policy, processor.RouteShieldInput{
+			ID:         req.ID,
+			PathPrefix: req.PathPrefix,
+			Methods:    req.Methods,
+			Mode:       req.Mode,
+			Reason:     req.Reason,
+			Source:     req.Source,
+			TTLSeconds: req.TTLSeconds,
+		})
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "invalid_shield",
+				"message": err.Error(),
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"published":      published,
+			"mirror_dropped": mirrorDropped,
+			"shield":         shield,
+		})
+	})
+	mux.HandleFunc("DELETE /_extproc/shields", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "route_shields_disabled", "/_extproc/shields") {
+			return
+		}
+		q, queryErr := url.ParseQuery(r.URL.RawQuery)
+		if queryErr != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_, _ = w.Write([]byte(`{"error":"invalid_query","message":"Malformed query string."}`))
+			return
+		}
+		policyName := strings.TrimSpace(q.Get("policy"))
+		shieldID := strings.TrimSpace(q.Get("id"))
+		pathPrefix := strings.TrimSpace(q.Get("path_prefix"))
+		if shieldID == "" && pathPrefix == "" && r.Body != nil {
+			const maxDelBodyBytes = 16 << 10
+			body, readErr := io.ReadAll(io.LimitReader(r.Body, maxDelBodyBytes+1))
+			if readErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"read_failed","message":"Failed to read request body."}`))
+				return
+			}
+			if len(body) > maxDelBodyBytes {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusRequestEntityTooLarge)
+				_, _ = w.Write([]byte(`{"error":"body_too_large","message":"Request body exceeds 16 KiB limit."}`))
+				return
+			}
+			if len(bytes.TrimSpace(body)) > 0 {
+				var req struct {
+					Policy     string `json:"policy,omitempty"`
+					ID         string `json:"id,omitempty"`
+					PathPrefix string `json:"path_prefix,omitempty"`
+				}
+				dec := json.NewDecoder(strings.NewReader(string(body)))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&req); err != nil || dec.Decode(new(any)) != io.EOF {
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusBadRequest)
+					_, _ = w.Write([]byte(`{"error":"invalid_json","message":"Expected JSON object with id or path_prefix."}`))
+					return
+				}
+				policyName = cmp.Or(policyName, strings.TrimSpace(req.Policy))
+				shieldID = cmp.Or(shieldID, strings.TrimSpace(req.ID))
+				pathPrefix = cmp.Or(pathPrefix, strings.TrimSpace(req.PathPrefix))
+			}
+		}
+		removed, mirrorDropped, err := router.DeleteRouteShield(policyName, shieldID, pathPrefix)
+		if err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{
+				"error":   "invalid_shield",
+				"message": err.Error(),
+			})
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"removed":        removed,
 			"mirror_dropped": mirrorDropped,
 		})
 	})
