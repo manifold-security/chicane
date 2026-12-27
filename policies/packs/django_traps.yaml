@@ -1,0 +1,48 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Scanner traps for sites that run Django. Django never serves its own source tree, so a request for
+# a settings module is a probe. /__debug__/ is left out: django-debug-toolbar uses it in development.
+# If the site does not run Django, import non_python_rails_stack.yaml instead; both claim /settings.py.
+description: Django settings module and local settings backup traps for sites that run Django.
+
+decoys:
+  - id: django-settings
+    type: text_template
+    read_only: true
+    paths:
+      - /settings.py
+      - /settings.py.bak
+      - /settings.py~
+      - /config/settings.py
+      - /app/settings.py
+      - /settings/production.py
+      - /config/settings/production.py
+    content_type: text/plain; charset=utf-8
+    body: |
+      DEBUG = False
+      ALLOWED_HOSTS = ["{{persona_domain}}"]
+      SECRET_KEY = "{{canary_token_b62_long}}"
+
+      DATABASES = {
+          "default": {
+              "ENGINE": "django.db.backends.postgresql",
+              "NAME": "app_prod",
+              "USER": "app",
+              "PASSWORD": "{{canary_token_b62}}",
+              "HOST": "{{persona_db_host}}",
+              "PORT": "5432",
+          }
+      }
+
+  - id: django-local-settings
+    type: text_template
+    read_only: true
+    paths:
+      - /local_settings.py
+      - /settings_local.py
+    content_type: text/plain; charset=utf-8
+    body: |
+      from .settings import *  # noqa: F403
+
+      DATABASES["default"]["HOST"] = "{{persona_db_host}}"
+      DATABASES["default"]["PASSWORD"] = "{{canary_token_b62_long}}"
+      EMAIL_HOST_PASSWORD = "{{canary_token_b62}}"

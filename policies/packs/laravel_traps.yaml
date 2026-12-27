@@ -1,0 +1,42 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Scanner traps for sites that run Laravel. Laravel serves only public/, so /.env and storage/logs/
+# are never reachable over HTTP. /telescope and /_ignition are left out: Laravel packages serve them.
+# This pack claims the root /.env paths, so remove them from any dotenv decoy in the site policy.
+# If the site does not run PHP, import non_php_stack.yaml instead; both claim laravel.log.
+description: Laravel .env and application log traps for sites that run Laravel.
+
+decoys:
+  - id: laravel-dotenv
+    type: text_template
+    read_only: true
+    paths:
+      - /.env
+      - /.env.local
+      - /.env.production
+      - /.env.staging
+      - /.env.backup
+    content_type: text/plain; charset=utf-8
+    body: |
+      APP_NAME=Portal
+      APP_ENV=production
+      APP_KEY=base64:Qk7mP2xR9v/{{canary_token_b62_long}}=
+      APP_DEBUG=false
+      APP_URL=https://{{persona_domain}}
+
+      DB_CONNECTION=pgsql
+      DB_HOST={{persona_db_host}}
+      DB_PORT=5432
+      DB_DATABASE=portal
+      DB_USERNAME=portal
+      DB_PASSWORD={{canary_token_b62}}
+
+  - id: laravel-log
+    type: text_template
+    read_only: true
+    paths:
+      - /storage/logs/laravel.log
+      - /laravel.log
+    content_type: text/plain; charset=utf-8
+    body: |
+      [2026-11-14 04:12:09] production.INFO: Processing: App\Jobs\ExportAccounts
+      [2026-11-14 04:12:11] production.ERROR: SQLSTATE[08006] [7] timeout expired {"exception":"[object] (PDOException(code: 7): pgsql:host={{persona_db_host}};dbname=portal user=portal password={{canary_token_b62}})"}

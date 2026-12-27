@@ -1,0 +1,47 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Scanner traps for sites that run WordPress. No page, plugin, or visitor links to an editor backup of
+# wp-config.php or a database dump. Real routes such as /wp-login.php, /xmlrpc.php, and /wp-json/ are
+# left out, so do not import common_scanner_traps.yaml on a WordPress site: it traps the first two.
+# If the site does not run PHP, import non_php_stack.yaml instead; both claim wp-config.php backups.
+description: wp-config.php backup and database dump traps for sites that run WordPress.
+
+decoys:
+  - id: wordpress-config-backup
+    type: text_template
+    read_only: true
+    paths:
+      - /wp-config.php.bak
+      - /wp-config.php.old
+      - /wp-config.php.save
+      - /wp-config.php.txt
+      - /wp-config.php~
+      - /wp-config.bak
+      - /wp-config.old
+      - /wp-config.txt
+    content_type: text/plain; charset=utf-8
+    body: |
+      <?php
+      define( 'DB_NAME', 'wordpress' );
+      define( 'DB_USER', 'wordpress' );
+      define( 'DB_PASSWORD', '{{canary_token_b62}}' );
+      define( 'DB_HOST', 'db.{{persona_domain}}' );
+
+      define( 'AUTH_KEY', '{{canary_token_b62_long}}' );
+
+      $table_prefix = 'wp_';
+
+      require_once ABSPATH . 'wp-settings.php';
+
+  - id: wordpress-database-dump
+    type: text_template
+    read_only: true
+    paths:
+      - /wordpress.sql
+      - /wp-content/mysql.sql
+      - /wp-content/uploads/dump.sql
+    content_type: text/plain; charset=utf-8
+    body: |
+      -- MySQL dump 10.13  Distrib 8.0.40, for Linux (x86_64)
+      -- Host: db.{{persona_domain}}    Database: wordpress
+
+      INSERT INTO `wp_options` VALUES (1,'siteurl','https://{{persona_domain}}','yes'),(118,'mailserver_pass','{{canary_token_b62_long}}','yes');
