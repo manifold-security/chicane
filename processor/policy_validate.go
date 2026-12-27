@@ -476,13 +476,13 @@ func (p *PolicySubset) Validate() error {
 			return errors.New("object_enumeration settings require object_enumeration.enabled: true")
 		}
 		switch strings.ToLower(strings.TrimSpace(oe.Action)) {
-		case "", string(ActionObserve), string(ActionShadow):
+		case "", string(ActionObserve), string(ActionShadow), string(ActionLabyrinth):
 		case string(ActionPhantom):
 			if !p.PhantomOrigin.Enabled {
 				return errors.New("object_enumeration.action \"phantom\" requires phantom_origin.enabled: true")
 			}
 		default:
-			return fmt.Errorf("object_enumeration.action %q must be observe, shadow, or phantom", oe.Action)
+			return fmt.Errorf("object_enumeration.action %q must be observe, shadow, labyrinth, or phantom", oe.Action)
 		}
 		if oe.MinDistinctIDs != 0 && (oe.MinDistinctIDs < minObjectEnumMinIDs || oe.MinDistinctIDs > maxObjectEnumMinIDs) {
 			return fmt.Errorf("object_enumeration.min_distinct_ids %d must be between %d and %d", oe.MinDistinctIDs, minObjectEnumMinIDs, maxObjectEnumMinIDs)

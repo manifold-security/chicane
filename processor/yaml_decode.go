@@ -954,10 +954,29 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					return fmt.Errorf("site policy object_enumeration.%s must not be null", k)
 				}
 				switch k {
-				case "min_distinct_ids", "window_seconds", "ttl_seconds":
+				case "min_distinct_ids":
 					var intVal int
 					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
 						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minObjectEnumMinIDs || intVal > maxObjectEnumMinIDs {
+						return fmt.Errorf("site policy object_enumeration.min_distinct_ids %d must be between %d and %d (omit to use default %d)", intVal, minObjectEnumMinIDs, maxObjectEnumMinIDs, defaultObjectEnumMinIDs)
+					}
+				case "window_seconds":
+					var intVal int
+					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
+						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minObjectEnumWindowSec || intVal > maxObjectEnumWindowSec {
+						return fmt.Errorf("site policy object_enumeration.window_seconds %d must be between %d and %d (omit to use default %d)", intVal, minObjectEnumWindowSec, maxObjectEnumWindowSec, defaultObjectEnumWindow)
+					}
+				case "ttl_seconds":
+					var intVal int
+					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
+						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minDecoyVHostTaintTTL || intVal > maxDecoyVHostTaintTTL {
+						return fmt.Errorf("site policy object_enumeration.ttl_seconds %d must be between %d and %d (omit to use default %d)", intVal, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL, defaultObjectEnumTTLSec)
 					}
 				}
 			}

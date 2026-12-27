@@ -86,6 +86,19 @@ object_enumeration:
 			wantErr: "object_enumeration.min_distinct_ids",
 		},
 		{
+			name: "explicit zero min_distinct_ids rejected",
+			yaml: `
+name: bad-oe-zero
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  enabled: true
+  min_distinct_ids: 0
+`,
+			wantErr: "object_enumeration.min_distinct_ids",
+		},
+		{
 			name: "unknown YAML field rejected",
 			yaml: `
 name: bad-oe-key
@@ -169,6 +182,10 @@ object_enumeration:
 		rc404, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 5000+i), exemptHdrs, true)
 		srv.EvaluateHTTPResponse(rc404, http.StatusNotFound)
 		assert.False(t, rc404.ObjectEnumerationFlagged)
+
+		rc204, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 6000+i), exemptHdrs, true)
+		srv.EvaluateHTTPResponse(rc204, http.StatusNoContent)
+		assert.False(t, rc204.ObjectEnumerationFlagged)
 	}
 
 	// 3. Cookie-bound session enumerating 5 distinct 200-OK invoices -> ActionPhantom cutoff on next GET!
@@ -230,7 +247,7 @@ object_enumeration:
 	require.NotNil(t, rcCredCut.ActiveDecision)
 	assert.Equal(t, ScopeCredential, rcCredCut.ActiveDecision.Scope)
 
-	// 5. Cookieless session without credential falls back safely to ActionShadow (not IP-wide phantom).
+	// 5. Cookieless session without credential is observe-only (NAT-safe: never auto-quarantines shared NAT IP+UA).
 	cookielessHdrs := map[string]string{
 		"user-agent":      "curl/8.7.1",
 		"x-forwarded-for": "198.51.100.88",
@@ -239,15 +256,32 @@ object_enumeration:
 		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 3000+i), cookielessHdrs, true)
 		require.Equal(t, HTTPActionContinue, dec.Action)
 		srv.EvaluateHTTPResponse(rc, http.StatusOK)
+		if i == 5 {
+			assert.True(t, rc.ObjectEnumerationFlagged)
+		}
 	}
-	// GET still passes (NAT-safe), protected POST is shadowed.
+	// Neither GET nor protected POST is quarantined for cookieless shared-NAT fallback.
 	rcCLGet, decCLGet := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/3006", cookielessHdrs, true)
 	assert.Equal(t, HTTPActionContinue, decCLGet.Action)
 	assert.False(t, rcCLGet.PhantomRouted)
 	rcCLPost, decCLPost := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/v1/orders", cookielessHdrs, true)
-	require.Equal(t, HTTPActionImmediate, decCLPost.Action)
-	assert.True(t, rcCLPost.ShadowRouted)
+	assert.Equal(t, HTTPActionContinue, decCLPost.Action)
+	assert.False(t, rcCLPost.ShadowRouted)
 
 	scrape := srv.PrometheusMetrics()
 	assert.Contains(t, scrape, `extproc_signals_total{policy="idor-guard-site",signal="object_enumeration"} 3`)
+
+	// 6. Sliding bucket keeps most-recent distinct IDs when full so sustained enumeration re-fires after cooldown.
+	tracker := newObjectEnumTracker(ObjectEnumerationConfig{
+		Enabled:        true,
+		MinDistinctIDs: 5,
+		WindowSeconds:  10,
+	}, nil)
+	for i := uint64(1); i <= 12; i++ {
+		tracker.record("s:sustained", "/api/v1/invoices/{id}", i, int64(i)*1000)
+	}
+	// At t=16000ms (past initial 10s cooldown from firing at t=5000ms), IDs 7..12 (6 IDs) are still inside [6000..16000].
+	fired, count := tracker.record("s:sustained", "/api/v1/invoices/{id}", 13, 16_000)
+	assert.True(t, fired, "sustained enumeration must keep newest IDs and re-fire after cooldown")
+	assert.GreaterOrEqual(t, count, 5)
 }

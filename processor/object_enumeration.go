@@ -29,7 +29,7 @@ const (
 // agents, synthetic monitors, and allowlisted scanners are always exempt.
 type ObjectEnumerationConfig struct {
 	Enabled        bool     `json:"enabled"`
-	Action         string   `json:"action,omitempty"`           // "observe" (default), "shadow", or "phantom"
+	Action         string   `json:"action,omitempty"`           // "observe" (default), "shadow" (writes only), "labyrinth" (GET diversion), or "phantom" (full cutoff)
 	MinDistinctIDs int      `json:"min_distinct_ids,omitempty"` // default 25, range [5, 1000]
 	WindowSeconds  int      `json:"window_seconds,omitempty"`   // default 60, range [10, 3600]
 	TTLSeconds     int      `json:"ttl_seconds,omitempty"`      // default 900, range [60, 86400]
@@ -46,6 +46,8 @@ func (c ObjectEnumerationConfig) effectiveAction() DecisionAction {
 	switch strings.ToLower(strings.TrimSpace(c.Action)) {
 	case string(ActionShadow):
 		return ActionShadow
+	case string(ActionLabyrinth):
+		return ActionLabyrinth
 	case string(ActionPhantom):
 		return ActionPhantom
 	default:
@@ -193,10 +195,25 @@ func (t *objectEnumTracker) record(actorKey, tmpl string, idHash uint64, nowMs i
 			delete(b.seen, k)
 		}
 	}
-	// Cap resident IDs per bucket at minDistinctIDs+4 so a single scraper cannot grow maps without bound.
-	if _, exists := b.seen[idHash]; exists || len(b.seen) < t.minDistinctIDs+4 {
-		b.seen[idHash] = nowMs
+	// Cap resident IDs per bucket at minDistinctIDs+4 by evicting the least recently seen entry
+	// when full so sustained enumeration always tracks the latest distinct IDs in the rolling window.
+	maxBucketIDs := t.minDistinctIDs + 4
+	if _, exists := b.seen[idHash]; !exists && len(b.seen) >= maxBucketIDs {
+		var oldestKey uint64
+		var oldestTS int64
+		first := true
+		for k, ts := range b.seen {
+			if first || ts < oldestTS {
+				oldestKey = k
+				oldestTS = ts
+				first = false
+			}
+		}
+		if !first {
+			delete(b.seen, oldestKey)
+		}
 	}
+	b.seen[idHash] = nowMs
 	distinctCount = len(b.seen)
 	if distinctCount >= t.minDistinctIDs && nowMs >= b.cooldownUntilMs {
 		b.cooldownUntilMs = nowMs + t.windowMs
@@ -363,7 +380,7 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 	if rc.KYAVerified || rc.MonitorBypassed || rc.ScannerAllowlisted {
 		return
 	}
-	if rc.Method != http.MethodGet || statusCode < 200 || statusCode >= 300 {
+	if rc.Method != http.MethodGet || statusCode != http.StatusOK {
 		return
 	}
 	if !s.objectEnum.matchesPath(rc.Path) {
@@ -389,7 +406,13 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 	if !sessFired && !credFired {
 		return
 	}
-	distinct := max(sessCount, credCount)
+	distinct := 0
+	if sessFired {
+		distinct = max(distinct, sessCount)
+	}
+	if credFired {
+		distinct = max(distinct, credCount)
+	}
 	rc.ObjectEnumerationFlagged = true
 	rc.ObjectEnumerationCount = distinct
 	s.metrics.incSignal("object_enumeration")
@@ -403,52 +426,39 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 		if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
 			expUnix++
 		}
-		reason := sanitizeLogValue("object_enumeration:"+tmpl, maxDecisionReasonLen)
-		// Session-scoped containment when the session itself crossed the threshold.
-		if sessFired && rc.SessionHash != "" {
-			if desiredAction == ActionPhantom && s.pol.PhantomOrigin.Enabled && rc.SessionCookieBound {
-				enforcedAction = ActionPhantom
-				_, _ = s.decisions.PublishPreservingPhantom(ActiveDecision{
-					Scope:     ScopeSession,
-					Value:     rc.SessionHash,
-					Action:    ActionPhantom,
-					ActorType: rc.Actor.Class,
-					Reason:    reason,
-					Source:    "object_enumeration",
-					ExpiresAt: expUnix,
-				}, now)
-			} else {
-				if enforcedAction == ActionObserve {
-					enforcedAction = ActionShadow
-				}
-				s.markShadowed(rc.SessionHash)
-				s.PublishDecision(ActiveDecision{
-					Scope:     ScopeSession,
-					Value:     rc.SessionHash,
-					Action:    ActionShadow,
-					ActorType: rc.Actor.Class,
-					Reason:    reason,
-					Source:    "object_enumeration",
-					ExpiresAt: expUnix,
-				})
+		// Keep automatic session containment restricted strictly to cookie-bound sessions so
+		// unrelated clients behind a shared NAT IP+UA can never combine to quarantine peers.
+		// Cookieless fallback keys emit observation telemetry only.
+		if sessFired && rc.SessionCookieBound && rc.SessionHash != "" {
+			sessAction := desiredAction
+			if sessAction == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
+				sessAction = ActionShadow
 			}
+			enforcedAction = sessAction
+			_, _ = s.decisions.PublishPreservingPhantom(ActiveDecision{
+				Scope:     ScopeSession,
+				Value:     rc.SessionHash,
+				Action:    sessAction,
+				ActorType: rc.Actor.Class,
+				Reason:    "object_enumeration",
+				Source:    "object_enumeration",
+				ExpiresAt: expUnix,
+			}, now)
 		}
-		// Credential-scoped containment ONLY when the credential itself crossed min_distinct_ids,
+		// Credential-scoped containment fires ONLY when the credential itself crossed min_distinct_ids,
 		// preventing shared NAT peers from tainting an innocent credential.
 		if credFired && rc.CredentialHash != "" {
-			credAction := ActionShadow
-			if desiredAction == ActionPhantom && s.pol.PhantomOrigin.Enabled {
-				credAction = ActionPhantom
-				enforcedAction = ActionPhantom
-			} else if enforcedAction == ActionObserve {
-				enforcedAction = ActionShadow
+			credAction := desiredAction
+			if credAction == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
+				credAction = ActionShadow
 			}
+			enforcedAction = credAction
 			_, _ = s.decisions.PublishPreservingPhantom(ActiveDecision{
 				Scope:     ScopeCredential,
 				Value:     rc.CredentialHash,
 				Action:    credAction,
 				ActorType: rc.Actor.Class,
-				Reason:    reason,
+				Reason:    "object_enumeration",
 				Source:    "object_enumeration",
 				ExpiresAt: expUnix,
 			}, now)
@@ -462,10 +472,13 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 	case credFired:
 		scope = "credential"
 	}
+	// Hash the inferred path template with policy salt so unrecognized path segments (e.g. account
+	// slugs or email addresses) are never emitted in plaintext to logs or decision records.
+	tmplHash := s.hmacTag("objenum:tmpl", tmpl)[:16]
 	s.logTelemetry(
 		rc,
 		"object_enumeration_detected",
-		slog.String("defense.enum_template", sanitizeLogValue(tmpl, 128)),
+		slog.String("defense.enum_template_hash", tmplHash),
 		slog.Int("defense.enum_distinct_ids", distinct),
 		slog.String("defense.enum_scope", scope),
 		slog.String("defense.action", string(enforcedAction)),
