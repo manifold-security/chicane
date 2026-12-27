@@ -96,11 +96,13 @@ func (s *Server) processStream(
 				dec := s.evaluateBufferedBody(rc, false, false)
 				s.metrics.durBody.Observe(time.Since(start).Seconds())
 				if dec.Kind == DecisionImmediate {
+					s.recordRequestDisposition(rc, true)
 					if err := s.sendImmediate(stream, rc, dec.ImmediateResponse); err != nil {
 						return fmt.Errorf("send request_trailers immediate: %w", err)
 					}
 					return nil
 				}
+				s.recordRequestDisposition(rc, false)
 			}
 			if err := stream.Send(&extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_RequestTrailers{RequestTrailers: &extprocv3.TrailersResponse{}},
@@ -167,6 +169,7 @@ func (s *Server) handleRequestHeaders(
 			}
 			if !rc.KYAVerified {
 				if dec := s.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind == DecisionImmediate {
+					s.recordRequestDisposition(rc, true)
 					return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
 				}
 			}
@@ -180,6 +183,7 @@ func (s *Server) handleRequestHeaders(
 		if rc.ScannerAllowlisted && s.debugHeaders {
 			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
 		}
+		s.recordRequestDisposition(rc, false)
 		return false, stream.Send(continueHeadersMutation(staticHdrMut, s.baseRemoveHeaders(true)))
 	}
 	if s.originVerifyHeader != "" && !rc.OriginVerified {
@@ -196,9 +200,11 @@ func (s *Server) handleRequestHeaders(
 		}
 		switch dec.Kind {
 		case DecisionImmediate:
+			s.recordRequestDisposition(rc, true)
 			return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
 		case DecisionBypass:
 			if s.pol.DecoyVHost.Enabled {
+				s.recordRequestDisposition(rc, true)
 				return true, stream.Send(s.immediateResponse(
 					typev3.StatusCode_NoContent,
 					"",
@@ -207,6 +213,7 @@ func (s *Server) handleRequestHeaders(
 					nil,
 				))
 			}
+			s.recordRequestDisposition(rc, false)
 			merged := mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
 			return false, stream.Send(continueHeadersMutation(merged, reqRemoveHdrs))
 		default:
@@ -231,8 +238,10 @@ func (s *Server) handleRequestHeaders(
 			dec := stage.OnRequestBody(rc)
 			switch dec.Kind {
 			case DecisionImmediate:
+				s.recordRequestDisposition(rc, true)
 				return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
 			case DecisionBypass:
+				s.recordRequestDisposition(rc, false)
 				merged := mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation)
 				return false, stream.Send(continueHeadersMutation(merged, reqRemoveHdrs))
 			default:
@@ -247,8 +256,10 @@ func (s *Server) handleRequestHeaders(
 	}
 
 	resp := continueHeadersMutation(reqHeaderMut, reqRemoveHdrs)
+	willInspectBody := false
 	if !rc.EndOfStream {
 		if rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+			willInspectBody = true
 			resp.ModeOverride = &extprocfilterv3.ProcessingMode{
 				RequestBodyMode:    extprocfilterv3.ProcessingMode_BUFFERED,
 				RequestTrailerMode: extprocfilterv3.ProcessingMode_SEND,
@@ -257,11 +268,15 @@ func (s *Server) handleRequestHeaders(
 			// Use STREAMED mode for passive tracking-only routes so Envoy never rejects large
 			// legitimate uploads with 413 due to Envoy's request buffer cap; handleRequestBodyChunk
 			// accumulates up to maxInspectBodyBytes and fails open if oversized.
+			willInspectBody = true
 			resp.ModeOverride = &extprocfilterv3.ProcessingMode{
 				RequestBodyMode:    extprocfilterv3.ProcessingMode_STREAMED,
 				RequestTrailerMode: extprocfilterv3.ProcessingMode_SEND,
 			}
 		}
+	}
+	if !willInspectBody {
+		s.recordRequestDisposition(rc, false)
 	}
 	return false, stream.Send(resp)
 }
@@ -272,6 +287,7 @@ func (s *Server) handleRequestBodyChunk(
 	bodyMsg *extprocv3.HttpBody,
 ) (bool, error) {
 	if rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
+		s.recordRequestDisposition(rc, false)
 		return false, stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 		})
@@ -301,12 +317,15 @@ func (s *Server) handleRequestBodyChunk(
 	dec := s.evaluateBufferedBody(rc, true, true)
 	switch dec.Kind {
 	case DecisionImmediate:
+		s.recordRequestDisposition(rc, true)
 		return true, s.sendImmediate(stream, rc, dec.ImmediateResponse)
 	case DecisionBypass:
+		s.recordRequestDisposition(rc, false)
 		return false, stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 		})
 	case DecisionMutateBody:
+		s.recordRequestDisposition(rc, false)
 		common := &extprocv3.CommonResponse{
 			BodyMutation: &extprocv3.BodyMutation{
 				Mutation: &extprocv3.BodyMutation_Body{Body: dec.MutatedBody},
@@ -321,6 +340,7 @@ func (s *Server) handleRequestBodyChunk(
 			},
 		})
 	}
+	s.recordRequestDisposition(rc, false)
 	if len(dec.HeaderMutation) > 0 {
 		return false, stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{

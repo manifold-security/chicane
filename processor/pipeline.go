@@ -103,6 +103,8 @@ type RequestContext struct {
 	ShadowBodyPending           bool
 	ShadowRouted                bool
 	PhantomRouted               bool // true when a confirmed session/credential decision cuts this caller off from real origin via local phantom responses
+	BlockRouted                 bool // true when ModeBlock returned a 403 via blockDecision
+	dispositionRecorded         bool // ensures extproc_request_dispositions_total increments at most once per request
 	EntityShadowAudited         bool
 	DeceptionResponse           bool
 	PersonaRequestID            string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header

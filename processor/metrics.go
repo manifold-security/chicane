@@ -47,6 +47,13 @@ var (
 		"monitor",
 		"scanner_allowlist",
 	}
+	knownDispositions = []string{
+		"origin_pass",
+		"contained_shadow",
+		"contained_phantom",
+		"contained_decoy",
+		"contained_block",
+	}
 	knownSignals = []string{
 		"tls_name_mismatch",
 		"handmade_mozilla_ua",
@@ -196,35 +203,38 @@ func (c *stateEntriesCollector) Collect(ch chan<- prometheus.Metric) {
 }
 
 type promMetrics struct {
-	registry               *prometheus.Registry
-	requestsTotal          prometheus.Counter
-	requestDuration        *prometheus.HistogramVec
-	durHeaders             prometheus.Observer
-	durBody                prometheus.Observer
-	durResponse            prometheus.Observer
-	actorClassTotal        *prometheus.CounterVec
-	actorHuman             prometheus.Counter
-	actorClassicScript     prometheus.Counter
-	actorAIAgent           prometheus.Counter
-	actorUnknown           prometheus.Counter
-	bypassesTotal          *prometheus.CounterVec
-	bypassCounters         map[string]prometheus.Counter
-	cdnFormProofsTotal     *prometheus.CounterVec
-	cdnFormProofMinted     prometheus.Counter
-	signalsTotal           *prometheus.CounterVec
-	signalCounters         map[string]prometheus.Counter
-	deceptionsTotal        *prometheus.CounterVec
-	deceptionCounters      map[string]prometheus.Counter
-	estimatedTokensBurn    prometheus.Counter
-	actionsTotal           *prometheus.CounterVec
-	actionCounters         map[actionKey]prometheus.Counter
-	crossPolicyTaints      *prometheus.CounterVec
-	asyncEvalEventsTotal   *prometheus.CounterVec
-	asyncEvalCounters      map[string]prometheus.Counter
-	asyncEvalDuration      prometheus.Histogram
-	canaryArmed            *prometheus.GaugeVec
-	originVerifyConfigured prometheus.GaugeFunc
-	intelWebhookCounts     map[string]*atomic.Uint64
+	registry                      *prometheus.Registry
+	requestsTotal                 prometheus.Counter
+	requestDispositionsTotal      *prometheus.CounterVec
+	dispositionCounters           map[string]prometheus.Counter
+	originMutationsPreventedTotal *prometheus.CounterVec
+	requestDuration               *prometheus.HistogramVec
+	durHeaders                    prometheus.Observer
+	durBody                       prometheus.Observer
+	durResponse                   prometheus.Observer
+	actorClassTotal               *prometheus.CounterVec
+	actorHuman                    prometheus.Counter
+	actorClassicScript            prometheus.Counter
+	actorAIAgent                  prometheus.Counter
+	actorUnknown                  prometheus.Counter
+	bypassesTotal                 *prometheus.CounterVec
+	bypassCounters                map[string]prometheus.Counter
+	cdnFormProofsTotal            *prometheus.CounterVec
+	cdnFormProofMinted            prometheus.Counter
+	signalsTotal                  *prometheus.CounterVec
+	signalCounters                map[string]prometheus.Counter
+	deceptionsTotal               *prometheus.CounterVec
+	deceptionCounters             map[string]prometheus.Counter
+	estimatedTokensBurn           prometheus.Counter
+	actionsTotal                  *prometheus.CounterVec
+	actionCounters                map[actionKey]prometheus.Counter
+	crossPolicyTaints             *prometheus.CounterVec
+	asyncEvalEventsTotal          *prometheus.CounterVec
+	asyncEvalCounters             map[string]prometheus.Counter
+	asyncEvalDuration             prometheus.Histogram
+	canaryArmed                   *prometheus.GaugeVec
+	originVerifyConfigured        prometheus.GaugeFunc
+	intelWebhookCounts            map[string]*atomic.Uint64
 }
 
 func newPromMetrics(cfg promMetricsConfig) *promMetrics {
@@ -260,6 +270,16 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 			Help:        "Total Envoy ext_proc gRPC streams or HTTP requests processed.",
 			ConstLabels: prometheus.Labels{"policy": policyName, "mode": string(cfg.mode)},
 		}),
+		requestDispositionsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "extproc_request_dispositions_total",
+			Help:        "Terminal request dispositions labeled by disposition (origin_pass vs contained_shadow, contained_phantom, contained_decoy, contained_block) for measuring legitimate uptime under active attack.",
+			ConstLabels: policyLabels,
+		}, []string{"disposition"}),
+		originMutationsPreventedTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
+			Name:        "extproc_origin_mutations_prevented_total",
+			Help:        "Protected origin write mutations intercepted before reaching upstream, labeled by configured protected route template.",
+			ConstLabels: policyLabels,
+		}, []string{"route"}),
 		requestDuration: prometheus.NewHistogramVec(prometheus.HistogramOpts{
 			Name:        "extproc_request_duration_seconds",
 			Help:        "Latency distribution of ext_proc phases (budget: 50ms).",
@@ -346,6 +366,11 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 		m.bypassCounters[kind] = m.bypassesTotal.WithLabelValues(kind)
 	}
 
+	m.dispositionCounters = make(map[string]prometheus.Counter, len(knownDispositions))
+	for _, disp := range knownDispositions {
+		m.dispositionCounters[disp] = m.requestDispositionsTotal.WithLabelValues(disp)
+	}
+
 	m.cdnFormProofMinted = m.cdnFormProofsTotal.WithLabelValues("minted", "", "")
 
 	m.signalCounters = make(map[string]prometheus.Counter, len(knownSignals))
@@ -395,6 +420,8 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 
 	reg.MustRegister(
 		m.requestsTotal,
+		m.requestDispositionsTotal,
+		m.originMutationsPreventedTotal,
 		m.requestDuration,
 		m.actorClassTotal,
 		m.bypassesTotal,
@@ -426,6 +453,31 @@ func (m *promMetrics) incBypass(kind string) {
 		return
 	}
 	m.bypassesTotal.WithLabelValues(kind).Inc()
+}
+
+func (m *promMetrics) incDisposition(disposition string) {
+	if m == nil || disposition == "" {
+		return
+	}
+	if ctr, ok := m.dispositionCounters[disposition]; ok {
+		ctr.Inc()
+		return
+	}
+	m.requestDispositionsTotal.WithLabelValues(disposition).Inc()
+}
+
+func (m *promMetrics) initOriginMutationPreventedRoute(route string) {
+	if m == nil || route == "" {
+		return
+	}
+	m.originMutationsPreventedTotal.WithLabelValues(route).Add(0)
+}
+
+func (m *promMetrics) incOriginMutationPrevented(route string) {
+	if m == nil || route == "" {
+		return
+	}
+	m.originMutationsPreventedTotal.WithLabelValues(route).Inc()
 }
 
 func (m *promMetrics) incSignal(signal string) {

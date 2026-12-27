@@ -1728,6 +1728,7 @@ func (s *Server) indexPolicy() {
 					cfg:           eCfg,
 					pwCfg:         &pwCopy,
 				})
+				s.metrics.initOriginMutationPreventedRoute(norm)
 				if s.pol.Session.CDNFormProof.Enabled {
 					s.metrics.initCDNFormProofRoute(method, norm)
 				}
@@ -1735,6 +1736,7 @@ func (s *Server) indexPolicy() {
 			continue
 		}
 		s.protectedWrites[key] = pwCfg
+		s.metrics.initOriginMutationPreventedRoute(norm)
 		if s.pol.Session.CDNFormProof.Enabled {
 			s.metrics.initCDNFormProofRoute(method, norm)
 		}

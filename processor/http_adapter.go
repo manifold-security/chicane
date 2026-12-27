@@ -227,6 +227,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 			}
 			if !rc.KYAVerified {
 				if dec := s.syntheticAuthStage.checkSyntheticJWTReplay(rc); dec.Kind == DecisionImmediate {
+					s.recordRequestDisposition(rc, true)
 					return rc, HTTPDecision{
 						Action:    HTTPActionImmediate,
 						Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
@@ -243,6 +244,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		if rc.ScannerAllowlisted && s.debugHeaders {
 			staticHdrMut = map[string]string{"x-defense-action": "authorized_scanner_bypass"}
 		}
+		s.recordRequestDisposition(rc, false)
 		return rc, HTTPDecision{
 			Action:         HTTPActionContinue,
 			HeaderMutation: staticHdrMut,
@@ -263,12 +265,14 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		}
 		switch dec.Kind {
 		case DecisionImmediate:
+			s.recordRequestDisposition(rc, true)
 			return rc, HTTPDecision{
 				Action:    HTTPActionImmediate,
 				Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
 			}
 		case DecisionBypass:
 			if s.pol.DecoyVHost.Enabled {
+				s.recordRequestDisposition(rc, true)
 				return rc, HTTPDecision{
 					Action: HTTPActionImmediate,
 					Immediate: &HTTPImmediate{
@@ -277,6 +281,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 					},
 				}
 			}
+			s.recordRequestDisposition(rc, false)
 			return rc, HTTPDecision{
 				Action:         HTTPActionBypass,
 				HeaderMutation: mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation),
@@ -301,11 +306,13 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 			dec := stage.OnRequestBody(rc)
 			switch dec.Kind {
 			case DecisionImmediate:
+				s.recordRequestDisposition(rc, true)
 				return rc, HTTPDecision{
 					Action:    HTTPActionImmediate,
 					Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
 				}
 			case DecisionBypass:
+				s.recordRequestDisposition(rc, false)
 				return rc, HTTPDecision{
 					Action:         HTTPActionBypass,
 					HeaderMutation: mergeHeaderMaps(reqHeaderMut, dec.HeaderMutation),
@@ -323,11 +330,15 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 
 	s.markHTMLBreadcrumbEligibility(rc)
 
+	bufferBody := (rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.EndOfStream
+	if !bufferBody {
+		s.recordRequestDisposition(rc, false)
+	}
 	return rc, HTTPDecision{
 		Action:         HTTPActionContinue,
 		HeaderMutation: reqHeaderMut,
 		RemoveHeaders:  reqRemoveHdrs,
-		BufferBody:     (rc.IsProtected || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.EndOfStream,
+		BufferBody:     bufferBody,
 	}
 }
 
@@ -340,6 +351,7 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 	}()
 
 	if rc == nil || rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
+		s.recordRequestDisposition(rc, false)
 		return HTTPDecision{Action: HTTPActionContinue}
 	}
 	rc.BodyOversized = oversized
@@ -352,19 +364,23 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 	dec := s.evaluateBufferedBody(rc, true, true)
 	switch dec.Kind {
 	case DecisionImmediate:
+		s.recordRequestDisposition(rc, true)
 		return HTTPDecision{
 			Action:    HTTPActionImmediate,
 			Immediate: s.httpImmediateForContext(rc, dec.ImmediateResponse),
 		}
 	case DecisionBypass:
+		s.recordRequestDisposition(rc, false)
 		return HTTPDecision{Action: HTTPActionBypass}
 	case DecisionMutateBody:
+		s.recordRequestDisposition(rc, false)
 		return HTTPDecision{
 			Action:         HTTPActionMutateBody,
 			HeaderMutation: dec.HeaderMutation,
 			MutatedBody:    dec.MutatedBody,
 		}
 	default:
+		s.recordRequestDisposition(rc, false)
 		return HTTPDecision{
 			Action:         HTTPActionContinue,
 			HeaderMutation: dec.HeaderMutation,

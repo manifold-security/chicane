@@ -209,6 +209,7 @@ var (
 		"site_name":                 {},
 		"landing_html":              {},
 		"auto_on_taint":             {},
+		"auto_on_async_enforce":     {},
 		"ttl_seconds":               {},
 		"rate_limit_status":         {},
 		"retry_after_seconds":       {},

@@ -1446,6 +1446,11 @@
           "default": false,
           "description": "When true, confirmed origin-verified decoy hits, canary replays, and intent_probe disclosures automatically publish ActionPhantom for the caller's cookie-bound session and/or configured credential."
         },
+        "auto_on_async_enforce": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, enforced Tier-2 async evaluator confirmations automatically publish ActionPhantom for cookie-bound sessions and/or configured credentials (closing off real GET read routes as well as writes) while falling back to ActionShadow for cookieless sessions."
+        },
         "ttl_seconds": {
           "type": "integer",
           "minimum": 60,

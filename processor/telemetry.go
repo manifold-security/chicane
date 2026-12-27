@@ -298,6 +298,9 @@ func (s *Server) incShadowWrite() {
 // ruleID names the rule or check, e.g. "watermark_collision"; when it is empty, reason does.
 func (s *Server) blockDecision(rc *RequestContext, ruleID, reason string) Decision {
 	ruleID = cmp.Or(ruleID, reason)
+	if rc != nil {
+		rc.BlockRouted = true
+	}
 	s.stats.BlockedResponses.Add(1)
 	s.metrics.incAction("block", "enforced")
 
@@ -326,6 +329,33 @@ func (s *Server) blockDecision(rc *RequestContext, ruleID, reason string) Decisi
 			map[string]string{"cache-control": "no-store"},
 			debugHdrs,
 		),
+	}
+}
+
+// recordRequestDisposition records the terminal request disposition at most once per RequestContext
+// and increments extproc_origin_mutations_prevented_total when a configured protected write is
+// contained before reaching upstream.
+func (s *Server) recordRequestDisposition(rc *RequestContext, immediate bool) {
+	if s == nil || s.metrics == nil || rc == nil || rc.dispositionRecorded {
+		return
+	}
+	rc.dispositionRecorded = true
+	if !immediate {
+		s.metrics.incDisposition("origin_pass")
+		return
+	}
+	switch {
+	case rc.BlockRouted:
+		s.metrics.incDisposition("contained_block")
+	case rc.PhantomRouted:
+		s.metrics.incDisposition("contained_phantom")
+	case rc.ShadowRouted:
+		s.metrics.incDisposition("contained_shadow")
+	default:
+		s.metrics.incDisposition("contained_decoy")
+	}
+	if rc.IsProtected && rc.ProtectedRoute != "" {
+		s.metrics.incOriginMutationPrevented(rc.ProtectedRoute)
 	}
 }
 

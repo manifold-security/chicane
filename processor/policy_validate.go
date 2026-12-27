@@ -422,12 +422,15 @@ func (p *PolicySubset) Validate() error {
 			seenTargets[trimmed] = struct{}{}
 		}
 	}
-	if po := p.PhantomOrigin; po.Enabled || po.AutoOnTaint || po.TTLSeconds != 0 || po.SiteName != "" || po.LandingHTML != "" || po.RateLimitStatus != 0 || po.RetryAfterSeconds != 0 || po.RateLimitAfterRequests != 0 {
+	if po := p.PhantomOrigin; po.Enabled || po.AutoOnTaint || po.AutoOnAsyncEnforce || po.TTLSeconds != 0 || po.SiteName != "" || po.LandingHTML != "" || po.RateLimitStatus != 0 || po.RetryAfterSeconds != 0 || po.RateLimitAfterRequests != 0 {
 		if po.Enabled && p.DecoyVHost.Enabled {
 			return errors.New("phantom_origin.enabled and decoy_vhost.enabled are mutually exclusive (decoy_vhost already serves all routes locally)")
 		}
 		if po.AutoOnTaint && !po.Enabled {
 			return errors.New("phantom_origin.auto_on_taint requires phantom_origin.enabled: true")
+		}
+		if po.AutoOnAsyncEnforce && !po.Enabled {
+			return errors.New("phantom_origin.auto_on_async_enforce requires phantom_origin.enabled: true")
 		}
 		if po.TTLSeconds != 0 && !po.Enabled {
 			return errors.New("phantom_origin.ttl_seconds requires phantom_origin.enabled: true")

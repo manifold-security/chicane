@@ -105,6 +105,7 @@ type PhantomOriginConfig struct {
 	SiteName               string `json:"site_name,omitempty"`
 	LandingHTML            string `json:"landing_html,omitempty"`
 	AutoOnTaint            bool   `json:"auto_on_taint,omitempty"`
+	AutoOnAsyncEnforce     bool   `json:"auto_on_async_enforce,omitempty"`
 	TTLSeconds             int    `json:"ttl_seconds,omitempty"`
 	RateLimitStatus        int    `json:"rate_limit_status,omitempty"`
 	RetryAfterSeconds      int    `json:"retry_after_seconds,omitempty"`
