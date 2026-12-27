@@ -747,6 +747,66 @@ func (r *RedisMirror) MGet(keys []string) map[string]string {
 	return out
 }
 
+// HSetRouteShield atomically writes one shield field inside a policy's Valkey route_shields hash
+// and ensures the hash key has an expiry of at least ttlSeconds so sibling replicas never clobber
+// each other's concurrent updates.
+func (r *RedisMirror) HSetRouteShield(key, field, value string, ttlSeconds int) error {
+	if !r.Enabled() {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.opTimeout())
+	defer cancel()
+	start := time.Now()
+	pipe := r.client.Pipeline()
+	pipe.HSet(ctx, key, field, value)
+	if ttlSeconds > 0 {
+		pipe.ExpireGT(ctx, key, time.Duration(ttlSeconds)*time.Second)
+	}
+	_, err := pipe.Exec(ctx)
+	r.metrics.observe("hset_route_shield", start, err)
+	if err != nil {
+		r.recordErr("hset_route_shield", err)
+		return err
+	}
+	return nil
+}
+
+// HDelRouteShields atomically deletes one or more shield IDs from a policy's Valkey route_shields hash.
+func (r *RedisMirror) HDelRouteShields(key string, fields []string) error {
+	if !r.Enabled() || len(fields) == 0 {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.opTimeout())
+	defer cancel()
+	start := time.Now()
+	err := r.client.HDel(ctx, key, fields...).Err()
+	r.metrics.observe("hdel_route_shield", start, err)
+	if err != nil {
+		r.recordErr("hdel_route_shield", err)
+		return err
+	}
+	return nil
+}
+
+// HGetAllRouteShields fetches the authoritative map of shield ID -> JSON from Valkey.
+// Returns (emptyMap, true) when the key does not exist (all shields deleted/expired), and
+// (nil, false) ONLY on a Valkey transport/timeout error so outages never wipe local shields.
+func (r *RedisMirror) HGetAllRouteShields(key string) (map[string]string, bool) {
+	if !r.Enabled() {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.opTimeout())
+	defer cancel()
+	start := time.Now()
+	vals, err := r.client.HGetAll(ctx, key).Result()
+	r.metrics.observe("hgetall_route_shield", start, err)
+	if err != nil {
+		r.recordErr("hgetall_route_shield", err)
+		return nil, false
+	}
+	return vals, true
+}
+
 // Close signals the background write worker to stop via done channel (never closing writeCh)
 // and closes the pooled Redis client cleanly.
 func (r *RedisMirror) Close() error {

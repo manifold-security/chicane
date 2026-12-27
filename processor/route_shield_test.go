@@ -94,6 +94,65 @@ decoys:
 	})
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "maximum active route shields")
+
+	// Deleting bare "/" must be rejected (cannot wipe every shield in the policy).
+	_, _, err = srv.DeleteRouteShield("", "/")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "non-root")
+
+	// Mutating returned Methods slice must not affect live matching.
+	_, _, err = srv.DeleteRouteShield(shBroad.ID, "")
+	require.NoError(t, err)
+	shMethod, _, err := srv.SetRouteShield(RouteShieldInput{
+		ID:         "methods-copy-check",
+		PathPrefix: "/api/v1/copy",
+		Methods:    []string{"POST"},
+		Mode:       RouteShieldShadowWrites,
+	})
+	require.NoError(t, err)
+	shMethod.Methods[0] = "DELETE"
+	_, matchedPost := srv.routeShields.Match(http.MethodPost, "/api/v1/copy", time.Now())
+	assert.True(t, matchedPost, "caller mutation of returned Methods slice must not alter live shield")
+}
+
+func TestRouteShieldEnforcedOnGraphQLMutationsOnlyReadQuery(t *testing.T) {
+	t.Parallel()
+
+	pol, err := ParsePolicyBytes([]byte(`
+name: gql-shield-site
+hosts: ["gql.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /graphql
+      graphql_mutations_only: true
+      require_form_render: false
+`))
+	require.NoError(t, err)
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	_, _, err = srv.SetRouteShield(RouteShieldInput{
+		ID:         "gql-post-shield",
+		PathPrefix: "/graphql",
+		Methods:    []string{"POST"},
+		Mode:       RouteShieldShadowWrites,
+	})
+	require.NoError(t, err)
+
+	rc, dec := srv.EvaluateHTTPHeaders(http.MethodPost, "/graphql", map[string]string{
+		"user-agent":      "curl/8.7.1",
+		"content-type":    "application/json",
+		"x-forwarded-for": "198.51.100.90",
+	}, false)
+	require.Equal(t, HTTPActionContinue, dec.Action)
+	require.True(t, dec.BufferBody)
+	decBody := srv.EvaluateHTTPBody(rc, []byte(`{"query":"query Viewer { viewer { id } }"}`), false)
+	require.Equal(t, HTTPActionImmediate, decBody.Action, "pending POST route shield must not be bypassed by graphql_mutations_only read-only branch")
+	assert.True(t, rc.ShadowRouted)
 }
 
 func TestRouteShieldEnforcementAndExemptions(t *testing.T) {

@@ -20,15 +20,14 @@ import (
 )
 
 const (
-	maxRouteShields        = 64
-	defaultRouteShieldTTL  = 30 * time.Minute
-	minRouteShieldTTL      = 10 * time.Second
-	maxRouteShieldTTL      = 24 * time.Hour
-	routeShieldSyncWindow  = 5 * time.Second
-	routeShieldBackoff     = 1 * time.Second
-	routeShieldClearTTLSec = 60
-	maxRouteShieldPathLen  = 256
-	maxRouteShieldIDLen    = 64
+	maxRouteShields       = 64
+	defaultRouteShieldTTL = 30 * time.Minute
+	minRouteShieldTTL     = 10 * time.Second
+	maxRouteShieldTTL     = 24 * time.Hour
+	routeShieldSyncWindow = 5 * time.Second
+	routeShieldBackoff    = 1 * time.Second
+	maxRouteShieldPathLen = 256
+	maxRouteShieldIDLen   = 64
 )
 
 // RouteShieldMode controls how an active per-route "Under Attack" shield protects an endpoint
@@ -78,25 +77,19 @@ type RouteShieldInput struct {
 	TTLSeconds *int64          `json:"ttl_seconds,omitempty"`
 }
 
-type routeShieldEnvelope struct {
-	UpdatedAtNano int64         `json:"updated_at_nano"`
-	Shields       []RouteShield `json:"shields"`
-}
-
 // RouteShieldStore maintains active per-route runtime shields with an atomic zero-overhead
-// fast path when empty and optional compact Valkey replication across replicas.
+// fast path when empty and optional atomic per-field Valkey Hash replication across replicas.
 type RouteShieldStore struct {
 	redis      *RedisMirror
 	prefix     string
 	policyName string
 
-	mu               sync.Mutex
-	shields          map[string]RouteShield
-	localWriteAtNano int64
-	hasActive        atomic.Bool
-	nextSyncMs       atomic.Int64
-	backoffUntilMs   atomic.Int64
-	droppedWrites    atomic.Int64
+	mu             sync.Mutex
+	shields        map[string]RouteShield
+	hasActive      atomic.Bool
+	nextSyncMs     atomic.Int64
+	backoffUntilMs atomic.Int64
+	droppedWrites  atomic.Int64
 }
 
 func newRouteShieldStore(redis *RedisMirror, prefix, policyName string) *RouteShieldStore {
@@ -139,35 +132,15 @@ func (st *RouteShieldStore) pruneExpiredLocked(nowUnix int64) {
 	st.hasActive.Store(len(st.shields) > 0)
 }
 
-func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time) {
-	if st == nil || st.redis == nil || !st.redis.Enabled() {
-		return
-	}
-	nowMs := now.UnixMilli()
-	if nowMs < st.backoffUntilMs.Load() || nowMs < st.nextSyncMs.Load() {
-		return
-	}
-	// Reserve the next sync window before doing network I/O so concurrent requests do not stampede Valkey.
-	st.nextSyncMs.Store(nowMs + routeShieldSyncWindow.Milliseconds())
-	raw, ok := st.redis.Get(st.redisKey())
-	if !ok {
-		st.backoffUntilMs.Store(nowMs + routeShieldBackoff.Milliseconds())
-		return
-	}
-	var env routeShieldEnvelope
-	if err := json.Unmarshal([]byte(raw), &env); err != nil {
-		return
-	}
-	nowUnix := now.Unix()
-	st.mu.Lock()
-	defer st.mu.Unlock()
-	if env.UpdatedAtNano <= st.localWriteAtNano {
-		return
-	}
-	next := make(map[string]RouteShield, min(len(env.Shields), maxRouteShields))
-	for _, sh := range env.Shields {
+func (st *RouteShieldStore) parseRemoteHash(vals map[string]string, nowUnix int64) map[string]RouteShield {
+	next := make(map[string]RouteShield, min(len(vals), maxRouteShields))
+	for _, raw := range vals {
 		if len(next) >= maxRouteShields {
 			break
+		}
+		var sh RouteShield
+		if err := json.Unmarshal([]byte(raw), &sh); err != nil {
+			continue
 		}
 		if sh.ID == "" || sh.PathPrefix == "" || sh.ExpiresAt <= nowUnix {
 			continue
@@ -175,43 +148,40 @@ func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time) {
 		sh.Policy = st.policyName
 		next[sh.ID] = sh
 	}
-	st.shields = next
-	st.localWriteAtNano = env.UpdatedAtNano
-	st.hasActive.Store(len(next) > 0)
+	return next
 }
 
-func (st *RouteShieldStore) mirrorSnapshotLocked(now time.Time) (mirrorDropped bool) {
-	if st.redis == nil || !st.redis.Enabled() {
-		return false
+func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time, force bool) {
+	if st == nil || st.redis == nil || !st.redis.Enabled() {
+		return
 	}
-	nowUnix := now.Unix()
-	list := make([]RouteShield, 0, len(st.shields))
-	maxTTL := int64(0)
-	for _, sh := range st.shields {
-		if sh.ExpiresAt <= nowUnix {
-			continue
+	nowMs := now.UnixMilli()
+	if !force {
+		if nowMs < st.backoffUntilMs.Load() {
+			return
 		}
-		list = append(list, sh)
-		if rem := sh.ExpiresAt - nowUnix; rem > maxTTL {
-			maxTTL = rem
+		prev := st.nextSyncMs.Load()
+		if nowMs < prev {
+			return
+		}
+		// Single-flight reservation via CAS so concurrent callers never stampede Valkey.
+		if !st.nextSyncMs.CompareAndSwap(prev, nowMs+routeShieldSyncWindow.Milliseconds()) {
+			return
 		}
 	}
-	ttlSec := int(maxTTL)
-	if len(list) == 0 || ttlSec < routeShieldClearTTLSec {
-		ttlSec = routeShieldClearTTLSec
+	vals, ok := st.redis.HGetAllRouteShields(st.redisKey())
+	if !ok {
+		st.backoffUntilMs.Store(nowMs + routeShieldBackoff.Milliseconds())
+		return
 	}
-	payload, err := json.Marshal(routeShieldEnvelope{
-		UpdatedAtNano: st.localWriteAtNano,
-		Shields:       list,
-	})
-	if err != nil {
-		return false
+	next := st.parseRemoteHash(vals, now.Unix())
+	st.mu.Lock()
+	st.shields = next
+	st.hasActive.Store(len(next) > 0)
+	st.mu.Unlock()
+	if force {
+		st.nextSyncMs.Store(nowMs + routeShieldSyncWindow.Milliseconds())
 	}
-	if !st.redis.TrySetEXAsync(st.redisKey(), string(payload), ttlSec) {
-		st.droppedWrites.Add(1)
-		return true
-	}
-	return false
 }
 
 func isValidRouteShieldID(id string) bool {
@@ -322,7 +292,8 @@ func normalizeRouteShieldInput(policyName string, in RouteShieldInput, now time.
 	}, nil
 }
 
-// Set creates or updates a RouteShield in local memory and asynchronously mirrors it to Valkey.
+// Set creates or updates a RouteShield in local memory and atomically writes the single shield
+// field to Valkey (when enabled) so concurrent replica updates never clobber one another.
 func (st *RouteShieldStore) Set(in RouteShieldInput, now time.Time) (RouteShield, bool, error) {
 	if st == nil {
 		return RouteShield{}, false, errors.New("route shield store unavailable")
@@ -331,20 +302,38 @@ func (st *RouteShieldStore) Set(in RouteShieldInput, now time.Time) (RouteShield
 	if err != nil {
 		return RouteShield{}, false, err
 	}
+	if st.redis != nil && st.redis.Enabled() {
+		st.maybeSyncFromValkey(now, true)
+	}
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.pruneExpiredLocked(now.Unix())
 	if _, exists := st.shields[shield.ID]; !exists && len(st.shields) >= maxRouteShields {
+		st.mu.Unlock()
 		return RouteShield{}, false, fmt.Errorf("maximum active route shields (%d) reached for policy %q", maxRouteShields, st.policyName)
 	}
-	st.shields[shield.ID] = shield
-	st.localWriteAtNano = max(now.UnixNano(), st.localWriteAtNano+1)
+	stored := shield
+	stored.Methods = slices.Clone(shield.Methods)
+	st.shields[shield.ID] = stored
 	st.hasActive.Store(true)
-	dropped := st.mirrorSnapshotLocked(now)
-	return shield, dropped, nil
+	st.mu.Unlock()
+
+	dropped := false
+	if st.redis != nil && st.redis.Enabled() {
+		if payload, mErr := json.Marshal(stored); mErr == nil {
+			ttlSec := max(int(shield.ExpiresAt-now.Unix()), 1)
+			if hErr := st.redis.HSetRouteShield(st.redisKey(), shield.ID, string(payload), ttlSec); hErr != nil {
+				st.droppedWrites.Add(1)
+				dropped = true
+			}
+		}
+	}
+	ret := stored
+	ret.Methods = slices.Clone(stored.Methods)
+	return ret, dropped, nil
 }
 
-// Delete removes matching active route shields by id and/or path_prefix.
+// Delete removes matching active route shields by id and/or path_prefix, syncing authoritative
+// Valkey state first when mirroring is enabled so deletions succeed on cold replicas.
 func (st *RouteShieldStore) Delete(id, pathPrefix string, now time.Time) (removed int, mirrorDropped bool, err error) {
 	if st == nil {
 		return 0, false, errors.New("route shield store unavailable")
@@ -360,10 +349,16 @@ func (st *RouteShieldStore) Delete(id, pathPrefix string, now time.Time) (remove
 			return 0, false, errors.New("invalid path_prefix")
 		}
 		cleanPath = strings.TrimRight(norm, "/")
+		if cleanPath == "" || cleanPath == "/" {
+			return 0, false, errors.New("path_prefix must target a specific non-root route prefix, not '/'")
+		}
+	}
+	if st.redis != nil && st.redis.Enabled() {
+		st.maybeSyncFromValkey(now, true)
 	}
 
+	var deletedIDs []string
 	st.mu.Lock()
-	defer st.mu.Unlock()
 	st.pruneExpiredLocked(now.Unix())
 	for k, sh := range st.shields {
 		if cleanID != "" && sh.ID != cleanID {
@@ -373,12 +368,19 @@ func (st *RouteShieldStore) Delete(id, pathPrefix string, now time.Time) (remove
 			continue
 		}
 		delete(st.shields, k)
+		deletedIDs = append(deletedIDs, k)
 		removed++
 	}
 	if removed > 0 {
-		st.localWriteAtNano = max(now.UnixNano(), st.localWriteAtNano+1)
 		st.hasActive.Store(len(st.shields) > 0)
-		mirrorDropped = st.mirrorSnapshotLocked(now)
+	}
+	st.mu.Unlock()
+
+	if len(deletedIDs) > 0 && st.redis != nil && st.redis.Enabled() {
+		if hErr := st.redis.HDelRouteShields(st.redisKey(), deletedIDs); hErr != nil {
+			st.droppedWrites.Add(1)
+			mirrorDropped = true
+		}
 	}
 	return removed, mirrorDropped, nil
 }
@@ -388,7 +390,7 @@ func (st *RouteShieldStore) List(now time.Time) []RouteShield {
 	if st == nil {
 		return nil
 	}
-	st.maybeSyncFromValkey(now)
+	st.maybeSyncFromValkey(now, false)
 	st.mu.Lock()
 	defer st.mu.Unlock()
 	st.pruneExpiredLocked(now.Unix())
@@ -441,7 +443,7 @@ func (st *RouteShieldStore) Match(method, normPath string, now time.Time) (Route
 		return RouteShield{}, false
 	}
 	if st.redis != nil && st.redis.Enabled() {
-		st.maybeSyncFromValkey(now)
+		st.maybeSyncFromValkey(now, false)
 	}
 	if !st.hasActive.Load() {
 		return RouteShield{}, false
@@ -615,9 +617,10 @@ func (s *RouteShieldStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if !ok {
 		return Decision{Kind: DecisionContinue}
 	}
-	// If KYA body signature verification is pending, defer enforcement until KYAStage.OnRequestBody
-	// finishes so verified KYA agents always bypass the route shield.
-	if rc.KYABodySHA256 != "" {
+	// Defer enforcement when KYA body signature verification or buffered GraphQL CDN form-proof
+	// evaluation is pending so verified KYA agents and valid browser CDN proofs can satisfy
+	// route-shield exemptions before any immediate 403/shadow response is emitted.
+	if rc.KYABodySHA256 != "" || (rc.IsProtected && rc.GraphQLMutationsOnly && !rc.EndOfStream && s.srv.cdnProof.enabled && !rc.CDNProofChecked) {
 		rc.RouteShieldPending = true
 		shCopy := shield
 		rc.RouteShieldMatched = &shCopy
@@ -648,7 +651,6 @@ func (s *RouteShieldStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 	if shield.Mode == RouteShieldBlockUnverified || rc.Mode == ModeBlock {
 		s.srv.metrics.incAction("route_shield", "enforced")
-		s.srv.recordActorClass(rc.Actor.Class)
 		return s.srv.blockDecision(rc, "route_shield:"+shield.ID, "route_shield_"+string(shield.Mode))
 	}
 	if isShadowWriteMethod(rc.Method) {
@@ -668,7 +670,6 @@ func (s *RouteShieldStage) OnRequestBody(rc *RequestContext) Decision {
 		rc.ShadowRouted = true
 		rc.DeceptionResponse = true
 		s.srv.incShadowResponse()
-		s.srv.recordActorClass(rc.Actor.Class)
 		s.srv.logTelemetry(rc, "route_shield_shadow_write",
 			slog.String("defense.shield_id", shield.ID),
 			slog.String("defense.shield_mode", string(shield.Mode)),
@@ -680,7 +681,7 @@ func (s *RouteShieldStage) OnRequestBody(rc *RequestContext) Decision {
 			ImmediateResponse: resp,
 		}
 	}
-	return s.serveShieldedRead(rc, shield)
+	return s.serveShieldedRead(rc, shield, false)
 }
 
 func (s *RouteShieldStage) applyShieldHeaders(rc *RequestContext, shield RouteShield) Decision {
@@ -738,14 +739,13 @@ func (s *RouteShieldStage) applyShieldHeaders(rc *RequestContext, shield RouteSh
 			ImmediateResponse: resp,
 		}
 	}
-	return s.serveShieldedRead(rc, shield)
+	return s.serveShieldedRead(rc, shield, true)
 }
 
 var staticShieldedReadJSON = []byte(`{"status":"ok","items":[]}` + "\n")
 
-func (s *RouteShieldStage) serveShieldedRead(rc *RequestContext, shield RouteShield) Decision {
+func (s *RouteShieldStage) serveShieldedRead(rc *RequestContext, shield RouteShield, countActor bool) Decision {
 	s.srv.metrics.incAction("route_shield", "enforced")
-	s.srv.recordActorClass(rc.Actor.Class)
 	s.srv.logTelemetry(rc, "route_shield_shadow_read",
 		slog.String("defense.shield_id", shield.ID),
 		slog.String("defense.shield_mode", string(shield.Mode)),
@@ -755,6 +755,9 @@ func (s *RouteShieldStage) serveShieldedRead(rc *RequestContext, shield RouteShi
 		rc.PhantomRouted = true
 		rc.DeceptionResponse = true
 		return s.srv.decoyVHostStage.servePhantomHeaders(rc)
+	}
+	if countActor {
+		s.srv.recordActorClass(rc.Actor.Class)
 	}
 	rc.ShadowRouted = true
 	rc.DeceptionResponse = true

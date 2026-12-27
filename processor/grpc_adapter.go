@@ -488,6 +488,11 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 					return dec
 				}
 			}
+			if rc.RouteShieldPending && s.routeShieldStage != nil {
+				if dec := s.routeShieldStage.OnRequestBody(rc); dec.Kind == DecisionBypass || dec.Kind == DecisionImmediate {
+					return dec
+				}
+			}
 			if s.ssrfProbeStage != nil {
 				s.ssrfProbeStage.recordTrackedBody(rc)
 			}
