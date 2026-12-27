@@ -91,21 +91,21 @@ type AsyncDecisionStage struct {
 	srv                   *Server
 	skipVerifiedProviders map[string]struct{}
 	ch                    chan queuedClusterSnapshot
-	admitLimiter    *rate.Limiter
-	dispatchLimiter *rate.Limiter
-	mu              sync.Mutex
-	closed          bool
-	inFlight        map[string]uint64
-	nextToken       atomic.Uint64
-	pendingItems    atomic.Int64
-	cooldown        *ttlCache[string, struct{}]
-	breaker         *gobreaker.CircuitBreaker[EvaluatorVerdict]
-	budget          *HourlyBudget
-	evalTimeout     time.Duration
-	ctx             context.Context
-	cancel          context.CancelFunc
-	closeOnce       sync.Once
-	wg              sync.WaitGroup
+	admitLimiter          *rate.Limiter
+	dispatchLimiter       *rate.Limiter
+	mu                    sync.Mutex
+	closed                bool
+	inFlight              map[string]uint64
+	nextToken             atomic.Uint64
+	pendingItems          atomic.Int64
+	cooldown              *ttlCache[string, struct{}]
+	breaker               *gobreaker.CircuitBreaker[EvaluatorVerdict]
+	budget                *HourlyBudget
+	evalTimeout           time.Duration
+	ctx                   context.Context
+	cancel                context.CancelFunc
+	closeOnce             sync.Once
+	wg                    sync.WaitGroup
 }
 
 func NewAsyncDecisionStage(srv *Server, eval AsyncEvaluator, rps rate.Limit, burst int) *AsyncDecisionStage {
@@ -142,15 +142,15 @@ func NewAsyncDecisionStageWithBudget(srv *Server, eval AsyncEvaluator, rps rate.
 		srv:                   srv,
 		skipVerifiedProviders: skipProvs,
 		ch:                    make(chan queuedClusterSnapshot, 512),
-		admitLimiter:    rate.NewLimiter(rps, burst),
-		dispatchLimiter: rate.NewLimiter(rps, burst),
-		inFlight:        make(map[string]uint64),
-		cooldown:        mustNewTTLCache[string, struct{}](maxEvaluatedClusters, clusterEvalDedupTTL),
-		breaker:         cb,
-		budget:          budget,
-		evalTimeout:     defaultAsyncEvalTimeout,
-		ctx:             ctx,
-		cancel:          cancel,
+		admitLimiter:          rate.NewLimiter(rps, burst),
+		dispatchLimiter:       rate.NewLimiter(rps, burst),
+		inFlight:              make(map[string]uint64),
+		cooldown:              mustNewTTLCache[string, struct{}](maxEvaluatedClusters, clusterEvalDedupTTL),
+		breaker:               cb,
+		budget:                budget,
+		evalTimeout:           defaultAsyncEvalTimeout,
+		ctx:                   ctx,
+		cancel:                cancel,
 	}
 	if eval != nil {
 		st.wg.Go(func() { st.worker(eval) })
