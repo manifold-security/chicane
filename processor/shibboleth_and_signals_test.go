@@ -1054,19 +1054,34 @@ func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
 	srv.EvaluateHTTPResponseHeaders(rcB200, http.StatusOK)
 	assert.False(t, rcB200.CorrectedRetryFlagged)
 
-	// 4. Low-cardinality API credential (established on 1 baseline IP with >=2 hits) used from a
-	//    brand-new IP triggers credential_new_ip + CEL rule, and combines with corrected_retry into several_signs.
+	// 4. Low-cardinality API credential (established via 2xx-confirmed hits on 1 baseline IP) used
+	//    from a brand-new IP triggers credential_new_ip + CEL rule on ingress, confirms on 2xx, and
+	//    combines with corrected_retry into several_signs. Rejected 401s must NOT train the baseline.
 	baseIP := HTTPRequestOptions{ClientIP: "203.0.113.101", ClientIPResolved: true}
 	stolenIP := HTTPRequestOptions{ClientIP: "198.51.100.250", ClientIPResolved: true}
+	badHdrs := map[string]string{
+		"host":          "api.example.com",
+		"authorization": "Bearer invalid_token_never_2xx",
+		"user-agent":    "python-requests/2.32.3",
+	}
+	for range 2 {
+		rcBad, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", badHdrs, true, baseIP)
+		srv.EvaluateHTTPResponseHeaders(rcBad, http.StatusUnauthorized)
+	}
+	rcBadNew, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", badHdrs, true, stolenIP)
+	assert.False(t, rcBadNew.CredentialNewIPFlagged, "401-rejected tokens must not establish a trusted baseline")
+
 	spHdrs := map[string]string{
 		"host":          "api.example.com",
 		"authorization": "Bearer sp_low_card_secret_9876543210",
 		"user-agent":    "python-requests/2.32.3",
 	}
 	rcBase1, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", spHdrs, true, baseIP)
+	srv.EvaluateHTTPResponseHeaders(rcBase1, http.StatusOK)
 	assert.False(t, rcBase1.CredentialNewIPFlagged)
 	assert.Equal(t, 1, rcBase1.CredentialIPCount)
 	rcBase2, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", spHdrs, true, baseIP)
+	srv.EvaluateHTTPResponseHeaders(rcBase2, http.StatusOK)
 	assert.False(t, rcBase2.CredentialNewIPFlagged)
 
 	rcStolen, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/vault?bad=1", spHdrs, true, stolenIP)
@@ -1080,22 +1095,24 @@ func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
 	assert.True(t, rcStolenFix.CorrectedRetryFlagged)
 	assert.True(t, rcStolenFix.SeveralSignsFlagged)
 
-	// 5. High-cardinality shared credential (>5 baseline IPs) appearing from IP #7 must NOT flag credential_new_ip.
+	// 5. High-cardinality shared credential (>5 2xx-confirmed baseline IPs) appearing from IP #7 must NOT flag credential_new_ip.
 	sharedHdrs := map[string]string{
 		"host":          "api.example.com",
 		"authorization": "Bearer shared_high_fanout_token_abcdef",
 		"user-agent":    "Go-http-client/2.0",
 	}
 	for i := 1; i <= 6; i++ {
-		_, _ = srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", sharedHdrs, true, HTTPRequestOptions{
+		rcSh, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", sharedHdrs, true, HTTPRequestOptions{
 			ClientIP:         "203.0.113." + string(rune('0'+i)),
 			ClientIPResolved: true,
 		})
+		srv.EvaluateHTTPResponseHeaders(rcSh, http.StatusOK)
 	}
 	rc7, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", sharedHdrs, true, HTTPRequestOptions{
 		ClientIP:         "203.0.113.70",
 		ClientIPResolved: true,
 	})
+	srv.EvaluateHTTPResponseHeaders(rc7, http.StatusOK)
 	assert.False(t, rc7.CredentialNewIPFlagged)
 	assert.Equal(t, 7, rc7.CredentialIPCount)
 
@@ -1113,23 +1130,27 @@ func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
 		hashCorrectedRetryRoute("api.example.com", "/api/v2ray-admin/status"),
 	)
 
-	//    b) Identical transient 500 -> 200 recovery clears the pending failure so a later page=2 does NOT false-positive.
+	//    b) Identical transient 500 -> 200 recovery clears the pending failure so a later page=2 does NOT false-positive,
+	//       while a non-405 method change (GET 500 -> PATCH 200) also does NOT trigger corrected_retry.
 	stClear := &SessionTelemetry{}
 	rHash := hashCorrectedRetryRoute("api.example.com", "/api/items")
 	in1 := hashCorrectedRetryInput(http.MethodGet, "/api/items", "/api/items?page=1", nil)
 	in2 := hashCorrectedRetryInput(http.MethodGet, "/api/items", "/api/items?page=2", nil)
-	assert.False(t, stClear.recordCorrectedRetry(100.0, 99.9, http.StatusInternalServerError, "/api/items", false, false, rHash, in1))
-	assert.False(t, stClear.recordCorrectedRetry(102.0, 101.9, http.StatusOK, "/api/items", false, false, rHash, in1))
-	assert.False(t, stClear.recordCorrectedRetry(104.0, 103.9, http.StatusOK, "/api/items", false, false, rHash, in2))
+	inPatch := hashCorrectedRetryInput(http.MethodPatch, "/api/items", "/api/items?page=1", nil)
+	assert.False(t, stClear.recordCorrectedRetry(100.0, 99.9, http.MethodGet, http.StatusInternalServerError, "/api/items", false, false, rHash, in1))
+	assert.False(t, stClear.recordCorrectedRetry(101.0, 100.5, http.MethodPatch, http.StatusOK, "/api/items", false, false, rHash, inPatch))
+	assert.False(t, stClear.recordCorrectedRetry(102.0, 101.9, http.MethodGet, http.StatusOK, "/api/items", false, false, rHash, in1))
+	assert.False(t, stClear.recordCorrectedRetry(104.0, 103.9, http.MethodGet, http.StatusOK, "/api/items", false, false, rHash, in2))
 
 	//    c) Duplicate in-flight failure completing after correction started does NOT erase the earlier firstErrAt.
 	stDup := &SessionTelemetry{}
-	assert.False(t, stDup.recordCorrectedRetry(100.0, 99.9, http.StatusUnprocessableEntity, "/api/items", false, false, rHash, in1))
-	assert.False(t, stDup.recordCorrectedRetry(103.0, 100.1, http.StatusUnprocessableEntity, "/api/items", false, false, rHash, in1))
-	assert.True(t, stDup.recordCorrectedRetry(104.0, 101.5, http.StatusOK, "/api/items", false, false, rHash, in2))
+	assert.False(t, stDup.recordCorrectedRetry(100.0, 99.9, http.MethodGet, http.StatusUnprocessableEntity, "/api/items", false, false, rHash, in1))
+	assert.False(t, stDup.recordCorrectedRetry(103.0, 100.1, http.MethodGet, http.StatusUnprocessableEntity, "/api/items", false, false, rHash, in1))
+	assert.True(t, stDup.recordCorrectedRetry(104.0, 101.5, http.MethodGet, http.StatusOK, "/api/items", false, false, rHash, in2))
 
 	//    d) Credential-scoped CEL flag: a different credential (or no credential) in the same session must NOT
-	//       inherit credential_new_ip from credential A.
+	//       inherit credential_new_ip from credential A, and invalid non-IP strings return empty hash.
+	assert.Empty(t, srv.hashExactIPForCredential("unknown"))
 	rcOtherCred, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", map[string]string{
 		"host":          "api.example.com",
 		"authorization": "Bearer unrelated_fresh_cred_123456",
@@ -1155,8 +1176,10 @@ func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
 		"authorization": "Bearer ipv6_exact_host_token_9999",
 		"user-agent":    "curl/8.7.1",
 	}
-	_, _ = srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::1", ClientIPResolved: true})
-	_, _ = srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::1", ClientIPResolved: true})
+	for range 2 {
+		rcV6Base, _ := srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::1", ClientIPResolved: true})
+		srv6.EvaluateHTTPResponseHeaders(rcV6Base, http.StatusOK)
+	}
 	rcV6New, _ := srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::2", ClientIPResolved: true})
 	assert.True(t, rcV6New.CredentialNewIPFlagged)
 	assert.Equal(t, 2, rcV6New.CredentialIPCount)

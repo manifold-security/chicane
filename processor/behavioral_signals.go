@@ -159,6 +159,8 @@ type correctedRetrySlot struct {
 	firstErrAt float64
 	routeHash  uint64
 	inputHash  uint64
+	method     string
+	statusCode int
 }
 
 type linkPageSlot struct {
@@ -814,6 +816,7 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		rc.Method != http.MethodOptions && rc.Method != http.MethodHead &&
 		(isCorrectedRetryErrorStatus(rc.Path, rc.IsProtected, rc.EntityRoute != nil, statusCode) ||
 			(statusCode >= 200 && statusCode < 300))
+	isCredConfirmCandidate := !rc.IsStatic && rc.CredentialHash != "" && statusCode >= 200 && statusCode < 300 && s.credentialIPs != nil
 	exactPathHash := hashExactPath(rc.Path)
 	hostKey := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	hostHash := hashExactPath(hostKey)
@@ -843,13 +846,25 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		pathHash = hashNormalizedNumericPath(rc.Path)
 	}
 
-	if !toolScript && pathHash == 0 && !isWriteReadbackCandidate && !isSpecCandidate && !isCorrectedRetryCandidate {
+	if !toolScript && pathHash == 0 && !isWriteReadbackCandidate && !isSpecCandidate && !isCorrectedRetryCandidate && !isCredConfirmCandidate {
 		return
 	}
 
 	if isDynamicGetOK && rc.ResponseContentLength > 0 && s.routeSizeBaselines != nil {
 		suspectClient := rc.StaticCount == 0 && !rc.FormRendered && (rc.Actor.Class != ActorHuman || rc.HeadlessClientHints || isScriptedWalkCandidate)
 		sizeSpike, sizeSpikeBase = s.routeSizeBaselines.observe(hashHostScopedPath(hostKey, rc.Path), rc.ResponseContentLength, suspectClient)
+	}
+
+	credNewIPConfirmed := false
+	if isCredConfirmCandidate {
+		if exactIPHash := s.hashExactIPForCredential(s.clientIPForContext(rc)); exactIPHash != "" {
+			justTrig, activeForIP, credCnt := s.credentialIPs.ObserveConfirmed(rc.CredentialHash, exactIPHash, now.UnixNano())
+			rc.CredentialIPCount = credCnt
+			rc.CredentialNewIPFlagged = activeForIP
+			if justTrig {
+				credNewIPConfirmed = true
+			}
+		}
 	}
 
 	var (
@@ -861,6 +876,14 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 	// Sample response timestamp under the shard lock for monotonic ordering against ingress sightings.
 	if lockNow := float64(time.Now().UnixNano()) / 1e9; lockNow > nowSec {
 		nowSec = lockNow
+	}
+	if credNewIPConfirmed {
+		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalCredentialNewIP, nowSec); first {
+			triggeredSignals = append(triggeredSignals, mediumSignalCredentialNewIP.String())
+			if sev {
+				severalJustFired = true
+			}
+		}
 	}
 	if toolScript {
 		if first, sev, _ := rc.Telemetry.recordMediumSignal(mediumSignalToolReadScripts, nowSec); first {
@@ -966,6 +989,7 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		if rc.Telemetry.recordCorrectedRetry(
 			nowSec,
 			reqArrivedSec,
+			rc.Method,
 			statusCode,
 			rc.Path,
 			rc.IsProtected,
@@ -1049,9 +1073,15 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 				"corrected_retry_detected",
 				slog.Int("http.status", statusCode),
 			)
+		} else if sigName == mediumSignalCredentialNewIP.String() {
+			s.logTelemetry(
+				rc,
+				"credential_new_ip_detected",
+				slog.Int("defense.credential_ip_count", rc.CredentialIPCount),
+			)
 		}
 	}
-	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike || writeReadback || specThenAPI || correctedRetry || linkNoRef {
+	if spaSweep || refusedBurst || toolScript || repeatedPostBurst || scriptedWalk || sizeSpike || writeReadback || specThenAPI || correctedRetry || credNewIPConfirmed || linkNoRef {
 		if severalJustFired {
 			s.incSeveralSignsAlert()
 			s.logTelemetry(

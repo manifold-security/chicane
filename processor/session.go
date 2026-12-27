@@ -126,7 +126,6 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	ipMultiToolTriggered := false
 	tlsManyUAsTriggered := false
 	pageReaderAttackTriggered := false
-	credNewIPTriggered := false
 	credNewIPActive := false
 	var observedUAFamCount int
 	var observedCredIPCount int
@@ -139,7 +138,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 		if rc.CredentialHash != "" && clientIP != "" && s.credentialIPs != nil {
 			if exactIPHash := s.hashExactIPForCredential(clientIP); exactIPHash != "" {
-				credNewIPTriggered, credNewIPActive, observedCredIPCount = s.credentialIPs.Observe(rc.CredentialHash, exactIPHash, ingNowNano)
+				credNewIPActive, observedCredIPCount = s.credentialIPs.Preview(rc.CredentialHash, exactIPHash, ingNowNano)
 			}
 		}
 		if uaFamBit != 0 && ipHash != "" && s.ipUAFamilies != nil {
@@ -256,14 +255,6 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 				}
 			}
 		}
-		if credNewIPTriggered {
-			if first, sev, _ := tel.recordMediumSignal(mediumSignalCredentialNewIP, nowSec); first {
-				triggeredMedSignals = append(triggeredMedSignals, mediumSignalCredentialNewIP.String())
-				if sev {
-					severalJustFired = true
-				}
-			}
-		}
 		syncBehavioralFlags(rc, tel)
 		anomalies.severalSigns = tel.SeveralSignsFlagged
 		if severalJustFired {
@@ -289,13 +280,6 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
 		for _, sigName := range triggeredMedSignals {
 			s.incBehavioralSignal(sigName)
-			if sigName == mediumSignalCredentialNewIP.String() {
-				s.logTelemetry(
-					rc,
-					"credential_new_ip_detected",
-					slog.Int("defense.credential_ip_count", rc.CredentialIPCount),
-				)
-			}
 		}
 		if severalJustFired {
 			s.incSeveralSignsAlert()
@@ -377,14 +361,6 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if pageReaderAttackTriggered {
 		if first, sev, _ := tel.recordMediumSignal(mediumSignalPageReaderPlusAttack, nowSec); first {
 			triggeredMedSignals = append(triggeredMedSignals, mediumSignalPageReaderPlusAttack.String())
-			if sev {
-				severalJustFired = true
-			}
-		}
-	}
-	if credNewIPTriggered {
-		if first, sev, _ := tel.recordMediumSignal(mediumSignalCredentialNewIP, nowSec); first {
-			triggeredMedSignals = append(triggeredMedSignals, mediumSignalCredentialNewIP.String())
 			if sev {
 				severalJustFired = true
 			}
@@ -505,13 +481,6 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	}
 	for _, sigName := range triggeredMedSignals {
 		s.incBehavioralSignal(sigName)
-		if sigName == mediumSignalCredentialNewIP.String() {
-			s.logTelemetry(
-				rc,
-				"credential_new_ip_detected",
-				slog.Int("defense.credential_ip_count", rc.CredentialIPCount),
-			)
-		}
 	}
 	if severalJustFired {
 		s.incSeveralSignsAlert()
@@ -531,10 +500,11 @@ func (s *Server) hashExactIPForCredential(rawIP string) string {
 	if trimmed == "" {
 		return ""
 	}
-	if addr, err := netip.ParseAddr(trimmed); err == nil {
-		trimmed = addr.Unmap().String()
+	addr, err := netip.ParseAddr(trimmed)
+	if err != nil {
+		return ""
 	}
-	return s.hmacTag("cred:ip", trimmed)[:24]
+	return s.hmacTag("cred:ip", addr.Unmap().String())[:24]
 }
 
 func (s *Server) redisKey(suffix string) string {

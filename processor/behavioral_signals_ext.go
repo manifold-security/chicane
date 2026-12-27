@@ -6,7 +6,6 @@ import (
 	"math/bits"
 	"net/http"
 	"net/url"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -659,6 +658,7 @@ func hashCorrectedRetryInput(method, normPath, rawPath string, rawBody []byte) u
 func (st *SessionTelemetry) recordCorrectedRetry(
 	respSec float64,
 	reqArrivedSec float64,
+	method string,
 	statusCode int,
 	normPath string,
 	isProtected bool,
@@ -697,6 +697,8 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 			firstErrAt: respSec,
 			routeHash:  routeHash,
 			inputHash:  inputHash,
+			method:     method,
+			statusCode: statusCode,
 		}
 		if st.correctedRetryCount < correctedRetryMaxSlots {
 			slots[st.correctedRetryCount] = entry
@@ -714,7 +716,8 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 	}
 	if statusCode >= 200 && statusCode < 300 && st.correctedRetrySlots != nil && st.correctedRetryCount > 0 {
 		slots := st.correctedRetrySlots
-		cutoff := respSec - correctedRetryWindowSec
+		// Prune relative to request arrival time so slow upstream responses do not shorten the 120s window.
+		cutoff := reqArrivedSec - correctedRetryWindowSec
 		w := 0
 		for i := range st.correctedRetryCount {
 			if slots[i].createdAt >= cutoff {
@@ -723,10 +726,11 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 			}
 		}
 		st.correctedRetryCount = w
-		// First clear any identical pending failure that recovered cleanly so subsequent requests
-		// on the same route (e.g. next page) are never misclassified as a mutated recovery.
+		// First clear any causally-retried identical pending failure that recovered cleanly so
+		// subsequent requests on the same route (e.g. next page) are never misclassified.
 		for i := 0; i < st.correctedRetryCount; {
-			if slots[i].routeHash == routeHash && slots[i].inputHash == inputHash {
+			delta := reqArrivedSec - slots[i].firstErrAt
+			if slots[i].routeHash == routeHash && slots[i].inputHash == inputHash && delta >= 0 && delta <= correctedRetryWindowSec {
 				slots[i] = slots[st.correctedRetryCount-1]
 				st.correctedRetryCount--
 				continue
@@ -735,7 +739,8 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 		}
 		for i := range st.correctedRetryCount {
 			delta := reqArrivedSec - slots[i].firstErrAt
-			if slots[i].routeHash == routeHash && slots[i].inputHash != inputHash && delta >= 0 && delta <= correctedRetryWindowSec {
+			methodOK := slots[i].method == method || slots[i].statusCode == http.StatusMethodNotAllowed
+			if slots[i].routeHash == routeHash && slots[i].inputHash != inputHash && methodOK && delta >= 0 && delta <= correctedRetryWindowSec {
 				slots[i] = slots[st.correctedRetryCount-1]
 				st.correctedRetryCount--
 				return true
@@ -746,15 +751,14 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 }
 
 type credentialIPState struct {
-	ips           []string
+	ips           map[string]int64 // ipHash -> lastSeenNano (per-IP TTL pruning)
 	flaggedNewIPs map[string]int64 // ipHash -> expiry (nanos) for active credential_new_ip CEL flagging
 	hits          int
-	expiresAtNano int64
 }
 
-// credentialIPStore tracks bounded per-credential exact source IP cardinality so low-cardinality
-// API credentials / service principals (baseline <= 5 IPs) appearing from a never-before-seen IP
-// raise the credential_new_ip behavioral signal without storing raw tokens or raw IP addresses.
+// credentialIPStore tracks bounded per-credential exact source IP cardinality from 2xx-confirmed
+// requests so low-cardinality API credentials / service principals (baseline <= 5 active IPs)
+// appearing from a never-before-seen IP raise credential_new_ip without storing raw tokens or IPs.
 type credentialIPStore struct {
 	mu      sync.Mutex
 	entries *simplelru.LRU[string, *credentialIPState]
@@ -769,44 +773,86 @@ func newCredentialIPStore(capSize int, ttl time.Duration) *credentialIPStore {
 	return &credentialIPStore{entries: entries, ttl: ttl}
 }
 
-// Observe records an exact-IP sighting for credHash and reports:
-//   - justTriggered: true on the initial request where a low-cardinality credential appears from a new IP;
-//   - activeForIP:   true while (credHash, ipHash) remains within the 1-hour new-IP alert window;
-//   - ipCount:       bounded count of distinct exact IPs seen for credHash within the store TTL.
-func (c *credentialIPStore) Observe(credHash, ipHash string, nowNano int64) (justTriggered, activeForIP bool, ipCount int) {
-	if c == nil || credHash == "" || ipHash == "" {
-		return false, false, 0
+func (c *credentialIPStore) pruneLocked(ent *credentialIPState, nowNano int64) {
+	cutoff := nowNano - c.ttl.Nanoseconds()
+	for k, seenAt := range ent.ips {
+		if seenAt < cutoff {
+			delete(ent.ips, k)
+		}
 	}
-	exp := nowNano + c.ttl.Nanoseconds()
+	for k, flagExp := range ent.flaggedNewIPs {
+		if nowNano > flagExp {
+			delete(ent.flaggedNewIPs, k)
+		}
+	}
+}
+
+// Preview inspects read-only confirmed baseline state at request ingress so CEL rules can match
+// credential_new_ip on the first request from an unseen IP without letting unauthenticated 401s
+// train the baseline.
+func (c *credentialIPStore) Preview(credHash, ipHash string, nowNano int64) (activeForIP bool, ipCount int) {
+	if c == nil || credHash == "" || ipHash == "" {
+		return false, 0
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	ent, ok := c.entries.Get(credHash)
-	if !ok || nowNano > ent.expiresAtNano {
+	if !ok {
+		return false, 0
+	}
+	c.pruneLocked(ent, nowNano)
+	if len(ent.ips) == 0 {
+		return false, 0
+	}
+	if _, known := ent.ips[ipHash]; known {
+		if flagExp, flagged := ent.flaggedNewIPs[ipHash]; flagged && nowNano <= flagExp {
+			return true, len(ent.ips)
+		}
+		return false, len(ent.ips)
+	}
+	baselineIPs := len(ent.ips)
+	wouldFlag := ent.hits >= credentialBaselineMinHits && baselineIPs <= credentialBaselineMaxIPs
+	projected := baselineIPs
+	if projected < credentialIPMaxTracked {
+		projected++
+	}
+	return wouldFlag, projected
+}
+
+// ObserveConfirmed updates the trusted baseline on an upstream-accepted (2xx) response.
+func (c *credentialIPStore) ObserveConfirmed(credHash, ipHash string, nowNano int64) (justTriggered, activeForIP bool, ipCount int) {
+	if c == nil || credHash == "" || ipHash == "" {
+		return false, false, 0
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries.Get(credHash)
+	if !ok {
 		ent = &credentialIPState{
-			ips:           []string{ipHash},
-			hits:          1,
-			expiresAtNano: exp,
+			ips:  map[string]int64{ipHash: nowNano},
+			hits: 1,
 		}
 		c.entries.Add(credHash, ent)
 		return false, false, 1
 	}
-	ent.expiresAtNano = exp
-	if slices.Contains(ent.ips, ipHash) {
+	c.pruneLocked(ent, nowNano)
+	if len(ent.ips) == 0 {
+		ent.ips[ipHash] = nowNano
+		ent.hits = 1
+		return false, false, 1
+	}
+	if _, known := ent.ips[ipHash]; known {
+		ent.ips[ipHash] = nowNano
 		ent.hits++
-		if ent.flaggedNewIPs != nil {
-			if flagExp, flagged := ent.flaggedNewIPs[ipHash]; flagged {
-				if nowNano <= flagExp {
-					return false, true, len(ent.ips)
-				}
-				delete(ent.flaggedNewIPs, ipHash)
-			}
+		if flagExp, flagged := ent.flaggedNewIPs[ipHash]; flagged && nowNano <= flagExp {
+			return false, true, len(ent.ips)
 		}
 		return false, false, len(ent.ips)
 	}
 	baselineIPs := len(ent.ips)
 	priorHits := ent.hits
 	if len(ent.ips) < credentialIPMaxTracked {
-		ent.ips = append(ent.ips, ipHash)
+		ent.ips[ipHash] = nowNano
 	}
 	ent.hits++
 	justTriggered = priorHits >= credentialBaselineMinHits && baselineIPs <= credentialBaselineMaxIPs
