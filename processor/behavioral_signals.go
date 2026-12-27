@@ -155,9 +155,10 @@ type writeReadbackSlot struct {
 }
 
 type correctedRetrySlot struct {
-	ts        float64
-	routeHash uint64
-	inputHash uint64
+	createdAt  float64
+	firstErrAt float64
+	routeHash  uint64
+	inputHash  uint64
 }
 
 type linkPageSlot struct {
@@ -957,7 +958,10 @@ func (s *Server) recordMediumSignalsOnResponse(rc *RequestContext, statusCode in
 		if !rc.RequestArrivedAt.IsZero() {
 			reqArrivedSec = float64(rc.RequestArrivedAt.UnixNano()) / 1e9
 		}
-		corrRouteHash := hashCorrectedRetryRoute(hostKey, canonicalExplorationRoute(rc))
+		// Normalize rc.Path directly (rather than method-dependent route templates) so method fixes
+		// such as GET /api/items/42 (405) -> POST /api/items/42 (200) share one route key even when
+		// only POST is registered as a protected/entity route template.
+		corrRouteHash := hashCorrectedRetryRoute(hostKey, rc.Path)
 		corrInputHash := hashCorrectedRetryInput(rc.Method, rc.Path, rc.RawPath, rc.RawBody)
 		if rc.Telemetry.recordCorrectedRetry(
 			nowSec,

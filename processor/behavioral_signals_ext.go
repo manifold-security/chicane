@@ -61,7 +61,7 @@ func classifyUAFamily(ua string) uint16 {
 		return uaFamNmap
 	case strings.Contains(low, "spa-api-recon"):
 		return uaFamAPIRecon
-	case strings.Contains(low, "headlesschrome") || strings.Contains(low, "playwright"):
+	case strings.Contains(low, "headlesschrome") || containsProductToken(low, "playwright"):
 		return uaFamHeadless
 	case strings.HasPrefix(low, "mozilla/"):
 		return uaFamBrowser
@@ -540,7 +540,6 @@ func syncBehavioralFlags(rc *RequestContext, tel *SessionTelemetry) {
 	rc.PageReaderAttackFlagged = tel.hasMediumSignal(mediumSignalPageReaderPlusAttack)
 	rc.LinkNoRefererFlagged = tel.hasMediumSignal(mediumSignalLinkFollowedNoReferer)
 	rc.CorrectedRetryFlagged = tel.hasMediumSignal(mediumSignalCorrectedRetry)
-	rc.CredentialNewIPFlagged = tel.hasMediumSignal(mediumSignalCredentialNewIP)
 	if famCnt := bits.OnesCount16(tel.uaFamilyMask); famCnt > rc.UAFamilyCount {
 		rc.UAFamilyCount = famCnt
 	}
@@ -557,11 +556,27 @@ func isCorrectedRetryErrorStatus(normPath string, isProtected, hasEntityRoute bo
 	return statusCode == http.StatusNotFound && (isAPIRoutePath(normPath) || isProtected || hasEntityRoute)
 }
 
+// isAPIVersionSegment reports whether seg is strictly an API version path segment such as
+// "v1", "v2", or "v1.2" (excluding ordinary words like "v2ray" or "v2-settings").
 func isAPIVersionSegment(seg string) bool {
 	if len(seg) < 2 || (seg[0] != 'v' && seg[0] != 'V') {
 		return false
 	}
-	return seg[1] >= '0' && seg[1] <= '9'
+	rest := seg[1:]
+	partDigits := 0
+	for i := range len(rest) {
+		c := rest[i]
+		if c >= '0' && c <= '9' {
+			partDigits++
+			continue
+		}
+		if c == '.' && partDigits > 0 && i+1 < len(rest) {
+			partDigits = 0
+			continue
+		}
+		return false
+	}
+	return partDigits > 0
 }
 
 // hashCorrectedRetryRoute hashes host + routePath with numeric IDs collapsed to "0" and API
@@ -602,9 +617,10 @@ func hashCorrectedRetryRoute(host, routePath string) uint64 {
 	return h.Sum64()
 }
 
-// hashCorrectedRetryInput hashes method + concrete path + query + bounded body so identical
-// transient retries (or OAuth token refreshes sending the exact same request) never match as
-// mutated corrections.
+// hashCorrectedRetryInput hashes method + concrete path + query + bounded inspected body so
+// identical transient retries (or OAuth token refreshes sending the exact same request) never
+// match as mutated corrections. On headers-only routes (where rawBody is empty by design), this
+// captures method, version, path, and query fixes without enabling body buffering.
 func hashCorrectedRetryInput(method, normPath, rawPath string, rawBody []byte) uint64 {
 	h := fnv.New64a()
 	var lenBuf [8]byte
@@ -661,7 +677,7 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 		cutoff := respSec - correctedRetryWindowSec
 		w := 0
 		for i := range st.correctedRetryCount {
-			if slots[i].ts >= cutoff {
+			if slots[i].createdAt >= cutoff {
 				slots[w] = slots[i]
 				w++
 			}
@@ -669,20 +685,26 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 		st.correctedRetryCount = w
 		for i := range st.correctedRetryCount {
 			if slots[i].routeHash == routeHash && slots[i].inputHash == inputHash {
-				if respSec > slots[i].ts {
-					slots[i].ts = respSec
+				// Preserve earliest failure timestamp for causal comparison under concurrent duplicates.
+				if respSec < slots[i].firstErrAt {
+					slots[i].firstErrAt = respSec
 				}
 				return false
 			}
 		}
-		entry := correctedRetrySlot{ts: respSec, routeHash: routeHash, inputHash: inputHash}
+		entry := correctedRetrySlot{
+			createdAt:  respSec,
+			firstErrAt: respSec,
+			routeHash:  routeHash,
+			inputHash:  inputHash,
+		}
 		if st.correctedRetryCount < correctedRetryMaxSlots {
 			slots[st.correctedRetryCount] = entry
 			st.correctedRetryCount++
 		} else {
 			oldest := 0
 			for i := 1; i < st.correctedRetryCount; i++ {
-				if slots[i].ts < slots[oldest].ts {
+				if slots[i].createdAt < slots[oldest].createdAt {
 					oldest = i
 				}
 			}
@@ -695,14 +717,24 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 		cutoff := respSec - correctedRetryWindowSec
 		w := 0
 		for i := range st.correctedRetryCount {
-			if slots[i].ts >= cutoff {
+			if slots[i].createdAt >= cutoff {
 				slots[w] = slots[i]
 				w++
 			}
 		}
 		st.correctedRetryCount = w
+		// First clear any identical pending failure that recovered cleanly so subsequent requests
+		// on the same route (e.g. next page) are never misclassified as a mutated recovery.
+		for i := 0; i < st.correctedRetryCount; {
+			if slots[i].routeHash == routeHash && slots[i].inputHash == inputHash {
+				slots[i] = slots[st.correctedRetryCount-1]
+				st.correctedRetryCount--
+				continue
+			}
+			i++
+		}
 		for i := range st.correctedRetryCount {
-			delta := reqArrivedSec - slots[i].ts
+			delta := reqArrivedSec - slots[i].firstErrAt
 			if slots[i].routeHash == routeHash && slots[i].inputHash != inputHash && delta >= 0 && delta <= correctedRetryWindowSec {
 				slots[i] = slots[st.correctedRetryCount-1]
 				st.correctedRetryCount--
@@ -715,12 +747,13 @@ func (st *SessionTelemetry) recordCorrectedRetry(
 
 type credentialIPState struct {
 	ips           []string
+	flaggedNewIPs map[string]int64 // ipHash -> expiry (nanos) for active credential_new_ip CEL flagging
 	hits          int
 	expiresAtNano int64
 }
 
-// credentialIPStore tracks bounded per-credential source IP cardinality so low-cardinality API
-// credentials / service principals (baseline <= 5 IPs) appearing from a never-before-seen IP
+// credentialIPStore tracks bounded per-credential exact source IP cardinality so low-cardinality
+// API credentials / service principals (baseline <= 5 IPs) appearing from a never-before-seen IP
 // raise the credential_new_ip behavioral signal without storing raw tokens or raw IP addresses.
 type credentialIPStore struct {
 	mu      sync.Mutex
@@ -736,9 +769,13 @@ func newCredentialIPStore(capSize int, ttl time.Duration) *credentialIPStore {
 	return &credentialIPStore{entries: entries, ttl: ttl}
 }
 
-func (c *credentialIPStore) Observe(credHash, ipHash string, nowNano int64) (newIPFlagged bool, ipCount int) {
+// Observe records an exact-IP sighting for credHash and reports:
+//   - justTriggered: true on the initial request where a low-cardinality credential appears from a new IP;
+//   - activeForIP:   true while (credHash, ipHash) remains within the 1-hour new-IP alert window;
+//   - ipCount:       bounded count of distinct exact IPs seen for credHash within the store TTL.
+func (c *credentialIPStore) Observe(credHash, ipHash string, nowNano int64) (justTriggered, activeForIP bool, ipCount int) {
 	if c == nil || credHash == "" || ipHash == "" {
-		return false, 0
+		return false, false, 0
 	}
 	exp := nowNano + c.ttl.Nanoseconds()
 	c.mu.Lock()
@@ -751,12 +788,20 @@ func (c *credentialIPStore) Observe(credHash, ipHash string, nowNano int64) (new
 			expiresAtNano: exp,
 		}
 		c.entries.Add(credHash, ent)
-		return false, 1
+		return false, false, 1
 	}
 	ent.expiresAtNano = exp
 	if slices.Contains(ent.ips, ipHash) {
 		ent.hits++
-		return false, len(ent.ips)
+		if ent.flaggedNewIPs != nil {
+			if flagExp, flagged := ent.flaggedNewIPs[ipHash]; flagged {
+				if nowNano <= flagExp {
+					return false, true, len(ent.ips)
+				}
+				delete(ent.flaggedNewIPs, ipHash)
+			}
+		}
+		return false, false, len(ent.ips)
 	}
 	baselineIPs := len(ent.ips)
 	priorHits := ent.hits
@@ -764,6 +809,14 @@ func (c *credentialIPStore) Observe(credHash, ipHash string, nowNano int64) (new
 		ent.ips = append(ent.ips, ipHash)
 	}
 	ent.hits++
-	newIPFlagged = priorHits >= credentialBaselineMinHits && baselineIPs <= credentialBaselineMaxIPs
-	return newIPFlagged, len(ent.ips)
+	justTriggered = priorHits >= credentialBaselineMinHits && baselineIPs <= credentialBaselineMaxIPs
+	if justTriggered {
+		if ent.flaggedNewIPs == nil {
+			ent.flaggedNewIPs = make(map[string]int64, 4)
+		}
+		if len(ent.flaggedNewIPs) < credentialIPMaxTracked {
+			ent.flaggedNewIPs[ipHash] = nowNano + int64(severalSignsWindowSec*1e9)
+		}
+	}
+	return justTriggered, justTriggered, len(ent.ips)
 }

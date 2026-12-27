@@ -480,9 +480,11 @@ func TestOffensiveAgentUAMatchingAndNegativeBoundaries(t *testing.T) {
 		assert.NotEqual(t, uaKindOffensiveAgent, classifyUAInfo(ua).kind, "expected negative match for %q", ua)
 	}
 
-	// Playwright APIRequestContext UA belongs to headless family and scripted-walk detection.
+	// Playwright APIRequestContext UA belongs to headless family and scripted-walk detection,
+	// while unrelated product names containing "playwright" stay in the browser family.
 	assert.Equal(t, uaFamHeadless, classifyUAFamily("Playwright/1.52.0"))
 	assert.True(t, isScriptedWalkUA("Playwright/1.52.0"))
+	assert.Equal(t, uaFamBrowser, classifyUAFamily("Mozilla/5.0 (compatible; PlaywrightDocs/1.0)"))
 }
 
 func TestAttackerIntelNewFormatsAndAllowlistFilter(t *testing.T) {
@@ -1099,4 +1101,63 @@ func TestCorrectedRetryAndCredentialNewIPSignals(t *testing.T) {
 
 	assert.Contains(t, logBuf.String(), `"defense.action":"corrected_retry_detected"`)
 	assert.Contains(t, logBuf.String(), `"defense.action":"credential_new_ip_detected"`)
+
+	// 6. Regression checks from pre-push review:
+	//    a) Non-version resource segments (v2ray vs v2ray-admin) must NOT collapse to the same retry route.
+	assert.False(t, isAPIVersionSegment("v2ray"))
+	assert.False(t, isAPIVersionSegment("v2-settings"))
+	assert.True(t, isAPIVersionSegment("v2"))
+	assert.True(t, isAPIVersionSegment("v1.2"))
+	assert.NotEqual(t,
+		hashCorrectedRetryRoute("api.example.com", "/api/v2ray/status"),
+		hashCorrectedRetryRoute("api.example.com", "/api/v2ray-admin/status"),
+	)
+
+	//    b) Identical transient 500 -> 200 recovery clears the pending failure so a later page=2 does NOT false-positive.
+	stClear := &SessionTelemetry{}
+	rHash := hashCorrectedRetryRoute("api.example.com", "/api/items")
+	in1 := hashCorrectedRetryInput(http.MethodGet, "/api/items", "/api/items?page=1", nil)
+	in2 := hashCorrectedRetryInput(http.MethodGet, "/api/items", "/api/items?page=2", nil)
+	assert.False(t, stClear.recordCorrectedRetry(100.0, 99.9, http.StatusInternalServerError, "/api/items", false, false, rHash, in1))
+	assert.False(t, stClear.recordCorrectedRetry(102.0, 101.9, http.StatusOK, "/api/items", false, false, rHash, in1))
+	assert.False(t, stClear.recordCorrectedRetry(104.0, 103.9, http.StatusOK, "/api/items", false, false, rHash, in2))
+
+	//    c) Duplicate in-flight failure completing after correction started does NOT erase the earlier firstErrAt.
+	stDup := &SessionTelemetry{}
+	assert.False(t, stDup.recordCorrectedRetry(100.0, 99.9, http.StatusUnprocessableEntity, "/api/items", false, false, rHash, in1))
+	assert.False(t, stDup.recordCorrectedRetry(103.0, 100.1, http.StatusUnprocessableEntity, "/api/items", false, false, rHash, in1))
+	assert.True(t, stDup.recordCorrectedRetry(104.0, 101.5, http.StatusOK, "/api/items", false, false, rHash, in2))
+
+	//    d) Credential-scoped CEL flag: a different credential (or no credential) in the same session must NOT
+	//       inherit credential_new_ip from credential A.
+	rcOtherCred, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/status", map[string]string{
+		"host":          "api.example.com",
+		"authorization": "Bearer unrelated_fresh_cred_123456",
+		"user-agent":    "python-requests/2.32.3",
+	}, true, stolenIP)
+	assert.False(t, rcOtherCred.CredentialNewIPFlagged)
+
+	//    e) IPv6 /64 bucketing enabled: two distinct IPv6 hosts in the same /64 MUST still trigger credential_new_ip.
+	pol6 := &PolicySubset{
+		Name:   "ipv6-cred-test",
+		Hosts:  []string{"api.example.com"},
+		Decoys: []DecoySpec{{ID: "env", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}},
+	}
+	pol6.Session.CookieName = "sid"
+	pol6.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol6.Session.CredentialHeader = "authorization"
+	pol6.Session.IPv6Slash64Bucketing = true
+	require.NoError(t, pol6.Validate())
+	srv6 := NewServer(pol6, nil, Options{Mode: ModeShadow})
+	defer func() { _ = srv6.Close() }()
+	v6Hdrs := map[string]string{
+		"host":          "api.example.com",
+		"authorization": "Bearer ipv6_exact_host_token_9999",
+		"user-agent":    "curl/8.7.1",
+	}
+	_, _ = srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::1", ClientIPResolved: true})
+	_, _ = srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::1", ClientIPResolved: true})
+	rcV6New, _ := srv6.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/api/v1/ping", v6Hdrs, true, HTTPRequestOptions{ClientIP: "2001:db8:1::2", ClientIPResolved: true})
+	assert.True(t, rcV6New.CredentialNewIPFlagged)
+	assert.Equal(t, 2, rcV6New.CredentialIPCount)
 }
