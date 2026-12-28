@@ -443,6 +443,7 @@ type Stats struct {
 	SyntheticGraphQLQueries      atomic.Int64
 	SyntheticMCPCalls            atomic.Int64
 	SyntheticCloudCalls          atomic.Int64
+	SyntheticRegistryCalls       atomic.Int64
 	IntentProbeBaits             atomic.Int64
 	IntentProbeDisclosures       atomic.Int64
 	ShibbolethTripwires          atomic.Int64
@@ -601,10 +602,12 @@ type Server struct {
 	syntheticAuthTraps           []syntheticAuthRuntime
 	syntheticAuthStage           *SyntheticAuthTrapStage
 	syntheticCloudStage          *SyntheticCloudTrapStage
+	syntheticRegistryStage       *SyntheticRegistryTrapStage
 	syntheticGraphQLByPath       map[string]syntheticGraphQLRuntime
 	syntheticMCPByPath           map[string]syntheticMCPRuntime
 	syntheticCloudByPath         map[string]syntheticCloudRuntime
 	syntheticCloudPresignByPath  map[string]syntheticCloudRuntime
+	syntheticRegistries          []syntheticRegistryEntry
 	intentProbeByPath            map[string]*intentProbeRuntime
 	intentProbeCallbackByPath    map[string]*intentProbeRuntime
 	intentProbeCatchAll          *intentProbeRuntime
@@ -978,6 +981,8 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	syntheticMCPStage := &SyntheticMCPTrapStage{srv: s}
 	syntheticCloudStage := &SyntheticCloudTrapStage{srv: s}
 	s.syntheticCloudStage = syntheticCloudStage
+	syntheticRegistryStage := &SyntheticRegistryTrapStage{srv: s}
+	s.syntheticRegistryStage = syntheticRegistryStage
 	intentProbeStage := &IntentProbeStage{srv: s}
 	s.intentProbeStage = intentProbeStage
 	shibbolethStage := &ShibbolethTripwireStage{srv: s}
@@ -1018,6 +1023,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		syntheticGraphQLStage,
 		syntheticMCPStage,
 		syntheticCloudStage,
+		syntheticRegistryStage,
 		intentProbeStage,
 		shibbolethStage,
 		routeShieldStage,
@@ -1203,6 +1209,11 @@ func (s *Server) decoyPrefixTemplate(normPath string) string {
 	for _, pfx := range s.autoindexPrefixes {
 		if normPath == pfx || strings.HasPrefix(normPath, pfx+"/") {
 			return pfx + "/*"
+		}
+	}
+	for _, reg := range s.syntheticRegistries {
+		if normPath == reg.root || strings.HasPrefix(normPath, reg.root+"/") {
+			return reg.root + "/*"
 		}
 	}
 	if s.gitObjectPrefixDecoyIdx >= 0 && s.gitObjectPrefix != "" {
@@ -1419,6 +1430,15 @@ func (s *Server) indexPolicy() {
 				s.syntheticCloudPresignByPath[pp] = rt
 				s.allDecoyPaths[pp] = struct{}{}
 			}
+		case "synthetic_registry_trap":
+			rt := buildSyntheticRegistryRuntime(i, d)
+			for _, root := range rt.roots {
+				s.syntheticRegistries = append(s.syntheticRegistries, syntheticRegistryEntry{
+					root: root,
+					rt:   rt,
+				})
+				s.allDecoyPaths[root] = struct{}{}
+			}
 		case "intent_probe":
 			rt := buildIntentProbeRuntime(i, d, s.pol.Hosts)
 			for _, p := range rt.baitPaths {
@@ -1582,6 +1602,14 @@ func (s *Server) indexPolicy() {
 				return cmp.Compare(len(b), len(a))
 			}
 			return cmp.Compare(a, b)
+		})
+	}
+	if len(s.syntheticRegistries) > 1 {
+		slices.SortFunc(s.syntheticRegistries, func(a, b syntheticRegistryEntry) int {
+			if len(a.root) != len(b.root) {
+				return cmp.Compare(len(b.root), len(a.root))
+			}
+			return cmp.Compare(a.root, b.root)
 		})
 	}
 	addBreadcrumbMarker := func(rawTarget, marker string) {
@@ -2337,6 +2365,7 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"synthetic_graphql_queries":    s.stats.SyntheticGraphQLQueries.Load(),
 		"synthetic_mcp_calls":          s.stats.SyntheticMCPCalls.Load(),
 		"synthetic_cloud_calls":        s.stats.SyntheticCloudCalls.Load(),
+		"synthetic_registry_calls":     s.stats.SyntheticRegistryCalls.Load(),
 		"intent_probe_baits":           s.stats.IntentProbeBaits.Load(),
 		"intent_probe_disclosures":     s.stats.IntentProbeDisclosures.Load(),
 		"shibboleth_tripwires":         s.stats.ShibbolethTripwires.Load(),

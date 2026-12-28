@@ -153,15 +153,28 @@ var (
 		"next_url":        {},
 	}
 	allowedSyntheticCloudKeys = map[string]struct{}{
-		"provider":        {},
-		"role_name":       {},
-		"region":          {},
-		"bucket_name":     {},
-		"token_prefix":    {},
-		"presign_paths":   {},
-		"auth_endpoint":   {},
-		"unlock_endpoint": {},
-		"next_url":        {},
+		"provider":                 {},
+		"role_name":                {},
+		"region":                   {},
+		"bucket_name":              {},
+		"token_prefix":             {},
+		"presign_paths":            {},
+		"auth_endpoint":            {},
+		"unlock_endpoint":          {},
+		"next_url":                 {},
+		"leak_presigned_on_denied": {},
+		"drip_bytes_per_sec":       {},
+		"drip_max_duration_ms":     {},
+	}
+	allowedSyntheticRegistryKeys = map[string]struct{}{
+		"ecosystem":            {},
+		"brand":                {},
+		"package_suffixes":     {},
+		"leak_on_denied":       {},
+		"token_prefix":         {},
+		"tarpit_delay_ms":      {},
+		"drip_bytes_per_sec":   {},
+		"drip_max_duration_ms": {},
 	}
 	allowedIntentProbeKeys = map[string]struct{}{
 		"callback_path":                  {},
@@ -370,6 +383,7 @@ var (
 		"synthetic_graphql":      {},
 		"synthetic_mcp":          {},
 		"synthetic_cloud":        {},
+		"synthetic_registry":     {},
 		"intent_probe":           {},
 		"shibboleth_tripwire":    {},
 	}
@@ -1267,6 +1281,21 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				for ck, cval := range cloudFields {
 					if string(bytes.TrimSpace(cval)) == "null" {
 						return fmt.Errorf("%s decoys[%d].synthetic_cloud.%s must not be null", scope, i, ck)
+					}
+				}
+				continue
+			}
+			if k == "synthetic_registry" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_registry must be an object, not null", scope, i)
+				}
+				regFields, err := validateExactKeys(rawVal, allowedSyntheticRegistryKeys, fmt.Sprintf("%s decoys[%d].synthetic_registry", scope, i))
+				if err != nil {
+					return err
+				}
+				for rk, rval := range regFields {
+					if string(bytes.TrimSpace(rval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_registry.%s must not be null", scope, i, rk)
 					}
 				}
 				continue

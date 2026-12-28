@@ -452,6 +452,9 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 		if len(srv.syntheticCloudByPath) > 0 {
 			return fmt.Errorf("policy %q declares synthetic_cloud_trap decoys, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
 		}
+		if len(srv.syntheticRegistries) > 0 {
+			return fmt.Errorf("policy %q declares synthetic_registry_trap decoys, which require serving multi-hop error and archive bodies unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+		}
 		if len(srv.intentProbeByPath) > 0 || len(srv.intentProbeCallbackByPath) > 0 {
 			return fmt.Errorf("policy %q declares intent_probe decoys, which require returning 200 OK bait and disruption bodies unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
 		}

@@ -109,6 +109,7 @@ var (
 		"synthetic_graphql",
 		"synthetic_mcp",
 		"synthetic_cloud",
+		"synthetic_registry",
 		"intent_probe_bait",
 		"intent_probe_disclosure",
 		"shibboleth_tripwire",

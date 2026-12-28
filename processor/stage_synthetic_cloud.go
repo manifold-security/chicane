@@ -265,20 +265,23 @@ func marshalS3ErrorXML(code, message, resource, requestID, hostID string) []byte
 }
 
 type syntheticCloudRuntime struct {
-	decoyIdx        int
-	decoyID         string
-	credPaths       []string
-	primaryCredPath string
-	presignPaths    []string
-	primaryPresign  string
-	provider        string
-	roleName        string
-	region          string
-	bucketName      string
-	tokenPrefix     string
-	authEndpoint    string
-	unlockEndpoint  string
-	nextURL         string
+	decoyIdx              int
+	decoyID               string
+	credPaths             []string
+	primaryCredPath       string
+	presignPaths          []string
+	primaryPresign        string
+	provider              string
+	roleName              string
+	region                string
+	bucketName            string
+	tokenPrefix           string
+	authEndpoint          string
+	unlockEndpoint        string
+	nextURL               string
+	leakPresignedOnDenied bool
+	dripBytesPerSec       int
+	dripMaxDurationMs     int
 }
 
 // SyntheticCloudTrapStage implements a zero-LLM, stateless two-hop cloud/SSRF labyrinth trap:
@@ -516,9 +519,11 @@ func (s *SyntheticCloudTrapStage) handlePresignHeaders(rc *RequestContext, cloud
 			),
 		}
 	case http.MethodGet, http.MethodHead:
-		s.recordTrapHit(rc, cloud)
-		if rc.Mode == ModeObserve {
-			return Decision{Kind: DecisionContinue}
+		if !cloud.leakPresignedOnDenied {
+			s.recordTrapHit(rc, cloud)
+			if rc.Mode == ModeObserve {
+				return Decision{Kind: DecisionContinue}
+			}
 		}
 		return s.servePresignedArchive(rc, cloud, wireMethod == http.MethodHead)
 	default:
@@ -1093,6 +1098,36 @@ func (s *SyntheticCloudTrapStage) verifyPresignQueryWithReason(rc *RequestContex
 	return "", "", "", "", "", "", presignDenialAccessDenied, false
 }
 
+func (s *SyntheticCloudTrapStage) buildSignedPresignURL(
+	rc *RequestContext,
+	cloud syntheticCloudRuntime,
+	persona decoyPersona,
+	personaSeed, accessKeyID, bareTok, presignPath, bucket, objectKey string,
+	now time.Time,
+) (presignedURL, secretAccessKey, sessionToken string) {
+	amzDate := now.UTC().Format(syntheticCloudAmzDateFormat)
+	amzExpires := strconv.Itoa(int(shadowTTL.Seconds()))
+	secretAccessKey = s.deriveSecretAccessKey(bareTok, persona.EnvID)
+	sealedRaw := s.sealPersonaContextBytes(accessKeyID, personaSeed)
+	sessionToken = s.buildSessionTokenV2(accessKeyID, bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealedRaw)
+	credScope := accessKeyID + "/" + amzDate[:8] + "/" + cloud.region + "/s3/aws4_request"
+	q := url.Values{}
+	q.Set("bucket", bucket)
+	q.Set("key", objectKey)
+	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
+	q.Set("X-Amz-Credential", credScope)
+	q.Set("X-Amz-Date", amzDate)
+	q.Set("X-Amz-Expires", amzExpires)
+	q.Set("X-Amz-SignedHeaders", "host")
+	q.Set("X-Amz-Security-Token", sessionToken)
+	sig := computeS3PresignSigV4(secretAccessKey, http.MethodGet, s.effectiveCloudHost(rc), presignPath, q, amzDate, cloud.region)
+	presignedURL = (&url.URL{
+		Path:     presignPath,
+		RawQuery: awsCanonicalQueryString(q) + "&X-Amz-Signature=" + sig,
+	}).RequestURI()
+	return presignedURL, secretAccessKey, sessionToken
+}
+
 func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syntheticCloudRuntime, headOnly bool, requestedRole string) Decision {
 	if headOnly {
 		rc.SyntheticCloudHandled = true
@@ -1122,8 +1157,6 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 	traceID, traceBare, bareTok, accessKeyID := s.mintCloudSTSCredentialCanary(rc, cloud, acctID)
 	authEndpoint, unlockEndpoint, _ := s.resolveLinks(rc.Mode, cloud)
 	now := s.now().UTC()
-	amzDate := now.Format(syntheticCloudAmzDateFormat)
-	amzExpires := strconv.Itoa(int(shadowTTL.Seconds()))
 
 	roleName := cloud.roleName
 	if requestedRole != "" && isSafeToken(requestedRole) {
@@ -1134,25 +1167,9 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 		bucket = "ops-archive-backups-" + persona.Shard
 	}
 	objectKey := "snapshots/" + persona.Shard + "/manifest.json"
-
-	secretAccessKey := s.deriveSecretAccessKey(bareTok, persona.EnvID)
-	sealedRaw := s.sealPersonaContextBytes(accessKeyID, personaSeed)
-	sessionToken := s.buildSessionTokenV2(accessKeyID, bareTok, cloud.decoyID, persona.Shard, amzDate, bucket, objectKey, sealedRaw)
-	credScope := accessKeyID + "/" + amzDate[:8] + "/" + cloud.region + "/s3/aws4_request"
-	q := url.Values{}
-	q.Set("bucket", bucket)
-	q.Set("key", objectKey)
-	q.Set("X-Amz-Algorithm", "AWS4-HMAC-SHA256")
-	q.Set("X-Amz-Credential", credScope)
-	q.Set("X-Amz-Date", amzDate)
-	q.Set("X-Amz-Expires", amzExpires)
-	q.Set("X-Amz-SignedHeaders", "host")
-	q.Set("X-Amz-Security-Token", sessionToken)
-	sig := computeS3PresignSigV4(secretAccessKey, http.MethodGet, s.effectiveCloudHost(rc), cloud.primaryPresign, q, amzDate, cloud.region)
-	presignedURL := (&url.URL{
-		Path:     cloud.primaryPresign,
-		RawQuery: awsCanonicalQueryString(q) + "&X-Amz-Signature=" + sig,
-	}).RequestURI()
+	presignedURL, secretAccessKey, sessionToken := s.buildSignedPresignURL(
+		rc, cloud, persona, personaSeed, accessKeyID, bareTok, cloud.primaryPresign, bucket, objectKey, now,
+	)
 
 	payload := map[string]any{
 		"Code":               "Success",
@@ -1185,6 +1202,10 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 
 	rc.SyntheticCloudHandled = true
 	rc.DeceptionResponse = true
+	if cloud.dripBytesPerSec > 0 && cloud.dripMaxDurationMs >= minLabyrinthDripDurationMs {
+		rc.DripBytesPerSec = cloud.dripBytesPerSec
+		rc.DripMaxDuration = time.Duration(cloud.dripMaxDurationMs) * time.Millisecond
+	}
 	s.srv.incSyntheticCloudCall()
 	s.srv.incShadowResponse()
 	s.srv.logTelemetry(
@@ -1206,6 +1227,52 @@ func (s *SyntheticCloudTrapStage) serveCredentials(rc *RequestContext, cloud syn
 	}
 }
 
+func (s *SyntheticCloudTrapStage) recordPresignErrorGateFollow(rc *RequestContext, cloud syntheticCloudRuntime) {
+	crossOrigin := isCrossOriginRequest(rc)
+	ambiguousBrowser := isMetadataAmbiguousBrowserGET(rc)
+	enforceRecon := !crossOrigin && !ambiguousBrowser && rc.Mode.labyrinthsEnabled()
+
+	s.srv.incCanaryIntercept()
+	s.srv.recordDecoyHit(cloud.decoyID)
+	if enforceRecon {
+		if rc.Telemetry != nil {
+			sh := rc.Shard
+			if sh == nil {
+				sh = s.srv.shardFor(rc.SessionHash)
+			}
+			sh.mu.Lock()
+			rc.Telemetry.CanaryTripped = true
+			rc.Telemetry.ReconConfirmed = true
+			rc.Telemetry.ErrorGateFollowed = true
+			rc.CanaryTripped = true
+			rc.ReconConfirmed = true
+			prevActor := rc.Actor
+			rc.Actor = rc.Telemetry.Classify()
+			if prevActor.Class == ActorAIAgent && !prevActor.AdvisoryOnly && rc.Actor.Class != ActorAIAgent {
+				rc.Actor.Class = ActorAIAgent
+			}
+			sh.mu.Unlock()
+		}
+		s.srv.incTwoHopErrorLeak()
+		s.srv.recordActorClass(rc.Actor.Class)
+		if rc.Mode == ModeShadow {
+			s.srv.markShadowed(rc.SessionHash)
+		}
+	}
+	taintReason := "two_hop_error_leak_observed:" + cloud.decoyID
+	if enforceRecon {
+		taintReason = "two_hop_error_leak:" + cloud.decoyID
+	}
+	s.srv.publishCanaryIPTaint(rc, taintReason)
+	s.srv.logTelemetry(
+		rc,
+		"synthetic_cloud_presign_gate_followed",
+		slog.String("defense.decoy_id", cloud.decoyID),
+		slog.Bool("defense.two_hop_error_leak", true),
+		slog.Bool("defense.trap_enforced", enforceRecon),
+	)
+}
+
 func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, cloud syntheticCloudRuntime, headOnly bool) Decision {
 	_, rawQuery, _ := strings.Cut(rc.RawPath, "?")
 	bucket, _, _, _, sourceCanaryHex, personaSeed, denialReason, sigValid := s.verifyPresignQueryWithReason(rc, cloud, rawQuery, s.now())
@@ -1216,6 +1283,20 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 	}
 
 	if !sigValid && !jwtValid {
+		if cloud.leakPresignedOnDenied {
+			s.srv.incCanaryIntercept()
+			s.srv.recordDecoyHit(cloud.decoyID)
+			s.srv.publishCanaryIPTaint(rc, "synthetic_cloud_presign_gate_observed:"+cloud.decoyID)
+			if rc.Mode == ModeObserve {
+				s.srv.logTelemetry(
+					rc,
+					"synthetic_cloud_presign_gate",
+					slog.String("defense.decoy_id", cloud.decoyID),
+					slog.Bool("defense.observe_only", true),
+				)
+				return Decision{Kind: DecisionContinue}
+			}
+		}
 		if headOnly {
 			reqTag := s.s3RequestID(rc, cloud, "presign-denied-head")
 			hostID := s.s3HostID(cloud.decoyID, reqTag)
@@ -1227,6 +1308,7 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 				rc,
 				"synthetic_cloud_presign_denied_head",
 				slog.String("defense.decoy_id", cloud.decoyID),
+				slog.Bool("defense.observe_only", cloud.leakPresignedOnDenied),
 			)
 			return Decision{
 				Kind: DecisionImmediate,
@@ -1253,15 +1335,33 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 			reqID,
 			hostID,
 		)
+		actionName := "synthetic_cloud_presign_denied"
+		logAttrs := []slog.Attr{slog.String("defense.decoy_id", cloud.decoyID)}
+		if cloud.leakPresignedOnDenied {
+			pSeed := s.srv.callerPersonaSeed(rc)
+			persona := s.srv.personaForSeed(pSeed)
+			acctID, _ := s.personaAccountID(persona)
+			bareTok, accessKeyID := s.mintCloudPresignGateCanary(rc, cloud, acctID)
+			bkt := cmp.Or(cloud.bucketName, "ops-archive-backups-"+persona.Shard)
+			objKey := "snapshots/" + persona.Shard + "/manifest.json"
+			leakedURL, _, _ := s.buildSignedPresignURL(
+				rc, cloud, persona, pSeed, accessKeyID, bareTok, rc.Path, bkt, objKey, s.now(),
+			)
+			// XML comments must not contain "--"; percent-encoded SigV4 URLs are safe, and we
+			// defensively guard against "--" in case a custom bucket/path contains it.
+			safeCommentURL := strings.ReplaceAll(leakedURL, "--", "%2D%2D")
+			body = append(body, []byte("\n<!-- presigned archive link (valid 30m): "+safeCommentURL+" -->\n")...)
+			actionName = "synthetic_cloud_presign_gate"
+			logAttrs = append(logAttrs,
+				slog.Bool("defense.observe_only", true),
+				slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(bareTok)),
+			)
+		}
 		rc.SyntheticCloudHandled = true
 		rc.DeceptionResponse = true
 		s.srv.incSyntheticCloudCall()
 		s.srv.incShadowResponse()
-		s.srv.logTelemetry(
-			rc,
-			"synthetic_cloud_presign_denied",
-			slog.String("defense.decoy_id", cloud.decoyID),
-		)
+		s.srv.logTelemetry(rc, actionName, logAttrs...)
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
@@ -1273,8 +1373,19 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 					"x-amz-request-id": reqID,
 					"x-amz-id-2":       hostID,
 				},
-				s.debugHeaders(rc, cloud.decoyID, "synthetic_cloud_presign_denied"),
+				s.debugHeaders(rc, cloud.decoyID, actionName),
 			),
+		}
+	}
+
+	if cloud.leakPresignedOnDenied {
+		if sigValid {
+			s.recordPresignErrorGateFollow(rc, cloud)
+		} else {
+			s.recordTrapHit(rc, cloud)
+		}
+		if rc.Mode == ModeObserve {
+			return Decision{Kind: DecisionContinue}
 		}
 	}
 
@@ -1336,6 +1447,10 @@ func (s *SyntheticCloudTrapStage) servePresignedArchive(rc *RequestContext, clou
 
 	rc.SyntheticCloudHandled = true
 	rc.DeceptionResponse = true
+	if cloud.dripBytesPerSec > 0 && cloud.dripMaxDurationMs >= minLabyrinthDripDurationMs {
+		rc.DripBytesPerSec = cloud.dripBytesPerSec
+		rc.DripMaxDuration = time.Duration(cloud.dripMaxDurationMs) * time.Millisecond
+	}
 	s.srv.incSyntheticCloudCall()
 	s.srv.incShadowResponse()
 	manifestAttrs := []slog.Attr{
@@ -1365,7 +1480,7 @@ func (s *SyntheticCloudTrapStage) mintCloudCanaryToken(rc *RequestContext, cloud
 	}
 	fullTag := s.srv.hmacTag("canary", seed+"|"+rc.Path+"|"+cloud.decoyID)
 	tok := strings.ToUpper(fullTag[:canaryTokenLen])
-	s.registerCloudCanaryToken(rc, cloud, tok, false)
+	s.registerCloudCanaryToken(rc, cloud, tok, false, false)
 	return s.formatCloudPrefixedToken(cloud, tok), tok
 }
 
@@ -1376,19 +1491,31 @@ func (s *SyntheticCloudTrapStage) mintCloudSTSCredentialCanary(rc *RequestContex
 	}
 	fullTag := s.srv.hmacTag("canary", seed+"|"+rc.Path+"|"+cloud.decoyID)
 	accessKeyID, bareHex = encodeCloudAccessKeyForAccount(accountID, fullTag)
-	s.registerCloudCanaryToken(rc, cloud, bareHex, false)
+	s.registerCloudCanaryToken(rc, cloud, bareHex, false, false)
 	traceID, traceBare = formatDiagnosticTraceID(s.srv.hmacTag("canary", seed+"|"+rc.Path+"|"+cloud.decoyID+"|trace"))
-	s.registerCloudCanaryToken(rc, cloud, traceBare, true)
+	s.registerCloudCanaryToken(rc, cloud, traceBare, true, false)
 	return traceID, traceBare, bareHex, accessKeyID
 }
 
-func (s *SyntheticCloudTrapStage) registerCloudCanaryToken(rc *RequestContext, cloud syntheticCloudRuntime, tok string, isTrace bool) {
+func (s *SyntheticCloudTrapStage) mintCloudPresignGateCanary(rc *RequestContext, cloud syntheticCloudRuntime, accountID uint64) (bareHex, accessKeyID string) {
+	seed := rc.SessionHash
+	if seed == "" {
+		seed = rand.Text()
+	}
+	fullTag := s.srv.hmacTag("canary", seed+"|"+rc.Path+"|"+cloud.decoyID+"|presign_gate")
+	accessKeyID, bareHex = encodeCloudAccessKeyForAccount(accountID, fullTag)
+	s.registerCloudCanaryToken(rc, cloud, bareHex, false, true)
+	return bareHex, accessKeyID
+}
+
+func (s *SyntheticCloudTrapStage) registerCloudCanaryToken(rc *RequestContext, cloud syntheticCloudRuntime, tok string, isTrace, fromErrorGate bool) {
 	owner := canaryTokenOwner{
 		SessionHash:   rc.SessionHash,
 		DecoyID:       cloud.decoyID,
 		OriginPath:    strings.Clone(sanitizeLogValue(rc.Path, 128)),
 		ExpiresAtNano: s.now().Add(shadowTTL).UnixNano(),
 		IsTrace:       isTrace,
+		FromErrorGate: fromErrorGate,
 	}
 	s.srv.canaryTokens.Add(tok, owner)
 	s.srv.hasCanaryTokens.Store(true)
@@ -1473,6 +1600,11 @@ func buildSyntheticCloudRuntime(decoyIdx int, d DecoySpec) syntheticCloudRuntime
 		rt.authEndpoint = strings.TrimSpace(d.SyntheticCloud.AuthEndpoint)
 		rt.unlockEndpoint = strings.TrimSpace(d.SyntheticCloud.UnlockEndpoint)
 		rt.nextURL = strings.TrimSpace(d.SyntheticCloud.NextURL)
+		rt.leakPresignedOnDenied = d.SyntheticCloud.LeakPresignedOnDenied
+		if d.SyntheticCloud.DripBytesPerSec > 0 && d.SyntheticCloud.DripMaxDurationMs >= minLabyrinthDripDurationMs {
+			rt.dripBytesPerSec = min(d.SyntheticCloud.DripBytesPerSec, maxLabyrinthDripBytesPerSec)
+			rt.dripMaxDurationMs = min(d.SyntheticCloud.DripMaxDurationMs, maxLabyrinthDripDurationMs)
+		}
 	}
 	return rt
 }

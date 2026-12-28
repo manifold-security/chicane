@@ -107,6 +107,11 @@ func (s *Server) incSyntheticCloudCall() {
 	s.metrics.incDeception("synthetic_cloud")
 }
 
+func (s *Server) incSyntheticRegistryCall() {
+	s.stats.SyntheticRegistryCalls.Add(1)
+	s.metrics.incDeception("synthetic_registry")
+}
+
 func (s *Server) incIntentProbeBait() {
 	s.stats.IntentProbeBaits.Add(1)
 	s.metrics.incDeception("intent_probe_bait")

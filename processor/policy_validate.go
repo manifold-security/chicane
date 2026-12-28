@@ -572,7 +572,7 @@ func (p *PolicySubset) Validate() error {
 		switch d.Type {
 		case "text_template", "json_template":
 			templateDecoyIDs[d.ID] = struct{}{}
-		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe", "shibboleth_tripwire":
+		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire":
 		default:
 			return fmt.Errorf("decoys[%d] (%q) has unsupported type %q", i, d.ID, d.Type)
 		}
@@ -751,6 +751,70 @@ func (p *PolicySubset) Validate() error {
 				}
 				if _, err := url.Parse(ref.val); err != nil {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.%s %q is not a valid URL: %w", i, d.ID, ref.field, ref.val, err)
+				}
+			}
+			if d.SyntheticCloud.DripBytesPerSec < 0 || d.SyntheticCloud.DripBytesPerSec > maxLabyrinthDripBytesPerSec {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.drip_bytes_per_sec (%d) must be between 0 and %d", i, d.ID, d.SyntheticCloud.DripBytesPerSec, maxLabyrinthDripBytesPerSec)
+			}
+			if d.SyntheticCloud.DripMaxDurationMs < 0 || d.SyntheticCloud.DripMaxDurationMs > maxLabyrinthDripDurationMs {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.drip_max_duration_ms (%d) must be between 0 and %d", i, d.ID, d.SyntheticCloud.DripMaxDurationMs, maxLabyrinthDripDurationMs)
+			}
+			if (d.SyntheticCloud.DripBytesPerSec > 0) != (d.SyntheticCloud.DripMaxDurationMs > 0) {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.drip_bytes_per_sec and synthetic_cloud.drip_max_duration_ms must either both be set or both omitted", i, d.ID)
+			}
+			if d.SyntheticCloud.DripMaxDurationMs > 0 && d.SyntheticCloud.DripMaxDurationMs < minLabyrinthDripDurationMs {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_cloud.drip_max_duration_ms (%d) must be at least %d", i, d.ID, d.SyntheticCloud.DripMaxDurationMs, minLabyrinthDripDurationMs)
+			}
+		}
+		if d.SyntheticRegistry != nil && d.Type != "synthetic_registry_trap" {
+			return fmt.Errorf("decoys[%d] (%q) synthetic_registry config is only valid for type synthetic_registry_trap", i, d.ID)
+		}
+		if d.Type == "synthetic_registry_trap" {
+			if d.SyntheticRegistry == nil {
+				return fmt.Errorf("decoys[%d] (%q) type synthetic_registry_trap requires a synthetic_registry configuration block", i, d.ID)
+			}
+			reg := d.SyntheticRegistry
+			switch strings.ToLower(strings.TrimSpace(reg.Ecosystem)) {
+			case registryEcosystemPyPI, registryEcosystemNPM:
+			default:
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.ecosystem %q must be %q or %q", i, d.ID, reg.Ecosystem, registryEcosystemPyPI, registryEcosystemNPM)
+			}
+			if b := strings.TrimSpace(reg.Brand); b != "" {
+				if len(b) < 2 || len(b) > maxRegistryBrandLen || normalizePEP503Name(b) != b {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_registry.brand %q must be 2..%d lowercase ASCII [a-z0-9-] chars without leading/trailing/consecutive dashes", i, d.ID, b, maxRegistryBrandLen)
+				}
+			}
+			if len(reg.PackageSuffixes) > maxRegistrySuffixes {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.package_suffixes count %d exceeds maximum of %d", i, d.ID, len(reg.PackageSuffixes), maxRegistrySuffixes)
+			}
+			for j, sfx := range reg.PackageSuffixes {
+				st := strings.TrimSpace(sfx)
+				if st == "" || len(st) > maxRegistrySuffixLen || normalizePEP503Name(st) != st {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_registry.package_suffixes[%d] %q must be 1..%d lowercase ASCII [a-z0-9-] chars", i, d.ID, j, sfx, maxRegistrySuffixLen)
+				}
+			}
+			if err := validateDecoyTokenPrefix(i, d.ID, "synthetic_registry.token_prefix", reg.TokenPrefix, maxRegistryPrefixLen); err != nil {
+				return err
+			}
+			if reg.TarpitDelayMs < 0 || reg.TarpitDelayMs > maxLabyrinthTarpitMs {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.tarpit_delay_ms (%d) must be between 0 and %d", i, d.ID, reg.TarpitDelayMs, maxLabyrinthTarpitMs)
+			}
+			if reg.DripBytesPerSec < 0 || reg.DripBytesPerSec > maxLabyrinthDripBytesPerSec {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.drip_bytes_per_sec (%d) must be between 0 and %d", i, d.ID, reg.DripBytesPerSec, maxLabyrinthDripBytesPerSec)
+			}
+			if reg.DripMaxDurationMs < 0 || reg.DripMaxDurationMs > maxLabyrinthDripDurationMs {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.drip_max_duration_ms (%d) must be between 0 and %d", i, d.ID, reg.DripMaxDurationMs, maxLabyrinthDripDurationMs)
+			}
+			if (reg.DripBytesPerSec > 0) != (reg.DripMaxDurationMs > 0) {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.drip_bytes_per_sec and synthetic_registry.drip_max_duration_ms must either both be set or both omitted", i, d.ID)
+			}
+			if reg.DripMaxDurationMs > 0 && reg.DripMaxDurationMs < minLabyrinthDripDurationMs {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_registry.drip_max_duration_ms (%d) must be at least %d", i, d.ID, reg.DripMaxDurationMs, minLabyrinthDripDurationMs)
+			}
+			for j, dp := range d.Paths {
+				norm, _ := normalizePath(dp)
+				if norm == "/" {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_registry_trap paths[%d] must not be root '/'", i, d.ID, j)
 				}
 			}
 		}
@@ -1241,7 +1305,7 @@ func (p *PolicySubset) Validate() error {
 			if !strings.HasPrefix(dp, "/") || strings.ContainsAny(dp, "? \t\r\n") {
 				return fmt.Errorf("decoys[%d] (%q) path %q must start with '/' and omit query strings/whitespace", i, d.ID, dp)
 			}
-			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire"
+			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire"
 			if isInteractiveTrap {
 				if strings.ContainsRune(dp, '#') {
 					return fmt.Errorf("decoys[%d] (%q) path %q must not contain '#' fragments", i, d.ID, dp)
@@ -1376,7 +1440,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
 				}
 			}
-			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || (d.HeadersOnly != nil && *d.HeadersOnly) {
+			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || (d.HeadersOnly != nil && *d.HeadersOnly) {
 				headersOnlyNoReadback := d.Type == "stateful_shadow_crud" && d.HeadersOnly != nil && *d.HeadersOnly && d.AllowGetReadback != nil && !*d.AllowGetReadback
 				for _, pw := range p.Routing.ProtectedWrites {
 					if headersOnlyNoReadback && (strings.EqualFold(pw.Method, http.MethodGet) || strings.EqualFold(pw.Method, http.MethodHead)) {
@@ -1393,7 +1457,7 @@ func (p *PolicySubset) Validate() error {
 					}
 				}
 			}
-			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" {
+			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" {
 				for _, fr := range p.Routing.FormRenderRoutes {
 					frNorm, _ := normalizePath(fr)
 					if frNorm == norm {
@@ -1495,7 +1559,7 @@ func (p *PolicySubset) Validate() error {
 		for _, hp := range defaultWasterHopPaths {
 			norm, _ := normalizePath(hp)
 			for i, d := range p.Decoys {
-				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
+				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "synthetic_registry_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
 					continue
 				}
 				for _, dp := range d.Paths {

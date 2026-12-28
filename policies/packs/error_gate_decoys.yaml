@@ -73,3 +73,18 @@ decoys:
       protected_read_paths:
         - /api/internal/account
       next_url: /api/v2/internal/audit-leases?page=1
+
+  - id: s3-backup-presign-gate
+    type: synthetic_cloud_trap
+    paths:
+      - /api/internal/storage/sts
+    synthetic_cloud:
+      provider: aws-sts
+      role_name: archive-backup-ro
+      region: us-east-1
+      token_prefix: s3bkp_
+      presign_paths:
+        - /exports/prod-backups.tar.gz
+      leak_presigned_on_denied: true
+      drip_bytes_per_sec: 128
+      drip_max_duration_ms: 4000

@@ -570,7 +570,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "intent_probe", "shibboleth_tripwire"]
+            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire"]
           },
           "paths": {
             "type": "array",
@@ -958,6 +958,73 @@
                 "type": "string",
                 "maxLength": 256,
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "leak_presigned_on_denied": {
+                "type": "boolean",
+                "description": "When true, unsigned GET requests to presign_paths stay observe-only and return an S3 403 AccessDenied XML body whose comment leaks a per-caller SigV4 presigned URL."
+              },
+              "drip_bytes_per_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096
+              },
+              "drip_max_duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
+              }
+            }
+          },
+          "synthetic_registry": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Server-side internal PyPI (PEP 503) or npm package registry two-hop trap configuration (valid only for type: synthetic_registry_trap).",
+            "required": ["ecosystem"],
+            "properties": {
+              "ecosystem": {
+                "type": "string",
+                "enum": ["pypi", "npm"]
+              },
+              "brand": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 32,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$"
+              },
+              "package_suffixes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$"
+                }
+              },
+              "leak_on_denied": {
+                "type": "boolean"
+              },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "tarpit_delay_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000
+              },
+              "drip_bytes_per_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096
+              },
+              "drip_max_duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
               }
             }
           },
@@ -987,6 +1054,73 @@
                 "type": "string",
                 "maxLength": 256,
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "leak_presigned_on_denied": {
+                "type": "boolean",
+                "description": "When true, unsigned GET requests to presign_paths stay observe-only and return an S3 403 AccessDenied XML body whose comment leaks a per-caller SigV4 presigned URL."
+              },
+              "drip_bytes_per_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096
+              },
+              "drip_max_duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
+              }
+            }
+          },
+          "synthetic_registry": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Server-side internal PyPI (PEP 503) or npm package registry two-hop trap configuration (valid only for type: synthetic_registry_trap).",
+            "required": ["ecosystem"],
+            "properties": {
+              "ecosystem": {
+                "type": "string",
+                "enum": ["pypi", "npm"]
+              },
+              "brand": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 32,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$"
+              },
+              "package_suffixes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$"
+                }
+              },
+              "leak_on_denied": {
+                "type": "boolean"
+              },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "tarpit_delay_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000
+              },
+              "drip_bytes_per_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096
+              },
+              "drip_max_duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
               }
             }
           },
@@ -1025,6 +1159,73 @@
                 "type": "string",
                 "maxLength": 256,
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "leak_presigned_on_denied": {
+                "type": "boolean",
+                "description": "When true, unsigned GET requests to presign_paths stay observe-only and return an S3 403 AccessDenied XML body whose comment leaks a per-caller SigV4 presigned URL."
+              },
+              "drip_bytes_per_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096
+              },
+              "drip_max_duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
+              }
+            }
+          },
+          "synthetic_registry": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Server-side internal PyPI (PEP 503) or npm package registry two-hop trap configuration (valid only for type: synthetic_registry_trap).",
+            "required": ["ecosystem"],
+            "properties": {
+              "ecosystem": {
+                "type": "string",
+                "enum": ["pypi", "npm"]
+              },
+              "brand": {
+                "type": "string",
+                "minLength": 2,
+                "maxLength": 32,
+                "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$"
+              },
+              "package_suffixes": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 32,
+                  "pattern": "^[a-z0-9](?:[a-z0-9-]{0,30}[a-z0-9])?$"
+                }
+              },
+              "leak_on_denied": {
+                "type": "boolean"
+              },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "tarpit_delay_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 10000
+              },
+              "drip_bytes_per_sec": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 4096
+              },
+              "drip_max_duration_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 15000
               }
             }
           },
@@ -1210,6 +1411,24 @@
             },
             "then": {
               "not": { "required": ["synthetic_cloud"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "synthetic_registry_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["synthetic_registry"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "const": "synthetic_registry_trap" } },
+              "required": ["type"]
+            },
+            "then": {
+              "required": ["synthetic_registry"]
             }
           },
           {

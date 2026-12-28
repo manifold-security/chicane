@@ -118,6 +118,7 @@ type RequestContext struct {
 	SyntheticMCPHandled         bool
 	SyntheticCloudPending       bool
 	SyntheticCloudHandled       bool
+	SyntheticRegistryHandled    bool
 	VerifiedPlantID             string // verified HMAC-authenticated plant ID from lure token replay or trap header
 	KYABodySHA256               string
 	KYANonce                    string
@@ -282,6 +283,9 @@ func isObservedOnlyIPTaint(reason string) bool {
 		strings.HasPrefix(reason, "synthetic_graphql_trap_observed:") ||
 		strings.HasPrefix(reason, "synthetic_mcp_trap_observed:") ||
 		strings.HasPrefix(reason, "synthetic_cloud_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_cloud_presign_gate_observed:") ||
+		strings.HasPrefix(reason, "synthetic_registry_gate_observed:") ||
+		strings.HasPrefix(reason, "synthetic_registry_trap_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_bait_observed:") ||
 		strings.HasPrefix(reason, "shibboleth_tripwire_observed:") ||

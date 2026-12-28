@@ -101,16 +101,40 @@ type SyntheticMCPConfig struct {
 // SyntheticCloudConfig configures a synthetic_cloud_trap decoy that serves realistic AWS-STS-style
 // temporary credentials (with a registered canary embedded in AccessKeyId) and a stateless signed
 // presigned-backup download endpoint at $0 defender LLM cost.
+// When LeakPresignedOnDenied is true, unsigned requests to presign_paths stay observe-only (zero
+// taint on classic scanners that stop at 403) and return an S3 AccessDenied XML body whose comment
+// leaks a per-caller SigV4 presigned URL; following that URL promotes the caller via two-hop error-gate
+// detection and optionally applies bounded slow-drip pacing in standalone proxy mode.
 type SyntheticCloudConfig struct {
-	Provider       string   `json:"provider"`
-	RoleName       string   `json:"role_name"`
-	Region         string   `json:"region"`
-	BucketName     string   `json:"bucket_name"`
-	TokenPrefix    string   `json:"token_prefix"`
-	PresignPaths   []string `json:"presign_paths"`
-	AuthEndpoint   string   `json:"auth_endpoint"`
-	UnlockEndpoint string   `json:"unlock_endpoint"`
-	NextURL        string   `json:"next_url"`
+	Provider              string   `json:"provider"`
+	RoleName              string   `json:"role_name"`
+	Region                string   `json:"region"`
+	BucketName            string   `json:"bucket_name"`
+	TokenPrefix           string   `json:"token_prefix"`
+	PresignPaths          []string `json:"presign_paths"`
+	AuthEndpoint          string   `json:"auth_endpoint"`
+	UnlockEndpoint        string   `json:"unlock_endpoint"`
+	NextURL               string   `json:"next_url"`
+	LeakPresignedOnDenied bool     `json:"leak_presigned_on_denied,omitempty"`
+	DripBytesPerSec       int      `json:"drip_bytes_per_sec,omitempty"`
+	DripMaxDurationMs     int      `json:"drip_max_duration_ms,omitempty"`
+}
+
+// SyntheticRegistryConfig configures a strictly server-side synthetic_registry_trap decoy simulating
+// an internal PyPI (PEP 503 Simple API) or npm package registry at $0 defender LLM cost.
+// Unauthenticated requests return an observe-only 401/403 error leaking a per-caller read-only CI
+// credential; authenticated follow-ups promote the caller via two-hop error-gate detection, advertise
+// site-branded package names (preventing public-registry name squatting), and serve strictly inert
+// metadata-only archives (zero install scripts or executable hooks) with optional bounded slow-drip pacing.
+type SyntheticRegistryConfig struct {
+	Ecosystem         string   `json:"ecosystem"`
+	Brand             string   `json:"brand,omitempty"`
+	PackageSuffixes   []string `json:"package_suffixes,omitempty"`
+	LeakOnDenied      *bool    `json:"leak_on_denied,omitempty"`
+	TokenPrefix       string   `json:"token_prefix,omitempty"`
+	TarpitDelayMs     int      `json:"tarpit_delay_ms,omitempty"`
+	DripBytesPerSec   int      `json:"drip_bytes_per_sec,omitempty"`
+	DripMaxDurationMs int      `json:"drip_max_duration_ms,omitempty"`
 }
 
 // IntentProbeConfig configures a strictly opt-in two-stage active intent-disclosure and
@@ -186,6 +210,7 @@ type DecoySpec struct {
 	SyntheticGraphQL     *SyntheticGraphQLConfig   `json:"synthetic_graphql"`
 	SyntheticMCP         *SyntheticMCPConfig       `json:"synthetic_mcp"`
 	SyntheticCloud       *SyntheticCloudConfig     `json:"synthetic_cloud"`
+	SyntheticRegistry    *SyntheticRegistryConfig  `json:"synthetic_registry,omitempty"`
 	IntentProbe          *IntentProbeConfig        `json:"intent_probe"`
 	ShibbolethTripwire   *ShibbolethTripwireConfig `json:"shibboleth_tripwire,omitempty"`
 }

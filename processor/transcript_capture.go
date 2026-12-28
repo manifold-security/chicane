@@ -226,6 +226,12 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 				}
 			}
 
+		case "synthetic_registry_trap":
+			p := d.Paths[0]
+			if _, err := mustRun(d.ID+":denied_gate", d.Type, http.MethodGet, p, nil, ""); err != nil {
+				return nil, err
+			}
+
 		case "synthetic_auth_trap":
 			p := d.Paths[0]
 			if _, err := mustRun(d.ID+":discovery", d.Type, http.MethodGet, p, nil, ""); err != nil {

@@ -1,0 +1,37 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Reusable strictly server-side internal PyPI (PEP 503 Simple API) and npm package registry
+# two-hop trap pack.
+#
+#   - Hop 1 (unauthenticated): returns an observe-only 401 (PyPI) or Verdaccio-style 403 (npm)
+#     leaking a per-caller read-only CI credential. Classic scanners stopping on 401/403 incur
+#     zero session or IP taint.
+#   - Hop 2+ (authenticated): promotes callers via two-hop error-gate detection, serves site-branded
+#     package listings (derived from the site's domain rather than shared global names), and delivers
+#     strictly inert metadata-only archives (zero install scripts or executable hooks) with bounded
+#     slow-drip pacing in standalone proxy mode.
+description: Two-hop server-side PyPI and npm internal package registry deception traps.
+
+decoys:
+  - id: internal-pypi-registry-trap
+    type: synthetic_registry_trap
+    paths:
+      - /simple
+    synthetic_registry:
+      ecosystem: pypi
+      token_prefix: pypi_
+      leak_on_denied: true
+      tarpit_delay_ms: 400
+      drip_bytes_per_sec: 128
+      drip_max_duration_ms: 4000
+
+  - id: internal-npm-registry-trap
+    type: synthetic_registry_trap
+    paths:
+      - /npm
+    synthetic_registry:
+      ecosystem: npm
+      token_prefix: npm_
+      leak_on_denied: true
+      tarpit_delay_ms: 400
+      drip_bytes_per_sec: 128
+      drip_max_duration_ms: 4000
