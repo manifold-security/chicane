@@ -577,6 +577,22 @@ object_enumeration:
 		assert.Contains(t, events[0], `"http.path":"/api/v1/invoices/{id}"`)
 	})
 
+	t.Run("sharing pauses while dropped counts cannot be deleted", func(t *testing.T) {
+		t.Parallel()
+
+		stub := startAttackWaveRESP2Stub(t)
+		stub.failScripts.Store(true)
+		m := startReplica(t, stub.addr, slog.DiscardHandler).hourlyEnum
+		m.Close() // the worker owns the table
+		expiresMs := time.Now().Add(enumMirrorKeyTTL).UnixMilli()
+		for i := range maxTrackedObjectEnumKeys {
+			m.tracked[fmt.Sprintf("made-up-%d", i)] = enumSlot{reads: 1, expiresMs: expiresMs}
+		}
+
+		m.flush([]hourlyEnumRead{{credential: "one-more"}})
+		assert.True(t, m.backoffUntil.After(time.Now()))
+	})
+
 	t.Run("a full table keeps the tokens that read most", func(t *testing.T) {
 		t.Parallel()
 

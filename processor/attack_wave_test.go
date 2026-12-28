@@ -1222,9 +1222,10 @@ func TestValkeyAttackWaveMirrorRealClientBehavior(t *testing.T) {
 }
 
 type attackWaveRESP2Stub struct {
-	addr       string
-	failWrites atomic.Bool
-	failReads  atomic.Bool
+	addr        string
+	failWrites  atomic.Bool
+	failReads   atomic.Bool
+	failScripts atomic.Bool
 
 	mu      sync.Mutex
 	strings map[string]string
@@ -1532,6 +1533,11 @@ func (s *attackWaveRESP2Stub) execCmd(args []string) string {
 		s.strings[k] = v
 		if ttl > 0 {
 			s.expires[k] = time.Now().Add(ttl)
+		}
+		return "+OK\r\n"
+	case "EVALSHA":
+		if s.failScripts.Load() {
+			return "-ERR injected script failure\r\n"
 		}
 		return "+OK\r\n"
 	default:

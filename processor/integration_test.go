@@ -457,7 +457,7 @@ func TestIntegrationValkeyMultiReplicaSync(t *testing.T) {
 		client, prefix := podA.redis.client, podA.hourlyEnum.countPrefix
 		mustSub.NoError(client.ZAdd(ctx, prefix+"idle", redis.Z{Score: 1, Member: "a"}).Err())
 		mustSub.NoError(client.ZAdd(ctx, prefix+"busy", redis.Z{Score: 1, Member: "a"}, redis.Z{Score: 2, Member: "b"}).Err())
-		podA.hourlyEnum.forget(ctx, map[string]int{"idle": 1, "busy": 1})
+		mustSub.NoError(podA.hourlyEnum.forget(ctx, map[string]int{"idle": 1, "busy": 1}))
 		mustSub.Zero(client.Exists(ctx, prefix+"idle").Val())
 		mustSub.EqualValues(1, client.Exists(ctx, prefix+"busy").Val())
 	})

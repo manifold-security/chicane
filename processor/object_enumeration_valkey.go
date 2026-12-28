@@ -201,7 +201,11 @@ func (m *hourlyEnumMirror) flush(batch []hourlyEnumRead) {
 	}
 
 	m.act(ctx, reached, reachedCounts)
-	m.forget(ctx, m.track(batch, counts, now.UnixMilli()))
+
+	// Without the deletes a flood would pile up counts in Valkey, so stop adding more for a moment.
+	if err := m.forget(ctx, m.track(batch, counts, now.UnixMilli())); err != nil {
+		m.backoffUntil = time.Now().Add(enumMirrorBackoff)
+	}
 }
 
 // count adds each read to its sorted set and returns how many distinct IDs the last hour holds.
@@ -310,10 +314,10 @@ func (m *hourlyEnumMirror) track(batch []hourlyEnumRead, counts []int, nowMs int
 	return dropped
 }
 
-// forget frees dropped counts in Valkey. A failure is harmless, because every count expires anyway.
-func (m *hourlyEnumMirror) forget(ctx context.Context, dropped map[string]int) {
+// forget deletes dropped counts from Valkey.
+func (m *hourlyEnumMirror) forget(ctx context.Context, dropped map[string]int) error {
 	if len(dropped) == 0 {
-		return
+		return nil
 	}
 
 	keys := make([]string, 0, len(dropped))
@@ -327,6 +331,8 @@ func (m *hourlyEnumMirror) forget(ctx context.Context, dropped map[string]int) {
 	err := enumForgetScript.Run(ctx, m.redis.client, keys, known...).Err()
 	m.redis.metrics.observe("object_enum_forget", start, err)
 	m.redis.recordErr("object_enum_forget", err)
+
+	return err
 }
 
 // recordHourlyRead counts a read against credential_ids_per_hour. It reports a hit only when this
