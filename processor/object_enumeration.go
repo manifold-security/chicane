@@ -3,17 +3,18 @@ package processor
 import (
 	"hash/fnv"
 	"log/slog"
+	"math"
 	"net/http"
 	"strings"
 	"sync"
 	"time"
-
-	"github.com/hashicorp/golang-lru/v2/simplelru"
 )
 
 const (
 	numObjectEnumShards       = 64
 	maxTrackedObjectEnumKeys  = 8_192
+	maxObjectEnumKeysPerShard = maxTrackedObjectEnumKeys / numObjectEnumShards
+	objectEnumEvictSample     = 8
 	defaultObjectEnumMinIDs   = 25
 	minObjectEnumMinIDs       = 5
 	maxObjectEnumMinIDs       = 1000
@@ -84,16 +85,17 @@ func (c ObjectEnumerationConfig) effectiveTTL() time.Duration {
 
 type objectEnumBucket struct {
 	seen            map[uint64]int64 // idHash -> lastSeenMs
+	lastMs          int64
 	cooldownUntilMs int64
 }
 
 type objectEnumShard struct {
 	mu      sync.Mutex
-	buckets *simplelru.LRU[string, *objectEnumBucket]
+	buckets map[string]*objectEnumBucket
 }
 
 // objectEnumTracker counts distinct 200-OK resource IDs per (actor, normalized path template)
-// inside a rolling window using a lock-striped, zero-goroutine bounded LRU.
+// inside a rolling window using lock-striped, zero-goroutine bounded maps.
 type objectEnumTracker struct {
 	shards         [numObjectEnumShards]objectEnumShard
 	minDistinctIDs int
@@ -120,18 +122,8 @@ func newObjectEnumTracker(cfg ObjectEnumerationConfig, apiPrefixes []string) *ob
 		pathPrefixes:   normalizePrefixList(prefixes),
 		exemptPrefixes: normalizePrefixList(cfg.ExemptPrefixes),
 	}
-	basePerShard := maxTrackedObjectEnumKeys / numObjectEnumShards
-	remPerShard := maxTrackedObjectEnumKeys % numObjectEnumShards
 	for i := range t.shards {
-		capShard := basePerShard
-		if i < remPerShard {
-			capShard++
-		}
-		lru, err := simplelru.NewLRU[string, *objectEnumBucket](capShard, nil)
-		if err != nil {
-			panic("newObjectEnumTracker: " + err.Error())
-		}
-		t.shards[i].buckets = lru
+		t.shards[i].buckets = make(map[string]*objectEnumBucket)
 	}
 	return t
 }
@@ -198,6 +190,26 @@ func (t *objectEnumTracker) shardFor(key string) *objectEnumShard {
 	return &t.shards[h.Sum32()%numObjectEnumShards]
 }
 
+// fewestReads picks the entry to drop from a full table: the one with the fewest reads among a few
+// random ones. A client can send a new made-up token with every request to a public route. Those
+// have one read each, so they replace each other and not a token that keeps reading.
+func fewestReads[V any](table map[string]V, reads func(V) int) string {
+	var victim string
+	fewest, sampled := math.MaxInt, 0
+	for key, v := range table { // starts at a random entry
+		if n := reads(v); n < fewest {
+			victim, fewest = key, n
+		}
+
+		sampled++
+		if sampled == objectEnumEvictSample {
+			break
+		}
+	}
+
+	return victim
+}
+
 // record adds idHash to the rolling window for (actorKey, tmpl) and reports whether the bucket
 // newly crossed minDistinctIDs outside its cooldown window.
 func (t *objectEnumTracker) record(actorKey, tmpl string, idHash uint64, nowMs int64) (fired bool, distinctCount int) {
@@ -209,14 +221,24 @@ func (t *objectEnumTracker) record(actorKey, tmpl string, idHash uint64, nowMs i
 	sh.mu.Lock()
 	defer sh.mu.Unlock()
 
-	b, ok := sh.buckets.Get(key)
+	cutoff := nowMs - t.windowMs
+	b, ok := sh.buckets[key]
 	if !ok {
+		if len(sh.buckets) >= maxObjectEnumKeysPerShard {
+			delete(sh.buckets, fewestReads(sh.buckets, func(b *objectEnumBucket) int {
+				if b.lastMs < cutoff {
+					return 0
+				}
+
+				return len(b.seen)
+			}))
+		}
 		b = &objectEnumBucket{
 			seen: make(map[uint64]int64, min(t.minDistinctIDs+4, 32)),
 		}
-		sh.buckets.Add(key, b)
+		sh.buckets[key] = b
 	}
-	cutoff := nowMs - t.windowMs
+	b.lastMs = nowMs
 	for k, ts := range b.seen {
 		if ts < cutoff {
 			delete(b.seen, k)

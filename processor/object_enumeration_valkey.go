@@ -3,7 +3,6 @@ package processor
 import (
 	"cmp"
 	"context"
-	"maps"
 	"net/http"
 	"strconv"
 	"sync"
@@ -17,10 +16,26 @@ const (
 	enumMirrorQueue   = 2048
 	enumMirrorBatch   = 64
 	enumMirrorBackoff = time.Second
-	enumMirrorSweep   = time.Minute // how often a full table looks for expired counts
 	enumMirrorKeyTTL  = objectEnumHourSec*time.Second + time.Minute
 	enumTagLen        = 24
 )
+
+// enumForgetScript deletes counts this replica dropped from its table, unless another replica has
+// added reads since. KEYS are counts, ARGV the reads this replica knew of.
+var enumForgetScript = redis.NewScript(`
+for i, key in ipairs(KEYS) do
+  if redis.call('ZCARD', key) <= tonumber(ARGV[i]) then
+    redis.call('DEL', key)
+  end
+end
+return 0
+`)
+
+// enumSlot is one count that this replica keeps in Valkey.
+type enumSlot struct {
+	reads     int // shared count when this replica last looked
+	expiresMs int64
+}
 
 // hourlyEnumRead is one record read by one credential, plus what the log event needs in case this
 // read is the one that reaches the limit.
@@ -67,8 +82,7 @@ type hourlyEnumMirror struct {
 	drops   atomic.Int64
 
 	// Used by the worker only, so they need no lock.
-	tracked      map[string]int64 // key -> expiry in Unix ms
-	nextSweepMs  int64
+	tracked      map[string]enumSlot
 	backoffUntil time.Time
 }
 
@@ -93,7 +107,7 @@ func newHourlyEnumMirror(
 		enforce:     enforce,
 		report:      report,
 		queue:       make(chan hourlyEnumRead, enumMirrorQueue),
-		tracked:     make(map[string]int64),
+		tracked:     make(map[string]enumSlot),
 	}
 	m.wg.Go(m.run)
 
@@ -164,31 +178,19 @@ func (m *hourlyEnumMirror) flush(batch []hourlyEnumRead) {
 		return
 	}
 
-	reads := make([]hourlyEnumRead, 0, len(batch))
-	for _, r := range batch {
-		if !m.admit(r.key(), now.UnixMilli()) {
-			m.decideLocally([]hourlyEnumRead{r})
-			continue
-		}
-		reads = append(reads, r)
-	}
-	if len(reads) == 0 {
-		return
-	}
-
 	ctx, cancel := context.WithTimeout(context.Background(), m.redis.asyncOpTimeout())
 	defer cancel()
 
-	counts, err := m.count(ctx, reads)
+	counts, err := m.count(ctx, batch)
 	if err != nil {
 		m.backoffUntil = time.Now().Add(enumMirrorBackoff)
-		m.decideLocally(reads)
+		m.decideLocally(batch)
 		return
 	}
 
 	var reached []hourlyEnumRead
 	var reachedCounts []int
-	for i, r := range reads {
+	for i, r := range batch {
 		if counts[i] >= m.limit {
 			reached = append(reached, r)
 			reachedCounts = append(reachedCounts, counts[i])
@@ -199,6 +201,7 @@ func (m *hourlyEnumMirror) flush(batch []hourlyEnumRead) {
 	}
 
 	m.act(ctx, reached, reachedCounts)
+	m.forget(ctx, m.track(batch, counts, now.UnixMilli()))
 }
 
 // count adds each read to its sorted set and returns how many distinct IDs the last hour holds.
@@ -282,25 +285,48 @@ func (m *hourlyEnumMirror) actLocally(r hourlyEnumRead) {
 	}
 }
 
-// admit caps how many counts this replica keeps in Valkey, because a client can send a new made-up
-// token with every request to a public route. While the table is full, tokens it does not know are
-// counted per replica, and the object_enum drop counter goes up.
-func (m *hourlyEnumMirror) admit(key string, nowMs int64) bool {
-	if _, ok := m.tracked[key]; !ok && len(m.tracked) >= maxTrackedObjectEnumKeys {
-		if nowMs < m.nextSweepMs {
-			return false
+// track remembers the counts this replica keeps in Valkey and returns the ones it dropped to stay
+// within maxTrackedObjectEnumKeys, with the reads it knew of.
+func (m *hourlyEnumMirror) track(batch []hourlyEnumRead, counts []int, nowMs int64) map[string]int {
+	dropped := make(map[string]int)
+	for i, r := range batch {
+		key := r.key()
+		if _, ok := m.tracked[key]; !ok && len(m.tracked) >= maxTrackedObjectEnumKeys {
+			victim := fewestReads(m.tracked, func(s enumSlot) int {
+				if s.expiresMs <= nowMs {
+					return 0
+				}
+
+				return s.reads
+			})
+			dropped[victim] = m.tracked[victim].reads
+			delete(m.tracked, victim)
 		}
 
-		maps.DeleteFunc(m.tracked, func(_ string, expiresMs int64) bool { return expiresMs <= nowMs })
-		m.nextSweepMs = nowMs + enumMirrorSweep.Milliseconds()
-		if len(m.tracked) >= maxTrackedObjectEnumKeys {
-			return false
-		}
+		m.tracked[key] = enumSlot{reads: counts[i], expiresMs: nowMs + enumMirrorKeyTTL.Milliseconds()}
+		delete(dropped, key)
 	}
 
-	m.tracked[key] = nowMs + enumMirrorKeyTTL.Milliseconds()
+	return dropped
+}
 
-	return true
+// forget frees dropped counts in Valkey. A failure is harmless, because every count expires anyway.
+func (m *hourlyEnumMirror) forget(ctx context.Context, dropped map[string]int) {
+	if len(dropped) == 0 {
+		return
+	}
+
+	keys := make([]string, 0, len(dropped))
+	known := make([]any, 0, len(dropped))
+	for key, reads := range dropped {
+		keys = append(keys, m.countPrefix+key)
+		known = append(known, reads)
+	}
+
+	start := time.Now()
+	err := enumForgetScript.Run(ctx, m.redis.client, keys, known...).Err()
+	m.redis.metrics.observe("object_enum_forget", start, err)
+	m.redis.recordErr("object_enum_forget", err)
 }
 
 // recordHourlyRead counts a read against credential_ids_per_hour. It reports a hit only when this

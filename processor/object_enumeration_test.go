@@ -395,6 +395,37 @@ object_enumeration:
 	assert.False(t, read(withToken("dashboard", 1), 1, time.Now()))
 }
 
+// Made-up tokens cost an attacker one request each, so they must not push out a token that keeps reading.
+func TestObjectEnumerationTokenFlood(t *testing.T) {
+	t.Parallel()
+
+	const (
+		hourlyLimit = 6
+		tmpl        = "/api/v1/invoices/{id}"
+	)
+	tr := newHourlyEnumTracker(ObjectEnumerationConfig{Enabled: true, CredentialIDsPerHour: hourlyLimit}, nil)
+	nowMs := time.Now().UnixMilli()
+
+	fired, count := tr.record("c:stolen", tmpl, 1, nowMs)
+	for id := uint64(2); id <= hourlyLimit; id++ {
+		require.False(t, fired)
+		nowMs += time.Minute.Milliseconds()
+		fired, count = tr.record("c:stolen", tmpl, id, nowMs)
+
+		for i := range 2 * maxTrackedObjectEnumKeys {
+			tr.record(fmt.Sprintf("c:made-up-%d-%d", id, i), tmpl, 1, nowMs)
+		}
+	}
+	assert.True(t, fired)
+	assert.Equal(t, hourlyLimit, count)
+
+	kept := 0
+	for i := range tr.shards {
+		kept += len(tr.shards[i].buckets)
+	}
+	assert.LessOrEqual(t, kept, maxTrackedObjectEnumKeys)
+}
+
 // A token whose reads are spread over replicas stays under the limit on each one, so only the count
 // they share in Valkey sees it.
 func TestObjectEnumerationSharedCount(t *testing.T) {
@@ -546,17 +577,23 @@ object_enumeration:
 		assert.Contains(t, events[0], `"http.path":"/api/v1/invoices/{id}"`)
 	})
 
-	t.Run("a flood of tokens cannot fill Valkey", func(t *testing.T) {
+	t.Run("a full table keeps the tokens that read most", func(t *testing.T) {
 		t.Parallel()
 
-		m := &hourlyEnumMirror{tracked: map[string]int64{}}
+		m := &hourlyEnumMirror{tracked: map[string]enumSlot{}}
 		nowMs := time.Now().UnixMilli()
-		for i := range maxTrackedObjectEnumKeys {
-			require.True(t, m.admit(fmt.Sprintf("token-%d", i), nowMs))
+		track := func(credential string, count int) int {
+			return len(m.track([]hourlyEnumRead{{credential: credential}}, []int{count}, nowMs))
 		}
 
-		assert.False(t, m.admit("one-more", nowMs))
-		assert.True(t, m.admit("token-0", nowMs), "a tracked token keeps its count")
-		assert.True(t, m.admit("one-more", nowMs+2*enumMirrorKeyTTL.Milliseconds()), "expired counts make room")
+		require.Zero(t, track("stolen", 2))
+		dropped := 0
+		for i := range 3 * maxTrackedObjectEnumKeys {
+			dropped += track(fmt.Sprintf("made-up-%d", i), 1)
+		}
+
+		assert.Contains(t, m.tracked, hourlyEnumRead{credential: "stolen"}.key())
+		assert.Len(t, m.tracked, maxTrackedObjectEnumKeys)
+		assert.Equal(t, 2*maxTrackedObjectEnumKeys+1, dropped, "every dropped count is freed in Valkey")
 	})
 }

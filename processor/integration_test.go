@@ -451,6 +451,15 @@ func TestIntegrationValkeyMultiReplicaSync(t *testing.T) {
 		// Pods keep a "no decision" answer for up to 5 seconds, so the second one follows a little later.
 		const wait, tick = 8 * time.Second, 50 * time.Millisecond
 		mustSub.Eventually(func() bool { return isCut(podA, credential) && isCut(podB, credential) }, wait, tick)
+
+		// A count dropped from a full table goes away, unless the other pod has added reads since.
+		ctx := t.Context()
+		client, prefix := podA.redis.client, podA.hourlyEnum.countPrefix
+		mustSub.NoError(client.ZAdd(ctx, prefix+"idle", redis.Z{Score: 1, Member: "a"}).Err())
+		mustSub.NoError(client.ZAdd(ctx, prefix+"busy", redis.Z{Score: 1, Member: "a"}, redis.Z{Score: 2, Member: "b"}).Err())
+		podA.hourlyEnum.forget(ctx, map[string]int{"idle": 1, "busy": 1})
+		mustSub.Zero(client.Exists(ctx, prefix+"idle").Val())
+		mustSub.EqualValues(1, client.Exists(ctx, prefix+"busy").Val())
 	})
 
 	t.Run("cross-replica entity_graph ZSET sync detects lineage and fan-in with zero PII", func(t *testing.T) {
