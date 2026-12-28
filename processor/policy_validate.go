@@ -490,6 +490,15 @@ func (p *PolicySubset) Validate() error {
 		if oe.WindowSeconds != 0 && (oe.WindowSeconds < minObjectEnumWindowSec || oe.WindowSeconds > maxObjectEnumWindowSec) {
 			return fmt.Errorf("object_enumeration.window_seconds %d must be between %d and %d", oe.WindowSeconds, minObjectEnumWindowSec, maxObjectEnumWindowSec)
 		}
+		if oe.CredentialIDsPerHour != 0 {
+			if oe.CredentialIDsPerHour < minObjectEnumMinIDs || oe.CredentialIDsPerHour > maxObjectEnumMinIDs {
+				return fmt.Errorf("object_enumeration.credential_ids_per_hour %d must be between %d and %d", oe.CredentialIDsPerHour, minObjectEnumMinIDs, maxObjectEnumMinIDs)
+			}
+			// Without the header there is no credential to count, so the limit would silently do nothing.
+			if strings.TrimSpace(p.Session.CredentialHeader) == "" {
+				return errors.New("object_enumeration.credential_ids_per_hour requires session.credential_header")
+			}
+		}
 		if oe.TTLSeconds != 0 && (oe.TTLSeconds < minDecoyVHostTaintTTL || oe.TTLSeconds > maxDecoyVHostTaintTTL) {
 			return fmt.Errorf("object_enumeration.ttl_seconds %d must be between %d and %d", oe.TTLSeconds, minDecoyVHostTaintTTL, maxDecoyVHostTaintTTL)
 		}

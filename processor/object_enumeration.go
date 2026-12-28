@@ -22,6 +22,7 @@ const (
 	maxObjectEnumWindowSec    = 3600
 	defaultObjectEnumTTLSec   = 900
 	maxObjectEnumPathPrefixes = 32
+	objectEnumHourSec         = 3600
 )
 
 // ObjectEnumerationConfig configures live 200-OK object/IDOR enumeration detection on real API
@@ -35,11 +36,15 @@ type ObjectEnumerationConfig struct {
 	TTLSeconds     int      `json:"ttl_seconds,omitempty"`      // default 900, range [60, 86400]
 	PathPrefixes   []string `json:"path_prefixes,omitempty"`    // optional segment-safe prefixes; defaults to routing.api_prefixes if set
 	ExemptPrefixes []string `json:"exempt_prefixes,omitempty"`  // optional segment-safe prefixes to skip
+
+	// CredentialIDsPerHour also counts distinct IDs per credential over an hour, which catches a
+	// stolen token that reads too slowly for window_seconds. Off when omitted, range [5, 1000].
+	CredentialIDsPerHour int `json:"credential_ids_per_hour,omitempty"`
 }
 
 func (c ObjectEnumerationConfig) isConfigured() bool {
 	return c.Enabled || c.Action != "" || c.MinDistinctIDs != 0 || c.WindowSeconds != 0 ||
-		c.TTLSeconds != 0 || len(c.PathPrefixes) > 0 || len(c.ExemptPrefixes) > 0
+		c.TTLSeconds != 0 || c.CredentialIDsPerHour != 0 || len(c.PathPrefixes) > 0 || len(c.ExemptPrefixes) > 0
 }
 
 func (c ObjectEnumerationConfig) effectiveAction() DecisionAction {
@@ -128,6 +133,20 @@ func newObjectEnumTracker(cfg ObjectEnumerationConfig, apiPrefixes []string) *ob
 		t.shards[i].buckets = lru
 	}
 	return t
+}
+
+// newHourlyEnumTracker counts per credential over an hour instead of window_seconds.
+// Returns nil, which records nothing, when credential_ids_per_hour is not set.
+// Counts live in this replica's memory, so a credential spread over N replicas can read up to N times the limit.
+func newHourlyEnumTracker(cfg ObjectEnumerationConfig, apiPrefixes []string) *objectEnumTracker {
+	if cfg.CredentialIDsPerHour == 0 {
+		return nil
+	}
+
+	cfg.MinDistinctIDs = cfg.CredentialIDsPerHour
+	cfg.WindowSeconds = objectEnumHourSec
+
+	return newObjectEnumTracker(cfg, apiPrefixes)
 }
 
 func normalizePrefixList(in []string) []string {
@@ -403,12 +422,19 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 		sessCount int
 		credFired bool
 		credCount int
+		window    = s.objectEnum.windowMs
 	)
 	if rc.SessionHash != "" {
 		sessFired, sessCount = s.objectEnum.record("s:"+rc.SessionHash, tmpl, idHash, nowMs)
 	}
 	if rc.CredentialHash != "" {
 		credFired, credCount = s.objectEnum.record("c:"+rc.CredentialHash, tmpl, idHash, nowMs)
+
+		// Both windows see every read, so a token that slows down is still counted from its first one.
+		if fired, count := s.objectEnumHourly.record("c:"+rc.CredentialHash, tmpl, idHash, nowMs); fired {
+			credFired, credCount = true, count
+			window = s.objectEnumHourly.windowMs
+		}
 	}
 	if !sessFired && !credFired {
 		return
@@ -489,6 +515,7 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 		"object_enumeration_detected",
 		slog.String("defense.enum_template_hash", tmplHash),
 		slog.Int("defense.enum_distinct_ids", distinct),
+		slog.Int64("defense.enum_window_seconds", window/int64(time.Second/time.Millisecond)),
 		slog.String("defense.enum_scope", scope),
 		slog.String("defense.enum_action", string(enforcedAction)),
 	)

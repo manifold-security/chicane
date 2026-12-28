@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -97,6 +98,32 @@ object_enumeration:
   min_distinct_ids: 0
 `,
 			wantErr: "object_enumeration.min_distinct_ids",
+		},
+		{
+			name: "credential_ids_per_hour without credential_header",
+			yaml: `
+name: bad-oe-hourly-header
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  enabled: true
+  credential_ids_per_hour: 200
+`,
+			wantErr: "object_enumeration.credential_ids_per_hour requires session.credential_header",
+		},
+		{
+			name: "explicit zero credential_ids_per_hour rejected",
+			yaml: `
+name: bad-oe-hourly-zero
+hosts: ["app.example.test"]
+session: { cookie_name: sid, hash_salt: 0123456789abcdef0123456789abcdef, credential_header: Authorization }
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+object_enumeration:
+  enabled: true
+  credential_ids_per_hour: 0
+`,
+			wantErr: "object_enumeration.credential_ids_per_hour",
 		},
 		{
 			name: "unknown YAML field rejected",
@@ -284,4 +311,84 @@ object_enumeration:
 	fired, count := tracker.record("s:sustained", "/api/v1/invoices/{id}", 13, 16_000)
 	assert.True(t, fired, "sustained enumeration must keep newest IDs and re-fire after cooldown")
 	assert.GreaterOrEqual(t, count, 5)
+}
+
+// A stolen token that reads one record a minute from a new address each time never fills the short
+// window, so only the hourly count per credential sees it.
+func TestObjectEnumerationSlowCredential(t *testing.T) {
+	t.Parallel()
+
+	const hourlyLimit = 6
+
+	pol, err := ParsePolicyBytes([]byte(`
+name: slow-idor-site
+hosts: ["app.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+  credential_header: Authorization
+routing:
+  api_prefixes: ["/api/"]
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+phantom_origin:
+  enabled: true
+object_enumeration:
+  enabled: true
+  action: phantom
+  min_distinct_ids: 5
+  window_seconds: 60
+  credential_ids_per_hour: 6
+`))
+	require.NoError(t, err)
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// read fetches one record at a given time and reports whether it was flagged.
+	read := func(hdrs map[string]string, id int, at time.Time) bool {
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", id), hdrs, true)
+		require.Equal(t, HTTPActionContinue, dec.Action)
+		srv.evaluateObjectEnumerationResponse(rc, http.StatusOK, at)
+
+		return rc.ObjectEnumerationFlagged
+	}
+	withToken := func(token string, i int) map[string]string {
+		return map[string]string{
+			"user-agent":      "Mozilla/5.0",
+			"authorization":   "Bearer " + token,
+			"x-forwarded-for": fmt.Sprintf("203.0.113.%d", i),
+		}
+	}
+	// The stolen token's last read lands on now, so its cut-off is still in force afterwards.
+	start := time.Now().Add(-hourlyLimit * time.Minute)
+
+	// 1. The same few records over and over, as a dashboard does, never reach the limit.
+	for i := range 3 * hourlyLimit {
+		assert.False(t, read(withToken("dashboard", 1), i%3, start.Add(time.Duration(i)*time.Minute)))
+	}
+
+	// 2. A session without a token is not counted by the hour.
+	noToken := map[string]string{
+		"user-agent":      "Mozilla/5.0",
+		"cookie":          "sid=slow-reader",
+		"x-forwarded-for": "198.51.100.30",
+	}
+	for i := range 2 * hourlyLimit {
+		assert.False(t, read(noToken, 100+i, start.Add(time.Duration(i)*time.Minute)))
+	}
+
+	// 3. The stolen token is flagged on the record that reaches the limit, then cut off.
+	for i := 1; i <= hourlyLimit; i++ {
+		flagged := read(withToken("stolen", i), 200+i, start.Add(time.Duration(i)*time.Minute))
+		assert.Equal(t, i == hourlyLimit, flagged, "record %d", i)
+	}
+
+	rcCut, decCut := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/invoices/299", withToken("stolen", 99), true)
+	require.Equal(t, HTTPActionImmediate, decCut.Action)
+	assert.True(t, rcCut.PhantomRouted)
+	require.NotNil(t, rcCut.ActiveDecision)
+	assert.Equal(t, ScopeCredential, rcCut.ActiveDecision.Scope)
+
+	// 4. Other tokens keep reaching the origin.
+	assert.False(t, read(withToken("dashboard", 1), 1, time.Now()))
 }

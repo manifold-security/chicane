@@ -1727,6 +1727,12 @@
           "maximum": 3600,
           "default": 60
         },
+        "credential_ids_per_hour": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 1000,
+          "description": "Also flag a credential that reads this many distinct IDs of one path template within an hour, across any number of addresses and sessions. Catches a stolen token that reads too slowly for window_seconds. Off when omitted. Requires session.credential_header."
+        },
         "ttl_seconds": {
           "type": "integer",
           "minimum": 60,

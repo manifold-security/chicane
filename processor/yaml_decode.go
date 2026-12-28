@@ -230,13 +230,14 @@ var (
 		"rate_limit_after_requests": {},
 	}
 	allowedObjectEnumerationKeys = map[string]struct{}{
-		"enabled":          {},
-		"action":           {},
-		"min_distinct_ids": {},
-		"window_seconds":   {},
-		"ttl_seconds":      {},
-		"path_prefixes":    {},
-		"exempt_prefixes":  {},
+		"enabled":                 {},
+		"action":                  {},
+		"min_distinct_ids":        {},
+		"window_seconds":          {},
+		"ttl_seconds":             {},
+		"path_prefixes":           {},
+		"exempt_prefixes":         {},
+		"credential_ids_per_hour": {},
 	}
 	allowedSessionKeys = map[string]struct{}{
 		"cookie_name":                     {},
@@ -1002,6 +1003,14 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 					}
 					if intVal < minObjectEnumWindowSec || intVal > maxObjectEnumWindowSec {
 						return fmt.Errorf("site policy object_enumeration.window_seconds %d must be between %d and %d (omit to use default %d)", intVal, minObjectEnumWindowSec, maxObjectEnumWindowSec, defaultObjectEnumWindow)
+					}
+				case "credential_ids_per_hour":
+					var intVal int
+					if decErr := json.Unmarshal(v, &intVal); decErr != nil {
+						return fmt.Errorf("site policy object_enumeration.%s must be an integer: %w", k, decErr)
+					}
+					if intVal < minObjectEnumMinIDs || intVal > maxObjectEnumMinIDs {
+						return fmt.Errorf("site policy object_enumeration.credential_ids_per_hour %d must be between %d and %d (omit to turn off)", intVal, minObjectEnumMinIDs, maxObjectEnumMinIDs)
 					}
 				case "ttl_seconds":
 					var intVal int

@@ -565,6 +565,7 @@ type Server struct {
 	advisorySwarm            *swarmTracker
 	attackWave               *attackWaveTracker
 	objectEnum               *objectEnumTracker
+	objectEnumHourly         *objectEnumTracker // nil unless object_enumeration.credential_ids_per_hour is set
 	ja4Campaign              *ja4CampaignTracker
 	ja4IPMutations           *ja4IPMutationStore
 	nearMissGateMu           sync.Mutex
@@ -872,6 +873,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	}
 	if pol.ObjectEnumeration.Enabled {
 		s.objectEnum = newObjectEnumTracker(pol.ObjectEnumeration, pol.Routing.APIPrefixes)
+		s.objectEnumHourly = newHourlyEnumTracker(pol.ObjectEnumeration, pol.Routing.APIPrefixes)
 	}
 	s.decisions = NewDecisionStore(s.redis, s.redisPrefix, cfg.DecisionTTL)
 	shieldPrefix := s.redisPrefix
