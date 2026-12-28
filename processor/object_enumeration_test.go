@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"bytes"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -401,7 +402,7 @@ func TestObjectEnumerationSharedCount(t *testing.T) {
 
 	const hourlyLimit = 6
 
-	startReplica := func(t *testing.T, addr string) *Server {
+	startReplica := func(t *testing.T, addr string, logs slog.Handler) *Server {
 		t.Helper()
 		pol, err := ParsePolicyBytes([]byte(`
 name: shared-idor-site
@@ -422,7 +423,7 @@ object_enumeration:
 `))
 		require.NoError(t, err)
 
-		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow, RedisAddr: addr})
+		srv := NewServer(pol, slog.New(logs), Options{Mode: ModeShadow, RedisAddr: addr})
 		t.Cleanup(func() { _ = srv.Close() })
 		warmStubRedis(t, srv)
 
@@ -448,7 +449,7 @@ object_enumeration:
 		t.Parallel()
 
 		stub := startAttackWaveRESP2Stub(t)
-		repA, repB := startReplica(t, stub.addr), startReplica(t, stub.addr)
+		repA, repB := startReplica(t, stub.addr, slog.DiscardHandler), startReplica(t, stub.addr, slog.DiscardHandler)
 
 		var credential string
 		for i := range hourlyLimit / 2 {
@@ -492,7 +493,7 @@ object_enumeration:
 
 		stub := startAttackWaveRESP2Stub(t)
 		stub.failWrites.Store(true)
-		srv := startReplica(t, stub.addr)
+		srv := startReplica(t, stub.addr, slog.DiscardHandler)
 
 		var credential string
 		for i := range hourlyLimit {
@@ -500,6 +501,49 @@ object_enumeration:
 		}
 		require.Eventually(t, func() bool { return isCut(srv, credential) }, wait, tick)
 		assert.Positive(t, srv.hourlyEnum.droppedReads())
+	})
+
+	t.Run("a replica cuts off even when another one has reported the token", func(t *testing.T) {
+		t.Parallel()
+
+		stub := startAttackWaveRESP2Stub(t)
+		srv := startReplica(t, stub.addr, slog.DiscardHandler)
+		credential := read(srv, 1000)
+
+		// The other replica may only observe, or its cut-off may never have reached Valkey.
+		tmpl, _, ok := extractObjectEnumTemplate("/api/v1/invoices/1000")
+		require.True(t, ok)
+		reported := srv.hourlyEnum.alertPrefix + credential + ":" + srv.enumTemplateHash(tmpl)
+		require.NoError(t, srv.redis.client.Set(t.Context(), reported, "1", time.Minute).Err())
+
+		for i := range hourlyLimit - 1 {
+			read(srv, 2000+i)
+		}
+		require.Eventually(t, func() bool { return isCut(srv, credential) }, wait, tick)
+	})
+
+	t.Run("the log names the configured route and never the path", func(t *testing.T) {
+		t.Parallel()
+
+		var logs bytes.Buffer
+		stub := startAttackWaveRESP2Stub(t)
+		srv := startReplica(t, stub.addr, slog.NewJSONHandler(&logs, nil))
+
+		for i := range hourlyLimit {
+			rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", 1000+i), hdrs, true)
+			rc.ProtectedRoute = "/api/v1/invoices/{id}"
+			srv.evaluateObjectEnumerationResponse(rc, http.StatusOK, time.Now())
+		}
+		require.NoError(t, srv.Close()) // finishes the queued reads
+
+		var events []string
+		for line := range strings.Lines(logs.String()) {
+			if strings.Contains(line, "object_enumeration_detected") {
+				events = append(events, line)
+			}
+		}
+		require.Len(t, events, 1)
+		assert.Contains(t, events[0], `"http.path":"/api/v1/invoices/{id}"`)
 	})
 
 	t.Run("a flood of tokens cannot fill Valkey", func(t *testing.T) {

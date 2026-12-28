@@ -33,11 +33,13 @@ type hourlyEnumRead struct {
 	localFired bool // this replica reached the limit by its own count
 	localCount int
 
-	mode      Mode
-	actor     ActorVerdict
-	host      string
-	path      string
-	userAgent string
+	mode           Mode
+	actor          ActorVerdict
+	host           string
+	path           string
+	protectedRoute string             // logged instead of path when set, because a path can hold personal data
+	entityRoute    *entityRouteConfig // same
+	userAgent      string
 }
 
 func (r hourlyEnumRead) key() string { return r.credential + ":" + r.tmplHash }
@@ -45,7 +47,7 @@ func (r hourlyEnumRead) key() string { return r.credential + ":" + r.tmplHash }
 // hourlyEnumMirror adds up credential_ids_per_hour over all replicas in Valkey.
 //
 //	replica A --reads--> queue --batch--> sorted set per (credential, route) --count--> limit reached?
-//	replica B --reads--> queue --batch-->            (last hour only)                   one replica acts
+//	replica B --reads--> queue --batch-->            (last hour only)                   cut off, one logs
 //
 // Requests only enqueue and never wait for Valkey. When Valkey cannot answer, the replica's own
 // count decides instead.
@@ -55,7 +57,8 @@ type hourlyEnumMirror struct {
 	alertPrefix string
 	limit       int
 	cooldown    time.Duration
-	onLimit     func(r hourlyEnumRead, count int)
+	enforce     func(r hourlyEnumRead) DecisionAction
+	report      func(r hourlyEnumRead, count int, action DecisionAction)
 
 	queue   chan hourlyEnumRead
 	closeMu sync.RWMutex
@@ -74,7 +77,8 @@ func newHourlyEnumMirror(
 	rm *RedisMirror,
 	prefix string,
 	cfg ObjectEnumerationConfig,
-	onLimit func(r hourlyEnumRead, count int),
+	enforce func(r hourlyEnumRead) DecisionAction,
+	report func(r hourlyEnumRead, count int, action DecisionAction),
 ) *hourlyEnumMirror {
 	if !rm.Enabled() || !cfg.Enabled || cfg.CredentialIDsPerHour == 0 {
 		return nil
@@ -86,7 +90,8 @@ func newHourlyEnumMirror(
 		alertPrefix: prefix + "oe:a:",
 		limit:       cfg.CredentialIDsPerHour,
 		cooldown:    min(cfg.effectiveTTL(), objectEnumHourSec*time.Second),
-		onLimit:     onLimit,
+		enforce:     enforce,
+		report:      report,
 		queue:       make(chan hourlyEnumRead, enumMirrorQueue),
 		tracked:     make(map[string]int64),
 	}
@@ -193,7 +198,7 @@ func (m *hourlyEnumMirror) flush(batch []hourlyEnumRead) {
 		m.actLocally(r)
 	}
 
-	m.claim(ctx, reached, reachedCounts)
+	m.act(ctx, reached, reachedCounts)
 }
 
 // count adds each read to its sorted set and returns how many distinct IDs the last hour holds.
@@ -231,11 +236,17 @@ func (m *hourlyEnumMirror) count(ctx context.Context, reads []hourlyEnumRead) ([
 	return counts, nil
 }
 
-// claim lets one replica act per credential and route until the cooldown ends, so a token over the
-// limit is reported once and not on every read.
-func (m *hourlyEnumMirror) claim(ctx context.Context, reads []hourlyEnumRead, counts []int) {
+// act cuts off credentials that reached the shared limit. Every replica that sees the limit enforces
+// it, because the one that saw it first may only observe or lose its connection. The claim only picks
+// who reports it, so a token over the limit is logged once per cooldown and not on every read.
+func (m *hourlyEnumMirror) act(ctx context.Context, reads []hourlyEnumRead, counts []int) {
 	if len(reads) == 0 {
 		return
+	}
+
+	actions := make([]DecisionAction, len(reads))
+	for i, r := range reads {
+		actions[i] = m.enforce(r)
 	}
 
 	pipe := m.redis.client.Pipeline()
@@ -250,12 +261,9 @@ func (m *hourlyEnumMirror) claim(ctx context.Context, reads []hourlyEnumRead, co
 	m.redis.recordErr("object_enum_claim", err)
 
 	for i, r := range reads {
-		if cmds[i].Err() != nil {
-			m.actLocally(r)
-			continue
-		}
-		if cmds[i].Val() {
-			m.onLimit(r, counts[i])
+		// Without an answer, a second log line is better than none.
+		if cmds[i].Err() != nil || cmds[i].Val() {
+			m.report(r, counts[i], actions[i])
 		}
 	}
 }
@@ -270,12 +278,13 @@ func (m *hourlyEnumMirror) decideLocally(reads []hourlyEnumRead) {
 
 func (m *hourlyEnumMirror) actLocally(r hourlyEnumRead) {
 	if r.localFired {
-		m.onLimit(r, r.localCount)
+		m.report(r, r.localCount, m.enforce(r))
 	}
 }
 
 // admit caps how many counts this replica keeps in Valkey, because a client can send a new made-up
-// token with every request to a public route.
+// token with every request to a public route. While the table is full, tokens it does not know are
+// counted per replica, and the object_enum drop counter goes up.
 func (m *hourlyEnumMirror) admit(key string, nowMs int64) bool {
 	if _, ok := m.tracked[key]; !ok && len(m.tracked) >= maxTrackedObjectEnumKeys {
 		if nowMs < m.nextSweepMs {
@@ -295,7 +304,7 @@ func (m *hourlyEnumMirror) admit(key string, nowMs int64) bool {
 }
 
 // recordHourlyRead counts a read against credential_ids_per_hour. It reports a hit only when this
-// replica decides alone. With Valkey the worker decides, and calls handleHourlyLimit.
+// replica decides alone. With Valkey the worker decides.
 func (s *Server) recordHourlyRead(rc *RequestContext, tmpl string, idHash uint64, nowMs int64) (fired bool, count int) {
 	if s.objectEnumHourly == nil {
 		return false, 0
@@ -318,21 +327,30 @@ func (s *Server) recordHourlyRead(rc *RequestContext, tmpl string, idHash uint64
 		host:       cmp.Or(rc.Headers[":authority"], rc.Headers["host"]),
 		path:       rc.Path,
 		userAgent:  rc.Headers["user-agent"],
+
+		protectedRoute: rc.ProtectedRoute,
+		entityRoute:    rc.EntityRoute,
 	})
 
 	return fired && !queued, count
 }
 
-// handleHourlyLimit cuts off and logs a credential that reached the hourly limit over all replicas.
-// The request is long gone, so it logs from the fields the read carried.
-func (s *Server) handleHourlyLimit(r hourlyEnumRead, count int) {
+// enforceHourly cuts off a credential that reached the hourly limit.
+func (s *Server) enforceHourly(r hourlyEnumRead) DecisionAction {
+	return s.enforceEnum(ScopeCredential, r.credential, r.mode, r.actor.Class, time.Now())
+}
+
+// reportHourly logs a credential that reached the hourly limit. The request is long gone, so it logs
+// from the fields the read carried.
+func (s *Server) reportHourly(r hourlyEnumRead, count int, action DecisionAction) {
 	s.metrics.incSignal("object_enumeration")
-	action := s.enforceEnum(ScopeCredential, r.credential, r.mode, r.actor.Class, time.Now())
 
 	rc := &RequestContext{
 		Mode:           r.mode,
 		Method:         http.MethodGet,
 		Path:           r.path,
+		ProtectedRoute: r.protectedRoute,
+		EntityRoute:    r.entityRoute,
 		CredentialHash: r.credential,
 		Actor:          r.actor,
 		Headers:        map[string]string{":authority": r.host, "user-agent": r.userAgent},

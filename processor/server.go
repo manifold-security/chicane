@@ -855,7 +855,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 				s.handleAsyncAttackWaveLocalFallback,
 			))
 			s.attackerIntel.mirror = newValkeyIntelMirror(s.redis, swarmPrefix, saltBytes, logger)
-			s.hourlyEnum = newHourlyEnumMirror(s.redis, swarmPrefix, pol.ObjectEnumeration, s.handleHourlyLimit)
+			s.hourlyEnum = newHourlyEnumMirror(s.redis, swarmPrefix, pol.ObjectEnumeration, s.enforceHourly, s.reportHourly)
 		}
 	}
 	if pol.EntityGraph.Enabled {
