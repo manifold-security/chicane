@@ -412,6 +412,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.BodyMalformedForm = false
 	rc.UploadFilenames = nil
 	rc.UploadSuspicious = false
+	rc.UploadObserveOnly = false
 	rc.UploadReason = ""
 	rc.SSRFSuspicious = false
 	rc.SSRFObserveOnly = false
@@ -432,6 +433,13 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			rc.UploadSuspicious = up.suspicious
 			rc.UploadReason = up.reason
 		}
+		if !rc.UploadSuspicious {
+			if osProbe := inspectWebshellOSProbeBody(rc.Headers["content-type"], rc.BodyMap, rc.BodyParsed, rc.RawBody); osProbe.matched {
+				rc.UploadSuspicious = true
+				rc.UploadObserveOnly = osProbe.observeOnly
+				rc.UploadReason = "webshell_os_probe"
+			}
+		}
 		if rc.BodyParsed && len(rc.BodyMap) > 0 {
 			ssrf := inspectBodyMapForSSRF(rc.BodyMap)
 			rc.SSRFScanTruncated = ssrf.truncated
@@ -446,8 +454,8 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 
 	// Non-protected tracked actions run in Envoy STREAMED body mode so large uploads never hit
 	// Envoy's request buffer cap. Extract JSON entities for the universal entity graph, check
-	// canary token replays, and record SSRF telemetry/session taint for subsequent requests
-	// without attempting to block or shadow an already-streamed current request.
+	// canary token replays, and record upload/SSRF telemetry and session taint for subsequent
+	// requests without attempting to block or shadow an already-streamed current request.
 	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending {
 		if rc.KYABodySHA256 == "" && s.canaryReplayStage != nil {
 			_ = s.canaryReplayStage.OnRequestBody(rc)
@@ -456,8 +464,14 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				return s.shadowStage.OnRequestBody(rc)
 			}
 		}
+		if rc.KYABodySHA256 == "" && s.uploadProbeStage != nil {
+			s.uploadProbeStage.recordTrackedBody(rc)
+		}
 		if rc.KYABodySHA256 == "" && s.ssrfProbeStage != nil {
 			s.ssrfProbeStage.recordTrackedBody(rc)
+		}
+		if rc.KYABodySHA256 == "" && s.webAttackVelocityStage != nil {
+			s.webAttackVelocityStage.recordTrackedBody(rc)
 		}
 		if rc.EntityRoute != nil && s.entityGraphStage != nil {
 			_ = s.entityGraphStage.OnRequestBody(rc)
@@ -493,8 +507,14 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 					return dec
 				}
 			}
+			if s.uploadProbeStage != nil {
+				s.uploadProbeStage.recordTrackedBody(rc)
+			}
 			if s.ssrfProbeStage != nil {
 				s.ssrfProbeStage.recordTrackedBody(rc)
+			}
+			if s.webAttackVelocityStage != nil {
+				s.webAttackVelocityStage.recordTrackedBody(rc)
 			}
 			rc.IsProtected = false
 			rc.EntityRoute = nil

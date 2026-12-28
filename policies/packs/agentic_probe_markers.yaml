@@ -97,4 +97,4 @@ rules:
     taint_ip: true
     when: >-
       path.size() <= 512 &&
-      path.lowerAscii().matches(".*/(i[0-9]{3,6}([a-z_][a-z0-9_-]{0,24})?|zz[0-9]{4,5}[a-z0-9_-]{0,16})\\.(aspx?|ashx|jspx?|php|phtml|sh|py|cgi)$")
+      path.lowerAscii().matches(".*/(i[0-9]{3,5}\\.(aspx?|ashx|jspx?|php|phtml)|(i[0-9]{5,6}([a-z_][a-z0-9_-]{0,24})?|zz[0-9]{4,5}[a-z0-9_-]{0,16})\\.(aspx?|ashx|jspx?|php|phtml|sh|py|cgi))$")

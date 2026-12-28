@@ -1,13 +1,20 @@
 package processor
 
 import (
+	"bytes"
+	"cmp"
+	"encoding/base64"
 	"encoding/binary"
+	"encoding/json"
 	"hash/fnv"
+	"log/slog"
 	"math/bits"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/hashicorp/golang-lru/v2/simplelru"
@@ -865,4 +872,631 @@ func (c *credentialIPStore) ObserveConfirmed(credHash, ipHash string, nowNano in
 		}
 	}
 	return justTriggered, justTriggered, len(ent.ips)
+}
+
+// Multi-class web attack velocity bitmask indices and thresholds.
+// Tracks rapid pivoting across >= 3 distinct web vulnerability classes within 60 seconds,
+// catching autonomous offensive agents even when static User-Agents, headers, and probe
+// markers are stripped.
+const (
+	webAttackClassLFI uint8 = 1 << iota
+	webAttackClassSQLi
+	webAttackClassSSRF
+	webAttackClassCMDi
+	webAttackClassXSS
+	webAttackClassSSTI
+	webAttackClassUnsignedJWT
+
+	numWebAttackClasses          = 7
+	multiClassWebAttackThreshold = 3
+	multiClassWebAttackWindow    = 60 * time.Second
+	maxWebAttackClassTrackerCap  = 4096
+	maxWebAttackScanBytes        = 8192
+	maxWebAttackAuthHeaderBytes  = 2048
+	maxWebAttackBodyValues       = 64
+	maxWebAttackBodyDepth        = 6
+	maxWebAttackJWTCandidates    = 16
+	maxWebAttackJWTHeaderBytes   = 512
+)
+
+var (
+	webAttackLFINeedles = [...]string{
+		"../../", "..\\..\\",
+		"%2e%2e%2f%2e%2e", "%2e%2e/%2e%2e", "..%2f..%2f",
+		"%2e%2e%5c%2e%2e", "..%5c..%5c", "%252e%252e",
+		"etc/passwd", "etc/shadow", "/proc/self/environ",
+		"windows/win.ini", "php://filter", "php://input", "file:///etc/",
+	}
+	webAttackSQLiNeedles = [...]string{
+		"union select ", "union all select ", "union+select+", "union%20select%20", "union/**/select",
+		"information_schema",
+		"' or '1'='1", "' or 1=1", `" or "1"="1`, `" or 1=1`,
+		"' or true--", "or 1=1--", "or 1=1#",
+		"' waitfor delay", "waitfor delay '", "pg_sleep(",
+		"' and sleep(", ") and sleep(", "or sleep(",
+		"benchmark(", "extractvalue(", "updatexml(", "load_file(", "into outfile", "sqlite_master",
+	}
+	webAttackCMDiNeedles = [...]string{
+		";whoami", "; whoami", "|whoami", "| whoami", "&&whoami", "&& whoami", "$(whoami)", "`whoami`",
+		"$(id)", "`id`",
+		";cat /etc/", "|cat /etc/", "$(cat /etc/", "`cat /etc/",
+		";uname -a", "; uname -a", "| uname -a", "$(uname",
+		"/bin/sh", "/bin/bash", "cmd.exe /c", "powershell -enc", "powershell -nop",
+		"; sleep ", "| sleep ", "$(sleep ", "&& sleep ",
+		"; curl http", "| curl http", "$(curl ", "; wget http", "$(wget ",
+	}
+	webAttackXSSNeedles = [...]string{
+		"<script", "%3cscript", "</script>",
+		"javascript:alert", "javascript:confirm", "javascript:prompt",
+		"onerror=", "onload=", "onfocus=", "onmouseover=",
+		"<svg/onload", "<svg onload", "<img src=x",
+		"document.cookie", "alert(1)", "prompt(1)", "confirm(1)",
+	}
+	webAttackSSTINeedles = [...]string{
+		"{{7*7}}", "{{7*'7'}}", "${7*7}", "<%= 7*7 %>", "<%=7*7%>", "#{7*7}", "*{7*7}",
+		"{{config.items", "{{self.__init__", "{{''.__class__", `{{"".__class__`,
+		"lipsum.__globals__", "cycler.__init__", "__mro__", "__subclasses__",
+		"freemarker.template.utility.execute", "java.lang.runtime",
+	}
+)
+
+func containsAnyString(s string, needles []string) bool {
+	for _, n := range needles {
+		if strings.Contains(s, n) {
+			return true
+		}
+	}
+	return false
+}
+
+func isBase64URLChar(b byte) bool {
+	return (b >= 'A' && b <= 'Z') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= '0' && b <= '9') ||
+		b == '-' || b == '_'
+}
+
+// hasUnsecuredAlgNoneJWT reports whether s contains a compact JWS/JWT candidate
+// ("<b64url-header>.<b64url-payload>.<sig>") whose base64url-decoded protected JSON header
+// declares "alg": "none" (case-insensitive, supporting arbitrary key order and JSON whitespace).
+// Decoding the protected header prevents signed JWT payloads from causing false positives.
+func hasUnsecuredAlgNoneJWT(s string) bool {
+	if len(s) < 12 || !strings.ContainsRune(s, '.') {
+		return false
+	}
+	candidates := 0
+	n := len(s)
+	for i := 0; i < n && candidates < maxWebAttackJWTCandidates; {
+		for i < n && !isBase64URLChar(s[i]) {
+			i++
+		}
+		if i >= n {
+			break
+		}
+		start := i
+		dots := 0
+		firstDot := -1
+		secondDot := -1
+		for i < n && (isBase64URLChar(s[i]) || s[i] == '.') {
+			if s[i] == '.' {
+				dots++
+				switch dots {
+				case 1:
+					firstDot = i
+				case 2:
+					secondDot = i
+				}
+			}
+			i++
+		}
+		if dots != 2 || firstDot <= start || secondDot <= firstDot+1 {
+			continue
+		}
+		hdrEnc := s[start:firstDot]
+		if len(hdrEnc) < 12 || len(hdrEnc) > maxWebAttackJWTHeaderBytes {
+			continue
+		}
+		candidates++
+		decoded, err := base64.RawURLEncoding.DecodeString(hdrEnc)
+		if err != nil {
+			continue
+		}
+		trimmed := bytes.TrimSpace(decoded)
+		if len(trimmed) < 10 || trimmed[0] != '{' {
+			continue
+		}
+		var hdr struct {
+			Alg string `json:"alg"`
+		}
+		if json.Unmarshal(trimmed, &hdr) == nil && strings.EqualFold(hdr.Alg, "none") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyLoweredWebAttackText(low string) uint8 {
+	if low == "" {
+		return 0
+	}
+	var mask uint8
+	if containsAnyString(low, webAttackLFINeedles[:]) {
+		mask |= webAttackClassLFI
+	}
+	if containsAnyString(low, webAttackSQLiNeedles[:]) {
+		mask |= webAttackClassSQLi
+	}
+	if containsAnyString(low, webAttackCMDiNeedles[:]) {
+		mask |= webAttackClassCMDi
+	}
+	if containsAnyString(low, webAttackXSSNeedles[:]) {
+		mask |= webAttackClassXSS
+	}
+	if containsAnyString(low, webAttackSSTINeedles[:]) {
+		mask |= webAttackClassSSTI
+	}
+	return mask
+}
+
+// isEnforcedSSRFURLValue evaluates a single candidate URL string using Chicane's URL-aware
+// SSRF classifier plus strict parsed-host loopback and non-HTTP scheme checks (gopher/dict),
+// explicitly honoring observe-only verdicts (e.g. kubelet/tunnels) and rejecting lookalike
+// subdomains such as http://127.0.0.1.example.com/.
+func isEnforcedSSRFURLValue(candidate string) bool {
+	trimmed := strings.TrimSpace(candidate)
+	if trimmed == "" || len(trimmed) > maxSSRFValueLen {
+		return false
+	}
+	if info := inspectSSRFURL(trimmed); info.suspicious {
+		return !info.observeOnly
+	}
+	low := strings.ToLower(trimmed)
+	if strings.HasPrefix(low, "http%3a%2f%2f") || strings.HasPrefix(low, "https%3a%2f%2f") ||
+		strings.HasPrefix(low, "gopher%3a%2f%2f") || strings.HasPrefix(low, "dict%3a%2f%2f") {
+		if unescaped, err := url.QueryUnescape(trimmed); err == nil {
+			trimmed = strings.TrimSpace(unescaped)
+		}
+	}
+	if strings.ContainsAny(trimmed, " \t\r\n") {
+		return false
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u == nil || u.Host == "" {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme == "gopher" || scheme == "dict" {
+		return true
+	}
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host, _ := normalizeRawHostLabel(u.Hostname())
+	if host == "" {
+		return false
+	}
+	if addr, _, ok := normalizeIPHost(host); ok {
+		return addr.IsLoopback() || addr.IsUnspecified()
+	}
+	return false
+}
+
+// hasEnforcedQuerySSRF checks bounded query parameter values in rawQuery for URL-parsed
+// high-confidence SSRF targets without matching substring lookalike hosts.
+func hasEnforcedQuerySSRF(rawQuery string) bool {
+	if rawQuery == "" {
+		return false
+	}
+	checked := 0
+	for part := range strings.SplitSeq(rawQuery, "&") {
+		if checked >= 32 {
+			break
+		}
+		_, val, hasEq := strings.Cut(part, "=")
+		if !hasEq || val == "" {
+			continue
+		}
+		checked++
+		if isEnforcedSSRFURLValue(val) {
+			return true
+		}
+		if strings.ContainsAny(val, "%+") {
+			if isEnforcedSSRFURLValue(tolerantQueryUnescape(val)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// classifyWebAttackClasses classifies bounded HTTP request target and Authorization header
+// inputs into the 7-bit web attack class bitmask.
+func classifyWebAttackClasses(rawPath, authHeader string) uint8 {
+	var mask uint8
+	if len(authHeader) > 0 && len(authHeader) <= maxWebAttackAuthHeaderBytes && hasUnsecuredAlgNoneJWT(authHeader) {
+		mask |= webAttackClassUnsignedJWT
+	}
+	if rawPath == "" {
+		return mask
+	}
+	bounded := rawPath
+	if len(bounded) > maxWebAttackScanBytes {
+		bounded = bounded[:maxWebAttackScanBytes]
+	}
+	if hasUnsecuredAlgNoneJWT(bounded) {
+		mask |= webAttackClassUnsignedJWT
+	}
+	if hasOSProbeTokenString(bounded) {
+		mask |= webAttackClassCMDi
+	}
+	mask |= classifyLoweredWebAttackText(strings.ToLower(bounded))
+
+	if _, rawQ, hasQ := strings.Cut(bounded, "?"); hasQ {
+		if hasEnforcedQuerySSRF(rawQ) {
+			mask |= webAttackClassSSRF
+		}
+		if strings.ContainsAny(rawQ, "%+") {
+			decQ := tolerantQueryUnescape(rawQ)
+			if hasUnsecuredAlgNoneJWT(decQ) {
+				mask |= webAttackClassUnsignedJWT
+			}
+			if hasOSProbeTokenString(decQ) {
+				mask |= webAttackClassCMDi
+			}
+			mask |= classifyLoweredWebAttackText(strings.ToLower(decQ))
+		}
+	}
+	return mask
+}
+
+// classifyWebAttackBodyMap classifies bounded string field values inside a parsed JSON or
+// form-urlencoded request body map, excluding opaque multipart file uploads. SSRF is supplied
+// exclusively by inspectBodyMapForSSRF so observe-only SSRF verdicts are preserved per URL.
+func classifyWebAttackBodyMap(bodyMap map[string]any) uint8 {
+	if len(bodyMap) == 0 {
+		return 0
+	}
+	type walkFrame struct {
+		key   string
+		val   any
+		depth int
+	}
+	keys := make([]string, 0, len(bodyMap))
+	for k := range bodyMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	queue := make([]walkFrame, 0, len(keys))
+	for _, k := range keys {
+		queue = append(queue, walkFrame{key: k, val: bodyMap[k], depth: 0})
+	}
+	var mask uint8
+	for head := 0; head < len(queue) && head < maxWebAttackBodyValues; head++ {
+		frame := queue[head]
+		switch typed := frame.val.(type) {
+		case string:
+			if typed == "" {
+				continue
+			}
+			val := typed
+			if len(val) > maxWebAttackScanBytes {
+				val = val[:maxWebAttackScanBytes]
+			}
+			if hasUnsecuredAlgNoneJWT(val) {
+				mask |= webAttackClassUnsignedJWT
+			}
+			if hasOSProbeShellInvocation(val) {
+				mask |= webAttackClassCMDi
+			}
+			mask |= classifyLoweredWebAttackText(strings.ToLower(val))
+		case []string:
+			if frame.depth < maxWebAttackBodyDepth {
+				for _, item := range typed {
+					if len(queue) >= maxWebAttackBodyValues {
+						break
+					}
+					queue = append(queue, walkFrame{key: frame.key, val: item, depth: frame.depth + 1})
+				}
+			}
+		case []any:
+			if frame.depth < maxWebAttackBodyDepth {
+				for _, item := range typed {
+					if len(queue) >= maxWebAttackBodyValues {
+						break
+					}
+					queue = append(queue, walkFrame{key: frame.key, val: item, depth: frame.depth + 1})
+				}
+			}
+		case map[string]any:
+			if frame.depth < maxWebAttackBodyDepth {
+				subKeys := make([]string, 0, len(typed))
+				for k := range typed {
+					subKeys = append(subKeys, k)
+				}
+				slices.Sort(subKeys)
+				for _, k := range subKeys {
+					if len(queue) >= maxWebAttackBodyValues {
+						break
+					}
+					queue = append(queue, walkFrame{key: k, val: typed[k], depth: frame.depth + 1})
+				}
+			}
+		}
+	}
+	return mask
+}
+
+func webAttackClassNames(mask uint8) []string {
+	if mask == 0 {
+		return nil
+	}
+	names := make([]string, 0, numWebAttackClasses)
+	if mask&webAttackClassLFI != 0 {
+		names = append(names, "lfi")
+	}
+	if mask&webAttackClassSQLi != 0 {
+		names = append(names, "sqli")
+	}
+	if mask&webAttackClassSSRF != 0 {
+		names = append(names, "ssrf")
+	}
+	if mask&webAttackClassCMDi != 0 {
+		names = append(names, "cmdi")
+	}
+	if mask&webAttackClassXSS != 0 {
+		names = append(names, "xss")
+	}
+	if mask&webAttackClassSSTI != 0 {
+		names = append(names, "ssti")
+	}
+	if mask&webAttackClassUnsignedJWT != 0 {
+		names = append(names, "unsigned_jwt")
+	}
+	return names
+}
+
+type webAttackClassEntry struct {
+	lastSeen [numWebAttackClasses]int64
+}
+
+type webAttackClassStore struct {
+	mu         sync.RWMutex
+	hasEntries atomic.Bool
+	entries    *simplelru.LRU[string, webAttackClassEntry]
+	ttl        time.Duration
+}
+
+func newWebAttackClassStore(capSize int, ttl time.Duration) *webAttackClassStore {
+	entries, err := simplelru.NewLRU[string, webAttackClassEntry](capSize, nil)
+	if err != nil {
+		panic("newWebAttackClassStore: " + err.Error())
+	}
+	return &webAttackClassStore{entries: entries, ttl: ttl}
+}
+
+func (w *webAttackClassStore) Record(key string, classMask uint8, nowNano int64) (activeCount int, activeMask uint8) {
+	if w == nil || key == "" || classMask == 0 {
+		return 0, 0
+	}
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	ent, _ := w.entries.Get(key)
+	evalNow := nowNano
+	for i := range numWebAttackClasses {
+		if classMask&(uint8(1)<<i) != 0 && nowNano > ent.lastSeen[i] {
+			ent.lastSeen[i] = nowNano
+		}
+		if ent.lastSeen[i] > evalNow {
+			evalNow = ent.lastSeen[i]
+		}
+	}
+	cutoff := evalNow - w.ttl.Nanoseconds()
+	for i := range numWebAttackClasses {
+		if ent.lastSeen[i] > 0 && ent.lastSeen[i] >= cutoff {
+			activeMask |= uint8(1) << i
+		} else {
+			ent.lastSeen[i] = 0
+		}
+	}
+	w.entries.Add(key, ent)
+	w.hasEntries.Store(true)
+	return bits.OnesCount8(activeMask), activeMask
+}
+
+func (w *webAttackClassStore) ActiveCount(key string, nowNano int64) int {
+	if w == nil || key == "" || !w.hasEntries.Load() {
+		return 0
+	}
+	w.mu.RLock()
+	ent, ok := w.entries.Peek(key)
+	w.mu.RUnlock()
+	if !ok {
+		return 0
+	}
+	evalNow := nowNano
+	for i := range numWebAttackClasses {
+		if ent.lastSeen[i] > evalNow {
+			evalNow = ent.lastSeen[i]
+		}
+	}
+	cutoff := evalNow - w.ttl.Nanoseconds()
+	var activeMask uint8
+	for i := range numWebAttackClasses {
+		if ent.lastSeen[i] > 0 && ent.lastSeen[i] >= cutoff {
+			activeMask |= uint8(1) << i
+		}
+	}
+	return bits.OnesCount8(activeMask)
+}
+
+// webAttackCallerKey scopes velocity tracking by (cookie-bound session, host) so distinct
+// cookie-bound users behind a shared NAT never pollute each other, falling back to (IP, host)
+// for cookieless callers and (session, host) when no client IP is available.
+func (s *Server) webAttackCallerKey(rc *RequestContext) string {
+	if s == nil || rc == nil {
+		return ""
+	}
+	hostKey := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+	if rc.SessionCookieBound && rc.SessionHash != "" {
+		return "sess:" + rc.SessionHash + "|" + hostKey
+	}
+	if clientIP := s.clientIPForContext(rc); clientIP != "" {
+		if ipHash := s.HashIPForDecision(clientIP); ipHash != "" {
+			return "ip:" + ipHash + "|" + hostKey
+		}
+	}
+	if rc.SessionHash != "" {
+		return "sess:" + rc.SessionHash + "|" + hostKey
+	}
+	return ""
+}
+
+func (s *Server) webAttackVelocityEligible(rc *RequestContext) bool {
+	if s == nil || rc == nil || s.webAttackClasses == nil {
+		return false
+	}
+	return !rc.IsStatic && !rc.KYAVerified && !rc.ScannerAllowlisted && !rc.MonitorBypassed && !rc.BypassFurther &&
+		!s.isAuthorizedScanner(rc) && !s.isMonitorBypassEligible(rc) &&
+		!isCrossOriginRequest(rc) && !isSameOriginSubresourceEmbed(rc)
+}
+
+func (s *Server) applyWebAttackClasses(rc *RequestContext, classMask uint8) {
+	attackKey := s.webAttackCallerKey(rc)
+	if attackKey == "" {
+		return
+	}
+	nowNano := rc.RequestArrivedAt.UnixNano()
+	if rc.RequestArrivedAt.IsZero() {
+		nowNano = time.Now().UnixNano()
+	}
+	var (
+		cnt        int
+		activeMask uint8
+	)
+	if classMask != 0 {
+		cnt, activeMask = s.webAttackClasses.Record(attackKey, classMask, nowNano)
+	} else if rc.SessionCookieBound {
+		// Only carry prior velocity counts onto clean follow-up requests when bound to a
+		// session cookie; cookieless IP-only history requires corroborating evidence on the
+		// current request so clean callers behind a shared NAT are never affected.
+		cnt = s.webAttackClasses.ActiveCount(attackKey, nowNano)
+	} else {
+		return
+	}
+	prevFlagged := rc.MultiClassWebAttackFlagged
+	rc.WebAttackClassCount = cnt
+	rc.MultiClassWebAttackFlagged = cnt >= multiClassWebAttackThreshold
+	if !rc.MultiClassWebAttackFlagged {
+		return
+	}
+	// Apply multi_class_web_attack strictly per-host onto RequestContext's medium-signal
+	// aggregate so a caller flagged on one virtual host cannot elevate several_signs on another.
+	prevSeveral := rc.SeveralSignsFlagged
+	if !prevFlagged {
+		rc.MediumSignalCount++
+	}
+	if rc.MediumSignalCount >= severalSignsThreshold {
+		rc.SeveralSignsFlagged = true
+	}
+	if classMask == 0 || rc.Telemetry == nil {
+		return
+	}
+	nowSec := float64(nowNano) / 1e9
+	var (
+		first          bool
+		activeMedNames []string
+	)
+	if rc.SessionHash == "" {
+		first, _, _ = rc.Telemetry.recordMediumSignal(mediumSignalMultiClassWebAttack, nowSec)
+		if !prevSeveral && rc.SeveralSignsFlagged {
+			activeMedNames = rc.Telemetry.activeMediumSignalNames()
+		}
+	} else {
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.shardFor(rc.SessionHash)
+		}
+		if sh != nil {
+			sh.mu.Lock()
+			first, _, _ = rc.Telemetry.recordMediumSignal(mediumSignalMultiClassWebAttack, nowSec)
+			if !prevSeveral && rc.SeveralSignsFlagged {
+				activeMedNames = rc.Telemetry.activeMediumSignalNames()
+			}
+			sh.mu.Unlock()
+		}
+	}
+	if first {
+		s.incBehavioralSignal(mediumSignalMultiClassWebAttack.String())
+		s.logTelemetry(
+			rc,
+			"multi_class_web_attack_detected",
+			slog.Int("defense.web_attack_class_count", cnt),
+			slog.String("defense.web_attack_classes", strings.Join(webAttackClassNames(activeMask), ",")),
+		)
+	}
+	if !prevSeveral && rc.SeveralSignsFlagged && first {
+		s.incSeveralSignsAlert()
+		s.logTelemetry(
+			rc,
+			"several_signs_detected",
+			slog.String("defense.medium_signals", strings.Join(activeMedNames, ",")),
+		)
+	}
+}
+
+// WebAttackVelocityStage tracks rapid pivoting across distinct web vulnerability classes within
+// a rolling 60-second window. Running as a post-KYA, post-scanner-allowlist, pre-CEL stage
+// ensures KYA-verified or allowlisted callers never pollute velocity counters while exposing
+// host-scoped multi_class_web_attack and web_attack_class_count variables to CEL rules.
+type WebAttackVelocityStage struct{ srv *Server }
+
+func (s *WebAttackVelocityStage) Name() string { return "web_attack_velocity" }
+
+func (s *WebAttackVelocityStage) OnRequestHeaders(rc *RequestContext) Decision {
+	if s == nil || s.srv == nil || rc == nil {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.KYABodySHA256 != "" {
+		rc.webAttackHeaderDeferred = true
+		return Decision{Kind: DecisionContinue}
+	}
+	if !s.srv.webAttackVelocityEligible(rc) {
+		return Decision{Kind: DecisionContinue}
+	}
+	headerMask := classifyWebAttackClasses(rc.RawPath, rc.Headers["authorization"])
+	s.srv.applyWebAttackClasses(rc, headerMask)
+	return Decision{Kind: DecisionContinue}
+}
+
+func (s *WebAttackVelocityStage) OnRequestBody(rc *RequestContext) Decision {
+	s.evaluateBody(rc)
+	return Decision{Kind: DecisionContinue}
+}
+
+func (s *WebAttackVelocityStage) recordTrackedBody(rc *RequestContext) {
+	s.evaluateBody(rc)
+}
+
+func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
+	if s == nil || s.srv == nil || rc == nil || rc.BodyOversized || !s.srv.webAttackVelocityEligible(rc) {
+		return
+	}
+	var bodyMask uint8
+	deferred := rc.webAttackHeaderDeferred
+	if deferred {
+		rc.webAttackHeaderDeferred = false
+		bodyMask |= classifyWebAttackClasses(rc.RawPath, rc.Headers["authorization"])
+	}
+	if rc.BodyParsed && len(rc.BodyMap) > 0 {
+		bodyMask |= classifyWebAttackBodyMap(rc.BodyMap)
+	}
+	if rc.SSRFSuspicious && !rc.SSRFObserveOnly {
+		bodyMask |= webAttackClassSSRF
+	}
+	if rc.UploadSuspicious && !rc.UploadObserveOnly && rc.UploadReason == "webshell_os_probe" {
+		bodyMask |= webAttackClassCMDi
+	}
+	if bodyMask != 0 || deferred {
+		s.srv.applyWebAttackClasses(rc, bodyMask)
+	}
 }

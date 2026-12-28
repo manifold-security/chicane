@@ -529,22 +529,24 @@ type Server struct {
 	stats           Stats
 	metrics         *promMetrics
 
-	headerStages          []HeaderStage
-	bodyStages            []BodyStage
-	responseStages        []ResponseHeaderStage
-	kyaStage              *KYAStage
-	scannerAllowlistStage *ScannerAllowlistStage
-	canaryReplayStage     *CanaryReplayStage
-	decisionBusStage      *DecisionBusStage
-	routeShieldStage      *RouteShieldStage
-	decoyVHostStage       *DecoyVHostStage
-	ssrfProbeStage        *SSRFProbeStage
-	shadowStage           *ShadowRouterStage
-	urlLimitStage         *urlLimitStage
-	wasterStage           *TokenWasterStage
-	asyncStage            *AsyncDecisionStage
-	decisions             *DecisionStore
-	routeShields          *RouteShieldStore
+	headerStages           []HeaderStage
+	bodyStages             []BodyStage
+	responseStages         []ResponseHeaderStage
+	kyaStage               *KYAStage
+	scannerAllowlistStage  *ScannerAllowlistStage
+	canaryReplayStage      *CanaryReplayStage
+	decisionBusStage       *DecisionBusStage
+	routeShieldStage       *RouteShieldStage
+	decoyVHostStage        *DecoyVHostStage
+	uploadProbeStage       *UploadProbeStage
+	ssrfProbeStage         *SSRFProbeStage
+	webAttackVelocityStage *WebAttackVelocityStage
+	shadowStage            *ShadowRouterStage
+	urlLimitStage          *urlLimitStage
+	wasterStage            *TokenWasterStage
+	asyncStage             *AsyncDecisionStage
+	decisions              *DecisionStore
+	routeShields           *RouteShieldStore
 
 	// O(1) bounded LRU+TTL state tables backed by hashicorp/golang-lru/v2/simplelru (zero background goroutines).
 	shards                   *[numSessionShards]sessionShard
@@ -578,6 +580,7 @@ type Server struct {
 	ipUAFamilies             *uaFamilyStore
 	ja4UAFamilies            *uaFamilyStore
 	pageReaders              *pageReaderStore
+	webAttackClasses         *webAttackClassStore
 	credentialIPs            *credentialIPStore
 	siteLinkGraph            *siteLinkGraph
 	kyaNonces                *ttlCache[string, struct{}]
@@ -785,6 +788,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		ipUAFamilies:                newUAFamilyStore(maxUAFamilyTrackerCap, time.Hour),
 		ja4UAFamilies:               newUAFamilyStore(maxUAFamilyTrackerCap, time.Hour),
 		pageReaders:                 newPageReaderStore(maxPageReaderCap, time.Hour),
+		webAttackClasses:            newWebAttackClassStore(maxWebAttackClassTrackerCap, multiClassWebAttackWindow),
 		credentialIPs:               newCredentialIPStore(maxCredentialIPTrackerCap, credentialIPTTL),
 		siteLinkGraph:               newSiteLinkGraph(maxSiteLinkGraphEntries),
 		kyaNonces:                   mustNewTTLCache[string, struct{}](maxTrackedKYANonces, kyaNonceTTL),
@@ -971,8 +975,12 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	s.kyaStage = kyaStage
 	s.scannerAllowlistStage = scannerAllowlistStage
 	s.canaryReplayStage = canaryReplayStage
+	uploadProbeStage := &UploadProbeStage{srv: s}
+	s.uploadProbeStage = uploadProbeStage
 	ssrfProbeStage := &SSRFProbeStage{srv: s}
 	s.ssrfProbeStage = ssrfProbeStage
+	webAttackVelocityStage := &WebAttackVelocityStage{srv: s}
+	s.webAttackVelocityStage = webAttackVelocityStage
 	wmStage := &WatermarkStage{srv: s}
 	shadowStage := &ShadowRouterStage{srv: s}
 	s.shadowStage = shadowStage
@@ -1005,6 +1013,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		decisionBusStage,
 		&MonitorBypassStage{srv: s},
 		scannerAllowlistStage,
+		webAttackVelocityStage,
 	)
 	if len(pol.Rules) > 0 {
 		compiledRules, err := compileCELRules(pol.Rules)
@@ -1067,7 +1076,8 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		decisionBusStage,
 		canaryReplayStage,
 		routeShieldStage,
-		&UploadProbeStage{srv: s},
+		webAttackVelocityStage,
+		uploadProbeStage,
 		ssrfProbeStage,
 		nearMissGateStage,
 		syntheticAuthStage,

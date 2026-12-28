@@ -93,6 +93,7 @@ type RequestContext struct {
 	BodyEvaluated               bool
 	UploadFilenames             []string
 	UploadSuspicious            bool
+	UploadObserveOnly           bool
 	UploadReason                string
 	SSRFSuspicious              bool
 	SSRFObserveOnly             bool
@@ -209,6 +210,9 @@ type RequestContext struct {
 	CorrectedRetryFlagged       bool
 	CredentialNewIPFlagged      bool
 	CredentialIPCount           int
+	MultiClassWebAttackFlagged  bool
+	WebAttackClassCount         int
+	webAttackHeaderDeferred     bool
 	UAFamilyCount               int
 	DeclaredAssessment          bool
 	IPIntelMatches              []IPIntelMatch

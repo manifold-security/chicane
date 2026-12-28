@@ -139,6 +139,8 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("corrected_retry", cel.BoolType),
 		cel.Variable("credential_new_ip", cel.BoolType),
 		cel.Variable("credential_ip_count", cel.IntType),
+		cel.Variable("multi_class_web_attack", cel.BoolType),
+		cel.Variable("web_attack_class_count", cel.IntType),
 		cel.Variable("ua_family_count", cel.IntType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
@@ -434,6 +436,8 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"corrected_retry":               rc.CorrectedRetryFlagged,
 		"credential_new_ip":             rc.CredentialNewIPFlagged,
 		"credential_ip_count":           int64(rc.CredentialIPCount),
+		"multi_class_web_attack":        rc.MultiClassWebAttackFlagged,
+		"web_attack_class_count":        int64(rc.WebAttackClassCount),
 		"ua_family_count":               int64(rc.UAFamilyCount),
 	}
 }

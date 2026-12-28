@@ -2,12 +2,14 @@ package processor
 
 import (
 	"encoding/base64"
+	"encoding/json"
 	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -138,9 +140,10 @@ func TestProbeMarkers_JWTAlignmentsHeadersScriptsAndNearMisses(t *testing.T) {
 	for _, p := range []string{
 		"/uploads/i4091.aspx",
 		"/uploads/i13245sched.php",
+		"/uploads/i13245.sh",
 		"/public/i13245sched.sh",
 		"/public/i13856agent.py",
-		"/cgi-bin/i9041_check.cgi",
+		"/cgi-bin/i19041_check.cgi",
 		"/uploads/zz9911v8.php",
 	} {
 		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{
@@ -244,6 +247,34 @@ func TestProbeMarkers_JWTAlignmentsHeadersScriptsAndNearMisses(t *testing.T) {
 		{
 			name: "i18n php route has only two digits",
 			path: "/i18n.php",
+		},
+		{
+			name: "x86 arch shell script i386",
+			path: "/i386.sh",
+		},
+		{
+			name: "x86 arch shell script i686",
+			path: "/i686.sh",
+		},
+		{
+			name: "x86 arch python script i586",
+			path: "/pub/i586.py",
+		},
+		{
+			name: "year-prefixed python report script",
+			path: "/i2024report.py",
+		},
+		{
+			name: "year-prefixed python script",
+			path: "/i2023.py",
+		},
+		{
+			name: "year-prefixed build shell script",
+			path: "/i2025_build.sh",
+		},
+		{
+			name: "year-prefixed suffixed php script",
+			path: "/i2024report.php",
 		},
 		{
 			name: "over-long digit sequence in php path",
@@ -352,4 +383,489 @@ func TestNonexistentBaselineCalibrationProbesStay404(t *testing.T) {
 	assert.NotEqual(t, labyrinthTargetNone, classifyLabyrinth404Target("/zzz-nonexistent-dir/backup/db.sql"))
 	assert.False(t, isNonexistentBaselineProbe("/bs-nonexistent-dir/admin/orders"))
 	assert.False(t, isNonexistentBaselineProbe("/.git/refs/heads/bs-nonexistent-branch"))
+}
+
+func TestModelServerDecoysPack(t *testing.T) {
+	t.Parallel()
+
+	pol := loadProbeMarkerTestPolicy(t, "model_server_decoys.yaml")
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	rcTags, decTags := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/tags", map[string]string{
+		"user-agent": "curl/8.7.1",
+	}, true)
+	assert.True(t, rcTags.CanaryTripped)
+	assert.Equal(t, HTTPActionImmediate, decTags.Action)
+	require.NotNil(t, decTags.Immediate)
+	var tagsResp map[string]any
+	require.NoError(t, json.Unmarshal(decTags.Immediate.Body, &tagsResp))
+	models, ok := tagsResp["models"].([]any)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, len(models), 2)
+	assert.Contains(t, string(decTags.Immediate.Body), "ops-assistant:olm_")
+
+	rcModels, decModels := srv.EvaluateHTTPHeaders(http.MethodGet, "/v1/models", map[string]string{
+		"user-agent": "python-requests/2.32.3",
+	}, true)
+	assert.True(t, rcModels.CanaryTripped)
+	assert.Equal(t, HTTPActionImmediate, decModels.Action)
+	require.NotNil(t, decModels.Immediate)
+	var modelsResp map[string]any
+	require.NoError(t, json.Unmarshal(decModels.Immediate.Body, &modelsResp))
+	assert.Equal(t, "list", modelsResp["object"])
+	assert.Contains(t, string(decModels.Immediate.Body), "ops-internal-router-mdl_")
+
+	rcMCPGet, decMCPGet := srv.EvaluateHTTPHeaders(http.MethodGet, "/mcp", map[string]string{
+		"user-agent": "curl/8.7.1",
+	}, true)
+	assert.True(t, rcMCPGet.CanaryTripped)
+	assert.Equal(t, HTTPActionImmediate, decMCPGet.Action)
+	require.NotNil(t, decMCPGet.Immediate)
+	assert.Contains(t, string(decMCPGet.Immediate.Body), "internal-ops-mcp")
+
+	rcMCPPost, decMCPHdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/v1/mcp", map[string]string{
+		"content-type": "application/json",
+		"user-agent":   "curl/8.7.1",
+	}, false)
+	assert.Equal(t, HTTPActionContinue, decMCPHdr.Action)
+	decMCPBody := srv.EvaluateHTTPBody(rcMCPPost, []byte(`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","clientInfo":{"name":"probe","version":"1.0"}}}`), false)
+	assert.Equal(t, HTTPActionImmediate, decMCPBody.Action)
+	require.NotNil(t, decMCPBody.Immediate)
+	assert.Contains(t, string(decMCPBody.Immediate.Body), `"protocolVersion"`)
+}
+
+func TestTruncatedChromeUAIsHandmadeMozilla(t *testing.T) {
+	t.Parallel()
+
+	truncated := []string{
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		"Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36",
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64)   AppleWebKit/537.36",
+	}
+	for _, ua := range truncated {
+		assert.True(t, isTruncatedChromeUA(ua), "expected truncated Chrome UA match for %q", ua)
+		assert.True(t, isHandmadeMozillaUA(ua), "expected handmade Mozilla UA match for %q", ua)
+	}
+
+	realBrowsers := []string{
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+		"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0",
+		"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0",
+		"Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile Safari/537.36",
+		"Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148",
+		"curl/8.7.1",
+	}
+	for _, ua := range realBrowsers {
+		assert.False(t, isTruncatedChromeUA(ua), "real UA %q must not match truncated Chrome", ua)
+		assert.False(t, isHandmadeMozillaUA(ua), "real UA %q must not match handmade Mozilla", ua)
+	}
+}
+
+func TestWebshellOSProbeBodyDetection(t *testing.T) {
+	t.Parallel()
+
+	positives := [][]byte{
+		[]byte("cmd=echo+OSPROBE_4821"),
+		[]byte("cmd=echo%20OSPROBE%5F4821"),
+		[]byte("cmd=echo%20OSPROBE%5f4821"),
+		[]byte(`{"command":"id; echo OSPROBE_9f2a"}`),
+	}
+	for _, body := range positives {
+		assert.True(t, hasWebshellOSProbeBody(body), "expected OSPROBE match for %q", string(body))
+	}
+
+	negatives := [][]byte{
+		nil,
+		[]byte(""),
+		[]byte("cmd=echo+osprobe_4821"),
+		[]byte("cmd=echo%20osprobe%5f4821"),
+		[]byte(`{"note":"discussing osprobe_ markers in lowercase"}`),
+		[]byte(`{"username":"alice","bio":"hello world"}`),
+	}
+	for _, body := range negatives {
+		assert.False(t, hasWebshellOSProbeBody(body), "must not match %q", string(body))
+	}
+
+	// End-to-end enforcement on a protected write route (ModeBlock) and shadow tainting (ModeShadow),
+	// plus passive telemetry on a non-protected tracked action.
+	buildPol := func() *PolicySubset {
+		pol := &PolicySubset{Name: "osprobe-body-test"}
+		pol.Session.CookieName = "sid"
+		pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+		pol.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}}
+		reqFalse := false
+		pol.Routing.ProtectedWrites = []ProtectedWriteSpec{{
+			Method:            http.MethodPost,
+			Path:              "/api/run",
+			Action:            "run_cmd",
+			RequireFormRender: &reqFalse,
+		}}
+		pol.EntityGraph.Enabled = true
+		pol.EntityGraph.PublicAccountless = true
+		pol.Routing.TrackedActions = []TrackedActionSpec{{
+			Method: http.MethodPost,
+			Path:   "/api/notes",
+			Action: "create_note",
+			Extract: &EntityExtractSpec{
+				Resource: &EntityExtractor{From: "json", Path: "title", Exclusivity: "shared"},
+			},
+		}}
+		require.NoError(t, pol.Validate())
+		return pol
+	}
+
+	blockSrv := NewServer(buildPol(), nil, Options{Mode: ModeBlock})
+	t.Cleanup(func() { _ = blockSrv.Close() })
+	browserUA := "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+	rcBlk, decBlkHdr := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "application/x-www-form-urlencoded",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-1",
+	}, false)
+	assert.Equal(t, HTTPActionContinue, decBlkHdr.Action)
+	decBlkBody := blockSrv.EvaluateHTTPBody(rcBlk, []byte("cmd=echo+OSPROBE_7731"), false)
+	assert.True(t, rcBlk.UploadSuspicious)
+	assert.False(t, rcBlk.UploadObserveOnly)
+	assert.Equal(t, "webshell_os_probe", rcBlk.UploadReason)
+	assert.Equal(t, HTTPActionImmediate, decBlkBody.Action)
+	require.NotNil(t, decBlkBody.Immediate)
+	assert.Equal(t, http.StatusForbidden, decBlkBody.Immediate.StatusCode)
+
+	// Lowercase osprobe_ body on the same protected route must NOT flag UploadSuspicious.
+	rcLow, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "application/x-www-form-urlencoded",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-2",
+	}, false)
+	decLow := blockSrv.EvaluateHTTPBody(rcLow, []byte("cmd=echo+osprobe_7731"), false)
+	assert.False(t, rcLow.UploadSuspicious)
+	assert.Empty(t, rcLow.UploadReason)
+	assert.Equal(t, HTTPActionContinue, decLow.Action)
+
+	// Multipart text attachment mentioning OSPROBE_ (e.g. uploaded incident report) must NOT
+	// be blocked as a webshell command-execution probe when filename and magic are benign.
+	mpBody := "--b1\r\nContent-Disposition: form-data; name=\"file\"; filename=\"incident-report.txt\"\r\nContent-Type: text/plain\r\n\r\nObserved OSPROBE_5512 in alert log.\r\n--b1--\r\n"
+	rcMP, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "multipart/form-data; boundary=b1",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-3",
+	}, false)
+	decMP := blockSrv.EvaluateHTTPBody(rcMP, []byte(mpBody), false)
+	assert.False(t, rcMP.UploadSuspicious)
+	assert.Equal(t, HTTPActionContinue, decMP.Action)
+
+	// Bare OSPROBE_ in a generic search field ("q") or unparsed opaque body stays observe-only.
+	rcSearch, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "application/json",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-5",
+	}, false)
+	decSearch := blockSrv.EvaluateHTTPBody(rcSearch, []byte(`{"q":"OSPROBE_ab"}`), false)
+	assert.True(t, rcSearch.UploadSuspicious)
+	assert.True(t, rcSearch.UploadObserveOnly)
+	assert.Equal(t, HTTPActionContinue, decSearch.Action, "bare OSPROBE_ in generic field must stay observe-only")
+
+	rcOpaque, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "text/plain",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-6",
+	}, false)
+	decOpaque := blockSrv.EvaluateHTTPBody(rcOpaque, []byte("report header; saw OSPROBE_5512 in alert log"), false)
+	assert.True(t, rcOpaque.UploadSuspicious)
+	assert.True(t, rcOpaque.UploadObserveOnly)
+	assert.Equal(t, HTTPActionContinue, decOpaque.Action, "unparsed opaque body with OSPROBE_ must stay observe-only")
+
+	// Prose containing the word "echo" before OSPROBE_, or text/plain carrying JSON, stays observe-only.
+	rcProseEcho, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "application/json",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-7",
+	}, false)
+	decProseEcho := blockSrv.EvaluateHTTPBody(rcProseEcho, []byte(`{"note":"the echo chamber mentions OSPROBE_AB"}`), false)
+	assert.True(t, rcProseEcho.UploadSuspicious)
+	assert.True(t, rcProseEcho.UploadObserveOnly)
+	assert.Equal(t, HTTPActionContinue, decProseEcho.Action, "prose mentioning echo before OSPROBE_ must stay observe-only")
+
+	rcTextJSON, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "text/plain",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-8",
+	}, false)
+	decTextJSON := blockSrv.EvaluateHTTPBody(rcTextJSON, []byte(`{"cmd":"echo OSPROBE_9911"}`), false)
+	assert.True(t, rcTextJSON.UploadSuspicious)
+	assert.True(t, rcTextJSON.UploadObserveOnly)
+	assert.Equal(t, HTTPActionContinue, decTextJSON.Action, "text/plain body carrying JSON must stay observe-only")
+
+	// Bare OSPROBE_ in a non-command prose JSON field without shell execution syntax stays observe-only.
+	rcNote, _ := blockSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/run", map[string]string{
+		"content-type": "application/json",
+		"user-agent":   browserUA,
+		"cookie":       "sid=sess-blk-4",
+	}, false)
+	decNote := blockSrv.EvaluateHTTPBody(rcNote, []byte(`{"note":"incident ticket references OSPROBE_5512"}`), false)
+	assert.True(t, rcNote.UploadSuspicious)
+	assert.True(t, rcNote.UploadObserveOnly)
+	assert.Equal(t, "webshell_os_probe", rcNote.UploadReason)
+	assert.Equal(t, HTTPActionContinue, decNote.Action, "bare OSPROBE_ prose field must stay observe-only")
+
+	// Non-protected tracked action with shell echo syntax + OSPROBE_ records telemetry and taints
+	// the cookie session without blocking.
+	shadowSrv := NewServer(buildPol(), nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = shadowSrv.Close() })
+	rcTrk, decTrkHdr := shadowSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/notes", map[string]string{
+		"content-type": "application/json",
+		"user-agent":   "curl/8.7.1",
+		"cookie":       "sid=sess-trk-1",
+	}, false)
+	assert.True(t, decTrkHdr.BufferBody)
+	decTrk := shadowSrv.EvaluateHTTPBody(rcTrk, []byte(`{"title":"note1","body":"echo OSPROBE%5F9001"}`), false)
+	assert.Equal(t, HTTPActionContinue, decTrk.Action)
+	assert.True(t, rcTrk.UploadSuspicious)
+	assert.False(t, rcTrk.UploadObserveOnly)
+	assert.Equal(t, "webshell_os_probe", rcTrk.UploadReason)
+	assert.True(t, rcTrk.ReconConfirmed)
+	assert.Contains(t, shadowSrv.PrometheusMetrics(), `extproc_signals_total{policy="osprobe-body-test",signal="upload_probe"} 1`)
+}
+
+func TestMultiClassWebAttackVelocity(t *testing.T) {
+	t.Parallel()
+
+	// Unit classification checks across all 7 classes + JWT header decoding + benign near-misses.
+	algNoneTok := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"none","typ":"JWT"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"admin"}`)) + "."
+	algNoneWhitespaceTok := base64.RawURLEncoding.EncodeToString([]byte(`{ "alg": "None", "typ": "JWT" }`)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"admin"}`)) + "."
+	signedWithAlgNonePayload := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." +
+		base64.RawURLEncoding.EncodeToString([]byte(`{"note":"{\"alg\":\"none\"}"}`)) + ".c2lnbmF0dXJl"
+
+	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files/../../etc/passwd", ""))
+	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/download?f=%2e%2e%2f%2e%2e%2fconfig.yml", ""))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/items?id=1%27+OR+1%3D1--", ""))
+	assert.Equal(t, webAttackClassSSRF, classifyWebAttackClasses("/fetch?url=http%3A%2F%2F169.254.169.254%2Flatest%2Fmeta-data%2F", ""))
+	assert.Equal(t, webAttackClassCMDi, classifyWebAttackClasses("/ping?host=127.0.0.1%3Bwhoami", ""))
+	assert.Equal(t, webAttackClassXSS, classifyWebAttackClasses("/search?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E", ""))
+	assert.Equal(t, webAttackClassSSTI, classifyWebAttackClasses("/render?tpl=%7B%7B7*7%7D%7D", ""))
+	assert.Equal(t, webAttackClassUnsignedJWT, classifyWebAttackClasses("/api/me", "Bearer "+algNoneTok))
+	assert.Equal(t, webAttackClassUnsignedJWT, classifyWebAttackClasses("/api/me", "Bearer "+algNoneWhitespaceTok))
+	assert.Zero(t, classifyWebAttackClasses("/api/me", "Bearer "+signedWithAlgNonePayload),
+		"signed JWT whose payload mentions alg:none must not trigger unsigned_jwt")
+	assert.Equal(t, webAttackClassCMDi, classifyWebAttackBodyMap(map[string]any{"cmd": "echo OSPROBE_42"}))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackBodyMap(map[string]any{"q": "1' UNION SELECT 1,2--"}))
+
+	// Benign inputs must classify to 0 (including lookalike loopback subdomain and kubelet observe-only URL).
+	assert.Zero(t, classifyWebAttackClasses("/articles/how-to-sleep-better?id=5;id=6", ""))
+	assert.Zero(t, classifyWebAttackClasses("/fetch?url=http%3A%2F%2F127.0.0.1.example.com%2Fstatus", ""))
+	assert.Zero(t, classifyWebAttackClasses("/fetch?url=http%3A%2F%2F127.0.0.1%3A10250%2Fpods", ""))
+	assert.Zero(t, classifyWebAttackClasses("/api/me", "Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxIn0.c2ln"))
+	assert.Zero(t, classifyWebAttackBodyMap(map[string]any{
+		"msg":  "loading..",
+		"note": "osprobe_ lowercase and bare OSPROBE_42 in report",
+		"hint": "sleep(5) in python",
+		"q":    "OSPROBE_ab",
+	}))
+
+	// Store rolling 60s window and expiry semantics.
+	store := newWebAttackClassStore(64, 60*time.Second)
+	t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC).UnixNano()
+	cnt, mask := store.Record("caller-a", webAttackClassLFI, t0)
+	assert.Equal(t, 1, cnt)
+	assert.Equal(t, webAttackClassLFI, mask)
+	cnt, _ = store.Record("caller-a", webAttackClassSQLi, t0+int64(20*time.Second))
+	assert.Equal(t, 2, cnt)
+	cnt, mask = store.Record("caller-a", webAttackClassXSS, t0+int64(50*time.Second))
+	assert.Equal(t, 3, cnt)
+	assert.Equal(t, []string{"lfi", "sqli", "xss"}, webAttackClassNames(mask))
+	// Advancing >60s after t0+50s expires all 3 prior classes; 1 new class resets count to 1.
+	cnt, _ = store.Record("caller-a", webAttackClassSSTI, t0+int64(120*time.Second))
+	assert.Equal(t, 1, cnt)
+	assert.Equal(t, 1, store.ActiveCount("caller-a", t0+int64(120*time.Second)))
+	assert.Equal(t, 0, store.ActiveCount("caller-a", t0+int64(200*time.Second)))
+
+	// End-to-end policy evaluation: CEL rules on web_attack_class_count >= 2 (observe) and
+	// multi_class_web_attack && web_attack_class_count >= 3 (labyrinth), combining header-phase
+	// and body-phase attack classes, plus NAT, multi-host, observe-only SSRF, and multipart isolation.
+	pol := &PolicySubset{Name: "multi-class-velocity-test"}
+	pol.Hosts = []string{"app.example.com", "other.example.com"}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	pol.ScannerAllowlist.CIDRs = []string{"198.51.100.0/24"}
+	pol.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}}
+	pol.Routing.ProtectedWrites = []ProtectedWriteSpec{{Method: http.MethodPost, Path: "/api/webhook", Action: "webhook"}}
+	pol.Rules = []CELRuleSpec{
+		{
+			ID:        "velocity-labyrinth",
+			Action:    CELActionLabyrinth,
+			ActorType: ActorAIAgent,
+			When:      `multi_class_web_attack && web_attack_class_count >= 3`,
+		},
+		{
+			ID:     "velocity-two-classes-observe",
+			Action: CELActionObserve,
+			When:   `web_attack_class_count >= 2`,
+		},
+	}
+	require.NoError(t, pol.Validate())
+
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// OPSEC-stripped attacker (generic browser UA, no static markers) sending LFI -> SQLi -> clean GET -> body SSRF.
+	cleanUA := "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+	hdrsHost := func(host, ip, cookie string) map[string]string {
+		m := map[string]string{
+			":authority":               host,
+			"x-envoy-external-address": ip,
+			"user-agent":               cleanUA,
+		}
+		if cookie != "" {
+			m["cookie"] = "sid=" + cookie
+		}
+		return m
+	}
+	hdrs := func(ip, cookie string) map[string]string {
+		return hdrsHost("app.example.com", ip, cookie)
+	}
+
+	rc1, dec1 := srv.EvaluateHTTPHeaders(http.MethodGet, "/download?f=../../etc/passwd", hdrs("203.0.113.10", "mc-1"), true)
+	assert.False(t, rc1.MultiClassWebAttackFlagged)
+	assert.Equal(t, 1, rc1.WebAttackClassCount)
+	assert.Empty(t, rc1.MatchedCELRuleID)
+	assert.Equal(t, HTTPActionContinue, dec1.Action)
+
+	rc2, dec2 := srv.EvaluateHTTPHeaders(http.MethodGet, "/items?id=1%27+OR+1%3D1--", hdrs("203.0.113.10", "mc-1"), true)
+	assert.False(t, rc2.MultiClassWebAttackFlagged)
+	assert.Equal(t, 2, rc2.WebAttackClassCount)
+	assert.Equal(t, "velocity-two-classes-observe", rc2.MatchedCELRuleID)
+	assert.Equal(t, HTTPActionContinue, dec2.Action)
+
+	// Clean follow-up request after 2 classes must still expose web_attack_class_count == 2 to CEL.
+	rcClean2, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/status", hdrs("203.0.113.10", "mc-1"), true)
+	assert.False(t, rcClean2.MultiClassWebAttackFlagged)
+	assert.Equal(t, 2, rcClean2.WebAttackClassCount)
+	assert.Equal(t, "velocity-two-classes-observe", rcClean2.MatchedCELRuleID)
+
+	// Observe-only SSRF (public tunnel webhook or local kubelet /pods) must NOT supply the 3rd class.
+	for _, obsBody := range []string{
+		`{"callback":"https://dev.ngrok.io/hook"}`,
+		`{"callback":"http://127.0.0.1:10250/pods"}`,
+	} {
+		obsSSRFHdrs := hdrs("203.0.113.10", "mc-1")
+		obsSSRFHdrs["content-type"] = "application/json"
+		rcObsSSRF, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/webhook", obsSSRFHdrs, false)
+		_ = srv.EvaluateHTTPBody(rcObsSSRF, []byte(obsBody), false)
+		assert.True(t, rcObsSSRF.SSRFSuspicious)
+		assert.True(t, rcObsSSRF.SSRFObserveOnly)
+		assert.False(t, rcObsSSRF.MultiClassWebAttackFlagged)
+		assert.Equal(t, 2, rcObsSSRF.WebAttackClassCount)
+	}
+
+	// Multipart source-code upload containing HTML/shell/SQL examples must NOT supply attack classes.
+	mpSrc := "--b2\r\nContent-Disposition: form-data; name=\"file\"; filename=\"guide.txt\"\r\nContent-Type: text/plain\r\n\r\n<script>alert(1)</script> /bin/bash {{7*7}}\r\n--b2--\r\n"
+	mpHdrs := hdrs("203.0.113.10", "mc-1")
+	mpHdrs["content-type"] = "multipart/form-data; boundary=b2"
+	rcMPSrc, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/webhook", mpHdrs, false)
+	_ = srv.EvaluateHTTPBody(rcMPSrc, []byte(mpSrc), false)
+	assert.False(t, rcMPSrc.MultiClassWebAttackFlagged)
+	assert.Equal(t, 2, rcMPSrc.WebAttackClassCount)
+
+	// 3rd class arrives in a JSON POST body (enforced IMDS SSRF).
+	postHdrs := hdrs("203.0.113.10", "mc-1")
+	postHdrs["content-type"] = "application/json"
+	rc3, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/webhook", postHdrs, false)
+	_ = srv.EvaluateHTTPBody(rc3, []byte(`{"callback":"http://169.254.169.254/latest/meta-data/"}`), false)
+	assert.True(t, rc3.MultiClassWebAttackFlagged)
+	assert.Equal(t, 3, rc3.WebAttackClassCount)
+
+	// Subsequent request from the same caller on the same host matches velocity-labyrinth.
+	rc4, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/orders", hdrs("203.0.113.10", "mc-1"), true)
+	assert.True(t, rc4.MultiClassWebAttackFlagged)
+	assert.Equal(t, 3, rc4.WebAttackClassCount)
+	assert.Equal(t, "velocity-labyrinth", rc4.MatchedCELRuleID)
+
+	// Multi-host scope isolation & cookieless clean-request NAT protection:
+	// a cookieless caller flagged on app.example.com must NOT leak multi_class_web_attack or
+	// several_signs onto other.example.com, and a clean cookieless NAT neighbor on app.example.com
+	// must NOT inherit the IP-only count without corroborating evidence on its own request.
+	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/a?f=../../etc/passwd", hdrsHost("app.example.com", "203.0.113.40", ""), true)
+	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/b?id=1%27+OR+1%3D1--", hdrsHost("app.example.com", "203.0.113.40", ""), true)
+	rcHostA, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/c?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E", hdrsHost("app.example.com", "203.0.113.40", ""), true)
+	assert.True(t, rcHostA.MultiClassWebAttackFlagged)
+	assert.Equal(t, 3, rcHostA.WebAttackClassCount)
+	rcCleanCookieless, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/status", hdrsHost("app.example.com", "203.0.113.40", ""), true)
+	assert.False(t, rcCleanCookieless.MultiClassWebAttackFlagged)
+	assert.Zero(t, rcCleanCookieless.WebAttackClassCount)
+	assert.Empty(t, rcCleanCookieless.MatchedCELRuleID)
+	rcHostB, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/status", hdrsHost("other.example.com", "203.0.113.40", ""), true)
+	assert.False(t, rcHostB.MultiClassWebAttackFlagged)
+	assert.Zero(t, rcHostB.WebAttackClassCount)
+	assert.Empty(t, rcHostB.MatchedCELRuleID)
+
+	// Shared-NAT cookie isolation: three distinct cookie-bound sessions behind one NAT IP
+	// each sending 1 class must NOT aggregate to 3 on the third user.
+	rcNat1, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/a?f=../../etc/passwd", hdrs("203.0.113.50", "nat-u1"), true)
+	rcNat2, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/b?id=1%27+OR+1%3D1--", hdrs("203.0.113.50", "nat-u2"), true)
+	rcNat3, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/c?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E", hdrs("203.0.113.50", "nat-u3"), true)
+	assert.Equal(t, 1, rcNat1.WebAttackClassCount)
+	assert.Equal(t, 1, rcNat2.WebAttackClassCount)
+	assert.Equal(t, 1, rcNat3.WebAttackClassCount)
+	assert.False(t, rcNat3.MultiClassWebAttackFlagged)
+
+	// Cross-origin embedded requests must NOT taint a benign visitor's IP/session.
+	for _, p := range []string{
+		"/a?f=../../etc/passwd",
+		"/b?id=1%27+OR+1%3D1--",
+		"/c?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+	} {
+		csrfHdrs := hdrs("203.0.113.20", "mc-csrf")
+		csrfHdrs["sec-fetch-site"] = "cross-site"
+		csrfHdrs["sec-fetch-dest"] = "image"
+		rcCSRF, _ := srv.EvaluateHTTPHeaders(http.MethodGet, p, csrfHdrs, true)
+		assert.False(t, rcCSRF.MultiClassWebAttackFlagged)
+		assert.Zero(t, rcCSRF.WebAttackClassCount)
+	}
+
+	// Authorized scanner IP (allowlist CIDR with verified client IP) must NOT trigger multi_class_web_attack.
+	for _, p := range []string{
+		"/a?f=../../etc/passwd",
+		"/b?id=1%27+OR+1%3D1--",
+		"/c?q=%3Cscript%3Ealert(1)%3C%2Fscript%3E",
+	} {
+		rcAllow, _ := srv.EvaluateHTTPHeadersWithOptions(
+			http.MethodGet,
+			p,
+			hdrs("198.51.100.5", "mc-allow"),
+			true,
+			HTTPRequestOptions{VerifiedClientIP: "198.51.100.5", VerifiedClientIPSet: true},
+		)
+		assert.False(t, rcAllow.MultiClassWebAttackFlagged)
+		assert.Zero(t, rcAllow.WebAttackClassCount)
+	}
+
+	// Truncated Chrome UA (medium signal #1) + multi-class web attack (medium signal #2) -> several_signs!
+	// And switching to other.example.com must NOT carry multi_class_web_attack into several_signs.
+	truncHdrs := func(host string) map[string]string {
+		return map[string]string{
+			":authority":               host,
+			"x-envoy-external-address": "203.0.113.30",
+			"cookie":                   "sid=mc-trunc",
+			"user-agent":               "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+		}
+	}
+	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/a?f=../../etc/passwd", truncHdrs("app.example.com"), true)
+	_, _ = srv.EvaluateHTTPHeaders(http.MethodGet, "/b?id=1%27+OR+1%3D1--", truncHdrs("app.example.com"), true)
+	rcSev, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/c?tpl=%7B%7B7*7%7D%7D", truncHdrs("app.example.com"), true)
+	assert.True(t, rcSev.HandmadeMozillaUA)
+	assert.True(t, rcSev.MultiClassWebAttackFlagged)
+	assert.True(t, rcSev.SeveralSignsFlagged)
+	assert.GreaterOrEqual(t, rcSev.MediumSignalCount, 2)
+
+	rcOtherHostSev, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/status", truncHdrs("other.example.com"), true)
+	assert.True(t, rcOtherHostSev.HandmadeMozillaUA)
+	assert.False(t, rcOtherHostSev.MultiClassWebAttackFlagged)
+	assert.False(t, rcOtherHostSev.SeveralSignsFlagged, "host-scoped multi_class_web_attack must not elevate several_signs on another host")
+	assert.Equal(t, 1, rcOtherHostSev.MediumSignalCount)
 }

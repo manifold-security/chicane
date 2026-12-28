@@ -36,6 +36,7 @@ const (
 	mediumSignalLinkFollowedNoReferer
 	mediumSignalCorrectedRetry
 	mediumSignalCredentialNewIP
+	mediumSignalMultiClassWebAttack
 	numMediumSignals
 )
 
@@ -239,10 +240,11 @@ func isScriptedWalkUA(ua string) bool {
 		strings.Contains(trimmed, "powershell/")
 }
 
-// isAdvisoryOnly reports whether a medium signal is strictly advisory telemetry (exposed via logs,
-// metrics, and explicit CEL variables) rather than contributing to SeveralSignsFlagged auto-elevation.
+// isAdvisoryOnly reports whether a medium signal is excluded from session-wide
+// SessionTelemetry.SeveralSignsFlagged aggregation (link_followed_no_referer is strictly
+// advisory; multi_class_web_attack is host-scoped and added per-host on RequestContext).
 func (m mediumSignal) isAdvisoryOnly() bool {
-	return m == mediumSignalLinkFollowedNoReferer
+	return m == mediumSignalLinkFollowedNoReferer || m == mediumSignalMultiClassWebAttack
 }
 
 func (m mediumSignal) String() string {
@@ -283,6 +285,8 @@ func (m mediumSignal) String() string {
 		return "corrected_retry"
 	case mediumSignalCredentialNewIP:
 		return "credential_new_ip"
+	case mediumSignalMultiClassWebAttack:
+		return "multi_class_web_attack"
 	default:
 		return "unknown"
 	}
@@ -330,12 +334,35 @@ func detectTLSNameMismatch(attestedJA4, ua string, extraGoJA4C []string) bool {
 	return false
 }
 
+// isTruncatedChromeUA reports whether ua uses a "Mozilla/5.0 (...)" browser prefix that stops
+// immediately after "AppleWebKit/537.36" without the trailing "(KHTML, like Gecko) Chrome/..."
+// product tokens present in real Chromium, Safari, and WebView user-agents.
+func isTruncatedChromeUA(ua string) bool {
+	trimmed := strings.TrimSpace(ua)
+	if !strings.HasPrefix(trimmed, "Mozilla/5.0 (") {
+		return false
+	}
+	before, ok := strings.CutSuffix(trimmed, "AppleWebKit/537.36")
+	if !ok || before == "" {
+		return false
+	}
+	last := before[len(before)-1]
+	if last != ' ' && last != '\t' {
+		return false
+	}
+	return strings.HasSuffix(strings.TrimRight(before, " \t"), ")")
+}
+
 // isHandmadeMozillaUA reports whether ua claims to be Mozilla/ but omits the parenthetical
 // platform section that every real browser and mainstream crawler includes (e.g. "Mozilla/5.0"
-// or "Mozilla/5.0 recon" written by hand in agent-generated scripts).
+// or "Mozilla/5.0 recon" written by hand in agent-generated scripts), or stops abruptly after
+// "AppleWebKit/537.36" without trailing browser product tokens.
 func isHandmadeMozillaUA(ua string) bool {
 	trimmed := strings.TrimSpace(ua)
-	return strings.HasPrefix(trimmed, "Mozilla/") && !strings.ContainsRune(trimmed, '(')
+	if !strings.HasPrefix(trimmed, "Mozilla/") {
+		return false
+	}
+	return !strings.ContainsRune(trimmed, '(') || isTruncatedChromeUA(trimmed)
 }
 
 // isSameOriginSubresourceEmbed reports whether Fetch Metadata marks a same-origin request as

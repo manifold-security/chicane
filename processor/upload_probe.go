@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"mime"
 	"mime/multipart"
+	"slices"
 	"strings"
 )
 
@@ -34,7 +35,252 @@ var (
 		"jpg": {}, "jpeg": {}, "png": {}, "gif": {}, "webp": {}, "bmp": {},
 		"pdf": {}, "txt": {}, "csv": {}, "doc": {}, "docx": {}, "xls": {}, "xlsx": {},
 	}
+
+	webshellOSProbeRaw    = []byte("OSPROBE_")
+	webshellOSProbePctUpp = []byte("OSPROBE%5F")
+	webshellOSProbePctLow = []byte("OSPROBE%5f")
+
+	// webshellOSProbeInvokePrefixes matches explicit shell output commands immediately preceding
+	// an OSPROBE_<token> marker (e.g. "echo OSPROBE_4821", "printf OSPROBE_9f2a").
+	webshellOSProbeInvokePrefixes = [...]string{
+		"echo ", "echo\t", "echo+", "echo%20",
+		"printf ", "printf\t", "printf+", "printf%20",
+	}
 )
+
+type osProbeBodyInfo struct {
+	matched     bool
+	observeOnly bool
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+}
+
+// findOSProbeTokenIndex locates the first case-sensitive "OSPROBE_" (or percent-encoded
+// underscore) followed by at least two alphanumeric token characters, returning its start index.
+func findOSProbeTokenIndex(s string) int {
+	best := -1
+	for _, needle := range [...]string{"OSPROBE_", "OSPROBE%5F", "OSPROBE%5f"} {
+		off := 0
+		for off < len(s) {
+			idx := strings.Index(s[off:], needle)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			after := pos + len(needle)
+			if after+1 < len(s) && isASCIIAlnum(s[after]) && isASCIIAlnum(s[after+1]) {
+				if best < 0 || pos < best {
+					best = pos
+				}
+				break
+			}
+			off = after
+		}
+	}
+	return best
+}
+
+// hasOSProbeTokenString reports whether s contains the case-sensitive marker "OSPROBE_"
+// (or percent-encoded underscore) followed by at least two alphanumeric token characters.
+func hasOSProbeTokenString(s string) bool {
+	return findOSProbeTokenIndex(s) >= 0
+}
+
+// isValidOSProbeInvokeBetween reports whether the substring between an echo/printf command
+// and OSPROBE_<token> contains only short shell argument syntax (whitespace, '+', '%20',
+// quotes, format specifier '%s', or short echo flags like -n/-e/-E), rejecting prose text
+// such as "the echo chamber mentions OSPROBE_AB".
+func isValidOSProbeInvokeBetween(between string) bool {
+	if between == "" {
+		return true
+	}
+	// Normalize URL-encoded spaces and '+' form separators before tokenizing.
+	norm := strings.ReplaceAll(between, "%20", " ")
+	norm = strings.ReplaceAll(norm, "+", " ")
+	norm = strings.ReplaceAll(norm, "\t", " ")
+	for tok := range strings.FieldsSeq(norm) {
+		trimmed := strings.Trim(tok, `'"`)
+		if trimmed == "" || trimmed == "%s" || trimmed == "--" {
+			continue
+		}
+		if len(trimmed) >= 2 && len(trimmed) <= 4 && trimmed[0] == '-' {
+			validFlag := true
+			for i := 1; i < len(trimmed); i++ {
+				switch trimmed[i] {
+				case 'n', 'e', 'E':
+				default:
+					validFlag = false
+				}
+			}
+			if validFlag {
+				continue
+			}
+		}
+		return false
+	}
+	return true
+}
+
+// hasOSProbeShellInvocation reports whether s contains any OSPROBE_<token> marker directly
+// preceded (within a short bounded shell argument window) by an explicit shell echo/printf
+// invocation (e.g. `echo OSPROBE_4821`, `echo -n 'OSPROBE_4821'`, `id; echo OSPROBE_9f2a`).
+func hasOSProbeShellInvocation(s string) bool {
+	for _, needle := range [...]string{"OSPROBE_", "OSPROBE%5F", "OSPROBE%5f"} {
+		off := 0
+		for off < len(s) {
+			idx := strings.Index(s[off:], needle)
+			if idx < 0 {
+				break
+			}
+			pos := off + idx
+			after := pos + len(needle)
+			off = after
+			if pos == 0 || after+1 >= len(s) || !isASCIIAlnum(s[after]) || !isASCIIAlnum(s[after+1]) {
+				continue
+			}
+			lookbackStart := max(0, pos-32)
+			prefix := strings.ToLower(s[lookbackStart:pos])
+			for _, inv := range webshellOSProbeInvokePrefixes {
+				invIdx := strings.LastIndex(prefix, inv)
+				if invIdx < 0 {
+					continue
+				}
+				if invIdx > 0 && isASCIIAlnum(prefix[invIdx-1]) {
+					continue
+				}
+				between := prefix[invIdx+len(inv):]
+				if isValidOSProbeInvokeBetween(between) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func isMultipartContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	return err == nil && strings.EqualFold(mediaType, "multipart/form-data")
+}
+
+func isStructuredCommandContentType(contentType string) bool {
+	mediaType, _, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	low := strings.ToLower(mediaType)
+	return low == "application/json" ||
+		strings.HasSuffix(low, "+json") ||
+		low == "application/x-www-form-urlencoded"
+}
+
+// hasWebshellOSProbeBody reports whether rawBody contains the case-sensitive OSPROBE_
+// command-execution verification token (raw or percent-encoded underscore) within
+// maxInspectBodyBytes.
+func hasWebshellOSProbeBody(rawBody []byte) bool {
+	if len(rawBody) == 0 {
+		return false
+	}
+	window := rawBody
+	if len(window) > maxInspectBodyBytes {
+		window = window[:maxInspectBodyBytes]
+	}
+	if !bytes.Contains(window, webshellOSProbeRaw) &&
+		!bytes.Contains(window, webshellOSProbePctUpp) &&
+		!bytes.Contains(window, webshellOSProbePctLow) {
+		return false
+	}
+	return hasOSProbeTokenString(string(window))
+}
+
+// inspectWebshellOSProbeBody checks structured non-multipart request bodies (parsed JSON and
+// application/x-www-form-urlencoded) for case-sensitive OSPROBE_<token> command-verification
+// markers. Enforcement requires explicit shell output invocation syntax (echo/printf) directly
+// tied to the marker inside a structured text field; bare markers in generic fields and any
+// unrecognized/unparsed raw bodies remain observe-only telemetry, and multipart file
+// attachments are excluded.
+func inspectWebshellOSProbeBody(contentType string, bodyMap map[string]any, bodyParsed bool, rawBody []byte) osProbeBodyInfo {
+	if len(rawBody) == 0 || isMultipartContentType(contentType) {
+		return osProbeBodyInfo{}
+	}
+	if bodyParsed && len(bodyMap) > 0 && isStructuredCommandContentType(contentType) {
+		type frame struct {
+			key   string
+			val   any
+			depth int
+		}
+		keys := make([]string, 0, len(bodyMap))
+		for k := range bodyMap {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		queue := make([]frame, 0, len(keys))
+		for _, k := range keys {
+			queue = append(queue, frame{key: k, val: bodyMap[k], depth: 0})
+		}
+		observed := false
+		for head := 0; head < len(queue) && head < 64; head++ {
+			cur := queue[head]
+			switch typed := cur.val.(type) {
+			case string:
+				if len(typed) > maxWebAttackScanBytes {
+					typed = typed[:maxWebAttackScanBytes]
+				}
+				if hasOSProbeTokenString(typed) {
+					if hasOSProbeShellInvocation(typed) {
+						return osProbeBodyInfo{matched: true, observeOnly: false}
+					}
+					observed = true
+				}
+			case []string:
+				if cur.depth < 6 {
+					for _, item := range typed {
+						if len(queue) >= 64 {
+							break
+						}
+						queue = append(queue, frame{key: cur.key, val: item, depth: cur.depth + 1})
+					}
+				}
+			case []any:
+				if cur.depth < 6 {
+					for _, item := range typed {
+						if len(queue) >= 64 {
+							break
+						}
+						queue = append(queue, frame{key: cur.key, val: item, depth: cur.depth + 1})
+					}
+				}
+			case map[string]any:
+				if cur.depth < 6 {
+					subKeys := make([]string, 0, len(typed))
+					for k := range typed {
+						subKeys = append(subKeys, k)
+					}
+					slices.Sort(subKeys)
+					for _, k := range subKeys {
+						if len(queue) >= 64 {
+							break
+						}
+						queue = append(queue, frame{key: k, val: typed[k], depth: cur.depth + 1})
+					}
+				}
+			}
+		}
+		if observed {
+			return osProbeBodyInfo{matched: true, observeOnly: true}
+		}
+		return osProbeBodyInfo{}
+	}
+	if !hasWebshellOSProbeBody(rawBody) {
+		return osProbeBodyInfo{}
+	}
+	return osProbeBodyInfo{
+		matched:     true,
+		observeOnly: true,
+	}
+}
 
 type multipartUploadInfo struct {
 	filenames  []string
@@ -174,12 +420,24 @@ func inspectMultipartUpload(contentType string, raw []byte) multipartUploadInfo 
 
 // UploadProbeStage detects suspicious multipart file uploads (case-bypass executable/IIS handler
 // extensions like .ASHX, path-traversal/null-byte filenames, and PE/ELF/script magic bytes
-// disguised as images/documents) on body-inspected routes.
+// disguised as images/documents) and webshell OSPROBE_ command-verification bodies on
+// body-inspected routes.
 type UploadProbeStage struct{ srv *Server }
 
 func (s *UploadProbeStage) Name() string { return "upload_probe" }
 
 func (s *UploadProbeStage) OnRequestBody(rc *RequestContext) Decision {
+	return s.evaluate(rc, true)
+}
+
+// recordTrackedBody records telemetry and taints the session/IP for subsequent requests on
+// non-protected STREAMED tracked_actions without attempting an immediate block/shadow response
+// after earlier body chunks have already been forwarded to origin.
+func (s *UploadProbeStage) recordTrackedBody(rc *RequestContext) {
+	_ = s.evaluate(rc, false)
+}
+
+func (s *UploadProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decision {
 	if s == nil || s.srv == nil || rc == nil || !rc.UploadSuspicious {
 		return Decision{Kind: DecisionContinue}
 	}
@@ -194,13 +452,15 @@ func (s *UploadProbeStage) OnRequestBody(rc *RequestContext) Decision {
 	s.srv.incUploadProbe()
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
-	enforce := !crossOrigin && !ambiguousBrowser && rc.Mode != ModeObserve
+	enforce := !rc.UploadObserveOnly && !crossOrigin && !ambiguousBrowser && rc.Mode != ModeObserve
 
-	ipReason := "upload_probe:" + reason
-	if !enforce {
-		ipReason = "upload_probe_observed:" + reason
+	if !rc.UploadObserveOnly {
+		ipReason := "upload_probe:" + reason
+		if !enforce {
+			ipReason = "upload_probe_observed:" + reason
+		}
+		s.srv.publishCanaryIPTaint(rc, ipReason)
 	}
-	s.srv.publishCanaryIPTaint(rc, ipReason)
 
 	if enforce && rc.Mode.keepsFromOrigin() && rc.SessionCookieBound && rc.Telemetry != nil {
 		sh := rc.Shard
@@ -221,8 +481,13 @@ func (s *UploadProbeStage) OnRequestBody(rc *RequestContext) Decision {
 		"upload_probe_detected",
 		slog.String("defense.upload_reason", reason),
 		slog.Int("defense.upload_file_count", len(rc.UploadFilenames)),
+		slog.Bool("defense.upload_observe_only", rc.UploadObserveOnly),
+		slog.Bool("defense.upload_record_only", !allowImmediate),
 	)
 
+	if !allowImmediate {
+		return Decision{Kind: DecisionContinue}
+	}
 	if rc.Mode == ModeBlock && enforce {
 		return s.srv.blockDecision(rc, "upload_probe", reason)
 	}

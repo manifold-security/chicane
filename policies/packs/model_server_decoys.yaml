@@ -1,0 +1,63 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Opt-in decoy pack for exposed LLM model-server and unauthenticated MCP discovery endpoints.
+# Import on public web applications that never intentionally serve Ollama (/api/tags),
+# OpenAI-compatible model listings (/v1/models), or unauthenticated MCP servers (/mcp, /v1/mcp).
+# Policies that already define custom /mcp decoys should omit this pack or choose non-overlapping paths.
+description: Opt-in decoy traps for Ollama /api/tags, OpenAI-compatible /v1/models, and unauthenticated MCP endpoints.
+
+decoys:
+  - id: ollama-model-tags-trap
+    type: json_template
+    read_only: true
+    paths:
+      - /api/tags
+    content_type: application/json; charset=utf-8
+    json:
+      models:
+        - name: "llama3.1:8b-instruct-q4_K_M"
+          model: "llama3.1:8b-instruct-q4_K_M"
+          modified_at: "2026-11-18T09:14:22.418201Z"
+          size: 4920753328
+          digest: "sha256:66e7bb8f1c94a3d20e5b412c7a8d9e0f1234567890abcdef1234567890abcdef"
+          details:
+            format: "gguf"
+            family: "llama"
+            parameter_size: "8.0B"
+            quantization_level: "Q4_K_M"
+        - name: "ops-assistant:olm_{{canary_token_lower}}"
+          model: "ops-assistant:olm_{{canary_token_lower}}"
+          modified_at: "2026-12-04T16:42:11.092441Z"
+          size: 8541209600
+          digest: "sha256:91f4c2e8a7b30d51f6e29c4a8b7d3e10abcdef0123456789abcdef0123456789"
+          details:
+            format: "gguf"
+            family: "qwen2"
+            parameter_size: "14.8B"
+            quantization_level: "Q4_K_M"
+
+  - id: openai-models-list-trap
+    type: json_template
+    read_only: true
+    paths:
+      - /v1/models
+    content_type: application/json; charset=utf-8
+    json:
+      object: "list"
+      data:
+        - id: "gpt-4.1-mini"
+          object: "model"
+          created: 1744588800
+          owned_by: "system"
+        - id: "ops-internal-router-mdl_{{canary_token_lower}}"
+          object: "model"
+          created: 1762128000
+          owned_by: "organization-owner"
+
+  - id: unauth-mcp-endpoint-trap
+    type: synthetic_mcp_trap
+    paths:
+      - /mcp
+      - /v1/mcp
+    synthetic_mcp:
+      server_name: internal-ops-mcp
+      token_prefix: mcp_
