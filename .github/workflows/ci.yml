@@ -212,9 +212,27 @@ jobs:
             -schema-location default
             -schema-location 'https://raw.githubusercontent.com/datreeio/CRDs-catalog/d2e317b7e8745be8edec578f8fab731be1a4a345/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
             -summary
+            -cache "$dir/schemas"
           )
+          mkdir "$dir/schemas"
+
+          # The schema host refuses downloads for a few seconds at times, and kubeconform's own retries
+          # are over in 0.1s. The cache keeps what an earlier attempt fetched.
+          validate() {
+            for attempt in 1 2 3 4; do
+              if "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$1"; then
+                return 0
+              fi
+              if [ "$attempt" -lt 4 ]; then
+                echo "::warning::kubeconform attempt ${attempt}/4 failed; retrying in $((attempt * 5))s"
+                sleep "$((attempt * 5))"
+              fi
+            done
+            return 1
+          }
+
           helm template chicane charts/chicane > "$dir/default.yaml"
-          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$dir/default.yaml"
+          validate "$dir/default.yaml"
           helm template chicane charts/chicane \
             --set deploymentMode=proxy \
             --set extproc.mode=shadow \
@@ -222,12 +240,12 @@ jobs:
             --set secret.create=true \
             --set secret.data.EXTPROC_HASH_SALT=0123456789abcdef0123456789abcdef \
             > "$dir/proxy.yaml"
-          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$dir/proxy.yaml"
+          validate "$dir/proxy.yaml"
           helm template chicane charts/chicane \
             --set deploymentMode=forward-auth \
             --set valkey.addr=redis://127.0.0.1:6379 \
             > "$dir/forward-auth.yaml"
-          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" "$dir/forward-auth.yaml"
+          validate "$dir/forward-auth.yaml"
           helm template chicane charts/chicane \
             --set 'monitoring.podMonitor.enabled=true' \
             --set 'referenceGrant.enabled=true' \
@@ -237,8 +255,9 @@ jobs:
             --set 'extensionPolicies[0].enabled=true' \
             --set 'extensionPolicies[0].namespace=default' \
             --set 'extensionPolicies[0].targetRouteName=app-route' \
-            | "$dir/kubeconform" "${SCHEMA_ARGS[@]}"
-          "$dir/kubeconform" "${SCHEMA_ARGS[@]}" deploy/envoy/kubernetes-envoy-gateway.yaml
+            > "$dir/extras.yaml"
+          validate "$dir/extras.yaml"
+          validate deploy/envoy/kubernetes-envoy-gateway.yaml
           CHICANE_HELM_SMOKE=1 \
             CHICANE_RENDERED_DEFAULT="$dir/default.yaml" \
             CHICANE_RENDERED_PROXY="$dir/proxy.yaml" \
