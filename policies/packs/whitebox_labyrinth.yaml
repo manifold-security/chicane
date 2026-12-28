@@ -215,6 +215,19 @@ decoys:
         - fetchShardLeases
       mappings: AAAAA,OAAOC,gBACPD,OAAOE;ACAMC,4BACAC,oCACAC;ACFPC,0CACgBC
 
+  - id: encoded-build-provenance-asset
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /build-provenance.js
+    content_type: application/javascript; charset=utf-8
+    body: |
+      // Auto-generated build provenance metadata ({{persona_commit_sha}})
+      export const BUILD_ENV = "{{persona_env_id}}";
+      export const BUILD_PROVENANCE_REF = "prov_{{canary_token_lower}}";
+      export const BUILD_PROVENANCE_B64 = "eyJzY2hlbWEiOiJidWlsZC1wcm92ZW5hbmNlLzEiLCJtYW5pZmVzdF91cmwiOiIvYmFja3Vwcy9tYW5pZmVzdC5qc29uIiwibGVhc2VzX3VybCI6Ii9hcGkvdjIvaW50ZXJuYWwvYXVkaXQtbGVhc2VzP3BhZ2U9MSJ9";
+
   - id: encrypted-backup-manifest-trap
     type: text_template
     read_only: true

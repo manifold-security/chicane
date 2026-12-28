@@ -140,9 +140,12 @@ func (s *Server) canaryTokenFingerprint(rawTok string) string {
 	if rawTok == "" {
 		return ""
 	}
-	// Normalize neutral svc_ and legacy lure_ spellings to one canonical input so log
-	// correlations stay unified across the prefix migration.
-	if _, rest, ok := stripLureTokenPrefix(rawTok); ok {
+	// Normalize neutral svc_, DNS-safe svc-, and legacy lure_ spellings to one canonical
+	// input so log correlations stay unified across token encodings.
+	if pfx, rest, ok := stripLureTokenPrefix(rawTok); ok {
+		if pfx == dnsLureTokenPrefix {
+			rest = strings.Replace(rest, "-", "_", 1)
+		}
 		rawTok = legacyLureTokenPrefix + rest
 	}
 	return s.hmacTag("canary:fp:"+strconv.Itoa(len(s.pol.Name))+":"+s.pol.Name, strings.ToUpper(rawTok))[:16]
@@ -177,19 +180,17 @@ func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, 
 	if rc == nil || s == nil || !s.hasLureCapableDecoy || s.hashSaltStr == "" {
 		return canaryTokenOwner{}, canarySourceNone, false
 	}
-	// Planted .mcp.json lures intentionally present their Bearer token to the configured MCP trap
-	// endpoint; let SyntheticMCPTrapStage attribute the plant and apply its own mode/origin policy
-	// rather than treating intended MCP traffic as an off-endpoint replay.
+	// Planted .mcp.json lures intentionally present their Bearer token in headers to the configured
+	// MCP trap endpoint; let SyntheticMCPTrapStage attribute header tokens there while still
+	// allowing query/path/host lure callbacks (e.g. encoded provenance ?ref=) to attribute.
 	scannerBypassingTrap := s.isAuthorizedScanner(rc)
-	if !scannerBypassingTrap {
-		if _, isMCP := s.syntheticMCPByPath[rc.Path]; isMCP {
-			return canaryTokenOwner{}, canarySourceNone, false
-		}
-	}
+	_, isMCP := s.syntheticMCPByPath[rc.Path]
+	skipMCPHeaders := !scannerBypassingTrap && isMCP
 	// Planted .env.local lures point INTERNAL_STS_CREDENTIALS_URL at synthetic_cloud_trap paths
 	// and SyntheticCloudTrapStage verifies lure headers on trap-handled methods; skip header
 	// scanning only on those method-eligible requests while scanning query/body and other methods.
 	skipCloudHeaders := !scannerBypassingTrap && s.syntheticCloudChecksLureHeaders(rc)
+	skipLureHeaders := skipMCPHeaders || skipCloudHeaders
 	salt := s.hashSaltStr
 	var seen map[string]struct{}
 	ensureSeen := func() map[string]struct{} {
@@ -212,7 +213,7 @@ func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, 
 			PlantID:      plantID,
 		}
 	}
-	if includeHeadersQuery && !skipCloudHeaders {
+	if includeHeadersQuery && !skipLureHeaders {
 		for _, hdrName := range canaryReplayHeaders {
 			val := rc.Headers[hdrName]
 			if val == "" {
@@ -266,6 +267,33 @@ func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, 
 		}
 	}
 	if includeHeadersQuery {
+		// Scan Host/:authority as whole DNS labels (stripping optional port) and request Path as
+		// ambient URL-level sources (canarySourceQuery) so cross-origin browser checks still apply.
+		hostAuth := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers[":authority"], rc.Headers["host"])))
+		if hostAuth != "" {
+			hostOnly := hostAuth
+			if !strings.HasPrefix(hostOnly, "[") {
+				if h, _, hasPort := strings.Cut(hostOnly, ":"); hasPort {
+					hostOnly = h
+				}
+			}
+			hostOnly = strings.TrimSuffix(hostOnly, ".")
+			if strings.Contains(hostOnly, dnsLureTokenPrefix) {
+				for lbl := range strings.SplitSeq(hostOnly, ".") {
+					if !strings.HasPrefix(lbl, dnsLureTokenPrefix) || !isStructurallyValidLureToken(lbl) {
+						continue
+					}
+					if pid, canon, ok := scanText(lbl); ok && canon == lbl {
+						return makeOwner(pid, canon), canarySourceQuery, true
+					}
+				}
+			}
+		}
+		if rc.Path != "" {
+			if pid, canon, ok := scanText(rc.Path); ok {
+				return makeOwner(pid, canon), canarySourceQuery, true
+			}
+		}
 		if _, query, hasQuery := strings.Cut(rc.RawPath, "?"); hasQuery && query != "" {
 			if pid, canon, ok := scanText(query); ok {
 				return makeOwner(pid, canon), canarySourceQuery, true

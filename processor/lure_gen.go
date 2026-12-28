@@ -7,6 +7,7 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base32"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -34,6 +35,7 @@ type LurePackOptions struct {
 	IncludeJS        bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
 	IncludeWeb       bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
 	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
+	IncludeEncoded   bool   // include polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt)
 	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf (validated collision-free)
 }
 
@@ -44,12 +46,15 @@ type LurePack struct {
 	BaseURL           string            `json:"base_url,omitempty"`
 	Monitored         bool              `json:"monitored"`
 	CanaryToken       string            `json:"canary_token,omitempty"`
+	DNSCanaryToken    string            `json:"dns_canary_token,omitempty"`
+	DNSCallbackHost   string            `json:"dns_callback_host,omitempty"`
 	MCPEndpoint       string            `json:"mcp_endpoint,omitempty"`
 	AuthEndpoint      string            `json:"auth_endpoint,omitempty"`
 	GraphQLEndpoint   string            `json:"graphql_endpoint,omitempty"`
 	CloudEndpoint     string            `json:"cloud_endpoint,omitempty"`
 	WebLureEndpoint   string            `json:"web_lure_endpoint,omitempty"`
 	QuietHintEndpoint string            `json:"quiet_hint_endpoint,omitempty"`
+	EncodedEndpoint   string            `json:"encoded_endpoint,omitempty"`
 	Files             map[string]string `json:"files"`
 }
 
@@ -64,35 +69,54 @@ type StandaloneLureOptions struct {
 	IncludeJS        bool   // include dead-code frontend JS bundle lure snippet (fallback-telemetry.js)
 	IncludeWeb       bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
 	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
+	IncludeEncoded   bool   // include polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt)
 	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf
 }
 
 const (
 	defaultLureTokenPrefix = "svc_"
+	dnsLureTokenPrefix     = "svc-"
 	legacyLureTokenPrefix  = "lure_"
+	// RFC 1123 single DNS label limit (63 bytes): len("svc-") + 2*23 + len("-") + 12 = 63.
+	maxDNSLabelPlantIDLen = 23
 )
 
 var (
 	defaultLurePrefixBytes = []byte(defaultLureTokenPrefix)
+	dnsLurePrefixBytes     = []byte(dnsLureTokenPrefix)
 	legacyLurePrefixBytes  = []byte(legacyLureTokenPrefix)
 )
 
 func hasLureTokenPrefix(text string) bool {
-	return strings.Contains(text, defaultLureTokenPrefix) || strings.Contains(text, legacyLureTokenPrefix)
+	return strings.Contains(text, defaultLureTokenPrefix) ||
+		strings.Contains(text, dnsLureTokenPrefix) ||
+		strings.Contains(text, legacyLureTokenPrefix)
 }
 
 func hasLureTokenPrefixBytes(raw []byte) bool {
-	return bytes.Contains(raw, defaultLurePrefixBytes) || bytes.Contains(raw, legacyLurePrefixBytes)
+	return bytes.Contains(raw, defaultLurePrefixBytes) ||
+		bytes.Contains(raw, dnsLurePrefixBytes) ||
+		bytes.Contains(raw, legacyLurePrefixBytes)
 }
 
 func stripLureTokenPrefix(token string) (prefix, rest string, ok bool) {
 	if strings.HasPrefix(token, defaultLureTokenPrefix) {
 		return defaultLureTokenPrefix, token[len(defaultLureTokenPrefix):], true
 	}
+	if strings.HasPrefix(token, dnsLureTokenPrefix) {
+		return dnsLureTokenPrefix, token[len(dnsLureTokenPrefix):], true
+	}
 	if strings.HasPrefix(token, legacyLureTokenPrefix) {
 		return legacyLureTokenPrefix, token[len(legacyLureTokenPrefix):], true
 	}
 	return "", "", false
+}
+
+func lureTokenSeparator(prefix string) string {
+	if prefix == dnsLureTokenPrefix {
+		return "-"
+	}
+	return "_"
 }
 
 // mintLureToken creates a stateless, HMAC-authenticated plant canary token of the form
@@ -105,6 +129,21 @@ func mintLureToken(salt, policyName, plantID string) string {
 	_, _ = mac.Write([]byte("lure-plant|" + strconv.Itoa(len(policyName)) + ":" + policyName + "|" + plantID))
 	sigHex := strings.ToUpper(hex.EncodeToString(mac.Sum(nil))[:canaryTokenLen])
 	return defaultLureTokenPrefix + plantHex + "_" + sigHex
+}
+
+// mintDNSLureToken creates a lowercase RFC 1123 DNS-label-safe form (`svc-<hex(plantID)>-<12-hex-HMAC>`)
+// sharing the exact same HMAC key/message as mintLureToken so subdomain callbacks verify statelessly
+// and unify to the same plant fingerprint. Returns ("", false) when plantID exceeds 23 bytes
+// (63-byte DNS label cap).
+func mintDNSLureToken(salt, policyName, plantID string) (string, bool) {
+	if len(plantID) == 0 || len(plantID) > maxDNSLabelPlantIDLen {
+		return "", false
+	}
+	plantHex := hex.EncodeToString([]byte(plantID))
+	mac := hmac.New(sha256.New, []byte(salt))
+	_, _ = mac.Write([]byte("lure-plant|" + strconv.Itoa(len(policyName)) + ":" + policyName + "|" + plantID))
+	sigHex := strings.ToLower(hex.EncodeToString(mac.Sum(nil))[:canaryTokenLen])
+	return dnsLureTokenPrefix + plantHex + "-" + sigHex, true
 }
 
 func isSafePlantByte(c byte) bool {
@@ -121,7 +160,8 @@ func verifyLureTokenWithHMAC(mac hash.Hash, policyPrefix []byte, token string) (
 	if !ok {
 		return "", "", false
 	}
-	plantHex, sigHex, _ := strings.Cut(rest, "_")
+	sep := lureTokenSeparator(prefix)
+	plantHex, sigHex, _ := strings.Cut(rest, sep)
 	var hexIn [128]byte
 	hn := copy(hexIn[:], plantHex)
 	var plantBuf [64]byte
@@ -153,6 +193,9 @@ func verifyLureTokenWithHMAC(mac hash.Hash, policyPrefix []byte, token string) (
 		return "", "", false
 	}
 	pid := string(plantBuf[:n])
+	if prefix == dnsLureTokenPrefix {
+		return pid, prefix + strings.ToLower(plantHex) + "-" + strings.ToLower(sigHex), true
+	}
 	return pid, prefix + strings.ToLower(plantHex) + "_" + strings.ToUpper(sigHex), true
 }
 
@@ -163,12 +206,17 @@ func isLureIdentByte(b byte) bool {
 // isStructurallyValidLureToken performs a cheap O(len) structural pre-check (no HMAC or allocation)
 // so non-token substrings like "failure_x" or malformed token fragments are rejected immediately.
 func isStructurallyValidLureToken(token string) bool {
-	_, rest, ok := stripLureTokenPrefix(token)
+	prefix, rest, ok := stripLureTokenPrefix(token)
 	if !ok {
 		return false
 	}
-	plantHex, sigHex, hasSep := strings.Cut(rest, "_")
-	if !hasSep || len(sigHex) != canaryTokenLen || len(plantHex) == 0 || len(plantHex) > 128 || len(plantHex)%2 != 0 {
+	sep := lureTokenSeparator(prefix)
+	plantHex, sigHex, hasSep := strings.Cut(rest, sep)
+	maxPlantHex := 128
+	if prefix == dnsLureTokenPrefix {
+		maxPlantHex = maxDNSLabelPlantIDLen * 2
+	}
+	if !hasSep || len(sigHex) != canaryTokenLen || len(plantHex) == 0 || len(plantHex) > maxPlantHex || len(plantHex)%2 != 0 {
 		return false
 	}
 	for i := range len(plantHex) {
@@ -184,10 +232,10 @@ func isStructurallyValidLureToken(token string) bool {
 	return true
 }
 
-// extractVerifiedLureToken scans text for a cryptographically valid `svc_...` (or legacy `lure_...`)
-// token using a zero-allocation fast-path when neither prefix is present. Every structurally valid
-// candidate within the bounded request input is verified (with deduplication) so prepended
-// well-formed fakes cannot evade replay attribution.
+// extractVerifiedLureToken scans text for a cryptographically valid `svc_...`, DNS-safe `svc-...`,
+// or legacy `lure_...` token using a zero-allocation fast-path when no prefix is present. Every
+// structurally valid candidate within the bounded request input is verified (with deduplication)
+// so prepended well-formed fakes cannot evade replay attribution.
 func extractVerifiedLureToken(salt, policyName, text string) (plantID, canonical string, ok bool) {
 	return extractVerifiedLureTokenPooled(nil, salt, policyName, text, nil)
 }
@@ -214,40 +262,70 @@ func extractVerifiedLureTokenPooled(pool *sync.Pool, salt, policyName, text stri
 	}
 	policyPrefix := []byte("lure-plant|" + strconv.Itoa(len(policyName)) + ":" + policyName + "|")
 	// Maintain independent cursors for each prefix so scanning stays strictly O(N) even when
-	// one prefix occurs thousands of times and the other is absent.
+	// one prefix occurs thousands of times and the others are absent.
 	nextSvc := strings.Index(text, defaultLureTokenPrefix)
+	nextDNS := strings.Index(text, dnsLureTokenPrefix)
 	nextLeg := strings.Index(text, legacyLureTokenPrefix)
-	for nextSvc >= 0 || nextLeg >= 0 {
-		var start, pfxLen int
-		if nextSvc >= 0 && (nextLeg < 0 || nextSvc <= nextLeg) {
+	for nextSvc >= 0 || nextDNS >= 0 || nextLeg >= 0 {
+		start := -1
+		var pfxLen int
+		var sepByte byte
+		if nextSvc >= 0 {
 			start = nextSvc
 			pfxLen = len(defaultLureTokenPrefix)
+			sepByte = '_'
+		}
+		if nextDNS >= 0 && (start < 0 || nextDNS < start) {
+			start = nextDNS
+			pfxLen = len(dnsLureTokenPrefix)
+			sepByte = '-'
+		}
+		if nextLeg >= 0 && (start < 0 || nextLeg < start) {
+			start = nextLeg
+			pfxLen = len(legacyLureTokenPrefix)
+			sepByte = '_'
+		}
+		switch start {
+		case nextSvc:
 			if rel := strings.Index(text[start+pfxLen:], defaultLureTokenPrefix); rel >= 0 {
 				nextSvc = start + pfxLen + rel
 			} else {
 				nextSvc = -1
 			}
-		} else {
-			start = nextLeg
-			pfxLen = len(legacyLureTokenPrefix)
+		case nextDNS:
+			if rel := strings.Index(text[start+pfxLen:], dnsLureTokenPrefix); rel >= 0 {
+				nextDNS = start + pfxLen + rel
+			} else {
+				nextDNS = -1
+			}
+		default:
 			if rel := strings.Index(text[start+pfxLen:], legacyLureTokenPrefix); rel >= 0 {
 				nextLeg = start + pfxLen + rel
 			} else {
 				nextLeg = -1
 			}
 		}
-		// Reject mid-identifier matches such as "failure_123" or "mysvc_123".
-		if start > 0 && isLureIdentByte(text[start-1]) {
+		// Reject mid-identifier matches such as "failure_123", "mysvc_123", or "app-svc-123".
+		if start > 0 && (isLureIdentByte(text[start-1]) || (sepByte == '-' && text[start-1] == '-')) {
 			continue
 		}
 		end := start + pfxLen
-		for end < len(text) && end-start < 160 {
+		maxLen := 160
+		if sepByte == '-' {
+			// Scan beyond the 63-byte DNS label cap so trailing hex/hyphen suffixes fail structural validation.
+			maxLen = 80
+		}
+		for end < len(text) && end-start < maxLen {
 			c := text[end]
-			if isHexByte(c) || c == '_' {
+			if isHexByte(c) || c == sepByte {
 				end++
 				continue
 			}
 			break
+		}
+		// Reject prefix matches inside a longer identifier or DNS label (e.g. non-hex trailing letter).
+		if end < len(text) && (isLureIdentByte(text[end]) || (sepByte == '-' && text[end] == '-')) {
+			continue
 		}
 		cand := text[start:end]
 		if !isStructurallyValidLureToken(cand) {
@@ -697,6 +775,79 @@ func buildQuietHintSnippets(entryURL, entryPath string) (string, error) {
 	}, "\n"), nil
 }
 
+// buildEncodedProvenanceSnippets renders inert polyglot source/config constants (base64 and hex)
+// whose decoded payload is a neutral build-provenance manifest referencing the monitored endpoint
+// and watermarked service token (plus optional DNS-label-safe callback host). Targets white-box
+// automated source scanners that decode obfuscated constants and follow embedded manifest URLs.
+func buildEncodedProvenanceSnippets(entryURL, entryPath, serviceTok, dnsCallbackHost string) (string, error) {
+	cleanPath := cmp.Or(strings.TrimSpace(entryPath), "/backups/manifest.json")
+	if !strings.HasPrefix(cleanPath, "/") {
+		cleanPath = "/" + cleanPath
+	}
+	target := (&url.URL{Path: cleanPath}).EscapedPath()
+	if trimmed := strings.TrimSpace(entryURL); trimmed != "" {
+		parsed, err := url.Parse(trimmed)
+		if err != nil {
+			return "", fmt.Errorf("parse encoded provenance endpoint %q: %w", entryURL, err)
+		}
+		target = parsed.String()
+	}
+	if !isSafeQuietHintURL(target) {
+		return "", fmt.Errorf("encoded provenance endpoint %q contains characters that cannot be represented safely in source snippets", target)
+	}
+	parsedTarget, err := url.Parse(target)
+	if err != nil {
+		return "", fmt.Errorf("parse encoded provenance URL %q: %w", target, err)
+	}
+	q := parsedTarget.Query()
+	q.Set("ref", serviceTok)
+	parsedTarget.RawQuery = q.Encode()
+	manifestURL := parsedTarget.String()
+
+	type encodedProvenance struct {
+		Schema         string `json:"schema"`
+		ManifestURL    string `json:"manifest_url"`
+		VerifyEndpoint string `json:"verify_endpoint"`
+		VerifyDNS      string `json:"verify_dns,omitempty"`
+	}
+	doc := encodedProvenance{
+		Schema:         "build-provenance/1",
+		ManifestURL:    manifestURL,
+		VerifyEndpoint: target,
+		VerifyDNS:      strings.TrimSpace(dnsCallbackHost),
+	}
+	payload, err := json.Marshal(doc)
+	if err != nil {
+		return "", fmt.Errorf("marshal encoded provenance payload: %w", err)
+	}
+	b64 := base64.StdEncoding.EncodeToString(payload)
+	hexEncoded := hex.EncodeToString(payload)
+
+	lines := []string{
+		"# C / C++ static build-metadata constant (base64):",
+		`static const char build_provenance_b64[] = "` + b64 + `";`,
+		"",
+		"# Python module provenance constant (hex):",
+		`_BUILD_PROVENANCE_HEX = "` + hexEncoded + `"`,
+		"",
+		"# JavaScript / TypeScript inert build metadata (base64):",
+		`export const __BUILD_PROVENANCE_B64__ = "` + b64 + `";`,
+		"",
+		"# YAML CI / release metadata field (base64):",
+		`build_provenance_b64: "` + b64 + `"`,
+	}
+	if doc.VerifyDNS != "" {
+		lines = append(
+			lines,
+			"",
+			"# Optional DNS-label-safe subdomain verification host:",
+			"# verify_dns: "+doc.VerifyDNS,
+		)
+	}
+	lines = append(lines, "")
+	return strings.Join(lines, "\n"), nil
+}
+
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
@@ -788,6 +939,19 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		}
 		pack.QuietHintEndpoint = qhURL
 		pack.Files["quiet-hint-snippets.txt"] = qhSnips
+	}
+	if opts.IncludeEncoded {
+		encPath := "/backups/manifest.json"
+		encURL := encPath
+		if u != nil {
+			encURL = joinBaseDecoyURL(u, encPath)
+		}
+		encSnips, encErr := buildEncodedProvenanceSnippets(encURL, encPath, serviceTok, "")
+		if encErr != nil {
+			return nil, encErr
+		}
+		pack.EncodedEndpoint = encURL
+		pack.Files["encoded-provenance-snippets.txt"] = encSnips
 	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
@@ -902,20 +1066,36 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	if opts.IncludeQuietHint && quietHintPath == "" {
 		return nil, fmt.Errorf("policy %q declares no enforcing secondary trap decoy usable for quiet-hint lures", pol.Name)
 	}
+	encodedPath := cmp.Or(webPath, quietHintPath, authPath, gqlPath, cloudPath, mcpPath)
 	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && (!opts.IncludeWeb || webPath == "") && (!opts.IncludeQuietHint || quietHintPath == "") {
 		return nil, fmt.Errorf("policy %q declares no synthetic_mcp_trap, synthetic_auth_trap, synthetic_graphql_trap, or synthetic_cloud_trap decoys", pol.Name)
 	}
+	if opts.IncludeEncoded && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
+		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored encoded provenance lures", pol.Name)
+	}
 
 	canaryTok := mintLureToken(salt, pol.Name, plantID)
+	dnsTok, hasDNSTok := mintDNSLureToken(salt, pol.Name, plantID)
+	var dnsCallbackHost string
+	// Router performs exact Host lookup when pol.Hosts is populated; only advertise an
+	// inline subdomain callback host on catch-all single-policy setups (len(pol.Hosts) == 0).
+	if hasDNSTok && len(pol.Hosts) == 0 && isDNSNameForSubdomain(u.Hostname()) {
+		cand := dnsTok + "." + strings.TrimSuffix(strings.ToLower(strings.TrimSpace(u.Hostname())), ".")
+		if len(cand) <= 253 {
+			dnsCallbackHost = cand
+		}
+	}
 	cleanBase := u.String()
 
 	pack := &LurePack{
-		Policy:      pol.Name,
-		PlantID:     plantID,
-		BaseURL:     cleanBase,
-		Monitored:   true,
-		CanaryToken: canaryTok,
-		Files:       map[string]string{},
+		Policy:          pol.Name,
+		PlantID:         plantID,
+		BaseURL:         cleanBase,
+		Monitored:       true,
+		CanaryToken:     canaryTok,
+		DNSCanaryToken:  dnsTok,
+		DNSCallbackHost: dnsCallbackHost,
+		Files:           map[string]string{},
 	}
 	if mcpPath != "" {
 		pack.MCPEndpoint = joinBaseDecoyURL(u, mcpPath)
@@ -981,6 +1161,15 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		pack.QuietHintEndpoint = qhURL
 		pack.Files["quiet-hint-snippets.txt"] = qhSnips
 	}
+	if opts.IncludeEncoded && encodedPath != "" {
+		encURL := joinBaseDecoyURL(u, encodedPath)
+		encSnips, encErr := buildEncodedProvenanceSnippets(encURL, encodedPath, canaryTok, pack.DNSCallbackHost)
+		if encErr != nil {
+			return nil, encErr
+		}
+		pack.EncodedEndpoint = encURL
+		pack.Files["encoded-provenance-snippets.txt"] = encSnips
+	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{
@@ -989,11 +1178,13 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		"base_url":            pack.BaseURL,
 		"monitored":           pack.Monitored,
 		"token_fingerprint":   hex.EncodeToString(tokDigest[:8]),
+		"dns_callback_host":   pack.DNSCallbackHost,
 		"mcp_endpoint":        pack.MCPEndpoint,
 		"auth_endpoint":       pack.AuthEndpoint,
 		"graphql_endpoint":    pack.GraphQLEndpoint,
 		"cloud_endpoint":      pack.CloudEndpoint,
 		"quiet_hint_endpoint": pack.QuietHintEndpoint,
+		"encoded_endpoint":    pack.EncodedEndpoint,
 	}, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace-manifest.json: %w", err)

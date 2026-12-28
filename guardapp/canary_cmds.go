@@ -106,8 +106,9 @@ type genLuresCmd struct {
 	IncludeJS        bool   `name:"include-js" help:"Also emit an inert frontend JS bundle snippet (fallback-telemetry.js) carrying the watermarked token and decoy endpoints."`
 	IncludeWeb       bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
 	IncludeQuietHint bool   `name:"include-quiet-hint" help:"Also emit low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt) without overt warning banners."`
+	IncludeEncoded   bool   `name:"include-encoded" help:"Also emit polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt) targeting automated source scanners."`
 	WebHopPath       string `name:"web-hop-path" help:"Optional explicit unused source path for reverse-proxy-403-hop.conf (requires --include-web or --format web; validated against policy routes)."`
-	Format           string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), web (robots/HTML/403-hop snippets), or quiet-hint."`
+	Format           string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), web (robots/HTML/403-hop snippets), quiet-hint, or encoded."`
 	OutDir           string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
 
@@ -118,18 +119,21 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	eff = eff.withDefaults()
 	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
-	if format != "json" && format != "env" && format != "js" && format != "web" && format != "quiet-hint" {
-		return fmt.Errorf("--format %q must be json, env, js, web, or quiet-hint", c.Format)
+	if format != "json" && format != "env" && format != "js" && format != "web" && format != "quiet-hint" && format != "encoded" {
+		return fmt.Errorf("--format %q must be json, env, js, web, quiet-hint, or encoded", c.Format)
 	}
 	outDir := strings.TrimSpace(c.OutDir)
-	if c.IncludeJS && (format == "env" || format == "web" || format == "quiet-hint") {
+	if c.IncludeJS && (format == "env" || format == "web" || format == "quiet-hint" || format == "encoded") {
 		return fmt.Errorf("--include-js cannot be combined with --format %s (use --format js, --format json, or --out-dir)", format)
 	}
-	if c.IncludeWeb && (format == "env" || format == "js" || format == "quiet-hint") {
+	if c.IncludeWeb && (format == "env" || format == "js" || format == "quiet-hint" || format == "encoded") {
 		return fmt.Errorf("--include-web cannot be combined with --format %s (use --format web, --format json, or --out-dir)", format)
 	}
-	if c.IncludeQuietHint && (format == "env" || format == "js" || format == "web") {
+	if c.IncludeQuietHint && (format == "env" || format == "js" || format == "web" || format == "encoded") {
 		return fmt.Errorf("--include-quiet-hint cannot be combined with --format %s (use --format quiet-hint, --format json, or --out-dir)", format)
+	}
+	if c.IncludeEncoded && (format == "env" || format == "js" || format == "web" || format == "quiet-hint") {
+		return fmt.Errorf("--include-encoded cannot be combined with --format %s (use --format encoded, --format json, or --out-dir)", format)
 	}
 	if outDir != "" {
 		switch format {
@@ -141,12 +145,15 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--format web cannot be combined with --out-dir (omit --out-dir to print web snippets to stdout, or replace --format web with --include-web)")
 		case "quiet-hint":
 			return errors.New("--format quiet-hint cannot be combined with --out-dir (omit --out-dir to print quiet-hint snippets to stdout, or replace --format quiet-hint with --include-quiet-hint)")
+		case "encoded":
+			return errors.New("--format encoded cannot be combined with --out-dir (omit --out-dir to print encoded provenance snippets to stdout, or replace --format encoded with --include-encoded)")
 		}
 	}
 
 	includeJS := c.IncludeJS || format == "js"
 	includeWeb := c.IncludeWeb || format == "web"
 	includeQuietHint := c.IncludeQuietHint || format == "quiet-hint"
+	includeEncoded := c.IncludeEncoded || format == "encoded"
 	if strings.TrimSpace(c.WebHopPath) != "" && !includeWeb {
 		return errors.New("--web-hop-path requires --include-web or --format web")
 	}
@@ -168,6 +175,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			IncludeJS:        includeJS,
 			IncludeWeb:       includeWeb,
 			IncludeQuietHint: includeQuietHint,
+			IncludeEncoded:   includeEncoded,
 			WebHopPath:       c.WebHopPath,
 		})
 		if err != nil {
@@ -201,6 +209,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			IncludeJS:        includeJS,
 			IncludeWeb:       includeWeb,
 			IncludeQuietHint: includeQuietHint,
+			IncludeEncoded:   includeEncoded,
 			WebHopPath:       c.WebHopPath,
 		})
 		if err != nil {
@@ -234,6 +243,10 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	if format == "quiet-hint" {
 		_, err = io.WriteString(eff.Stdout, pack.Files["quiet-hint-snippets.txt"])
+		return err
+	}
+	if format == "encoded" {
+		_, err = io.WriteString(eff.Stdout, pack.Files["encoded-provenance-snippets.txt"])
 		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)

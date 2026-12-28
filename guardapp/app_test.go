@@ -567,6 +567,36 @@ decoys:
 		must.Error(err)
 		is.Contains(err.Error(), "--include-quiet-hint cannot be combined with --format web")
 	})
+
+	t.Run("gen-lures --format encoded emits polyglot base64 and hex provenance snippets", func(t *testing.T) {
+		must := require.New(t)
+		is := assert.New(t)
+
+		var out bytes.Buffer
+		must.NoError(Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--base-url", "https://decoy.example.test",
+			"--plant-id", "repo-01",
+			"--format", "encoded",
+		}, &out, Options{}))
+		rendered := out.String()
+		is.Contains(rendered, "static const char build_provenance_b64[] =")
+		is.Contains(rendered, "_BUILD_PROVENANCE_HEX =")
+		is.Contains(rendered, "export const __BUILD_PROVENANCE_B64__ =")
+		is.Contains(rendered, "build_provenance_b64:")
+		is.NotContains(strings.ToLower(rendered), "honeypot")
+
+		out.Reset()
+		err := Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--include-encoded",
+			"--format", "quiet-hint",
+		}, &out, Options{})
+		must.Error(err)
+		is.Contains(err.Error(), "--include-encoded cannot be combined with --format quiet-hint")
+	})
 }
 
 type stubPolicyRubricEval struct {
