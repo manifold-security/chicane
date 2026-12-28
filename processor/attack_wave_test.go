@@ -7,9 +7,11 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net"
 	"net/http"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -1290,6 +1292,12 @@ func (s *attackWaveRESP2Stub) zcard(k string) int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	return len(s.zsets[k])
+}
+
+func (s *attackWaveRESP2Stub) zkeys() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Collect(maps.Keys(s.zsets))
 }
 
 func (s *attackWaveRESP2Stub) zmembers(k string) []string {

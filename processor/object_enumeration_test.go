@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -391,4 +392,127 @@ object_enumeration:
 
 	// 4. Other tokens keep reaching the origin.
 	assert.False(t, read(withToken("dashboard", 1), 1, time.Now()))
+}
+
+// A token whose reads are spread over replicas stays under the limit on each one, so only the count
+// they share in Valkey sees it.
+func TestObjectEnumerationSharedCount(t *testing.T) {
+	t.Parallel()
+
+	const hourlyLimit = 6
+
+	startReplica := func(t *testing.T, addr string) *Server {
+		t.Helper()
+		pol, err := ParsePolicyBytes([]byte(`
+name: shared-idor-site
+hosts: ["app.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+  credential_header: Authorization
+routing:
+  api_prefixes: ["/api/"]
+decoys: [{ id: d1, type: text_template, paths: ["/.env"], body: "x\n" }]
+phantom_origin:
+  enabled: true
+object_enumeration:
+  enabled: true
+  action: phantom
+  credential_ids_per_hour: 6
+`))
+		require.NoError(t, err)
+
+		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow, RedisAddr: addr})
+		t.Cleanup(func() { _ = srv.Close() })
+		warmStubRedis(t, srv)
+
+		return srv
+	}
+	hdrs := map[string]string{"user-agent": "Mozilla/5.0", "authorization": "Bearer stolen"}
+
+	read := func(srv *Server, id int) string {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", id), hdrs, true)
+		srv.evaluateObjectEnumerationResponse(rc, http.StatusOK, time.Now())
+
+		return rc.CredentialHash
+	}
+	// isCut reads only the replica's own decisions, which is where the cut-off starts.
+	isCut := func(srv *Server, credential string) bool {
+		_, ok := srv.decisions.Lookup([]DecisionKey{{Scope: ScopeCredential, Value: credential}}, time.Now())
+
+		return ok
+	}
+	const wait, tick = 2 * time.Second, 10 * time.Millisecond
+
+	t.Run("reads split over replicas add up", func(t *testing.T) {
+		t.Parallel()
+
+		stub := startAttackWaveRESP2Stub(t)
+		repA, repB := startReplica(t, stub.addr), startReplica(t, stub.addr)
+
+		var credential string
+		for i := range hourlyLimit / 2 {
+			credential = read(repA, 1000+i)
+		}
+		countKey := func() string {
+			for _, k := range stub.zkeys() {
+				if strings.Contains(k, credential) {
+					return k
+				}
+			}
+
+			return ""
+		}
+		require.Eventually(t, func() bool { return stub.zcard(countKey()) == hourlyLimit/2 }, wait, tick)
+
+		// The same records again on the other replica are not new.
+		for i := range hourlyLimit / 2 {
+			read(repB, 1000+i)
+		}
+		for i := range hourlyLimit/2 - 1 {
+			read(repB, 2000+i)
+		}
+		require.Eventually(t, func() bool { return stub.zcard(countKey()) == hourlyLimit-1 }, wait, tick)
+		assert.False(t, isCut(repB, credential))
+
+		read(repB, 3000)
+		require.Eventually(t, func() bool { return isCut(repB, credential) }, wait, tick)
+		assert.True(t, stub.hasString(repB.decisions.redisKey(ScopeCredential, credential)), "peers read the cut-off from Valkey")
+
+		// Valkey holds no record IDs or routes, and forgets the count on its own.
+		assert.NotContains(t, countKey(), "invoices")
+		for _, member := range stub.zmembers(countKey()) {
+			assert.Len(t, member, enumTagLen)
+		}
+		assert.Positive(t, stub.pttlMs(countKey()))
+	})
+
+	t.Run("each replica counts alone while Valkey fails", func(t *testing.T) {
+		t.Parallel()
+
+		stub := startAttackWaveRESP2Stub(t)
+		stub.failWrites.Store(true)
+		srv := startReplica(t, stub.addr)
+
+		var credential string
+		for i := range hourlyLimit {
+			credential = read(srv, 1000+i)
+		}
+		require.Eventually(t, func() bool { return isCut(srv, credential) }, wait, tick)
+		assert.Positive(t, srv.hourlyEnum.droppedReads())
+	})
+
+	t.Run("a flood of tokens cannot fill Valkey", func(t *testing.T) {
+		t.Parallel()
+
+		m := &hourlyEnumMirror{tracked: map[string]int64{}}
+		nowMs := time.Now().UnixMilli()
+		for i := range maxTrackedObjectEnumKeys {
+			require.True(t, m.admit(fmt.Sprintf("token-%d", i), nowMs))
+		}
+
+		assert.False(t, m.admit("one-more", nowMs))
+		assert.True(t, m.admit("token-0", nowMs), "a tracked token keeps its count")
+		assert.True(t, m.admit("one-more", nowMs+2*enumMirrorKeyTTL.Milliseconds()), "expired counts make room")
+	})
 }

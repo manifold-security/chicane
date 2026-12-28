@@ -23,6 +23,7 @@ const (
 	defaultObjectEnumTTLSec   = 900
 	maxObjectEnumPathPrefixes = 32
 	objectEnumHourSec         = 3600
+	objectEnumSpareIDs        = 4 // IDs kept above the limit, so a bucket always holds the latest ones
 )
 
 // ObjectEnumerationConfig configures live 200-OK object/IDOR enumeration detection on real API
@@ -137,7 +138,7 @@ func newObjectEnumTracker(cfg ObjectEnumerationConfig, apiPrefixes []string) *ob
 
 // newHourlyEnumTracker counts per credential over an hour instead of window_seconds.
 // Returns nil, which records nothing, when credential_ids_per_hour is not set.
-// Counts live in this replica's memory, so a credential spread over N replicas can read up to N times the limit.
+// Counts live in this replica's memory. hourlyEnumMirror adds them up over replicas when Valkey is configured.
 func newHourlyEnumTracker(cfg ObjectEnumerationConfig, apiPrefixes []string) *objectEnumTracker {
 	if cfg.CredentialIDsPerHour == 0 {
 		return nil
@@ -431,7 +432,7 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 		credFired, credCount = s.objectEnum.record("c:"+rc.CredentialHash, tmpl, idHash, nowMs)
 
 		// Both windows see every read, so a token that slows down is still counted from its first one.
-		if fired, count := s.objectEnumHourly.record("c:"+rc.CredentialHash, tmpl, idHash, nowMs); fired {
+		if fired, count := s.recordHourlyRead(rc, tmpl, idHash, nowMs); fired {
 			credFired, credCount = true, count
 			window = s.objectEnumHourly.windowMs
 		}
@@ -450,53 +451,18 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 	rc.ObjectEnumerationCount = distinct
 	s.metrics.incSignal("object_enumeration")
 
-	cfg := s.pol.ObjectEnumeration
-	desiredAction := cfg.effectiveAction()
 	enforcedAction := ActionObserve
-	if rc.Mode.keepsFromOrigin() && desiredAction != ActionObserve {
-		ttl := cfg.effectiveTTL()
-		expUnix := now.Add(ttl).Unix()
-		if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
-			expUnix++
-		}
-		// Keep automatic session containment restricted strictly to cookie-bound sessions so
-		// unrelated clients behind a shared NAT IP+UA can never combine to quarantine peers.
-		// Cookieless fallback keys emit observation telemetry only.
-		if sessFired && rc.SessionCookieBound && rc.SessionHash != "" {
-			sessAction := desiredAction
-			if sessAction == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
-				sessAction = ActionShadow
-			}
-			if pub, _ := s.decisions.PublishPreservingPhantom(ActiveDecision{
-				Scope:     ScopeSession,
-				Value:     rc.SessionHash,
-				Action:    sessAction,
-				ActorType: rc.Actor.Class,
-				Reason:    "object_enumeration",
-				Source:    "object_enumeration",
-				ExpiresAt: expUnix,
-			}, now); pub {
-				enforcedAction = sessAction
-			}
-		}
-		// Credential-scoped containment fires ONLY when the credential itself crossed min_distinct_ids,
-		// preventing shared NAT peers from tainting an innocent credential.
-		if credFired && rc.CredentialHash != "" {
-			credAction := desiredAction
-			if credAction == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
-				credAction = ActionShadow
-			}
-			if pub, _ := s.decisions.PublishPreservingPhantom(ActiveDecision{
-				Scope:     ScopeCredential,
-				Value:     rc.CredentialHash,
-				Action:    credAction,
-				ActorType: rc.Actor.Class,
-				Reason:    "object_enumeration",
-				Source:    "object_enumeration",
-				ExpiresAt: expUnix,
-			}, now); pub {
-				enforcedAction = credAction
-			}
+	// Keep automatic session containment restricted strictly to cookie-bound sessions so
+	// unrelated clients behind a shared NAT IP+UA can never combine to quarantine peers.
+	// Cookieless fallback keys emit observation telemetry only.
+	if sessFired && rc.SessionCookieBound && rc.SessionHash != "" {
+		enforcedAction = s.enforceEnum(ScopeSession, rc.SessionHash, rc.Mode, rc.Actor.Class, now)
+	}
+	// Credential-scoped containment fires ONLY when the credential itself crossed min_distinct_ids,
+	// preventing shared NAT peers from tainting an innocent credential.
+	if credFired && rc.CredentialHash != "" {
+		if action := s.enforceEnum(ScopeCredential, rc.CredentialHash, rc.Mode, rc.Actor.Class, now); action != ActionObserve {
+			enforcedAction = action
 		}
 	}
 
@@ -507,16 +473,56 @@ func (s *Server) evaluateObjectEnumerationResponse(rc *RequestContext, statusCod
 	case credFired:
 		scope = "credential"
 	}
-	// Hash the inferred path template with policy salt so unrecognized path segments (e.g. account
-	// slugs or email addresses) are never emitted in plaintext to logs or decision records.
-	tmplHash := s.hmacTag("objenum:tmpl", tmpl)[:16]
+	s.logEnumeration(rc, s.enumTemplateHash(tmpl), distinct, window/time.Second.Milliseconds(), scope, enforcedAction)
+}
+
+// enforceEnum applies the policy's action to one session or credential and returns what took effect.
+func (s *Server) enforceEnum(scope DecisionScope, value string, mode Mode, class ActorClass, now time.Time) DecisionAction {
+	cfg := s.pol.ObjectEnumeration
+	action := cfg.effectiveAction()
+	if !mode.keepsFromOrigin() || action == ActionObserve {
+		return ActionObserve
+	}
+	if action == ActionPhantom && !s.pol.PhantomOrigin.Enabled {
+		action = ActionShadow
+	}
+
+	ttl := cfg.effectiveTTL()
+	expUnix := now.Add(ttl).Unix()
+	if now.Nanosecond() > 0 && ttl < maxDecisionTTL {
+		expUnix++
+	}
+
+	published, _ := s.decisions.PublishPreservingPhantom(ActiveDecision{
+		Scope:     scope,
+		Value:     value,
+		Action:    action,
+		ActorType: class,
+		Reason:    "object_enumeration",
+		Source:    "object_enumeration",
+		ExpiresAt: expUnix,
+	}, now)
+	if !published {
+		return ActionObserve
+	}
+
+	return action
+}
+
+// enumTemplateHash hashes the inferred path template with policy salt so unrecognized path segments
+// (e.g. account slugs or email addresses) are never emitted in plaintext to logs or decision records.
+func (s *Server) enumTemplateHash(tmpl string) string {
+	return s.hmacTag("objenum:tmpl", tmpl)[:16]
+}
+
+func (s *Server) logEnumeration(rc *RequestContext, tmplHash string, distinct int, windowSec int64, scope string, action DecisionAction) {
 	s.logTelemetry(
 		rc,
 		"object_enumeration_detected",
 		slog.String("defense.enum_template_hash", tmplHash),
 		slog.Int("defense.enum_distinct_ids", distinct),
-		slog.Int64("defense.enum_window_seconds", window/int64(time.Second/time.Millisecond)),
+		slog.Int64("defense.enum_window_seconds", windowSec),
 		slog.String("defense.enum_scope", scope),
-		slog.String("defense.enum_action", string(enforcedAction)),
+		slog.String("defense.enum_action", string(action)),
 	)
 }

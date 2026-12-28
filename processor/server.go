@@ -566,6 +566,7 @@ type Server struct {
 	attackWave               *attackWaveTracker
 	objectEnum               *objectEnumTracker
 	objectEnumHourly         *objectEnumTracker // nil unless object_enumeration.credential_ids_per_hour is set
+	hourlyEnum               *hourlyEnumMirror  // adds up objectEnumHourly over replicas, nil without Valkey
 	ja4Campaign              *ja4CampaignTracker
 	ja4IPMutations           *ja4IPMutationStore
 	nearMissGateMu           sync.Mutex
@@ -854,6 +855,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 				s.handleAsyncAttackWaveLocalFallback,
 			))
 			s.attackerIntel.mirror = newValkeyIntelMirror(s.redis, swarmPrefix, saltBytes, logger)
+			s.hourlyEnum = newHourlyEnumMirror(s.redis, swarmPrefix, pol.ObjectEnumeration, s.handleHourlyLimit)
 		}
 	}
 	if pol.EntityGraph.Enabled {
@@ -924,6 +926,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 			}},
 			{subsystem: "mirror_drop", kind: "swarm", fn: func() float64 { return float64(s.swarm.DroppedMirrorWrites()) }},
 			{subsystem: "mirror_drop", kind: "attack_wave", fn: func() float64 { return float64(s.attackWave.DroppedMirrorWrites()) }},
+			{subsystem: "mirror_drop", kind: "object_enum", fn: func() float64 { return float64(s.hourlyEnum.droppedReads()) }},
 			{subsystem: "mirror_drop", kind: "intel", fn: func() float64 { return float64(s.attackerIntel.DroppedMirrorWrites()) }},
 			{subsystem: "entity_graph", kind: "eviction", fn: func() float64 {
 				if s.entityGraph == nil {
@@ -1119,6 +1122,7 @@ func (s *Server) Close() error {
 	if s.attackWave != nil {
 		s.attackWave.Close()
 	}
+	s.hourlyEnum.Close()
 	if s.attackerIntel != nil {
 		s.attackerIntel.DrainWrites()
 	}

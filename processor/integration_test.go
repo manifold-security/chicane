@@ -405,6 +405,54 @@ func TestIntegrationValkeyMultiReplicaSync(t *testing.T) {
 		is.False(stillActiveB, "peer replica must honor Valkey revocation after refresh window")
 	})
 
+	t.Run("hourly record limit adds up over replicas and cuts the token off on both", func(t *testing.T) {
+		mustSub := require.New(t)
+
+		const hourlyLimit = 6
+
+		startPod := func() *Server {
+			pol, err := LoadPolicy("../policies/attacker_lab.yaml")
+			mustSub.NoError(err)
+			pol.Name = "hourly_enum_it"
+			pol.Session.HashSalt = "integration-enum-shared-salt-at-least-32-bytes"
+			pol.Session.CredentialHeader = "authorization"
+			pol.PhantomOrigin.Enabled = true
+			pol.ObjectEnumeration = ObjectEnumerationConfig{
+				Enabled:              true,
+				Action:               string(ActionPhantom),
+				CredentialIDsPerHour: hourlyLimit,
+				PathPrefixes:         []string{"/api/"},
+			}
+			srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow, RedisAddr: endpoint})
+			t.Cleanup(func() { _ = srv.Close() })
+			waitForValkeyReady(t, srv.redis, 3*time.Second)
+			return srv
+		}
+		podA, podB := startPod(), startPod()
+
+		hdrs := map[string]string{"user-agent": "Mozilla/5.0", "authorization": "Bearer stolen-token"}
+		read := func(srv *Server, id int) string {
+			rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, fmt.Sprintf("/api/v1/invoices/%d", id), hdrs, true)
+			srv.evaluateObjectEnumerationResponse(rc, http.StatusOK, time.Now())
+			return rc.CredentialHash
+		}
+		isCut := func(srv *Server, credential string) bool {
+			_, ok := srv.decisions.Lookup([]DecisionKey{{Scope: ScopeCredential, Value: credential}}, time.Now())
+			return ok
+		}
+
+		// Neither pod sees more than half of the limit.
+		var credential string
+		for i := range hourlyLimit / 2 {
+			credential = read(podA, 1000+i)
+			_ = read(podB, 2000+i)
+		}
+
+		// Pods keep a "no decision" answer for up to 5 seconds, so the second one follows a little later.
+		const wait, tick = 8 * time.Second, 50 * time.Millisecond
+		mustSub.Eventually(func() bool { return isCut(podA, credential) && isCut(podB, credential) }, wait, tick)
+	})
+
 	t.Run("cross-replica entity_graph ZSET sync detects lineage and fan-in with zero PII", func(t *testing.T) {
 		is := assert.New(t)
 		mustSub := require.New(t)

@@ -376,7 +376,7 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 
 ### Multi-replica Valkey state and Prometheus scraping
 
-Add `--set valkey.addr=redis://valkey.chicane.svc.cluster.local:6379` to synchronize active decisions, canary replays, 404 attack-wave taint, and Cedar entity-graph counts across pods, and `--set monitoring.podMonitor.enabled=true` if you run Prometheus Operator.
+Add `--set valkey.addr=redis://valkey.chicane.svc.cluster.local:6379` to synchronize active decisions, canary replays, 404 attack-wave taint, hourly record limits, and Cedar entity-graph counts across pods, and `--set monitoring.podMonitor.enabled=true` if you run Prometheus Operator.
 
 ---
 
