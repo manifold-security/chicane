@@ -18,7 +18,7 @@ decoys:
           model: "llama3.1:8b-instruct-q4_K_M"
           modified_at: "2026-11-18T09:14:22.418201Z"
           size: 4920753328
-          digest: "sha256:66e7bb8f1c94a3d20e5b412c7a8d9e0f1234567890abcdef1234567890abcdef"
+          digest: "sha256:1f3b864a88e967cc2b27d3be02f97a3e6c918e2c1ab6ba017b42f4149ec6acb2"
           details:
             format: "gguf"
             family: "llama"
@@ -28,7 +28,7 @@ decoys:
           model: "ops-assistant:olm_{{canary_token_lower}}"
           modified_at: "2026-12-04T16:42:11.092441Z"
           size: 8541209600
-          digest: "sha256:91f4c2e8a7b30d51f6e29c4a8b7d3e10abcdef0123456789abcdef0123456789"
+          digest: "sha256:65a0540a6ab08ecb4b798256d42c2ad85b092c393e56377d1121bb5c7d0a68a4"
           details:
             format: "gguf"
             family: "qwen2"

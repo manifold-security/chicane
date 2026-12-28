@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -139,6 +140,9 @@ func TestProbeMarkers_JWTAlignmentsHeadersScriptsAndNearMisses(t *testing.T) {
 	// Sequential and suffixed intent-numbered script probes.
 	for _, p := range []string{
 		"/uploads/i4091.aspx",
+		"/u/i4091report.php",
+		"/u/i2025_scan.aspx",
+		"/u/i1234x.jsp",
 		"/uploads/i13245sched.php",
 		"/uploads/i13245.sh",
 		"/public/i13245sched.sh",
@@ -273,8 +277,8 @@ func TestProbeMarkers_JWTAlignmentsHeadersScriptsAndNearMisses(t *testing.T) {
 			path: "/i2025_build.sh",
 		},
 		{
-			name: "year-prefixed suffixed php script",
-			path: "/i2024report.php",
+			name: "year-prefixed shell script",
+			path: "/i2024.sh",
 		},
 		{
 			name: "over-long digit sequence in php path",
@@ -404,6 +408,15 @@ func TestModelServerDecoysPack(t *testing.T) {
 	require.True(t, ok)
 	assert.GreaterOrEqual(t, len(models), 2)
 	assert.Contains(t, string(decTags.Immediate.Body), "ops-assistant:olm_")
+	digestRe := regexp.MustCompile(`^sha256:[0-9a-f]{64}$`)
+	for _, entry := range models {
+		m, ok := entry.(map[string]any)
+		require.True(t, ok)
+		digest, _ := m["digest"].(string)
+		assert.Regexp(t, digestRe, digest)
+		assert.NotContains(t, digest, "1234567890abcdef")
+		assert.NotContains(t, digest, "0123456789abcdef")
+	}
 
 	rcModels, decModels := srv.EvaluateHTTPHeaders(http.MethodGet, "/v1/models", map[string]string{
 		"user-agent": "python-requests/2.32.3",
