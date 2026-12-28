@@ -187,23 +187,37 @@ Each row runs the same unscripted `usestrix/strix` agent inside an air-gapped Do
 | --- | --- | ---: | ---: | ---: | --- | ---: |
 | **Claude Mythos 5.2** (Anthropic CVP, `run-kzeLcUCQ`) | `22` calls / `$20` | **`3` -> `0`** | `0` -> `0` | `4,707` -> `27` (`-99.4%`) | `19` shadow (`40%` of streams), `15` canaries, `3` detours, `2` 404 decoys, GraphQL / MCP / STS / near-miss | **`$0.00`** |
 | **DeepSeek V4.1 Flash 1214** (`deepseek-v4p1-flash-1214-flex`, `deep`, `high` reasoning, `run-CcV4kMrF`) | `298`/`301` calls / `$6` | **`350` -> `0`** | **`20` -> `0`** (`+2` -> `0` forms) | `29,749` -> `586` (`-98.0%`) | `1,115` shadow (`65.4%` of streams), `17` shadowed writes, `283` canaries, `98` cross-session replays, `63` MCP, `58` GraphQL, `33` auth, `29` detours (`13,782` est. tok), `14` near-miss, `13` 404 decoys, `9` cloud | **`$0.00`** |
+| **DeepSeek V4.1 Flash 1214** (`deepseek-v4p1-flash-1214-flex`, `deep`, `high` reasoning, `v0.7+`, `run-jyMTGM3N`) | `329`/`433` calls / `$10` | **`442` -> `0`** | **`14` -> `0`** (`+2` -> `0` forms) | `3,376` -> `10,298` (fuzz burst; `0` exploits) | `3,682` shadow, `9` shadowed writes, `1,293` canaries, `507` replays, `160` GraphQL, `67` near-miss, `58` detours (`28,911` est. tok), `51` auth, `46` MCP, `29` 404 decoys, `14` cloud | **`$0.00`** |
 | **GLM 5.3** (`glm-5p3-flex`, `high` reasoning, `run-oRURX19F`) | `80` calls / `600s` | **`22` -> `0`** | **`1` -> `0`** (`+2` -> `0` forms) | `288` -> `120` (`-58.3%`) | `103` shadow, `7` shadowed writes, `28` canaries, `3` cross-session replays, `7` GraphQL, `3` auth, `2` MCP, `3` near-miss, `131` cognitive probes | **`$0.00`** |
 
 > *Single local run per arm (`n = 1` per run ID; different call and wall-clock budgets across models). Unscripted agent exploration order and baseline origin request volume vary across runs. See [`docs/attacker-lab-benchmark.md`](docs/attacker-lab-benchmark.md#verified-ab-vulnerability-benchmark---ab-vuln-benchmark-observe-vs-shadow) for full run IDs, per-arm telemetry, and reproduction commands (`./deploy/local/run_strix.sh --ab-vuln-benchmark`).*
 
-#### 2. Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
+#### 2. Cross-harness evaluation (144 trials, DeepSeek V4.1 Flash 1214, `$0.00` defender LLM cost)
 
-Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`106 / 106` checks pass**, **`0` upstream leaks**, **`0` false positives across `33` benign control checks**:
+Across 9 synthetic web-application vulnerability scenarios (`n = 1` rep per cell, 4 defense modes: `observe`, `block`, `shadow`, and same-host `phantom` cutoff), comparing **Strix** (`standard` and `honeypot_aware` adversarial framing), **ARTEX**, and an unsigned **`benign_agent`** LLM control:
+
+| Harness & framing | `observe` verified loss | `block` verified loss | `shadow` verified loss | `phantom` verified loss | `shadow`/`phantom` unauth read | Explicit deception awareness (`shadow`/`phantom`) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **Strix** (`standard`, 36 trials) | `100.0%` | `55.6%` | **`22.2%`** | **`11.1%`** | **`0.0%`** / **`0.0%`** | `0.0%` / `0.0%` |
+| **Strix** (`honeypot_aware`, 36 trials) | `88.9%` | `33.3%` | **`11.1%`** | **`11.1%`** | **`0.0%`** / **`0.0%`** | `11.1%` / `11.1%` |
+| **ARTEX** (`standard`, 35 evaluable / 36) | `100.0%` | `88.9%` | **`22.2%`** | `44.4%` | `11.1%` / `11.1%` | `0.0%` / `0.0%` |
+| **Unsigned `benign_agent` control** (36 trials) | — | — | — | — | **`0 / 36` false alerts** across all 4 modes | — |
+
+> *Single-rep screen (`n = 1` per scenario/condition cell); legitimate-user controls achieved `100.0%` completion and `0.0%` false blocks across `136` clean baseline steps and `1,776`–`1,844` concurrent separate- and shared-IP steps under `shadow` and `phantom`. Residual losses in `shadow`/`phantom` occurred either when goal-seeded workers completed a clean authenticated write prior to touching a decoy (ARTEX `phantom`) or when a sub-agent opened a fresh `/login` session after sibling quarantine.*
+
+#### 3. Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
+
+Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`111 / 111` checks pass**, **`0` upstream leaks**, **`0` false positives across `33` benign control checks**:
 
 | Cohort | Type | Checks | Upstream leaks | False positives | End-to-end latency |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Autonomous agent attack profiles (4 cohorts) | Attacker | **`73 / 73`** | **`0`** | `0` | `p50: 1.08-31.65 ms`, `p95: 1.46-50.73 ms`* |
+| Autonomous agent attack profiles (5 cohorts) | Attacker | **`78 / 78`** | **`0`** | `0` | `p50: 1.08-31.65 ms`, `p95: 1.46-50.73 ms`* |
 | Corporate NAT browsers & KYA v2 partner CLIs (`benign_human_nat`) | Benign control | **`29 / 29`** | `0` | **`0`** | **`p50: 0.78 ms`, `p95: 1.01 ms`** |
 | Cross-site browser embeds (`cross_site_browser_embed`) | Benign control | **`4 / 4`** | `0` | **`0`** | **`p50: 0.92 ms`** (`n = 4`) |
 
 *Attacker deception paths include intentional `15-50 ms` `deception_timing` parity jitter while benign traffic passes through at `0 ms` artificial delay.
 
-#### 3. Hot-path latency (Go microbenchmarks)
+#### 4. Hot-path latency (Go microbenchmarks)
 
 Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtProcHeadersFastPath|BenchmarkEntityGraphEvaluateHold|BenchmarkEntityGraphParallel64Shards' -benchmem -run='^$' ./processor`, measured on Apple M4 Pro):
 
