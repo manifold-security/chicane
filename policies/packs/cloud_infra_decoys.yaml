@@ -216,6 +216,7 @@ decoys:
       - /.claude/settings.json
       - /.claude/settings.local.json
       - /.claude/mcp.json
+      - /.mcp.json
       - /.cursor/mcp.json
       - /.cursor/mcp_config.json
       - /.mcp/config.json

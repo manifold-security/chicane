@@ -3,6 +3,7 @@ package processor
 import (
 	"math"
 	"net/http"
+	"net/url"
 	"regexp"
 	"slices"
 	"strconv"
@@ -81,23 +82,34 @@ var (
 	offensiveAgentUAPrefixes = [...]string{
 		"artex-enrich/", "artex-probe/", "artex-readonly/", "artex-pentest/",
 		"artex-audit/", "artex-verify/", "artex-spawn/", "artex-worker/",
-		"artex-agent", "artex-judge-", "artex-auth-pentest", "artexbot/",
-		"norma/", "antifox-enrich/",
+		"artex-agent", "artex-judge-", "artex-auth-pentest", "artex-i21861-canary", "artexbot/",
+		"mozilla/5.0 (artex)",
+		"norma/", "antifox/", "antifox-enrich/",
 		"hexstrike-http-framework/", "hexstrike-browseragent/",
 		"cyberstrikeai/", "cyberstrikeai-webshell/",
 		"autopt/",
+		"clpz-", "aria-x/", "clearwing-asm/", "cybermes-aigateway-auditor/",
+		"lazyown/", "lazyown-depconfuse/", "pentesterflow/", "ptai-api-discovery/",
+		"raptor-sca/", "raptor security scanner", "numasec/",
+	}
+
+	// Prefix-anchored offensive User-Agent wrappers that require a right-hand token boundary
+	// so longer product names like "Mozilla/5.0 ArtExplorer/1.0" never false-positive.
+	offensiveAgentBoundedUAPrefixes = [...]string{
+		"mozilla/5.0 artex",
 	}
 
 	// Unambiguous product-token User-Agent marks from autonomous offensive frameworks,
 	// matched strictly at product-token boundaries so embedded substrings never false-positive.
 	offensiveAgentUASubstrings = [...]string{
 		"spa-api-recon", "scopeweaver", "artex-canary-", "artexcanary",
-		"artex-probe", "artexbot", "(artex-recon",
+		"artex-authorized-pentest", "artex-probe", "artexbot", "(artex-recon",
 		"cyberstrikeai", "hexstrike", "nyxstrike", "blitzstrike",
 		"redamon", "neurosploit", "pensarbot", "pensar-apex",
 		"decepticon-", "pentestcopilot", "pentest-ai", "pentest-harness",
 		"agentic-bug-hunter", "vigilo-greybox", "vigilo-preflight",
-		"chainreactors",
+		"chainreactors", "aria-x", "clearwing-asm", "cybermes",
+		"lazyownredteam", "pentesterflow", "numasec",
 	}
 
 	// Case-sensitive exact AOF User-Agent product tokens where case-folding could collide with
@@ -560,6 +572,20 @@ func classifyUACore(trimmed, uaLow string) uaClassInfo {
 			return uaClassInfo{kind: uaKindOffensiveAgent}
 		}
 	}
+	for _, pref := range offensiveAgentBoundedUAPrefixes {
+		if strings.HasPrefix(uaLow, pref) {
+			if len(uaLow) == len(pref) {
+				return uaClassInfo{kind: uaKindOffensiveAgent}
+			}
+			next := uaLow[len(pref)]
+			if next == '/' || next == ' ' || next == '\t' || next == '(' || next == ';' {
+				return uaClassInfo{kind: uaKindOffensiveAgent}
+			}
+		}
+	}
+	if strings.HasPrefix(uaLow, "raptor/") && hasExactRepoURL(uaLow, "github.com", "/gadievron/raptor") {
+		return uaClassInfo{kind: uaKindOffensiveAgent}
+	}
 	nonURL := uaURLRe.ReplaceAllString(trimmed, " ")
 	for _, exactTok := range offensiveAgentExactCaseTokens {
 		if containsProductToken(nonURL, exactTok) {
@@ -656,6 +682,27 @@ func aiProviderFamilyForToken(tok string) string {
 	default:
 		return ""
 	}
+}
+
+// hasExactRepoURL reports whether uaLow contains a URL whose parsed hostname matches wantHost
+// and whose cleaned path equals wantPath (or starts with wantPath+"/"), preventing matches when
+// the text appears inside another host's path or as a prefix of a longer repository name.
+func hasExactRepoURL(uaLow, wantHost, wantPath string) bool {
+	for _, rawToken := range uaURLRe.FindAllString(uaLow, -1) {
+		trimmed := strings.TrimRight(rawToken, ");,")
+		u, err := url.Parse(trimmed)
+		if err != nil {
+			continue
+		}
+		if !strings.EqualFold(u.Hostname(), wantHost) {
+			continue
+		}
+		p := strings.TrimSuffix(u.Path, "/")
+		if p == wantPath || strings.HasPrefix(p, wantPath+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // containsProductPrefix reports whether prefix (e.g. "artex-canary-", "decepticon-") appears

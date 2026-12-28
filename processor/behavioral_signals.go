@@ -90,9 +90,12 @@ const (
 
 var (
 	// defaultGoTLSJA4C lists observed JA4 third-component hashes (extensions + signature algorithms)
-	// produced by Go's crypto/tls (e.g. ARTEX's go-mitmproxy recording proxy built with Go 1.26).
+	// produced by Go's crypto/tls across Go 1.21-1.27 (e.g. ARTEX's go-mitmproxy recording proxy,
+	// CyberStrikeAI, PentAGI, and Xalgorix).
 	defaultGoTLSJA4C = [...]string{
-		"ab7e3b40a677",
+		"e7c285222651", // Go 1.21-1.24
+		"ab7e3b40a677", // Go 1.25-1.26
+		"f50d94e863eb", // Go 1.27
 	}
 
 	// notGoClientUAPrefixes are User-Agent prefixes for clients not written in Go; seeing one over

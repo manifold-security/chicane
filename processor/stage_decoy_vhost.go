@@ -143,6 +143,26 @@ func isNonexistentBaselineProbe(normPath string) bool {
 			return true
 		}
 	}
+	lastSeg := ""
+	for seg := range strings.SplitSeq(low, "/") {
+		if seg != "" {
+			lastSeg = seg
+		}
+	}
+	if lastSeg == "" || strings.HasPrefix(low, "/.git/") {
+		return false
+	}
+	lastStem, _, _ := strings.Cut(lastSeg, ".")
+	for _, pref := range [...]string{
+		"nrsplt_baseline_404_check_",
+		"numasec_404_check_",
+		"bs-nonexistent-",
+		"ptai-ssrf-control-404",
+	} {
+		if strings.HasPrefix(lastStem, pref) {
+			return true
+		}
+	}
 	return false
 }
 

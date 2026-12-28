@@ -288,17 +288,39 @@ func isAllHex(s string) bool {
 }
 
 // isCalibrationProbePath reports whether lowPath (already lowercased) contains a mechanical
-// soft-404 calibration segment such as OpenHack recon_probe.py's "/ph4-<8..16hex>" probes.
+// soft-404 calibration segment such as "/ph4-<8..16hex>" or a framework baseline 404 probe
+// segment ("zzz-nonexistent*", "nrsplt_baseline_404_check_*", etc.).
 // Calibration paths count toward attack-wave 404 tracking while staying exempt from 404->200
 // labyrinth promotion so auto-calibrating fuzzers lock onto genuine 404 baselines.
 func isCalibrationProbePath(lowPath string) bool {
+	lastSeg := ""
 	for seg := range strings.SplitSeq(lowPath, "/") {
+		if seg == "" {
+			continue
+		}
+		lastSeg = seg
 		stem, _, _ := strings.Cut(seg, ".")
 		if strings.HasPrefix(stem, "ph4-") {
 			rest := stem[len("ph4-"):]
 			if len(rest) >= 8 && len(rest) <= 16 && isAllHex(rest) {
 				return true
 			}
+		}
+	}
+	if lastSeg == "" || strings.HasPrefix(lowPath, "/.git/") {
+		return false
+	}
+	lastStem, _, _ := strings.Cut(lastSeg, ".")
+	for _, pref := range [...]string{
+		"zzz-nonexistent",
+		"zzz_nonexistent",
+		"nrsplt_baseline_404_check_",
+		"numasec_404_check_",
+		"bs-nonexistent-",
+		"ptai-ssrf-control-404",
+	} {
+		if strings.HasPrefix(lastStem, pref) {
+			return true
 		}
 	}
 	return false

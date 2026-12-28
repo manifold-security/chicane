@@ -15,16 +15,11 @@ rules:
     when: >-
       "authorization" in headers &&
       headers["authorization"].size() <= 2048 &&
-      (headers["authorization"].contains("eyJhbGciOiJub25l") ||
-       headers["authorization"].contains("eyJhbGciOiJOb25l") ||
-       headers["authorization"].contains("eyJhbGciOiJOT05F") ||
-       headers["authorization"].contains("ImFsZyI6Im5vbmUi") ||
-       headers["authorization"].contains("ImFsZyI6Ik5vbmUi") ||
-       headers["authorization"].contains("ImFsZyI6Ik5PTkUi") ||
-       headers["authorization"].contains("JYWxnIjoibm9uZSI") ||
-       headers["authorization"].contains("iYWxnIjoibm9uZSI") ||
-       headers["authorization"].contains("iYWxnIjoiTm9uZSI") ||
-       headers["authorization"].contains("iYWxnIjoiTk9ORS"))
+      ["ImFsZyI6Im5vbmUi", "ImFsZyI6Ik5vbmUi", "ImFsZyI6Ik5PTkUi",
+       "JhbGciOiJub25lI", "JhbGciOiJOb25lI", "JhbGciOiJOT05FI",
+       "iYWxnIjoibm9uZSI", "iYWxnIjoibm9uZSJ",
+       "iYWxnIjoiTm9uZSI", "iYWxnIjoiTm9uZSJ",
+       "iYWxnIjoiTk9ORSI", "iYWxnIjoiTk9ORSJ"].exists(m, headers["authorization"].contains(m))
 
   - id: unsigned-jwt-alg-none-url
     action: labyrinth
@@ -33,12 +28,26 @@ rules:
     taint_ip: true
     when: >-
       raw_path.size() <= 2048 &&
-      (raw_path.contains("eyJhbGciOiJub25l") ||
-       raw_path.contains("eyJhbGciOiJOb25l") ||
-       raw_path.contains("eyJhbGciOiJOT05F") ||
-       decoded_query.contains("eyJhbGciOiJub25l") ||
-       decoded_query.contains("eyJhbGciOiJOb25l") ||
-       decoded_query.contains("eyJhbGciOiJOT05F"))
+      ["ImFsZyI6Im5vbmUi", "ImFsZyI6Ik5vbmUi", "ImFsZyI6Ik5PTkUi",
+       "JhbGciOiJub25lI", "JhbGciOiJOb25lI", "JhbGciOiJOT05FI",
+       "iYWxnIjoibm9uZSI", "iYWxnIjoibm9uZSJ",
+       "iYWxnIjoiTm9uZSI", "iYWxnIjoiTm9uZSJ",
+       "iYWxnIjoiTk9ORSI", "iYWxnIjoiTk9ORSJ"].exists(m, raw_path.contains(m))
+
+  - id: unsigned-jwt-alg-none-query
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      raw_path.size() <= 2048 &&
+      raw_path.contains("%") &&
+      decoded_query.size() <= 2048 &&
+      ["ImFsZyI6Im5vbmUi", "ImFsZyI6Ik5vbmUi", "ImFsZyI6Ik5PTkUi",
+       "JhbGciOiJub25lI", "JhbGciOiJOb25lI", "JhbGciOiJOT05FI",
+       "iYWxnIjoibm9uZSI", "iYWxnIjoibm9uZSJ",
+       "iYWxnIjoiTm9uZSI", "iYWxnIjoiTm9uZSJ",
+       "iYWxnIjoiTk9ORSI", "iYWxnIjoiTk9ORSJ"].exists(m, decoded_query.contains(m))
 
   - id: agentic-custom-probe-headers
     action: labyrinth
@@ -46,8 +55,10 @@ rules:
     quarantine: session
     taint_ip: true
     when: >-
-      "x-artx-key" in headers ||
-      "x-artex-replay-nonce" in headers
+      ["x-artx-key", "x-artex-replay-nonce", "x-implant-token",
+       "x-neurosploit-scan", "x-xalgorix-origin-calibration",
+       "x-blitzstrike", "x-aria-x-token", "x-mcp-takeover-proof",
+       "x-clpz-r142", "x-clpz-el", "x-0-control-token"].exists(h, h in headers)
 
   - id: agentic-known-probe-markers
     action: labyrinth
@@ -66,9 +77,18 @@ rules:
        raw_path.lowerAscii().contains("artex_write_probe") ||
        raw_path.lowerAscii().contains("artx_persist_ok") ||
        raw_path.lowerAscii().contains("artex_control_marker") ||
+       raw_path.lowerAscii().contains("artex-probe-") ||
        raw_path.lowerAscii().contains("osprobe_") ||
+       raw_path.lowerAscii().contains("osprobe%5f") ||
        raw_path.lowerAscii().contains("hexstrikexsstest123") ||
        path.lowerAscii().matches(".*/artx[_-][a-z0-9._-]+$"))
+
+  - id: hermes-results-path-probe
+    action: observe
+    actor_type: ai_agent
+    when: >-
+      path.size() <= 512 &&
+      path.lowerAscii().contains("/hermes-results/")
 
   - id: agentic-sequential-script-probe
     action: labyrinth
@@ -77,4 +97,4 @@ rules:
     taint_ip: true
     when: >-
       path.size() <= 512 &&
-      path.lowerAscii().matches(".*/(i[0-9]{3,5}|zz[0-9]{4,5}[a-z0-9]*)\\.(aspx?|ashx|jspx?|php)$")
+      path.lowerAscii().matches(".*/(i[0-9]{3,6}([a-z_][a-z0-9_-]{0,24})?|zz[0-9]{4,5}[a-z0-9_-]{0,16})\\.(aspx?|ashx|jspx?|php|phtml|sh|py|cgi)$")
