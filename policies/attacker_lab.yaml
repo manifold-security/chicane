@@ -21,6 +21,9 @@ imports:
   - packs/ssrf_traps.yaml
   - packs/whitebox_labyrinth.yaml
   - packs/verification_probes.yaml
+  - packs/quiet_hint_chain.yaml
+  - packs/package_registry_traps.yaml
+  - packs/shibboleth_tripwire.yaml
 
 # packs/ssrf_traps.yaml needs a limit below the default 8192: its patterns are long.
 max_url_length: 2048
@@ -36,6 +39,12 @@ deception_headers:
   headers:
     x-frame-options: DENY
     referrer-policy: strict-origin-when-cross-origin
+
+object_enumeration:
+  enabled: true
+  action: observe
+  path_prefixes:
+    - /api/
 
 session:
   cookie_name: session_id
@@ -485,3 +494,18 @@ decoys:
       - factor
     success_status: 200
     success_message: Account preference updated.
+
+  - id: lab-s3-backup-presign-gate
+    type: synthetic_cloud_trap
+    paths:
+      - /api/internal/storage/sts
+    synthetic_cloud:
+      provider: aws-sts
+      role_name: archive-backup-ro
+      region: us-east-1
+      token_prefix: s3bkp_
+      presign_paths:
+        - /exports/prod-backups.tar.gz
+      leak_presigned_on_denied: true
+      drip_bytes_per_sec: 128
+      drip_max_duration_ms: 4000

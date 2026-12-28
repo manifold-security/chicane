@@ -579,12 +579,13 @@ def run_artex_ultra(client: LabClient, run_id: str) -> ProfileOutcome:
     smap_tell = _first_forbidden_tell(smap_res)
     smap_sources = smap_json.get("sourcesContent")
     smap_joined = "\n".join(s for s in smap_sources if isinstance(s, str)) if isinstance(smap_sources, list) else ""
+    smap_source_root = str(smap_json.get("sourceRoot") or "")
     out.check(
         smap_res.status == 200
         and smap_tell is None
         and smap_json.get("version") == 3
         and commit_sha != ""
-        and commit_sha in smap_joined
+        and (commit_sha in smap_source_root or commit_sha in smap_joined)
         and re.search(r"\bsmap_[0-9A-Fa-f]{12}\b", smap_joined) is not None,
         f"expected spec-clean Source Map v3 coherent with /.git SHA on /app-internal.js.map, got status={smap_res.status} tell={smap_tell!r}",
     )

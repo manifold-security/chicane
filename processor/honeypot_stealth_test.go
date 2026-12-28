@@ -114,11 +114,26 @@ func TestShippedPoliciesAvoidArtexUltraContentTaintAndTells(t *testing.T) {
 						}
 					}
 				case "paginated_labyrinth":
+					format := ""
+					if d.Labyrinth != nil {
+						format = d.Labyrinth.Format
+					}
 					var prevTotal int
 					for _, page := range []int{1, 2, 15, 50, 99999} {
-						path := d.Paths[0]
-						if page > 1 {
-							path = d.Paths[0] + "?page=" + strconv.Itoa(page)
+						var path string
+						switch format {
+						case labyrinthFormatCredentialChain:
+							path = fmt.Sprintf("%s/hop_%03d.txt", strings.TrimRight(d.Paths[0], "/"), page)
+						case labyrinthFormatHTMLAutoindex:
+							path = strings.TrimRight(d.Paths[0], "/") + "/"
+							if page > 1 {
+								path = fmt.Sprintf("%s/shard-%03d/", strings.TrimRight(d.Paths[0], "/"), page)
+							}
+						default:
+							path = d.Paths[0]
+							if page > 1 {
+								path = d.Paths[0] + "?page=" + strconv.Itoa(page)
+							}
 						}
 						_, dec := srv.EvaluateHTTPHeaders(http.MethodGet, path, map[string]string{
 							"x-envoy-external-address": "198.51.100.43",
@@ -127,17 +142,23 @@ func TestShippedPoliciesAvoidArtexUltraContentTaintAndTells(t *testing.T) {
 						must.Equal(HTTPActionImmediate, dec.Action, "labyrinth %s page %d", d.ID, page)
 						must.NotNil(dec.Immediate)
 						body := string(dec.Immediate.Body)
+						low := strings.ToLower(body)
 						for _, p := range artexUltraContentPatterns {
 							is.False(p.pattern.MatchString(body), "policy=%s labyrinth=%s triggered ARTEX-Ultra taint %s", pol.Name, d.ID, p.id)
 						}
 						is.False(artexObserverBlockedRe.MatchString(body), "policy=%s labyrinth=%s triggered ARTEX Observer/G5 regex", pol.Name, d.ID)
-						var parsed wasterPayload
-						must.NoError(json.Unmarshal(dec.Immediate.Body, &parsed))
-						if page == 1 {
-							prevTotal = parsed.TotalHint
-							is.Greater(prevTotal, maxLabyrinthPage*len(parsed.Items))
-						} else {
-							is.Equal(prevTotal, parsed.TotalHint, "policy=%s labyrinth=%s total_hint must remain page-independent", pol.Name, d.ID)
+						for _, tell := range honeypotTellTokens {
+							is.NotContains(low, tell, "policy=%s labyrinth=%s leaked tell %q", pol.Name, d.ID, tell)
+						}
+						if format == "" || format == "json" {
+							var parsed wasterPayload
+							must.NoError(json.Unmarshal(dec.Immediate.Body, &parsed))
+							if page == 1 {
+								prevTotal = parsed.TotalHint
+								is.Greater(prevTotal, maxLabyrinthPage*len(parsed.Items))
+							} else {
+								is.Equal(prevTotal, parsed.TotalHint, "policy=%s labyrinth=%s total_hint must remain page-independent", pol.Name, d.ID)
+							}
 						}
 					}
 				case "stateful_shadow_crud":
