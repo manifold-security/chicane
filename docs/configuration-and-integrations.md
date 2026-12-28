@@ -170,7 +170,7 @@ rules:
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)
 - `decoded_query` (`string`): the query string percent-decoded once with `+` as space, so `?id=acct%2Dadmin` reads `id=acct-admin`. Match parameter values here. `raw_path` keeps the bytes as sent, and a rule on it misses any encoded spelling the origin accepts
 - `headers` (`map<string, string>`, lowercase keys). For a header sent on several lines see [Repeated headers](#repeated-headers)
-- `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped` (`bool`)
+- `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
 - `ip_intel_known_swarm`, `ip_intel_verified_ai_provider`, `ip_intel_spoofed_ai_ua` (`bool`)

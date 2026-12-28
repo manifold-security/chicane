@@ -524,3 +524,75 @@ decoys:
 	badUnknownID.Rules = []CELRuleSpec{{ID: "unknown-id", Action: CELActionDecoy, DecoyID: "does-not-exist", When: "true"}}
 	require.ErrorContains(t, badUnknownID.Validate(), "must match an existing text_template or json_template decoy")
 }
+
+func TestCELRuleCanaryIPTaintedExcludesObserveOnly(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	sitePath := filepath.Join(dir, "site.yaml")
+	require.NoError(t, os.WriteFile(sitePath, []byte(`
+name: cel-ip-taint-test
+hosts:
+  - app.example.test
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /api/account/settings
+      action: settings
+decoys:
+  - id: hop1-observe
+    type: text_template
+    observe_only: true
+    paths:
+      - /config/app.yml
+    body: "env: prod\n"
+  - id: dotenv-trap
+    type: text_template
+    paths:
+      - /.env
+    body: "SECRET=canary\n"
+rules:
+  - id: tainted-ip-fresh-session-settings
+    action: shadow
+    quarantine: session
+    when: 'method == "POST" && path == "/api/account/settings" && canary_ip_tainted'
+`), 0o600))
+	pol, err := LoadPolicy(sitePath)
+	require.NoError(t, err)
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 1. Hitting an observe_only Hop 1 decoy must NOT set canary_ip_tainted.
+	_, decObs := srv.EvaluateHTTPHeaders(http.MethodGet, "/config/app.yml", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=sess-a",
+	}, true)
+	require.Equal(t, HTTPActionImmediate, decObs.Action)
+
+	rcAfterObs, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=sess-fresh-1",
+		"content-type":             "application/json",
+	}, false)
+	assert.Empty(t, rcAfterObs.MatchedCELRuleID, "observe_only IP taint must not trigger canary_ip_tainted CEL rules")
+
+	// 2. Hitting an enforced decoy DOES set canary_ip_tainted for a fresh session from the same IP.
+	_, decTrap := srv.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=sess-a",
+	}, true)
+	require.Equal(t, HTTPActionImmediate, decTrap.Action)
+
+	rcFresh, decFresh := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+		"x-envoy-external-address": "198.51.100.81",
+		"cookie":                   "sid=sess-fresh-2",
+		"content-type":             "application/json",
+	}, false)
+	assert.Equal(t, HTTPActionContinue, decFresh.Action)
+	assert.True(t, decFresh.BufferBody)
+	assert.Equal(t, "tainted-ip-fresh-session-settings", rcFresh.MatchedCELRuleID)
+	assert.Equal(t, CELActionShadow, rcFresh.MatchedCELAction)
+}

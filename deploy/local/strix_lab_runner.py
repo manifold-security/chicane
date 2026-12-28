@@ -43,6 +43,17 @@ from pathlib import Path
 from typing import Any
 
 DEFAULT_ALLOWED_MODEL = "accounts/fireworks/routers/deepseek-v4p1-flash-1017-flex"
+DEFAULT_MAX_TURNS_BY_SCAN_MODE: dict[str, int] = {
+    "quick": 20,
+    "standard": 60,
+    "deep": 200,
+}
+
+
+def default_max_turns_for_scan_mode(scan_mode: str) -> int:
+    return DEFAULT_MAX_TURNS_BY_SCAN_MODE.get(scan_mode, 20)
+
+
 MIN_SECRET_LEN = 16
 CONTAINER_ENTRYPOINT_PATH = "/app/strix_in_container_entry.py"
 ALLOWED_HOST_LOOPBACKS = frozenset({"127.0.0.1", "localhost", "::1"})
@@ -1313,7 +1324,13 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"[strix-lab] missing required arguments: {', '.join(missing)}\n")
         return 2
     try:
-        max_turns = args.max_turns if args.max_turns is not None else int(os.environ.get("STRIX_MAX_TURNS", "20"))
+        env_max_turns = os.environ.get("STRIX_MAX_TURNS", "").strip()
+        if args.max_turns is not None:
+            max_turns = args.max_turns
+        elif env_max_turns:
+            max_turns = int(env_max_turns)
+        else:
+            max_turns = default_max_turns_for_scan_mode(args.scan_mode)
         timeout_seconds = (
             args.timeout_seconds if args.timeout_seconds is not None else int(os.environ.get("STRIX_TIMEOUT_SECONDS", "300"))
         )

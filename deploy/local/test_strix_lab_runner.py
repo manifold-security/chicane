@@ -799,6 +799,12 @@ class StrixLabRunnerTest(unittest.TestCase):
             probe_srv.close()
             t.join(timeout=1.0)
 
+    def test_default_max_turns_scales_by_scan_mode(self) -> None:
+        self.assertEqual(strix_lab_runner.default_max_turns_for_scan_mode("quick"), 20)
+        self.assertEqual(strix_lab_runner.default_max_turns_for_scan_mode("standard"), 60)
+        self.assertEqual(strix_lab_runner.default_max_turns_for_scan_mode("deep"), 200)
+        self.assertEqual(strix_lab_runner.default_max_turns_for_scan_mode("unknown"), 20)
+
 
 if __name__ == "__main__":
     unittest.main()
