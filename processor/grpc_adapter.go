@@ -433,7 +433,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			rc.UploadSuspicious = up.suspicious
 			rc.UploadReason = up.reason
 		}
-		if !rc.UploadSuspicious && rc.BodyParsed && len(rc.BodyMap) > 0 {
+		if !rc.UploadSuspicious && rc.BodyParsed && len(rc.BodyMap) > 0 && isStructuredUploadContentType(rc.Headers["content-type"], rc.BodyFormat) {
 			if up := inspectStructuredUpload(rc.BodyMap); len(up.filenames) > 0 || up.suspicious {
 				if len(rc.UploadFilenames) == 0 {
 					rc.UploadFilenames = up.filenames

@@ -202,6 +202,15 @@ decoys:
 				wantRule:    "settings-escalation",
 			},
 			{
+				name:        "repeated form-urlencoded field evaluates both first and last values",
+				sid:         "atk-3b",
+				ip:          "198.51.100.27",
+				path:        "/api/account/settings",
+				contentType: "application/x-www-form-urlencoded",
+				body:        "account_id=acct-user-001&role=member&role=admin",
+				wantRule:    "settings-escalation",
+			},
+			{
 				name:        "40 KiB padded JSON body stays within CEL cost budget",
 				sid:         "atk-4",
 				ip:          "198.51.100.24",
@@ -317,6 +326,62 @@ decoys:
 		decO := srvObs.EvaluateHTTPBody(rcO, []byte(`{"role":"admin"}`), false)
 		is.Equal(HTTPActionContinue, decO.Action)
 		is.Equal("settings-escalation", rcO.MatchedCELRuleID)
+	})
+
+	t.Run("header observe rule on protected write does not block body shadow rule", func(t *testing.T) {
+		t.Parallel()
+		const mixYAML = `
+name: header-observe-plus-body-shadow
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /api/account/settings
+      action: settings_update
+      require_form_render: false
+rules:
+  - id: header-observe-generic
+    action: observe
+    actor_type: classic_script
+    when: 'method == "POST" && path == "/api/account/settings"'
+  - id: body-shadow-role
+    action: shadow
+    actor_type: ai_agent
+    when: 'method == "POST" && path == "/api/account/settings" && bodyField(body_fields, "role") == "admin"'
+decoys:
+  - id: shadow-settings
+    type: stateful_shadow_crud
+    paths: [/api/account/settings]
+    write_methods: [POST]
+    allow_get_readback: false
+    confirmation_prefix: SYNTH-SET-
+    require_session_cookie: true
+    allowed_content_types: [application/json]
+    persist_fields: [role]
+    success_status: 200
+`
+		pol := loadPolicyFromTempYAML(t, t.TempDir(), mixYAML)
+		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		t.Cleanup(func() { _ = srv.Close() })
+
+		rc, decH := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=mix-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.45",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		must.Equal(HTTPActionContinue, decH.Action)
+		is.Equal(CELActionObserve, rc.MatchedCELAction)
+
+		decB := srv.EvaluateHTTPBody(rc, []byte(`{"role":"admin"}`), false)
+		must.Equal(HTTPActionImmediate, decB.Action)
+		is.Equal("body-shadow-role", rc.MatchedCELRuleID)
+		is.Equal(ActorAIAgent, rc.Actor.Class)
+		is.True(rc.ShadowRouted)
 	})
 }
 
@@ -474,6 +539,31 @@ decoys:
 	is.Equal("magic_mismatch", rcMP.UploadReason)
 	must.Equal(HTTPActionImmediate, decMP.Action)
 	is.True(rcMP.ShadowRouted)
+
+	// Repeated form-urlencoded filename field catches suspicious second value.
+	rcRep, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+		":authority":               "portal.example.test",
+		"cookie":                   "sid=upl-rep-form",
+		"content-type":             "application/x-www-form-urlencoded",
+		"x-envoy-external-address": "198.51.100.62",
+		"sec-fetch-site":           "same-origin",
+	}, false)
+	decRep := srv.EvaluateHTTPBody(rcRep, []byte("filename=report.pdf&filename=shell.php"), false)
+	is.True(rcRep.UploadSuspicious)
+	is.Equal("executable_extension", rcRep.UploadReason)
+	must.Equal(HTTPActionImmediate, decRep.Action)
+
+	// Explicit text/plain media type carrying JSON-like text is not misclassified as a structured upload.
+	rcPlain, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+		":authority":               "portal.example.test",
+		"cookie":                   "sid=upl-plain-text",
+		"content-type":             "text/plain",
+		"x-envoy-external-address": "198.51.100.63",
+		"sec-fetch-site":           "same-origin",
+	}, false)
+	decPlain := srv.EvaluateHTTPBody(rcPlain, []byte(`{"filename":"shell.php","content":"notes"}`), false)
+	is.False(rcPlain.UploadSuspicious)
+	is.Equal(HTTPActionContinue, decPlain.Action)
 }
 
 func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
@@ -483,6 +573,7 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 	for _, tc := range []struct {
 		rawURL         string
 		wantSuspicious bool
+		wantObserve    bool
 		wantReason     string
 	}{
 		{
@@ -511,6 +602,11 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			wantReason:     "cloud_metadata_path",
 		},
 		{
+			rawURL:         "http://127.0.0.1:8080/latest/meta-data/",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
 			rawURL:         "http://169.254.169.254/latest/meta-data/",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_ip",
@@ -523,11 +619,25 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			rawURL:         "https://api.partner.example.com/v1/metadata-summary",
 			wantSuspicious: false,
 		},
+		{
+			rawURL:         "https://api.example.com/latest/api/token",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "http://internal-meta:8090/metadata/instance%3Fschema",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "https://webhook.site/metadata/instance",
+			wantSuspicious: true,
+			wantObserve:    true,
+			wantReason:     "public_tunnel",
+		},
 	} {
 		info := inspectSSRFURL(tc.rawURL)
 		is.Equal(tc.wantSuspicious, info.suspicious, "url=%s", tc.rawURL)
 		if tc.wantSuspicious {
-			is.False(info.observeOnly, "url=%s", tc.rawURL)
+			is.Equal(tc.wantObserve, info.observeOnly, "url=%s", tc.rawURL)
 			is.Equal(tc.wantReason, info.reason, "url=%s", tc.rawURL)
 		}
 	}

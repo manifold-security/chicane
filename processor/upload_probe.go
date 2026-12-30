@@ -379,59 +379,92 @@ func hasExecutableOrScriptMagic(head []byte) bool {
 	return bytes.HasPrefix(low, []byte("<?php"))
 }
 
+func isStructuredUploadContentType(contentType string, bodyFormat BodyFormat) bool {
+	if strings.TrimSpace(contentType) == "" {
+		return bodyFormat == BodyFormatJSON
+	}
+	return isStructuredCommandContentType(contentType)
+}
+
+func appendStructuredStringValues(dst []string, raw any) []string {
+	switch typed := raw.(type) {
+	case string:
+		if typed != "" {
+			dst = append(dst, typed)
+		}
+	case []string:
+		for _, item := range typed {
+			if item != "" && len(dst) < maxMultipartInspectParts {
+				dst = append(dst, item)
+			}
+		}
+	}
+	return dst
+}
+
 // inspectStructuredUpload inspects parsed JSON or form-urlencoded upload payloads carrying a
-// top-level `filename`/`file_name` field (and optional `content`/`data`/`content_b64`/`content_base64`
-// payload) with the same filename and leading magic-byte checks applied to multipart uploads.
+// top-level `filename`/`file_name` field (including repeated form values) and optional
+// `content`/`data`/`content_b64`/`content_base64` payload with the same filename and leading
+// magic-byte checks applied to multipart uploads.
 func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	if len(bodyMap) == 0 {
 		return multipartUploadInfo{}
 	}
-	rawFilename := ""
+	var rawFilenames []string
 	for _, key := range [...]string{"filename", "file_name"} {
-		if v, ok := bodyMap[key].(string); ok && v != "" {
-			rawFilename = v
-			break
-		}
+		rawFilenames = appendStructuredStringValues(rawFilenames, bodyMap[key])
 	}
-	if rawFilename == "" {
+	if len(rawFilenames) == 0 {
 		return multipartUploadInfo{}
 	}
-	out := multipartUploadInfo{
-		filenames: []string{sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen)},
-	}
-	if reason, bad := isSuspiciousUploadFilename(rawFilename); bad {
-		out.suspicious = true
-		out.reason = reason
-		return out
-	}
-	low := strings.ToLower(strings.TrimSpace(rawFilename))
-	dot := strings.LastIndexByte(low, '.')
-	if dot < 0 || dot+1 >= len(low) {
-		return out
-	}
-	if _, isDoc := benignDocumentExtensions[low[dot+1:]]; !isDoc {
-		return out
-	}
-	for _, key := range [...]string{"content", "data"} {
-		if v, ok := bodyMap[key].(string); ok && v != "" {
-			head := v
-			if len(head) > maxMultipartMagicPeekBytes {
-				head = head[:maxMultipartMagicPeekBytes]
-			}
-			if hasExecutableOrScriptMagic([]byte(head)) {
+	var out multipartUploadInfo
+	hasBenignDocExt := false
+	for _, rawFilename := range rawFilenames {
+		if len(out.filenames) < maxMultipartInspectParts {
+			out.filenames = append(out.filenames, sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen))
+		}
+		if !out.suspicious {
+			if reason, bad := isSuspiciousUploadFilename(rawFilename); bad {
 				out.suspicious = true
-				out.reason = "magic_mismatch"
-				return out
+				out.reason = reason
+			}
+		}
+		if !hasBenignDocExt {
+			low := strings.ToLower(strings.TrimSpace(rawFilename))
+			if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
+				if _, isDoc := benignDocumentExtensions[low[dot+1:]]; isDoc {
+					hasBenignDocExt = true
+				}
 			}
 		}
 	}
+	if out.suspicious || !hasBenignDocExt {
+		return out
+	}
+	var rawContents []string
+	for _, key := range [...]string{"content", "data"} {
+		rawContents = appendStructuredStringValues(rawContents, bodyMap[key])
+	}
+	for _, v := range rawContents {
+		head := v
+		if len(head) > maxMultipartMagicPeekBytes {
+			head = head[:maxMultipartMagicPeekBytes]
+		}
+		if hasExecutableOrScriptMagic([]byte(head)) {
+			out.suspicious = true
+			out.reason = "magic_mismatch"
+			return out
+		}
+	}
+	var b64Contents []string
 	for _, key := range [...]string{"content_b64", "content_base64"} {
-		if v, ok := bodyMap[key].(string); ok && v != "" {
-			if decoded := decodeLeadingBase64(v); len(decoded) > 0 && hasExecutableOrScriptMagic(decoded) {
-				out.suspicious = true
-				out.reason = "magic_mismatch"
-				return out
-			}
+		b64Contents = appendStructuredStringValues(b64Contents, bodyMap[key])
+	}
+	for _, v := range b64Contents {
+		if decoded := decodeLeadingBase64(v); len(decoded) > 0 && hasExecutableOrScriptMagic(decoded) {
+			out.suspicious = true
+			out.reason = "magic_mismatch"
+			return out
 		}
 	}
 	return out

@@ -191,6 +191,7 @@ type RequestContext struct {
 	ActiveDecision              *ActiveDecision
 	MatchedCELRuleID            string
 	MatchedCELAction            CELRuleAction
+	CELSpentCost                uint64
 	Actor                       ActorVerdict
 	claimedAIProviderFamily     string
 	HeaderIdentityConflict      bool

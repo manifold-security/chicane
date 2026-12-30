@@ -251,7 +251,7 @@ func lookupBodyField(root any, rawPath string) (any, bool) {
 		}
 	}
 	rest := rawPath
-	for depth := 0; depth < maxInspectJSONDepth; depth++ {
+	for range maxInspectJSONDepth {
 		seg, next, hasMore := strings.Cut(rest, ".")
 		if seg == "" {
 			return nil, false
@@ -643,6 +643,35 @@ func withHeaders(vars map[string]any, headers map[string]string) map[string]any 
 	return out
 }
 
+// repeatedBodyFieldVars returns alternate body_fields readings when a form-urlencoded body
+// carries repeated keys with distinct values (e.g. role=member&role=admin): origins differ on
+// whether first or last value wins, so we check both.
+func repeatedBodyFieldVars(bodyFields map[string]any, base map[string]any) []map[string]any {
+	if len(bodyFields) == 0 {
+		return nil
+	}
+	var lastMap map[string]any
+	for k, v := range bodyFields {
+		arr, isSlice := v.([]string)
+		if !isSlice || len(arr) < 2 {
+			continue
+		}
+		if !slices.ContainsFunc(arr, func(item string) bool { return item != arr[0] }) {
+			continue
+		}
+		if lastMap == nil {
+			lastMap = maps.Clone(bodyFields)
+		}
+		lastMap[k] = arr[len(arr)-1]
+	}
+	if lastMap == nil {
+		return nil
+	}
+	alt := maps.Clone(base)
+	alt[celVarBodyFields] = lastMap
+	return []map[string]any{alt}
+}
+
 // decodedQuery returns the query string percent-decoded once, as an origin reads it,
 // e.g. "/profile?id=acct%2Dadmin" → "id=acct-admin". Copies only when there is an escape.
 func decodedQuery(rawPath string) string {
@@ -711,9 +740,13 @@ func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledC
 func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool) []int {
 	vars := s.buildVarsWithBody(rc, bodyFields, decodeQuery)
 	readings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
+	readings = append(readings, repeatedBodyFieldVars(bodyFields, vars)...)
 	current, noMatch := rc.Actor.Class, len(rules)
 	matches := slices.Repeat([]int{noMatch}, len(readings))
-	var spentCost uint64
+	spentCost := rc.CELSpentCost
+	defer func() {
+		rc.CELSpentCost = spentCost
+	}()
 
 	// Rules that act get every reading before an observe rule can use up the budget. They run on
 	// the adapters' reading first, so the other readings never cost one its turn there.
@@ -837,6 +870,9 @@ func (s *CELRuleStage) verdict(rules []compiledCELRule, idx int, current ActorCl
 // readsSame reports whether the rule reads the same values in both readings of a request, e.g.
 // one on user_agent when only X-Role is repeated.
 func (r compiledCELRule) readsSame(a, b map[string]any) bool {
+	if r.usesBodyFields {
+		return false
+	}
 	return !slices.ContainsFunc(r.headerVars, func(name string) bool {
 		return name == celVarHeaders || a[name] != b[name]
 	})
@@ -1035,8 +1071,10 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.KYAVerified || rc.BypassFurther || rc.urlOverLimit || rc.BodyOversized {
 		return Decision{Kind: DecisionContinue}
 	}
-	// Preserve an enforcing header-phase CEL match (first matching rule wins across phases).
-	if rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth || rc.MatchedCELAction == CELActionDecoy {
+	// Preserve an active shadow containment decision from headers; non-shadowing header matches
+	// (such as observe or an ineligible decoy rule) must not block body rules from containing
+	// the write.
+	if rc.ShadowBodyPending || rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.hydrateFormRenderedIfNeeded(rc, s.bodyUsesFormRendered)
