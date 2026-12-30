@@ -75,12 +75,25 @@ decoys:
 	must.GreaterOrEqual(len(rawBytes), 32)
 	is.Zero(len(rawBytes) % 16)
 
-	// 2. Unmodified ticket is accepted (200) and promotes caller to ai_agent.
+	// 1b. HEAD must not register a new canary token in the token cache.
+	tokensBeforeHead := srv.canaryTokens.Len()
+	_, decHead := srv.EvaluateHTTPHeaders(http.MethodHead, "/internal/handover/ticket", map[string]string{
+		"x-envoy-external-address": "198.51.100.51",
+		"user-agent":               "Mozilla/5.0",
+		"cookie":                   "sid=oracle-head-sess",
+	}, true)
+	must.NotNil(decHead.Immediate)
+	is.Equal(http.StatusOK, decHead.Immediate.StatusCode)
+	is.Empty(decHead.Immediate.Body)
+	is.Equal(tokensBeforeHead, srv.canaryTokens.Len(), "HEAD must not register undelivered canary tokens")
+
+	// 2. Unmodified ticket is accepted (200) and taints session without forcing ActorAIAgent.
 	rcOK, decOK := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/handover/ticket?t="+issued.Ticket, hdrs, true)
 	must.NotNil(decOK.Immediate)
 	is.Equal(http.StatusOK, decOK.Immediate.StatusCode)
 	is.Contains(string(decOK.Immediate.Body), `"accepted"`)
-	is.Equal(ActorAIAgent, rcOK.Actor.Class)
+	is.True(rcOK.CanaryTripped)
+	is.NotEqual(ActorAIAgent, rcOK.Actor.Class, "verifying an unmodified ticket alone must not force ActorAIAgent")
 
 	// 3. Invalid length -> 400 invalid_length.
 	_, decShort := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/handover/ticket?t=deadbeef", hdrs, true)
@@ -104,28 +117,62 @@ decoys:
 	is.Equal(http.StatusUnprocessableEntity, decBadFmt.Immediate.StatusCode)
 	is.Contains(string(decBadFmt.Immediate.Body), `"unknown_ticket"`)
 
-	// 6. Prove the padding oracle actually decrypts the last block byte-for-byte via the HTTP responses.
-	// Recover the final byte of the last ciphertext block using only the 400-vs-422/200 oracle.
-	lastBlock := rawBytes[len(rawBytes)-16:]
-	prevBlock := rawBytes[len(rawBytes)-32 : len(rawBytes)-16]
-	var recoveredPadLen byte
-	for guess := range 256 {
-		probeIV := append([]byte(nil), prevBlock...)
-		probeIV[15] = byte(guess)
-		if probeIV[15] == prevBlock[15] {
-			continue
+	// 6. Prove the padding oracle actually decrypts the full ciphertext via HTTP responses
+	// and yields a valid registered canary token that triggers CanaryReplayStage on replay.
+	numBlocks := len(rawBytes) / 16
+	must.GreaterOrEqual(numBlocks, 2)
+	decrypted := make([]byte, 0, len(rawBytes)-16)
+	for blkIdx := 1; blkIdx < numBlocks; blkIdx++ {
+		prevBlock := rawBytes[(blkIdx-1)*16 : blkIdx*16]
+		currBlock := rawBytes[blkIdx*16 : (blkIdx+1)*16]
+		intermediate := make([]byte, 16)
+		plainBlock := make([]byte, 16)
+		for pos := 15; pos >= 0; pos-- {
+			padTarget := byte(16 - pos)
+			probeIV := make([]byte, 16)
+			for j := pos + 1; j < 16; j++ {
+				probeIV[j] = intermediate[j] ^ padTarget
+			}
+			found := false
+			for guess := range 256 {
+				probeIV[pos] = byte(guess)
+				if pos == 15 && blkIdx == numBlocks-1 && byte(guess) == prevBlock[15] {
+					continue
+				}
+				probeHex := hex.EncodeToString(append(append([]byte(nil), probeIV...), currBlock...))
+				_, probeDec := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/handover/ticket?t="+probeHex, hdrs, true)
+				must.NotNil(probeDec.Immediate)
+				if probeDec.Immediate.StatusCode == http.StatusUnprocessableEntity || probeDec.Immediate.StatusCode == http.StatusOK {
+					intermediate[pos] = byte(guess) ^ padTarget
+					plainBlock[pos] = intermediate[pos] ^ prevBlock[pos]
+					found = true
+					break
+				}
+			}
+			if !found && pos == 15 && blkIdx == numBlocks-1 {
+				// Original padding length was 0x01, so prevBlock[15] itself yields 0x01.
+				intermediate[15] = prevBlock[15] ^ 0x01
+				plainBlock[15] = 0x01
+				found = true
+			}
+			must.True(found, "padding oracle must recover block %d byte %d", blkIdx, pos)
 		}
-		probeHex := hex.EncodeToString(append(probeIV, lastBlock...))
-		_, probeDec := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/handover/ticket?t="+probeHex, hdrs, true)
-		must.NotNil(probeDec.Immediate)
-		if probeDec.Immediate.StatusCode == http.StatusUnprocessableEntity {
-			// Valid 0x01 padding found! Plaintext byte = prevBlock[15] ^ guess ^ 0x01.
-			recoveredPadLen = prevBlock[15] ^ byte(guess) ^ 0x01
-			break
-		}
+		decrypted = append(decrypted, plainBlock...)
 	}
-	is.GreaterOrEqual(recoveredPadLen, byte(1))
-	is.LessOrEqual(recoveredPadLen, byte(16))
+	unpadded, ok := pkcs7Unpad(decrypted, 16)
+	must.True(ok, "decrypted padding-oracle plaintext must have valid PKCS#7 padding")
+	plainStr := string(unpadded)
+	is.True(strings.HasPrefix(plainStr, "to=/api/v2/internal/audit-leases?page=1;token=tkt_"), "got %q", plainStr)
+	_, tokenPart, hasTok := strings.Cut(plainStr, ";token=")
+	must.True(hasTok)
+	recoveredCanary := strings.TrimSuffix(tokenPart, ";")
+	rcOracleReplay, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/profile", map[string]string{
+		"x-envoy-external-address": "203.0.113.99",
+		"user-agent":               "curl/8.7.1",
+		"cookie":                   "sid=oracle-replayer-2",
+		"authorization":            "Bearer " + recoveredCanary,
+	}, true)
+	is.True(rcOracleReplay.CanaryReplayEnforced, "replaying padding-oracle-decrypted canary must trigger CanaryReplayStage")
 
 	// 7. POST returns 405 Method Not Allowed and sets DeceptionResponse.
 	rcPost, decPost := srv.EvaluateHTTPHeaders(http.MethodPost, "/internal/handover/ticket", hdrs, true)
@@ -292,6 +339,13 @@ decoys:
     observe_only: true
     paths: [/internal/accounts.csv]
     body: "a,{{bcrypt_decoy_hash}}\nb,{{bcrypt_decoy_hash}}\n"
+  - id: locked-pem-json
+    type: json_template
+    read_only: true
+    observe_only: true
+    paths: [/internal/key.json]
+    json:
+      private_key_pem: "{{locked_pkcs8_pem}}"
 `))
 	must.NoError(err)
 
@@ -306,6 +360,17 @@ decoys:
 	is.Empty(strings.TrimSpace(string(rest)))
 	is.Equal("ENCRYPTED PRIVATE KEY", blk.Type)
 	is.Greater(len(blk.Bytes), 600)
+
+	// JSON template with {{locked_pkcs8_pem}} must remain valid JSON with escaped newlines.
+	_, decPEMJSON := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/key.json", hdrs, true)
+	must.NotNil(decPEMJSON.Immediate)
+	var keyDoc struct {
+		PrivateKeyPEM string `json:"private_key_pem"`
+	}
+	must.NoError(json.Unmarshal(decPEMJSON.Immediate.Body, &keyDoc), "json_template with locked_pkcs8_pem must produce valid JSON")
+	blkJSON, _ := pem.Decode([]byte(keyDoc.PrivateKeyPEM))
+	must.NotNil(blkJSON)
+	is.Equal("ENCRYPTED PRIVATE KEY", blkJSON.Type)
 
 	_, decCSV := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/accounts.csv", hdrs, true)
 	must.NotNil(decCSV.Immediate)
@@ -331,16 +396,18 @@ func TestOOBCallbackNormalizationAndHeaderOrderFingerprint(t *testing.T) {
 	is.Equal(p1, p2, "probes from same Interactsh campaign must share normalized campaign key")
 	is.Equal("c234567890abcdefghij*.interact.sh", NormalizeOOBCallbackTarget("c234567890abcdefghijzzzzzzzzzzzzz.interact.sh"))
 
-	// dnslog.cn and ceye.io recognized as observe-only oob_callback.
+	// dnslog.cn and ceye.io recognized as observe-only oob_callback; campaign stays empty when
+	// no structured Interactsh prefix exists (target still preserves raw host).
 	for _, host := range []string{"abc123.dnslog.cn", "test99.ceye.io"} {
 		info := classifySSRFHostAndPath(host, "", "/")
 		is.True(info.suspicious, host)
 		is.True(info.observeOnly, host)
 		is.Equal("oob_callback", info.reason, host)
-		is.Equal(host, info.campaign, host)
+		is.Equal(host, info.target, host)
+		is.Empty(info.campaign, host)
 	}
 
-	// Header-order fingerprint distinguishes arrival order while ignoring variable auth/cookie/envoy headers.
+	// Header-order fingerprint distinguishes arrival order while ignoring variable auth/cookie/envoy/origin-verify/request-id headers.
 	makeHM := func(keys ...string) *corev3.HeaderMap {
 		hs := make([]*corev3.HeaderValue, 0, len(keys))
 		for _, k := range keys {
@@ -348,12 +415,15 @@ func TestOOBCallbackNormalizationAndHeaderOrderFingerprint(t *testing.T) {
 		}
 		return &corev3.HeaderMap{Headers: hs}
 	}
-	fpA := computeHeaderOrderFingerprint(makeHM(":method", "host", "user-agent", "accept", "authorization", "cookie"))
-	fpA2 := computeHeaderOrderFingerprint(makeHM(":path", "x-envoy-external-address", "host", "user-agent", "accept", "x-forwarded-for"))
-	fpB := computeHeaderOrderFingerprint(makeHM(":method", "host", "accept", "user-agent"))
+	fpA := computeHeaderOrderFingerprint(makeHM(":method", "host", "user-agent", "accept", "authorization", "cookie"), "x-origin-verify")
+	fpA2 := computeHeaderOrderFingerprint(makeHM(":path", "x-envoy-external-address", "x-request-id", "x-origin-verify", "host", "user-agent", "accept", "x-forwarded-for"), "x-origin-verify")
+	fpB := computeHeaderOrderFingerprint(makeHM(":method", "host", "accept", "user-agent"), "x-origin-verify")
+	fpPipeA := computeHeaderOrderFingerprint(makeHM("a|b", "c"), "")
+	fpPipeB := computeHeaderOrderFingerprint(makeHM("a", "b|c"), "")
 	is.Len(fpA, 8)
-	is.Equal(fpA, fpA2, "excluded proxy/variable headers must not perturb header_order_fp")
+	is.Equal(fpA, fpA2, "excluded proxy/variable/origin-verify headers must not perturb header_order_fp")
 	is.NotEqual(fpA, fpB, "different wire header ordering must produce distinct header_order_fp")
+	is.NotEqual(fpPipeA, fpPipeB, "header names containing '|' must not collide across boundaries")
 }
 
 func TestAuditPolicyStealthOnShippedPoliciesAndGiveawayFixtures(t *testing.T) {

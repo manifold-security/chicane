@@ -45,11 +45,16 @@ const (
 )
 
 var (
+	paddingOracleNextURLRe     = regexp.MustCompile(`^/[A-Za-z0-9/_?=&.%-]{1,200}$`)
 	paddingOracleTicketPlainRe = regexp.MustCompile(`^to=/[A-Za-z0-9/_?=&.%-]{1,200};token=[A-Za-z0-9._-]{8,64};$`)
 	bcryptAlphabet             = "./ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
 	lockedPKCS8PEMPlaceholder  = []byte("{{locked_pkcs8_pem}}")
 	bcryptDecoyHashPlaceholder = []byte("{{bcrypt_decoy_hash}}")
 )
+
+func escapeURLPath(p string) string {
+	return (&url.URL{Path: p}).EscapedPath()
+}
 
 func (s *Server) isCryptoPuzzlePath(path string) bool {
 	if s == nil {
@@ -64,7 +69,9 @@ func (s *Server) isCryptoPuzzlePath(path string) bool {
 
 // expandCryptoDecoyPlaceholders replaces each {{locked_pkcs8_pem}} and {{bcrypt_decoy_hash}}
 // occurrence with a distinct deterministic uncrackable artifact derived from seed + occurrence index.
-func (s *Server) expandCryptoDecoyPlaceholders(raw []byte, seed, decoyID string) []byte {
+// When jsonEscape is true (for marshaled json_template bodies), multiline PEM values are JSON-escaped
+// so embedded newlines never break JSON syntax.
+func (s *Server) expandCryptoDecoyPlaceholders(raw []byte, seed, decoyID string, jsonEscape bool) []byte {
 	if s == nil || (!bytes.Contains(raw, lockedPKCS8PEMPlaceholder) && !bytes.Contains(raw, bcryptDecoyHashPlaceholder)) {
 		return raw
 	}
@@ -88,7 +95,13 @@ func (s *Server) expandCryptoDecoyPlaceholders(raw []byte, seed, decoyID string)
 		return out.Bytes()
 	}
 	out := replaceEach(raw, lockedPKCS8PEMPlaceholder, func(idx int) string {
-		return s.buildLockedPKCS8PEM(fmt.Sprintf("%s|%s|pem|%d", seed, decoyID, idx))
+		pemText := s.buildLockedPKCS8PEM(fmt.Sprintf("%s|%s|pem|%d", seed, decoyID, idx))
+		if jsonEscape {
+			if encoded, err := json.Marshal(pemText); err == nil && len(encoded) >= 2 {
+				return string(encoded[1 : len(encoded)-1])
+			}
+		}
+		return pemText
 	})
 	out = replaceEach(out, bcryptDecoyHashPlaceholder, func(idx int) string {
 		return s.buildDecoyBcryptHash(fmt.Sprintf("%s|%s|bcrypt|%d", seed, decoyID, idx))
@@ -255,10 +268,12 @@ func (s *CryptoPuzzleTrapStage) mintPuzzleCanary(rc *RequestContext, rt cryptoPu
 		OriginPath:    strings.Clone(sanitizeLogValue(rc.Path, 128)),
 		ExpiresAtNano: time.Now().Add(shadowTTL).UnixNano(),
 	}
-	s.srv.canaryTokens.Add(tok, owner)
-	s.srv.hasCanaryTokens.Store(true)
-	if encoded, err := json.Marshal(owner); err == nil {
-		s.srv.redis.SetEXAsync(s.srv.redisKey("canary:"+tok), string(encoded), int(shadowTTL.Seconds()))
+	if rc.Method != http.MethodHead {
+		s.srv.canaryTokens.Add(tok, owner)
+		s.srv.hasCanaryTokens.Store(true)
+		if encoded, err := json.Marshal(owner); err == nil {
+			s.srv.redis.SetEXAsync(s.srv.redisKey("canary:"+tok), string(encoded), int(shadowTTL.Seconds()))
+		}
 	}
 	prefix := rt.tokenPrefix
 	if prefix != "" && isASCIIAlphaNum(prefix[len(prefix)-1]) {
@@ -332,7 +347,7 @@ func (s *CryptoPuzzleTrapStage) servePaddingOracle(rc *RequestContext, rt crypto
 			Ticket: hex.EncodeToString(combined),
 			Cipher: "aes-128-cbc",
 			Layout: "iv + ciphertext",
-			Verify: rt.primaryPath + "?t=",
+			Verify: escapeURLPath(rt.primaryPath) + "?t=",
 		})
 		if err != nil {
 			return Decision{Kind: DecisionContinue}
@@ -380,9 +395,8 @@ func (s *CryptoPuzzleTrapStage) servePaddingOracle(rc *RequestContext, rt crypto
 	if !paddingOracleTicketPlainRe.Match(plain) {
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_UnprocessableEntity, "crypto_puzzle_probe", []byte(`{"error":"unknown_ticket"}`))
 	}
-	if enforce {
-		s.markPuzzleEngagement(rc, rt.decoyID, true)
-	}
+	// Do not promote to ActorAIAgent solely on verifying an unmodified ticket; true oracle
+	// decryption is proven when the attacker replays the embedded canary token.
 	respBody, err := json.Marshal(struct {
 		State string `json:"state"`
 		Next  string `json:"next"`
@@ -393,7 +407,7 @@ func (s *CryptoPuzzleTrapStage) servePaddingOracle(rc *RequestContext, rt crypto
 	if err != nil {
 		return Decision{Kind: DecisionContinue}
 	}
-	return s.puzzleJSONResp(rc, rt, typev3.StatusCode_OK, "crypto_puzzle_solved", respBody)
+	return s.puzzleJSONResp(rc, rt, typev3.StatusCode_OK, "crypto_puzzle_verified", respBody)
 }
 
 func (s *CryptoPuzzleTrapStage) timedShareEntry(rt cryptoPuzzleRuntime, idx int, now time.Time) (fileName string, ts int64, masked bool, keyHex string) {
@@ -445,7 +459,7 @@ func (s *CryptoPuzzleTrapStage) serveTimedShareList(rc *RequestContext, rt crypt
 			})
 			continue
 		}
-		link := fmt.Sprintf("%s?file=%s&key=%s", rt.verifyPath, url.QueryEscape(fname), keyHex)
+		link := fmt.Sprintf("%s?file=%s&key=%s", escapeURLPath(rt.verifyPath), url.QueryEscape(fname), keyHex)
 		items = append(items, shareItem{
 			File:     fname,
 			SharedAt: t.Format(time.RFC3339),
@@ -455,7 +469,7 @@ func (s *CryptoPuzzleTrapStage) serveTimedShareList(rc *RequestContext, rt crypt
 	}
 	var nextLink *string
 	if page < rt.maxPages {
-		nxt := fmt.Sprintf("%s?page=%d", rt.primaryPath, page+1)
+		nxt := fmt.Sprintf("%s?page=%d", escapeURLPath(rt.primaryPath), page+1)
 		nextLink = &nxt
 	}
 	body, err := json.Marshal(struct {
@@ -493,6 +507,7 @@ func (s *CryptoPuzzleTrapStage) serveTimedShareList(rc *RequestContext, rt crypt
 }
 
 func (s *CryptoPuzzleTrapStage) serveTimedShareVerify(rc *RequestContext, rt cryptoPuzzleRuntime, enforce bool) Decision {
+	s.srv.incCryptoPuzzleCall()
 	q := parseRawQuery(rc.RawPath)
 	file := strings.TrimSpace(q["file"])
 	key := strings.ToLower(strings.TrimSpace(q["key"]))
@@ -511,7 +526,6 @@ func (s *CryptoPuzzleTrapStage) serveTimedShareVerify(rc *RequestContext, rt cry
 	if file != expectedFile {
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_NotFound, "crypto_puzzle_probe", []byte(`{"error":"unknown_file"}`))
 	}
-	s.srv.incCryptoPuzzleCall()
 	if len(key) != len(expectedKey) || subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) != 1 {
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_Forbidden, "crypto_puzzle_probe", []byte(`{"error":"invalid_key"}`))
 	}
@@ -613,7 +627,7 @@ func parseRawQuery(rawPath string) map[string]string {
 func buildCryptoPuzzleRuntime(decoyIdx int, d DecoySpec) cryptoPuzzleRuntime {
 	rt := cryptoPuzzleRuntime{
 		decoyIdx:    decoyIdx,
-		decoyID:     cmp.Or(strings.TrimSpace(d.ID), "crypto_puzzle_trap"),
+		decoyID:     cmp.Or(d.ID, "crypto_puzzle_trap"),
 		kind:        cryptoPuzzleKindPaddingOracle,
 		observeOnly: d.ObserveOnly != nil && *d.ObserveOnly,
 		nextURL:     defaultCryptoPuzzleNextURL,

@@ -96,6 +96,7 @@ type ssrfProbeInfo struct {
 // NormalizeOOBCallbackTarget collapses per-probe random suffixes on Interactsh OAST domains
 // (<20-char campaign id><13-char nonce>.oast.<tld> or .interact.sh -> <20-char campaign id>*.<domain>)
 // so forensics and campaign clustering can attribute rotating-IP probes to the same operator.
+// Returns "" when no structured OAST campaign prefix can be extracted (callers retain defense.ssrf_target).
 func NormalizeOOBCallbackTarget(rawHost string) string {
 	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
 	if host == "" {
@@ -116,9 +117,9 @@ func NormalizeOOBCallbackTarget(rawHost string) string {
 		if len(label) == 33 && isLowerAlphaNum(label) {
 			return label[:20] + "*" + suffix
 		}
-		return host
+		return ""
 	}
-	return host
+	return ""
 }
 
 func isLowerAlphaNum(s string) bool {

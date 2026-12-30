@@ -280,8 +280,61 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 			}
 
 		case "crypto_puzzle_trap":
-			if _, err := mustRun(d.ID+":issued", d.Type, http.MethodGet, d.Paths[0], nil, ""); err != nil {
-				return nil, err
+			for idx, p := range d.Paths {
+				surf := d.ID + ":issued"
+				if idx > 0 {
+					surf = fmt.Sprintf("%s:issued[%d]", d.ID, idx)
+				}
+				if _, err := mustRun(surf, d.Type, http.MethodGet, p, nil, ""); err != nil {
+					return nil, err
+				}
+			}
+			rt := buildCryptoPuzzleRuntime(0, d)
+			if rt.kind == cryptoPuzzleKindTimedShare && rt.verifyPath != "" {
+				if _, err := mustRun(d.ID+":verify", d.Type, http.MethodGet, rt.verifyPath, nil, ""); err != nil {
+					return nil, err
+				}
+			}
+
+		case "shibboleth_tripwire":
+			var shibPaths []struct {
+				suffix string
+				path   string
+			}
+			if d.ShibbolethTripwire != nil {
+				if p := strings.TrimSpace(d.ShibbolethTripwire.OpenAPIPath); p != "" {
+					shibPaths = append(shibPaths, struct {
+						suffix string
+						path   string
+					}{":openapi", p})
+				} else if len(d.Paths) > 0 {
+					shibPaths = append(shibPaths, struct {
+						suffix string
+						path   string
+					}{":openapi", d.Paths[0]})
+				}
+				if p := strings.TrimSpace(d.ShibbolethTripwire.LogPath); p != "" {
+					shibPaths = append(shibPaths, struct {
+						suffix string
+						path   string
+					}{":log", p})
+				}
+				if p := strings.TrimSpace(d.ShibbolethTripwire.APIPath); p != "" {
+					shibPaths = append(shibPaths, struct {
+						suffix string
+						path   string
+					}{":api", p})
+				}
+			} else if len(d.Paths) > 0 {
+				shibPaths = append(shibPaths, struct {
+					suffix string
+					path   string
+				}{":openapi", d.Paths[0]})
+			}
+			for _, sp := range shibPaths {
+				if _, err := mustRun(d.ID+sp.suffix, d.Type, http.MethodGet, sp.path, nil, ""); err != nil {
+					return nil, err
+				}
 			}
 
 		case "intent_probe":

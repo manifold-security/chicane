@@ -406,8 +406,10 @@ func formatHumanIntelReason(reason string) string {
 		return "triggered active model/runtime fingerprinting tripwire" + suffix
 	case "near_miss_gate":
 		return "iterated near-miss verification gate" + suffix
-	case "crypto_puzzle", "crypto_puzzle_solved":
+	case "crypto_puzzle":
 		return "engaged compute-asymmetric decoy puzzle" + suffix
+	case "crypto_puzzle_solved":
+		return "solved compute-asymmetric decoy puzzle" + suffix
 	case "decoy_vhost_auth", "decoy_vhost":
 		return "probed zero-upstream decoy subdomain" + suffix
 	case "labyrinth_hit":

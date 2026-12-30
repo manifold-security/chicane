@@ -133,7 +133,7 @@ func (s *Server) handleRequestHeaders(
 	reqHdrs *extprocv3.HttpHeaders,
 ) (bool, error) {
 	rc.Headers, rc.DuplicateUserAgent, rc.DuplicateOriginVerify, rc.SyntheticAuthHeaderValues, rc.SyntheticAuthHeaderOverflow, rc.DuplicateHeaders, rc.ConnectionHeaders = headerMapWithShadowMeta(reqHdrs.GetHeaders(), s.originVerifyHeader, s.shadowTrackedHeaders, s.shadowTrackedMaxLen)
-	rc.HeaderOrderFingerprint = computeHeaderOrderFingerprint(reqHdrs.GetHeaders())
+	rc.HeaderOrderFingerprint = computeHeaderOrderFingerprint(reqHdrs.GetHeaders(), s.originVerifyHeader)
 	// More lines than names means some header was repeated; only then pay for the second pass.
 	if len(reqHdrs.GetHeaders().GetHeaders()) > len(rc.Headers) {
 		rc.RepeatedHeaderLines = repeatedHeaderLines(reqHdrs.GetHeaders())
@@ -980,9 +980,10 @@ func (s *Server) immediateResponse(
 }
 
 // computeHeaderOrderFingerprint hashes the arrival order of stable HTTP header names
-// (excluding pseudo-headers, Envoy/proxy headers, and per-request variable headers) into an
-// 8-hex digest so HTTP client libraries can be distinguished even when User-Agent is spoofed.
-func computeHeaderOrderFingerprint(hm *corev3.HeaderMap) string {
+// (excluding pseudo-headers, Envoy/proxy headers, configured origin-verify header, and per-request
+// variable headers) into an 8-hex digest so HTTP client libraries can be distinguished even when
+// User-Agent is spoofed.
+func computeHeaderOrderFingerprint(hm *corev3.HeaderMap, originVerifyHeader string) string {
 	if hm == nil {
 		return ""
 	}
@@ -990,6 +991,7 @@ func computeHeaderOrderFingerprint(hm *corev3.HeaderMap) string {
 	if len(hdrs) == 0 {
 		return ""
 	}
+	ovLow := strings.ToLower(strings.TrimSpace(originVerifyHeader))
 	var sb strings.Builder
 	count := 0
 	for _, h := range hdrs {
@@ -998,11 +1000,12 @@ func computeHeaderOrderFingerprint(hm *corev3.HeaderMap) string {
 			strings.HasPrefix(k, "x-envoy-") ||
 			strings.HasPrefix(k, "x-forwarded-") ||
 			strings.HasPrefix(k, "content-") ||
+			k == "x-request-id" || (ovLow != "" && k == ovLow) ||
 			k == "authorization" || k == "cookie" || k == "via" || k == "referer" {
 			continue
 		}
 		if count > 0 {
-			sb.WriteByte('|')
+			sb.WriteByte(0)
 		}
 		sb.WriteString(k)
 		count++

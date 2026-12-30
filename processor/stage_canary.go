@@ -791,7 +791,7 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 			if bytes.Contains(bodyBytes, personaPlaceholderPrefix) {
 				bodyBytes = expandPersonaBytes(bodyBytes, s.srv.personaForCaller(rc))
 			}
-			bodyBytes = s.srv.expandCryptoDecoyPlaceholders(bodyBytes, s.srv.callerPersonaSeed(rc), d.ID)
+			bodyBytes = s.srv.expandCryptoDecoyPlaceholders(bodyBytes, s.srv.callerPersonaSeed(rc), d.ID, d.Type == "json_template")
 		}
 	} else {
 		bodyBytes = []byte("{}")

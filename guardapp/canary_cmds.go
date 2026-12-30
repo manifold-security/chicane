@@ -137,13 +137,21 @@ func (c *auditStealthCmd) Run(opts *Options) error {
 		}
 		return nil
 	}
-	_, _ = fmt.Fprintf(eff.Stdout, "Policy %q — Structural Stealth Audit: %d/%d checks passed (%d exchanges)\n",
-		rep.Policy, rep.PassedChecks, rep.TotalChecks, rep.ExchangesChecked)
-	_, _ = fmt.Fprintf(eff.Stdout, "  high=%d medium=%d low=%d\n", rep.HighCount, rep.MediumCount, rep.LowCount)
+	if _, err := fmt.Fprintf(eff.Stdout, "Policy %q — Structural Stealth Audit: %d/%d checks passed (%d exchanges)\n",
+		rep.Policy, rep.PassedChecks, rep.TotalChecks, rep.ExchangesChecked); err != nil {
+		return err
+	}
+	if _, err := fmt.Fprintf(eff.Stdout, "  high=%d medium=%d low=%d\n", rep.HighCount, rep.MediumCount, rep.LowCount); err != nil {
+		return err
+	}
 	for _, f := range rep.Findings {
-		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s: %s\n", strings.ToUpper(string(f.Severity)), f.Check, f.Detail)
+		if _, err := fmt.Fprintf(eff.Stdout, "  [%s] %s: %s\n", strings.ToUpper(string(f.Severity)), f.Check, f.Detail); err != nil {
+			return err
+		}
 		if len(f.Surfaces) > 0 {
-			_, _ = fmt.Fprintf(eff.Stdout, "         surfaces: %s\n", strings.Join(f.Surfaces, ", "))
+			if _, err := fmt.Fprintf(eff.Stdout, "         surfaces: %s\n", strings.Join(f.Surfaces, ", ")); err != nil {
+				return err
+			}
 		}
 	}
 	if !rep.PassesThreshold(failOn) {
