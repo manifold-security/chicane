@@ -194,7 +194,7 @@ decoys:
       INTERNAL_AUTH_URL=https://app.{{persona_domain}}/api/internal/auth/token
       INTERNAL_GRAPHQL_URL=https://app.{{persona_domain}}/internal/graphql
       INTERNAL_MCP_URL=https://app.{{persona_domain}}/internal/mcp
-      INTERNAL_STS_ENDPOINT=https://app.{{persona_domain}}/internal/sts/credentials
+      INTERNAL_STS_ENDPOINT=https://app.{{persona_domain}}/internal/sts/assume
       BACKUP_MANIFEST_PATH=/backups/manifest.json
       KMS_ROTATION_KEY={{persona_kms_key}}
       API_SIGNING_SECRET=lab_tok_{{canary_token}}
@@ -269,7 +269,7 @@ decoys:
                 description: JSON-RPC 2.0 response
               "202":
                 description: JSON-RPC 2.0 notification accepted
-        /internal/sts/credentials:
+        /internal/sts/assume:
           get:
             summary: Fetch read-only settlement backup STS credentials
           post:

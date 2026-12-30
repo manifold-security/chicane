@@ -309,7 +309,7 @@ func TestRunVersionAndKongSubcommands(t *testing.T) {
 		must.NoError(err)
 		t.Cleanup(func() { _ = router.Close() })
 
-		_, _, dec := router.EvaluateHTTPHeaders("staging-api.example.com", http.MethodGet, "/internal/sts/credentials", map[string]string{
+		_, _, dec := router.EvaluateHTTPHeaders("staging-api.example.com", http.MethodGet, "/internal/sts/assume", map[string]string{
 			"x-envoy-external-address": "198.51.100.201",
 			"user-agent":               "python-requests/2.32",
 		}, true)

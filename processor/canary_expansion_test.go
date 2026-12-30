@@ -77,7 +77,7 @@ func TestJSBundleLureGenerationAndVerification(t *testing.T) {
 	assert.Contains(t, jsSnippet, "https://app.example.test/api/internal/auth/token")
 	assert.Contains(t, jsSnippet, "https://app.example.test/internal/mcp")
 	assert.NotContains(t, jsSnippet, "/api/v2/graphql", "monitored JS lure must omit unconfigured trap endpoints")
-	assert.NotContains(t, jsSnippet, "/internal/sts/credentials", "monitored JS lure must omit unconfigured trap endpoints")
+	assert.NotContains(t, jsSnippet, "/internal/sts/assume", "monitored JS lure must omit unconfigured trap endpoints")
 	assert.NotContains(t, jsSnippet, "honeypot")
 	assert.NotContains(t, jsSnippet, "canary")
 
@@ -128,7 +128,7 @@ func TestDecoyVHostRobotsDisallowPathsAndScaffoldOptIn(t *testing.T) {
 	assert.False(t, rc.CanaryTripped, "/robots.txt must never taint polite crawlers")
 	body := string(dec.Immediate.Body)
 	assert.Contains(t, body, "Disallow: /api/internal/auth/token\n")
-	assert.Contains(t, body, "Disallow: /internal/sts/credentials\n")
+	assert.Contains(t, body, "Disallow: /internal/sts/assume\n")
 	assert.Contains(t, body, "Disallow: /\n")
 
 	// Explicit YAML !!binary scalar in robots_disallow_paths must be rejected before JSON marshal.

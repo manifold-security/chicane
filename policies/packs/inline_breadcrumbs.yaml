@@ -67,6 +67,7 @@ decoys:
         - /api/v2/internal/release-keys
       page_size: 6
       rotate_every: 2
+      omit_cursor_header: true
       id_prefix: rel_
       shard_prefix: release-shard-
       key_prefix: kms/rel/rot-

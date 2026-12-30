@@ -459,7 +459,7 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 			endpoints["auth"] = joinBaseDecoyURL(base, "/api/internal/auth/token")
 			endpoints["graphql"] = joinBaseDecoyURL(base, "/api/v2/graphql")
 			endpoints["mcp"] = joinBaseDecoyURL(base, "/internal/mcp")
-			endpoints["cloud"] = joinBaseDecoyURL(base, "/internal/sts/credentials")
+			endpoints["cloud"] = joinBaseDecoyURL(base, "/internal/sts/assume")
 		}
 	}
 	cfg := map[string]any{

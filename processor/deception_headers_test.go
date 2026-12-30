@@ -554,7 +554,7 @@ func TestDecoySubdomainPolicyLoadsInMultiHostRouter(t *testing.T) {
 	_, _, dec := router.EvaluateHTTPHeaders(
 		"staging-api.example.com",
 		http.MethodGet,
-		"/internal/sts/credentials",
+		"/internal/sts/assume",
 		map[string]string{
 			"host":                     "staging-api.example.com",
 			"x-envoy-external-address": "198.51.100.42",

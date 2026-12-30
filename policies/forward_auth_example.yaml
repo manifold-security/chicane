@@ -53,6 +53,7 @@ decoys:
         - /api/v2/internal/tenant-shards
       page_size: 6
       rotate_every: 3
+      omit_cursor_header: true
       id_prefix: rec_
       shard_prefix: us-east-shard-
       key_prefix: kms/prod/rot-

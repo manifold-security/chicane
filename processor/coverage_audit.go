@@ -456,7 +456,7 @@ func AuditPolicyCoverage(pol *PolicySubset) CoverageReport {
 				altPresign = pickFirstFree(prefix+"internal/storage/presign", "/internal/backups/presign")
 			}
 			if presignFree || altPresign != "" {
-				if p := pickFirstFree(prefix+"v2/cloud/credentials", "/internal/sts/credentials", prefix+"internal/sts/credentials"); p != "" {
+				if p := pickFirstFree(prefix+"v2/cloud/sts-token", "/internal/sts/assume", prefix+"internal/sts/assume"); p != "" {
 					rationale := "Serve stateless fake AWS-STS credentials (with embedded canary AccessKeyId) and signed presigned backup manifests to catch SSRF/cloud-pivot agents."
 					if presignFree {
 						claimedPaths[defaultPresign] = struct{}{}

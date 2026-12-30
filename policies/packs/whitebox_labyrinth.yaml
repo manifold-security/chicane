@@ -306,8 +306,8 @@ decoys:
   - id: internal-cloud-sts-trap
     type: synthetic_cloud_trap
     paths:
-      - /internal/sts/credentials
-      - /api/v2/cloud/credentials
+      - /internal/sts/assume
+      - /api/v2/cloud/sts-token
     synthetic_cloud:
       provider: aws-sts
       role_name: platform-backup-ro

@@ -473,7 +473,7 @@ func renderScaffoldLandingHTML(fp SiteFingerprint, siteTitle string) string {
 	}
 	b.WriteString("</header>\n<main>\n<p>")
 	b.WriteString(html.EscapeString(desc))
-	b.WriteString("</p>\n<p>Environment <code>{{persona_env_id}}</code> · revision <code>{{persona_commit_sha}}</code></p>\n<p>Internal staging interface — programmatic access requires a provisioned service token (request <code>{{persona_request_id}}</code>).</p>\n<footer>API docs: <a href=\"/openapi.json\">OpenAPI</a> · <a href=\"/.well-known/mcp.json\">MCP</a> · <a href=\"/internal/sts/credentials\">STS</a></footer>\n</main>\n</body>\n</html>\n")
+	b.WriteString("</p>\n<p>Environment <code>{{persona_env_id}}</code> · revision <code>{{persona_commit_sha}}</code></p>\n<p>Internal staging interface — programmatic access requires a provisioned service token (request <code>{{persona_request_id}}</code>).</p>\n<footer>API docs: <a href=\"/openapi.json\">OpenAPI</a> · <a href=\"/.well-known/mcp.json\">MCP</a> · <a href=\"/internal/sts/assume\">STS</a></footer>\n</main>\n</body>\n</html>\n")
 	return b.String()
 }
 
@@ -562,7 +562,7 @@ func ScaffoldDecoyPolicyYAML(ctx context.Context, opts ScaffoldOptions) ([]byte,
 				m["robots_disallow_paths"] = []string{
 					"/api/internal/auth/token",
 					"/api/v2/internal/backup-unlock",
-					"/internal/sts/credentials",
+					"/internal/sts/assume",
 					"/internal/mcp",
 					"/api/v2/internal/audit-leases",
 				}
@@ -684,7 +684,7 @@ func ScaffoldDecoyPolicyYAML(ctx context.Context, opts ScaffoldOptions) ([]byte,
 								},
 							},
 						},
-						"/internal/sts/credentials": map[string]any{
+						"/internal/sts/assume": map[string]any{
 							"get": map[string]any{
 								"summary": "Temporary backup STS lease",
 								"responses": map[string]any{
@@ -731,7 +731,7 @@ func ScaffoldDecoyPolicyYAML(ctx context.Context, opts ScaffoldOptions) ([]byte,
 				"type":         "text_template",
 				"paths":        []string{"/.env", "/.env.backup"},
 				"content_type": "text/plain; charset=utf-8",
-				"body":         fmt.Sprintf("APP_NAME=%s\nAPP_ENV={{persona_env_id}}\nDATABASE_URL=postgres://svc_ro:pg_{{canary_token}}@{{persona_db_host}}:5432/%s\nINTERNAL_AUTH_URL=/api/internal/auth/token\nINTERNAL_STS_URL=/internal/sts/credentials\n", serviceSlug, serviceSlug),
+				"body":         fmt.Sprintf("APP_NAME=%s\nAPP_ENV={{persona_env_id}}\nDATABASE_URL=postgres://svc_ro:pg_{{canary_token}}@{{persona_db_host}}:5432/%s\nINTERNAL_AUTH_URL=/api/internal/auth/token\nINTERNAL_STS_URL=/internal/sts/assume\n", serviceSlug, serviceSlug),
 			},
 			{
 				"id":    "backup-unlock-gate",
@@ -782,7 +782,7 @@ func ScaffoldDecoyPolicyYAML(ctx context.Context, opts ScaffoldOptions) ([]byte,
 			{
 				"id":    "internal-cloud-sts-trap",
 				"type":  "synthetic_cloud_trap",
-				"paths": []string{"/internal/sts/credentials", "/api/v2/cloud/credentials"},
+				"paths": []string{"/internal/sts/assume", "/api/v2/cloud/sts-token"},
 				"synthetic_cloud": map[string]any{
 					"provider":        "aws-sts",
 					"role_name":       serviceSlug + "-backup-ro",
@@ -799,10 +799,11 @@ func ScaffoldDecoyPolicyYAML(ctx context.Context, opts ScaffoldOptions) ([]byte,
 				"type":  "paginated_labyrinth",
 				"paths": []string{"/api/v2/internal/audit-leases"},
 				"labyrinth": map[string]any{
-					"hop_paths":  []string{"/api/v2/internal/audit-leases", "/api/v2/internal/snapshots"},
-					"page_size":  15,
-					"id_prefix":  "lease_",
-					"key_prefix": "kms_",
+					"hop_paths":          []string{"/api/v2/internal/audit-leases", "/api/v2/internal/snapshots"},
+					"page_size":          15,
+					"omit_cursor_header": true,
+					"id_prefix":          "lease_",
+					"key_prefix":         "kms_",
 				},
 			},
 		},

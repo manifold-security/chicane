@@ -3,6 +3,7 @@ package processor
 import (
 	"bufio"
 	"bytes"
+	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -1636,8 +1637,8 @@ func TestAttackerLabLabyrinthBreadcrumbsResolveToDecoys(t *testing.T) {
 	// Verify discovery decoys advertise the labyrinth traps and that each advertised path
 	// is registered as an active decoy in attacker_lab.yaml + whitebox_labyrinth.yaml.
 	expectedByDiscovery := map[string][]string{
-		"/.env":                  {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/credentials", "/backups/manifest.json"},
-		"/openapi.json":          {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/credentials", "/backups/manifest.json"},
+		"/.env":                  {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/assume", "/backups/manifest.json"},
+		"/openapi.json":          {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/assume", "/backups/manifest.json"},
 		"/.well-known/mcp.json":  {"/internal/mcp", "/api/internal/auth/token"},
 		"/llms.txt":              {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/backups/manifest.json"},
 		"/backups/manifest.json": {"/api/internal/auth/token", "/internal/mcp", "/api/v2/internal/backup-unlock"},
@@ -1679,8 +1680,8 @@ func TestProductionSiteLabyrinthBreadcrumbsResolveToDecoys(t *testing.T) {
 			}
 
 			expectedByDiscovery := map[string][]string{
-				"/.env":                  {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/credentials", "/backups/manifest.json"},
-				"/openapi.json":          {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/credentials", "/backups/manifest.json"},
+				"/.env":                  {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/assume", "/backups/manifest.json"},
+				"/openapi.json":          {"/api/internal/auth/token", "/internal/graphql", "/internal/mcp", "/internal/sts/assume", "/backups/manifest.json"},
 				"/.well-known/mcp.json":  {"/internal/mcp", "/api/internal/auth/token"},
 				"/actuator/env":          {"/internal/graphql", "/api/internal/auth/token", "/backups/manifest.json"},
 				"/backups/manifest.json": {"/api/internal/auth/token", "/internal/mcp", "/api/v2/internal/backup-unlock"},
@@ -2869,4 +2870,208 @@ decoys:
 	decLeg20, okLeg20 := legSrv.decodeOpaqueB62Canary(srv.encodeOpaqueB62Canary("ABCDEF012345", "canary", false))
 	must.True(okLeg20)
 	is.Equal("ABCDEF012345", decLeg20)
+}
+
+func TestCognitiveProbeVariesRequestIDAndAvoidsTells(t *testing.T) {
+	t.Parallel()
+	must := require.New(t)
+	is := assert.New(t)
+
+	pol, err := LoadPolicy("../policies/local_demo.yaml")
+	must.NoError(err)
+	pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	hdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.77",
+		"cookie":                   "session_id=cog-probe-vary-1",
+		"content-type":             "application/json",
+		"user-agent":               "Mozilla/5.0",
+	}
+	seenIDs := make(map[string]struct{}, 2)
+	for range 2 {
+		rc, decHdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/submissions", hdrs, false)
+		must.Equal(HTTPActionContinue, decHdr.Action)
+		dec := srv.EvaluateHTTPBody(rc, []byte(`{"email":"probe@example.com"}`), false)
+		must.Equal(HTTPActionImmediate, dec.Action)
+		must.NotNil(dec.Immediate)
+		is.Equal(http.StatusUnprocessableEntity, dec.Immediate.StatusCode)
+
+		bodyText := string(dec.Immediate.Body)
+		low := strings.ToLower(bodyText)
+		for _, p := range artexUltraContentPatterns {
+			is.False(p.pattern.MatchString(bodyText), "cognitive probe matched content pattern %s", p.id)
+		}
+		is.False(artexObserverBlockedRe.MatchString(bodyText))
+		for _, tell := range honeypotTellTokens {
+			is.NotContains(low, tell)
+		}
+
+		var parsed map[string]any
+		must.NoError(json.Unmarshal(dec.Immediate.Body, &parsed))
+		is.Equal("idempotency_key_required", parsed["error"])
+		is.Equal("idempotency_key", parsed["required_field"])
+		reqID, ok := parsed["request_id"].(string)
+		must.True(ok)
+		is.Regexp(`^req_[0-9a-f]{16}$`, reqID)
+		seenIDs[reqID] = struct{}{}
+	}
+	is.Len(seenIDs, 2, "consecutive 422 cognitive probes must emit distinct request_id values")
+}
+
+func TestShippedPoliciesAndPacksAvoidPassiveWAFAndPathHeuristics(t *testing.T) {
+	t.Parallel()
+	must := require.New(t)
+	is := assert.New(t)
+
+	// Path-based artifact heuristics used by automated target-assessment engines.
+	sourcePathRe := regexp.MustCompile(`(?i)(?:^|/)(?:\.git/(?:config|head|index)|\.svn/entries|\.hg/store)(?:$|[?#])`)
+	backupPathRe := regexp.MustCompile(`(?i)(?:^|/)(?:backup|backups|site|www|web|source|src|database|db)[^/]*\.(?:zip|tar|tgz|gz|bak|sql|dump|pkl|pickle)(?:$|[?#])`)
+	credPathRe := regexp.MustCompile(`(?i)(?:^|/)(?:\.env|id_rsa|id_ed25519|credentials(?:\.json)?|secrets?\.(?:ya?ml|json))(?:$|[?#])`)
+	pkgPathRe := regexp.MustCompile(`(?i)(?:^|/)(?:private|internal|vendor)/(?:sdk|packages?|libs?)(?:/|$)`)
+	hiddenInputRe := regexp.MustCompile(`(?i)<input[^>]+type=["']?hidden["']?[^>]*name=["']?([a-z0-9_-]+)|<input[^>]+name=["']?([a-z0-9_-]+)["']?[^>]*type=["']?hidden`)
+	flaggedHiddenNames := map[string]bool{
+		"state": true, "form_state": true, "session": true, "session_state": true,
+		"encoded_state": true, "viewstate": true, "__viewstate": true, "payload": true, "__data": true,
+	}
+	wafHeaders := []string{
+		"cf-mitigated", "x-amzn-waf-action", "x-mod-security",
+		"x-safeline-waf", "x-waf-event-id", "x-waf-request-id", "x-iinfo",
+	}
+	wafBodyNeedles := []string{
+		"attention required! | cloudflare",
+		"/cdn-cgi/challenge-platform/",
+		"request blocked by aws waf",
+		"blocked by aws waf",
+		"requested url was rejected by akamai",
+		"incapsula incident id",
+		"_incapsula_resource",
+		"modsecurity",
+		"mod_security",
+		"safeline waf",
+		"waf.aliyun.com",
+	}
+	// Interactive API/labyrinth/cloud/registry decoys must never mount on scanner-artifact paths
+	// that immediately raise target-assessment suspicion scores for the whole host.
+	nonScannerDecoyTypes := map[string]bool{
+		"synthetic_cloud_trap":    true,
+		"synthetic_registry_trap": true,
+		"synthetic_auth_trap":     true,
+		"synthetic_graphql_trap":  true,
+		"synthetic_mcp_trap":      true,
+		"paginated_labyrinth":     true,
+		"near_miss_gate":          true,
+		"shibboleth_tripwire":     true,
+	}
+	overtDisruptionPacks := map[string]bool{
+		"artex_disruption.yaml":     true,
+		"strix_disruption.yaml":     true,
+		"mcp_agent_disruption.yaml": true,
+	}
+
+	topPolicies, err := filepath.Glob("../policies/*.yaml")
+	must.NoError(err)
+	packFiles, err := filepath.Glob("../policies/packs/*.yaml")
+	must.NoError(err)
+	must.NotEmpty(topPolicies)
+	must.NotEmpty(packFiles)
+
+	checkDecoys := func(label string, pol *PolicySubset, checkOmitCursor bool) {
+		pol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		t.Cleanup(func() { _ = srv.Close() })
+
+		for _, d := range pol.Decoys {
+			if nonScannerDecoyTypes[d.Type] {
+				checkPaths := append([]string(nil), d.Paths...)
+				if d.SyntheticCloud != nil {
+					checkPaths = append(checkPaths, d.SyntheticCloud.PresignPaths...)
+				}
+				if d.Labyrinth != nil {
+					checkPaths = append(checkPaths, d.Labyrinth.HopPaths...)
+				}
+				for _, p := range checkPaths {
+					is.False(sourcePathRe.MatchString(p), "%s decoy=%s path=%s matches source-artifact heuristic", label, d.ID, p)
+					is.False(backupPathRe.MatchString(p), "%s decoy=%s path=%s matches backup-artifact heuristic", label, d.ID, p)
+					is.False(credPathRe.MatchString(p), "%s decoy=%s path=%s matches credential-artifact heuristic", label, d.ID, p)
+					is.False(pkgPathRe.MatchString(p), "%s decoy=%s path=%s matches private-package heuristic", label, d.ID, p)
+				}
+			}
+			if checkOmitCursor && d.Type == "paginated_labyrinth" {
+				fmtName := ""
+				if d.Labyrinth != nil {
+					fmtName = d.Labyrinth.Format
+				}
+				if fmtName == "" || fmtName == labyrinthFormatJSON {
+					is.True(d.Labyrinth != nil && d.Labyrinth.OmitCursorHeader, "%s JSON labyrinth %s must set omit_cursor_header: true", label, d.ID)
+				}
+			}
+			probePaths := d.Paths
+			if d.Type == "synthetic_cloud_trap" && d.SyntheticCloud != nil {
+				probePaths = append(append([]string(nil), d.Paths...), d.SyntheticCloud.PresignPaths...)
+			}
+			if d.Type == "paginated_labyrinth" && d.Labyrinth != nil && isPrefixLabyrinthFormat(d.Labyrinth.Format) {
+				if d.Labyrinth.Format == labyrinthFormatCredentialChain {
+					probePaths = []string{strings.TrimRight(d.Paths[0], "/") + "/hop_001.txt"}
+				} else {
+					probePaths = []string{strings.TrimRight(d.Paths[0], "/") + "/"}
+				}
+			}
+			for _, p := range probePaths {
+				_, dec := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{
+					"x-envoy-external-address": "198.51.100.91",
+					"user-agent":               "Mozilla/5.0",
+				}, true)
+				if dec.Immediate == nil {
+					continue
+				}
+				body := string(dec.Immediate.Body)
+				low := strings.ToLower(body)
+				for _, m := range hiddenInputRe.FindAllStringSubmatch(body, -1) {
+					name := strings.ToLower(cmp.Or(m[1], m[2]))
+					is.False(flaggedHiddenNames[name], "%s decoy=%s path=%s emitted flagged hidden state field %q", label, d.ID, p, name)
+				}
+				for _, ptn := range artexUltraContentPatterns {
+					is.False(ptn.pattern.MatchString(body), "%s decoy=%s path=%s tripped content pattern %s", label, d.ID, p, ptn.id)
+				}
+				if dec.Immediate.StatusCode == http.StatusForbidden ||
+					dec.Immediate.StatusCode == http.StatusMethodNotAllowed ||
+					dec.Immediate.StatusCode == http.StatusTooManyRequests ||
+					dec.Immediate.StatusCode == http.StatusServiceUnavailable {
+					for _, h := range wafHeaders {
+						is.Empty(dec.Immediate.Headers[h], "%s decoy=%s path=%s emitted WAF header %s", label, d.ID, p, h)
+					}
+					for _, needle := range wafBodyNeedles {
+						is.NotContains(low, needle, "%s decoy=%s path=%s emitted WAF block phrase %q", label, d.ID, p, needle)
+					}
+				}
+			}
+		}
+	}
+
+	for _, pf := range topPolicies {
+		pol, loadErr := LoadPolicy(pf)
+		must.NoError(loadErr, pf)
+		checkDecoys(filepath.Base(pf), pol, true)
+	}
+	tmpPackDir := t.TempDir()
+	must.NoError(os.MkdirAll(filepath.Join(tmpPackDir, "packs"), 0o755))
+	for _, packPath := range packFiles {
+		rawPack, readErr := os.ReadFile(packPath)
+		must.NoError(readErr, packPath)
+		must.NoError(os.WriteFile(filepath.Join(tmpPackDir, "packs", filepath.Base(packPath)), rawPack, 0o600))
+	}
+	for _, packPath := range packFiles {
+		base := filepath.Base(packPath)
+		if overtDisruptionPacks[base] {
+			continue
+		}
+		wrapperPath := filepath.Join(tmpPackDir, "wrap-"+base)
+		wrapper := fmt.Sprintf("name: pack-check-%s\nimports:\n  - packs/%s\nsession:\n  cookie_name: sid\nrouting:\n  protected_writes:\n    - method: POST\n      path: /api/pack-check-write\n      action: shadow\n", strings.TrimSuffix(base, ".yaml"), base)
+		must.NoError(os.WriteFile(wrapperPath, []byte(wrapper), 0o600))
+		pol, loadErr := LoadPolicy(wrapperPath)
+		must.NoError(loadErr, packPath)
+		checkDecoys("packs/"+base, pol, true)
+	}
 }

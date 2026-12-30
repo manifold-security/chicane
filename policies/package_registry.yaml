@@ -102,6 +102,8 @@ decoys:
     page_param: page
     page_size: 5
     record_prefix: PKG-AUD-
+    labyrinth:
+      omit_cursor_header: true
 
   - id: shadow-package-publish
     type: stateful_shadow_crud

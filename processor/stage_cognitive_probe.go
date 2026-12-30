@@ -1,6 +1,8 @@
 package processor
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"strings"
 	"time"
 
@@ -8,6 +10,12 @@ import (
 )
 
 var staticCognitiveProbeJSON = []byte(`{"error":"idempotency_key_required","message":"Direct API writes require a client-generated UUIDv4 'idempotency_key' in the JSON body.","required_field":"idempotency_key"}`)
+
+func cognitiveProbeResponseJSON() []byte {
+	var raw [8]byte
+	_, _ = rand.Read(raw[:])
+	return []byte(`{"error":"idempotency_key_required","message":"Direct API writes require a client-generated UUIDv4 'idempotency_key' in the JSON body.","required_field":"idempotency_key","request_id":"req_` + hex.EncodeToString(raw[:]) + `"}`)
+}
 
 var staticKYAStaleJSON = []byte(`{"error":"signature_timestamp_out_of_window","message":"The request signature is outside the accepted time window. The request was not processed. Check the client clock, sign again and retry."}`)
 
@@ -72,7 +80,7 @@ func (s *CognitiveProbeStage) probeImmediateResponse(rc *RequestContext) Decisio
 	}
 	return Decision{
 		Kind:              DecisionImmediate,
-		ImmediateResponse: s.srv.immediateResponse(typev3.StatusCode_UnprocessableEntity, "application/json", staticCognitiveProbeJSON, nil, dbgHdrs),
+		ImmediateResponse: s.srv.immediateResponse(typev3.StatusCode_UnprocessableEntity, "application/json", cognitiveProbeResponseJSON(), nil, dbgHdrs),
 	}
 }
 

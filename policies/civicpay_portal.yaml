@@ -105,6 +105,8 @@ decoys:
     page_param: page
     page_size: 5
     record_prefix: ACH-REC-
+    labyrinth:
+      omit_cursor_header: true
 
   - id: shadow-payout-crud
     type: stateful_shadow_crud
