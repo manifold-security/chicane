@@ -294,9 +294,10 @@ func inspectWebshellOSProbeBody(contentType string, bodyMap map[string]any, body
 }
 
 type multipartUploadInfo struct {
-	filenames  []string
-	suspicious bool
-	reason     string
+	filenames   []string
+	suspicious  bool
+	observeOnly bool
+	reason      string
 }
 
 func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool) {
@@ -379,11 +380,25 @@ func hasExecutableOrScriptMagic(head []byte) bool {
 	return bytes.HasPrefix(low, []byte("<?php"))
 }
 
+// isStructuredUploadContentType aligns with parseInspectableBody's lenient media-type extraction
+// (stripping parameters after ';' when mime.ParseMediaType fails) while explicitly excluding
+// non-structured media types such as text/plain.
 func isStructuredUploadContentType(contentType string, bodyFormat BodyFormat) bool {
-	if strings.TrimSpace(contentType) == "" {
+	ct := strings.TrimSpace(contentType)
+	if ct == "" {
 		return bodyFormat == BodyFormatJSON
 	}
-	return isStructuredCommandContentType(contentType)
+	mediaType := ""
+	if mt, _, err := mime.ParseMediaType(ct); err == nil {
+		mediaType = mt
+	} else {
+		mediaType, _, _ = strings.Cut(ct, ";")
+		mediaType = strings.TrimSpace(mediaType)
+	}
+	low := strings.ToLower(mediaType)
+	return low == "application/json" ||
+		strings.HasSuffix(low, "+json") ||
+		low == "application/x-www-form-urlencoded"
 }
 
 func appendStructuredStringValues(dst []string, raw any) []string {
@@ -394,7 +409,7 @@ func appendStructuredStringValues(dst []string, raw any) []string {
 		}
 	case []string:
 		for _, item := range typed {
-			if item != "" && len(dst) < maxMultipartInspectParts {
+			if item != "" {
 				dst = append(dst, item)
 			}
 		}
@@ -402,10 +417,20 @@ func appendStructuredStringValues(dst []string, raw any) []string {
 	return dst
 }
 
+func hasStructuredUploadPayloadField(bodyMap map[string]any) bool {
+	for _, key := range [...]string{"content", "data", "content_b64", "content_base64"} {
+		if _, ok := bodyMap[key]; ok {
+			return true
+		}
+	}
+	return false
+}
+
 // inspectStructuredUpload inspects parsed JSON or form-urlencoded upload payloads carrying a
 // top-level `filename`/`file_name` field (including repeated form values) and optional
 // `content`/`data`/`content_b64`/`content_base64` payload with the same filename and leading
-// magic-byte checks applied to multipart uploads.
+// magic-byte checks applied to multipart uploads. Filename-only metadata payloads without any
+// sibling content/data field remain observe-only so editor rename/metadata APIs are never disrupted.
 func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	if len(bodyMap) == 0 {
 		return multipartUploadInfo{}
@@ -417,6 +442,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	if len(rawFilenames) == 0 {
 		return multipartUploadInfo{}
 	}
+	hasPayload := hasStructuredUploadPayloadField(bodyMap)
 	var out multipartUploadInfo
 	hasBenignDocExt := false
 	for _, rawFilename := range rawFilenames {
@@ -426,6 +452,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 		if !out.suspicious {
 			if reason, bad := isSuspiciousUploadFilename(rawFilename); bad {
 				out.suspicious = true
+				out.observeOnly = !hasPayload
 				out.reason = reason
 			}
 		}
@@ -438,7 +465,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 			}
 		}
 	}
-	if out.suspicious || !hasBenignDocExt {
+	if out.suspicious || !hasBenignDocExt || !hasPayload {
 		return out
 	}
 	var rawContents []string

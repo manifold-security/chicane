@@ -540,7 +540,7 @@ decoys:
 	must.Equal(HTTPActionImmediate, decMP.Action)
 	is.True(rcMP.ShadowRouted)
 
-	// Repeated form-urlencoded filename field catches suspicious second value.
+	// Repeated form-urlencoded filename field (with payload) catches suspicious value past index 16.
 	rcRep, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
 		":authority":               "portal.example.test",
 		"cookie":                   "sid=upl-rep-form",
@@ -548,10 +548,26 @@ decoys:
 		"x-envoy-external-address": "198.51.100.62",
 		"sec-fetch-site":           "same-origin",
 	}, false)
-	decRep := srv.EvaluateHTTPBody(rcRep, []byte("filename=report.pdf&filename=shell.php"), false)
+	repForm := strings.Repeat("filename=report.pdf&", 20) + "filename=shell.php&content=ok"
+	decRep := srv.EvaluateHTTPBody(rcRep, []byte(repForm), false)
 	is.True(rcRep.UploadSuspicious)
+	is.False(rcRep.UploadObserveOnly)
 	is.Equal("executable_extension", rcRep.UploadReason)
 	must.Equal(HTTPActionImmediate, decRep.Action)
+
+	// Filename-only JSON metadata payload (no content/data key) stays observe-only so editor
+	// rename/metadata endpoints are never disrupted.
+	rcMeta, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+		":authority":               "portal.example.test",
+		"cookie":                   "sid=upl-meta-only",
+		"content-type":             "application/json",
+		"x-envoy-external-address": "198.51.100.64",
+		"sec-fetch-site":           "same-origin",
+	}, false)
+	decMeta := srv.EvaluateHTTPBody(rcMeta, []byte(`{"filename":"index.php"}`), false)
+	is.True(rcMeta.UploadSuspicious)
+	is.True(rcMeta.UploadObserveOnly)
+	is.Equal(HTTPActionContinue, decMeta.Action)
 
 	// Explicit text/plain media type carrying JSON-like text is not misclassified as a structured upload.
 	rcPlain, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
@@ -605,6 +621,22 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			rawURL:         "http://127.0.0.1:8080/latest/meta-data/",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://[fe80::1%25eth0]/latest/meta-data/",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-meta:10250/pods/../latest/meta-data/",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://10.0.0.5:10250/p%6fds",
+			wantSuspicious: true,
+			wantObserve:    true,
+			wantReason:     "kubelet_api",
 		},
 		{
 			rawURL:         "http://169.254.169.254/latest/meta-data/",

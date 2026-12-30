@@ -263,7 +263,7 @@ func inspectSSRFURL(raw string) ssrfProbeInfo {
 	var observed ssrfProbeInfo
 	u, err := url.Parse(candidate)
 	if err == nil && u != nil && u.Host != "" {
-		if info := classifySSRFHostAndPath(u.Hostname(), u.Port(), u.EscapedPath()); info.suspicious {
+		if info := classifySSRFHostAndPath(u.Hostname(), u.Port(), u.Path, u.EscapedPath()); info.suspicious {
 			if !info.observeOnly {
 				return info
 			}
@@ -289,9 +289,15 @@ func inspectSSRFURL(raw string) ssrfProbeInfo {
 			}
 		}
 	}
+	decodedPathPart := pathPart
+	if strings.ContainsRune(pathPart, '%') {
+		if unescaped, uerr := url.PathUnescape(pathPart); uerr == nil {
+			decodedPathPart = unescaped
+		}
+	}
 	rawHost, rawPort := splitHostPortLenient(authority)
 	if strings.Contains(rawHost, "%") {
-		if info := classifySSRFHostAndPath(rawHost, rawPort, pathPart); info.suspicious {
+		if info := classifySSRFHostAndPath(rawHost, rawPort, decodedPathPart, pathPart); info.suspicious {
 			if !info.observeOnly {
 				return info
 			}
@@ -302,7 +308,7 @@ func inspectSSRFURL(raw string) ssrfProbeInfo {
 	}
 	if idx := strings.LastIndexAny(authority, "@\\"); idx >= 0 && idx+1 < len(authority) {
 		altHost, altPort := splitHostPortLenient(authority[idx+1:])
-		if info := classifySSRFHostAndPath(altHost, altPort, pathPart); info.suspicious {
+		if info := classifySSRFHostAndPath(altHost, altPort, decodedPathPart, pathPart); info.suspicious {
 			if !info.observeOnly {
 				return info
 			}
@@ -387,14 +393,15 @@ func extractWildcardDNSIP(prefix string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
+func classifySSRFHostAndPath(rawHost, port, decodedPath, escapedPath string) ssrfProbeInfo {
 	host, hostEncoded := normalizeRawHostLabel(rawHost)
 	if host == "" {
 		return ssrfProbeInfo{}
 	}
 
-	if addr, ipEncoded, ok := normalizeIPHost(host); ok {
-		if _, isIMDS := cloudMetadataIPs[addr]; isIMDS {
+	parsedAddr, ipEncoded, ipOK := normalizeIPHost(host)
+	if ipOK {
+		if _, isIMDS := cloudMetadataIPs[parsedAddr]; isIMDS {
 			reason := "cloud_metadata_ip"
 			if ipEncoded || hostEncoded {
 				reason = "cloud_metadata_encoded_ip"
@@ -402,13 +409,22 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 			return ssrfProbeInfo{
 				suspicious: true,
 				reason:     reason,
-				target:     sanitizeLogValue(addr.String(), maxSSRFTargetLen),
+				target:     sanitizeLogValue(parsedAddr.String(), maxSSRFTargetLen),
+			}
+		}
+		// Scoped IPv6 link-local / loopback / RFC1918 destinations targeting cloud IMDS paths
+		// (checked here before the residual-'%' guard so IPv6 zone delimiters stay covered).
+		if isInternalIP(parsedAddr) && isCloudMetadataPath(escapedPath) {
+			return ssrfProbeInfo{
+				suspicious: true,
+				reason:     "cloud_metadata_path",
+				target:     sanitizeLogValue(parsedAddr.String(), maxSSRFTargetLen),
 			}
 		}
 	}
 
 	// Residual percent signs are only valid as IPv6 zone delimiters (already handled by normalizeIPHost).
-	if strings.ContainsRune(host, '%') {
+	if !ipOK && strings.ContainsRune(host, '%') {
 		return ssrfProbeInfo{}
 	}
 
@@ -442,10 +458,22 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 		}
 	}
 
+	// Enforce cloud IMDS endpoint paths when paired with an internal/non-public hostname
+	// (single-label DNS alias or .internal/.local suffix). Evaluated before observe-only kubelet
+	// so enforced IMDS hits take precedence on port 10250 while public APIs and capture services
+	// (multi-label public FQDNs) never match.
+	if !ipOK && isInternalHostname(host) && isCloudMetadataPath(escapedPath) {
+		return ssrfProbeInfo{
+			suspicious: true,
+			reason:     "cloud_metadata_path",
+			target:     sanitizeLogValue(host, maxSSRFTargetLen),
+		}
+	}
+
 	// Kubelet, OOB callback, and public tunnel/capture hosts remain observe-only in parity with
 	// policies/packs/ssrf_traps.yaml so internal ops and developer webhook testing are undisturbed.
 	if port == "10250" {
-		lowPath := strings.ToLower(path)
+		lowPath := strings.ToLower(decodedPath)
 		if strings.HasPrefix(lowPath, "/pods") ||
 			strings.HasPrefix(lowPath, "/run/") ||
 			strings.HasPrefix(lowPath, "/logs/") {
@@ -491,26 +519,16 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 		}
 	}
 
-	// Enforce cloud IMDS endpoint paths when paired with an internal/non-public host (e.g.
-	// single-label internal DNS alias, .internal/.local suffix, or loopback/private/link-local IP)
-	// so legitimate public APIs or capture services are never false-positived.
-	if isInternalOrNonPublicHost(host) && isCloudMetadataPath(path) {
-		return ssrfProbeInfo{
-			suspicious: true,
-			reason:     "cloud_metadata_path",
-			target:     sanitizeLogValue(host, maxSSRFTargetLen),
-		}
-	}
-
 	return ssrfProbeInfo{}
 }
 
-func isInternalOrNonPublicHost(host string) bool {
+func isInternalIP(addr netip.Addr) bool {
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsUnspecified()
+}
+
+func isInternalHostname(host string) bool {
 	if host == "" {
 		return false
-	}
-	if addr, _, ok := normalizeIPHost(host); ok {
-		return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsUnspecified()
 	}
 	if !strings.ContainsRune(host, '.') {
 		return true

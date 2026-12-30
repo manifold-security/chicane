@@ -318,10 +318,8 @@ func bodyFieldValueToString(val any) string {
 	case float64:
 		return strconv.FormatFloat(typed, 'f', -1, 64)
 	case []string:
-		for _, item := range typed {
-			if item != "" {
-				return item
-			}
+		if len(typed) > 0 {
+			return typed[0]
 		}
 		return ""
 	default:
@@ -643,10 +641,10 @@ func withHeaders(vars map[string]any, headers map[string]string) map[string]any 
 	return out
 }
 
-// repeatedBodyFieldVars returns alternate body_fields readings when a form-urlencoded body
-// carries repeated keys with distinct values (e.g. role=member&role=admin): origins differ on
-// whether first or last value wins, so we check both.
-func repeatedBodyFieldVars(bodyFields map[string]any, base map[string]any) []map[string]any {
+// repeatedBodyFieldsLast returns a cloned body_fields map whose repeated form-urlencoded
+// slices are replaced with their last element when any key has distinct values across its
+// occurrences (e.g. role=member&role=admin). Origins differ on first-vs-last wins.
+func repeatedBodyFieldsLast(bodyFields map[string]any) map[string]any {
 	if len(bodyFields) == 0 {
 		return nil
 	}
@@ -664,12 +662,7 @@ func repeatedBodyFieldVars(bodyFields map[string]any, base map[string]any) []map
 		}
 		lastMap[k] = arr[len(arr)-1]
 	}
-	if lastMap == nil {
-		return nil
-	}
-	alt := maps.Clone(base)
-	alt[celVarBodyFields] = lastMap
-	return []map[string]any{alt}
+	return lastMap
 }
 
 // decodedQuery returns the query string percent-decoded once, as an origin reads it,
@@ -714,15 +707,19 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 }
 
 func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool) {
-	return s.evalFirstMatchRules(rc, s.rules, nil, s.usesDecodedQuery)
+	var reserve uint64
+	if len(s.bodyRules) > 0 && rc != nil && (rc.IsProtected || rc.ShadowBodyPending) {
+		reserve = maxCELCostLimit
+	}
+	return s.evalFirstMatchRules(rc, s.rules, nil, s.usesDecodedQuery, reserve)
 }
 
-func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool) (compiledCELRule, bool) {
+func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64) (compiledCELRule, bool) {
 	if s == nil || len(rules) == 0 || rc == nil {
 		return compiledCELRule{}, false
 	}
 	current := rc.Actor.Class
-	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery)
+	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery, reserveForBody)
 	baseIdx, best := matches[0], s.strictest(rules, matches, current)
 
 	if best == len(rules) {
@@ -737,10 +734,19 @@ func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledC
 // matchReadings returns the index of the first rule that matches each reading of the request,
 // the adapters' reading first. len(rules) stands for no match, also for a reading the budget
 // does not reach: a lenient verdict that could not be confirmed on every reading does not stand.
-func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool) []int {
+func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64) []int {
 	vars := s.buildVarsWithBody(rc, bodyFields, decodeQuery)
-	readings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
-	readings = append(readings, repeatedBodyFieldVars(bodyFields, vars)...)
+	headerReadings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
+	readings := headerReadings
+	if lastBody := repeatedBodyFieldsLast(bodyFields); lastBody != nil {
+		readings = make([]map[string]any, 0, len(headerReadings)*2)
+		readings = append(readings, headerReadings...)
+		for _, hr := range headerReadings {
+			alt := maps.Clone(hr)
+			alt[celVarBodyFields] = lastBody
+			readings = append(readings, alt)
+		}
+	}
 	current, noMatch := rc.Actor.Class, len(rules)
 	matches := slices.Repeat([]int{noMatch}, len(readings))
 	spentCost := rc.CELSpentCost
@@ -751,7 +757,7 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 	// Rules that act get every reading before an observe rule can use up the budget. They run on
 	// the adapters' reading first, so the other readings never cost one its turn there.
 	for i := range readings {
-		if s.firstMatch(rc, rules, readings, matches, i, celOrderAct, &spentCost) {
+		if s.firstMatch(rc, rules, readings, matches, i, celOrderAct, &spentCost, maxPerRequestCELCost) {
 			return matches
 		}
 		// An enforcing verdict cannot be tightened. The adapters' reading may still label it.
@@ -768,8 +774,12 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 		matches[0] = noMatch
 	}
 
+	observeBudget := uint64(maxPerRequestCELCost)
+	if reserveForBody > 0 && reserveForBody < observeBudget {
+		observeBudget -= reserveForBody
+	}
 	for i := range readings {
-		if matches[i] == noMatch && s.firstMatch(rc, rules, readings, matches, i, celOrderObserve, &spentCost) {
+		if matches[i] == noMatch && s.firstMatch(rc, rules, readings, matches, i, celOrderObserve, &spentCost, observeBudget) {
 			return matches
 		}
 	}
@@ -881,7 +891,7 @@ func (r compiledCELRule) readsSame(a, b map[string]any) bool {
 // firstMatch runs the rules of one order against readings[i] and stores the index of the first
 // that matches in matches[i]. A rule that reads the same values in the adapters' reading, which
 // comes first, keeps its verdict from there and is not run again.
-func (s *CELRuleStage) firstMatch(rc *RequestContext, rules []compiledCELRule, readings []map[string]any, matches []int, i int, order celOrder, spentCost *uint64) (exhausted bool) {
+func (s *CELRuleStage) firstMatch(rc *RequestContext, rules []compiledCELRule, readings []map[string]any, matches []int, i int, order celOrder, spentCost *uint64, budgetLimit uint64) (exhausted bool) {
 	for idx, r := range rules {
 		if r.evalOrder() != order {
 			continue
@@ -901,7 +911,7 @@ func (s *CELRuleStage) firstMatch(rc *RequestContext, rules []compiledCELRule, r
 			return false
 		}
 
-		matched, exhausted := s.evalRule(r, readings[i], spentCost)
+		matched, exhausted := s.evalRule(r, readings[i], spentCost, budgetLimit)
 		if exhausted {
 			return true
 		}
@@ -916,9 +926,9 @@ func (s *CELRuleStage) firstMatch(rc *RequestContext, rules []compiledCELRule, r
 
 // evalRule runs one rule against one reading of the request and charges its cost to the
 // per-request budget. exhausted means the budget cannot cover another run: callers fail open.
-func (s *CELRuleStage) evalRule(r compiledCELRule, vars map[string]any, spentCost *uint64) (matched, exhausted bool) {
-	// Reserve a full rule's worst-case cap before running so total per-request cost never exceeds maxPerRequestCELCost.
-	if *spentCost+maxCELCostLimit > maxPerRequestCELCost {
+func (s *CELRuleStage) evalRule(r compiledCELRule, vars map[string]any, spentCost *uint64, budgetLimit uint64) (matched, exhausted bool) {
+	// Reserve a full rule's worst-case cap before running so total per-request cost never exceeds budgetLimit.
+	if *spentCost+maxCELCostLimit > budgetLimit {
 		s.srv.logger.Debug("cel per-request cost budget exhausted (failing open)", "spent_cost", *spentCost, "rule_id", r.spec.ID)
 		return false, true
 	}
@@ -1071,10 +1081,9 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.KYAVerified || rc.BypassFurther || rc.urlOverLimit || rc.BodyOversized {
 		return Decision{Kind: DecisionContinue}
 	}
-	// Preserve an active shadow containment decision from headers; non-shadowing header matches
-	// (such as observe or an ineligible decoy rule) must not block body rules from containing
-	// the write.
-	if rc.ShadowBodyPending || rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth {
+	// Preserve an active containment decision from headers; observe-mode or non-shadowing header
+	// matches must not block body rules from evaluating or containing the write.
+	if rc.ShadowBodyPending || (rc.Mode.keepsFromOrigin() && (rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth)) {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.hydrateFormRenderedIfNeeded(rc, s.bodyUsesFormRendered)
@@ -1083,7 +1092,7 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyFields = rc.BodyMap
 	}
-	r, matched := s.evalFirstMatchRules(rc, s.bodyRules, bodyFields, s.bodyUsesDecodedQuery)
+	r, matched := s.evalFirstMatchRules(rc, s.bodyRules, bodyFields, s.bodyUsesDecodedQuery, 0)
 	if !matched {
 		return Decision{Kind: DecisionContinue}
 	}

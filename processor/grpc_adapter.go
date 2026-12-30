@@ -439,6 +439,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 					rc.UploadFilenames = up.filenames
 				}
 				rc.UploadSuspicious = up.suspicious
+				rc.UploadObserveOnly = up.observeOnly
 				rc.UploadReason = up.reason
 			}
 		}
