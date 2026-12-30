@@ -170,6 +170,7 @@ rules:
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)
 - `decoded_query` (`string`): the query string percent-decoded once with `+` as space, so `?id=acct%2Dadmin` reads `id=acct-admin`. Match parameter values here. `raw_path` keeps the bytes as sent, and a rule on it misses any encoded spelling the origin accepts
 - `headers` (`map<string, string>`, lowercase keys). For a header sent on several lines see [Repeated headers](#repeated-headers)
+- `body_fields` (`map<string, dyn>`): parsed JSON or `application/x-www-form-urlencoded` body fields on buffered request bodies (`protected_writes`, shadow-pending writes). Rules referencing `body_fields` evaluate during request-body processing (`cel.phase="body"`), cannot use `action: allow`, and require `extproc serve` or `extproc proxy` (unavailable in `forward-auth`). Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups immune to JSON whitespace, key order, and `\uXXXX` escaping
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
@@ -179,6 +180,8 @@ rules:
 **Built-in CEL functions:**
 - `inCIDR(ip, cidr)`: IPv4, IPv6, and IPv4-mapped IPv6 (`::ffff:192.0.2.0/120`) safe CIDR match
 - `header(headers, name)`: case-insensitive header lookup (works on both `headers` and CEL map literals)
+- `bodyField(body_fields, path)`: dot-separated scalar lookup into parsed JSON / form-urlencoded request bodies (`string`, `bool` as `"true"`/`"false"`, numbers as decimal strings; returns `""` when missing or non-scalar)
+- `hasBodyField(body_fields, path)`: dot-separated key presence check into `body_fields` (`true` even when the field value is `""`, `false`, `0`, or `null`)
 
 ### Repeated headers
 

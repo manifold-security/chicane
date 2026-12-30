@@ -481,6 +481,9 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 		if len(srv.breadcrumbs) > 0 {
 			return fmt.Errorf("policy %q configures response_breadcrumbs, which require upstream response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
 		}
+		if srv.celStage != nil && len(srv.celStage.bodyRules) > 0 {
+			return fmt.Errorf("policy %q declares CEL rules referencing body_fields, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+		}
 	}
 	return nil
 }

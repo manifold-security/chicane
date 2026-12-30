@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"net/url"
+	stdpath "path"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,20 @@ var (
 		"metadata.google.internal": {},
 		"metadata.goog":            {},
 		"metadata.azure.internal":  {},
+	}
+
+	// cloudMetadataPathPrefixes matches unmistakable cloud IMDS endpoint paths (AWS/EC2, GCP,
+	// Azure, OCI) regardless of whether the caller addressed them via a canonical IP, internal
+	// DNS alias, or reverse-proxy hostname.
+	cloudMetadataPathPrefixes = []string{
+		"/latest/meta-data",
+		"/latest/user-data",
+		"/latest/api/token",
+		"/latest/dynamic/instance-identity",
+		"/computemetadata/v1",
+		"/metadata/instance",
+		"/opc/v1/instance",
+		"/opc/v2/instance",
 	}
 
 	wildcardDNSSuffixes = []string{
@@ -411,6 +426,14 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 		}
 	}
 
+	if isCloudMetadataPath(path) {
+		return ssrfProbeInfo{
+			suspicious: true,
+			reason:     "cloud_metadata_path",
+			target:     sanitizeLogValue(host, maxSSRFTargetLen),
+		}
+	}
+
 	// Kubelet, OOB callback, and public tunnel/capture hosts remain observe-only in parity with
 	// policies/packs/ssrf_traps.yaml so internal ops and developer webhook testing are undisturbed.
 	if port == "10250" {
@@ -461,6 +484,34 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 	}
 
 	return ssrfProbeInfo{}
+}
+
+func isCloudMetadataPath(rawPath string) bool {
+	if rawPath == "" {
+		return false
+	}
+	p := rawPath
+	if idx := strings.IndexAny(p, "?#"); idx >= 0 {
+		p = p[:idx]
+	}
+	if p == "" {
+		return false
+	}
+	if strings.ContainsRune(p, '%') {
+		if unescaped, err := url.PathUnescape(p); err == nil {
+			p = unescaped
+		}
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	clean := strings.ToLower(stdpath.Clean(p))
+	for _, prefix := range cloudMetadataPathPrefixes {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeIPHost parses standard IPv4/IPv6 (unmapping IPv4-mapped and deprecated IPv4-compatible

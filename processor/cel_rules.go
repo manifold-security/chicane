@@ -2,11 +2,13 @@ package processor
 
 import (
 	"cmp"
+	"encoding/json"
 	"fmt"
 	"log/slog"
 	"maps"
 	"net/netip"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -24,6 +26,7 @@ const (
 	maxCELCostLimit      = 10_000
 	maxPerRequestCELCost = 50_000
 	celHeaderMaxName     = 128
+	celBodyFieldMaxPath  = 256
 )
 
 // Bounds of a site policy's max_url_length: the request path plus query, in bytes as forwarded
@@ -40,6 +43,7 @@ const urlTooLong = "url_too_long"
 // CEL variables this stage looks up by name; the rest are declared once in getCELEnv.
 const (
 	celVarDecodedQuery = "decoded_query"
+	celVarBodyFields   = "body_fields"
 	celVarHeaders      = "headers"
 	celVarUserAgent    = "user_agent"
 	celVarContentType  = "content_type"
@@ -94,6 +98,7 @@ type compiledCELRule struct {
 	usesFormRendered bool
 	headerVars       []string // the variables it reads that hold headers
 	usesDecodedQuery bool
+	usesBodyFields   bool
 }
 
 var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
@@ -109,6 +114,7 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("content_type", cel.StringType),
 		cel.Variable("sec_fetch_site", cel.StringType),
 		cel.Variable("headers", cel.MapType(cel.StringType, cel.StringType)),
+		cel.Variable(celVarBodyFields, cel.MapType(cel.StringType, cel.DynType)),
 		cel.Variable("is_protected", cel.BoolType),
 		cel.Variable("form_rendered", cel.BoolType),
 		cel.Variable("session_cookie_bound", cel.BoolType),
@@ -200,8 +206,128 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 				}),
 			),
 		),
+		cel.Function("bodyField",
+			cel.Overload("body_field_map_string",
+				[]*cel.Type{cel.MapType(cel.StringType, cel.DynType), cel.StringType},
+				cel.StringType,
+				cel.BinaryBinding(func(lhs, rhs ref.Val) ref.Val {
+					path, ok := rhs.Value().(string)
+					if !ok {
+						return types.String("")
+					}
+					val, found := lookupBodyField(lhs, path)
+					if !found {
+						return types.String("")
+					}
+					return types.String(bodyFieldValueToString(val))
+				}),
+			),
+		),
+		cel.Function("hasBodyField",
+			cel.Overload("has_body_field_map_string",
+				[]*cel.Type{cel.MapType(cel.StringType, cel.DynType), cel.StringType},
+				cel.BoolType,
+				cel.BinaryBinding(func(lhs, rhs ref.Val) ref.Val {
+					path, ok := rhs.Value().(string)
+					if !ok {
+						return types.False
+					}
+					_, found := lookupBodyField(lhs, path)
+					return types.Bool(found)
+				}),
+			),
+		),
 	)
 })
+
+func lookupBodyField(root any, rawPath string) (any, bool) {
+	if rawPath == "" || len(rawPath) > celBodyFieldMaxPath {
+		return nil, false
+	}
+	cur := root
+	if rv, isRef := cur.(ref.Val); isRef {
+		if m, isGoMap := rv.Value().(map[string]any); isGoMap {
+			cur = m
+		}
+	}
+	rest := rawPath
+	for depth := 0; depth < maxInspectJSONDepth; depth++ {
+		seg, next, hasMore := strings.Cut(rest, ".")
+		if seg == "" {
+			return nil, false
+		}
+		var (
+			val   any
+			found bool
+		)
+		switch typed := cur.(type) {
+		case map[string]any:
+			val, found = typed[seg]
+		case traits.Mapper:
+			rv, ok := typed.Find(types.String(seg))
+			if ok {
+				val, found = rv, true
+			}
+		case ref.Val:
+			if m, isGoMap := typed.Value().(map[string]any); isGoMap {
+				val, found = m[seg]
+			} else if mapper, isMapper := typed.(traits.Mapper); isMapper {
+				rv, ok := mapper.Find(types.String(seg))
+				if ok {
+					val, found = rv, true
+				}
+			}
+		default:
+			return nil, false
+		}
+		if !found {
+			return nil, false
+		}
+		if !hasMore {
+			return val, true
+		}
+		cur = val
+		rest = next
+	}
+	return nil, false
+}
+
+func bodyFieldValueToString(val any) string {
+	if val == nil {
+		return ""
+	}
+	if rv, isRef := val.(ref.Val); isRef {
+		if rv == types.NullValue {
+			return ""
+		}
+		val = rv.Value()
+	}
+	switch typed := val.(type) {
+	case string:
+		return typed
+	case bool:
+		return strconv.FormatBool(typed)
+	case json.Number:
+		return typed.String()
+	case int:
+		return strconv.Itoa(typed)
+	case int64:
+		return strconv.FormatInt(typed, 10)
+	case uint64:
+		return strconv.FormatUint(typed, 10)
+	case float64:
+		return strconv.FormatFloat(typed, 'f', -1, 64)
+	case []string:
+		for _, item := range typed {
+			if item != "" {
+				return item
+			}
+		}
+		return ""
+	default:
+		return ""
+	}
+}
 
 // compileCELRules validates and compiles all declarative CEL rules once at policy load time so
 // syntax errors, wrong return types, or unknown identifiers fail fast during validate-policy and startup.
@@ -295,7 +421,7 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
 		}
-		usesFormRendered, usesDecodedQuery := false, false
+		usesFormRendered, usesDecodedQuery, usesBodyFields := false, false, false
 		var headerVars []string
 		for _, refInfo := range ast.NativeRep().ReferenceMap() {
 			if refInfo == nil {
@@ -306,9 +432,14 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 				usesFormRendered = true
 			case celVarDecodedQuery:
 				usesDecodedQuery = true
+			case celVarBodyFields:
+				usesBodyFields = true
 			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite:
 				headerVars = append(headerVars, refInfo.Name)
 			}
+		}
+		if usesBodyFields && spec.Action == CELActionAllow {
+			return nil, fmt.Errorf("rules[%d] (%q) action %q cannot reference %s", i, id, spec.Action, celVarBodyFields)
 		}
 		out = append(out, compiledCELRule{
 			spec:             spec,
@@ -316,6 +447,7 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			usesFormRendered: usesFormRendered,
 			headerVars:       headerVars,
 			usesDecodedQuery: usesDecodedQuery,
+			usesBodyFields:   usesBodyFields,
 		})
 	}
 	return out, nil
@@ -324,15 +456,19 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 // CELRuleStage evaluates compiled CEL `when:` predicates in declaration order, observe rules
 // after all others. First matching rule wins. Fails open on any unexpected runtime evaluation error.
 // Non-protected static assets matching `routing.static_prefixes` take the <5µs static fast-path
-// before headerStages run, so CEL rules evaluate dynamic and protected routes only.
+// before headerStages run, so CEL rules evaluate dynamic and protected routes only. Rules that
+// reference `body_fields` run during OnRequestBody on buffered request bodies.
 type CELRuleStage struct {
-	srv              *Server
-	waster           *TokenWasterStage
-	canary           *CanaryShibbolethStage
-	rules            []compiledCELRule
-	usesFormRendered bool
-	usesDecodedQuery bool
-	maxURLLen        int
+	srv                  *Server
+	waster               *TokenWasterStage
+	canary               *CanaryShibbolethStage
+	rules                []compiledCELRule
+	bodyRules            []compiledCELRule
+	usesFormRendered     bool
+	usesDecodedQuery     bool
+	bodyUsesFormRendered bool
+	bodyUsesDecodedQuery bool
+	maxURLLen            int
 }
 
 // celOrder ranks rules for evaluation.
@@ -355,32 +491,51 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 	if len(rules) == 0 {
 		return nil
 	}
+	var headerRules, bodyRules []compiledCELRule
 	usesForm, usesDecodedQuery := false, false
+	bodyUsesForm, bodyUsesDecodedQuery := false, false
 	for _, r := range rules {
-		usesForm = usesForm || r.usesFormRendered
-		usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
+		if r.usesBodyFields {
+			bodyRules = append(bodyRules, r)
+			bodyUsesForm = bodyUsesForm || r.usesFormRendered
+			bodyUsesDecodedQuery = bodyUsesDecodedQuery || r.usesDecodedQuery
+		} else {
+			headerRules = append(headerRules, r)
+			usesForm = usesForm || r.usesFormRendered
+			usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
+		}
 	}
 
 	// The first match ends evaluation, and an observe rule only records or labels. With observe
 	// rules last, a match on one cannot keep another rule from acting.
-	slices.SortStableFunc(rules, func(a, b compiledCELRule) int {
+	slices.SortStableFunc(headerRules, func(a, b compiledCELRule) int {
+		return cmp.Compare(a.evalOrder(), b.evalOrder())
+	})
+	slices.SortStableFunc(bodyRules, func(a, b compiledCELRule) int {
 		return cmp.Compare(a.evalOrder(), b.evalOrder())
 	})
 
 	return &CELRuleStage{
-		srv:              srv,
-		waster:           waster,
-		canary:           canary,
-		rules:            rules,
-		usesFormRendered: usesForm,
-		usesDecodedQuery: usesDecodedQuery,
-		maxURLLen:        cmp.Or(srv.pol.MaxURLLength, defaultURLLengthLimit),
+		srv:                  srv,
+		waster:               waster,
+		canary:               canary,
+		rules:                headerRules,
+		bodyRules:            bodyRules,
+		usesFormRendered:     usesForm,
+		usesDecodedQuery:     usesDecodedQuery,
+		bodyUsesFormRendered: bodyUsesForm,
+		bodyUsesDecodedQuery: bodyUsesDecodedQuery,
+		maxURLLen:            cmp.Or(srv.pol.MaxURLLength, defaultURLLengthLimit),
 	}
 }
 
 func (s *CELRuleStage) Name() string { return "cel_rules" }
 
 func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
+	return s.buildVarsWithBody(rc, nil, s.usesDecodedQuery)
+}
+
+func (s *CELRuleStage) buildVarsWithBody(rc *RequestContext, bodyFields map[string]any, decodeQuery bool) map[string]any {
 	clientIP := ""
 	if rawIP := s.srv.clientIPForContext(rc); rawIP != "" {
 		if addr, err := netip.ParseAddr(strings.TrimSpace(rawIP)); err == nil && addr.Zone() == "" {
@@ -393,8 +548,11 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 	}
 	// Decoding allocates, so skip it unless a rule reads the result.
 	decoded := ""
-	if s.usesDecodedQuery {
+	if decodeQuery {
 		decoded = decodedQuery(rc.RawPath)
+	}
+	if bodyFields == nil {
+		bodyFields = map[string]any{}
 	}
 	return map[string]any{
 		"method":                        rc.Method,
@@ -407,6 +565,7 @@ func (s *CELRuleStage) buildVars(rc *RequestContext) map[string]any {
 		"content_type":                  rc.Headers["content-type"],
 		"sec_fetch_site":                rc.Headers["sec-fetch-site"],
 		"headers":                       rc.Headers,
+		celVarBodyFields:                bodyFields,
 		"is_protected":                  rc.IsProtected,
 		"form_rendered":                 rc.FormRendered,
 		"session_cookie_bound":          rc.SessionCookieBound,
@@ -526,40 +685,44 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 }
 
 func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool) {
-	if s == nil || len(s.rules) == 0 || rc == nil {
+	return s.evalFirstMatchRules(rc, s.rules, nil, s.usesDecodedQuery)
+}
+
+func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool) (compiledCELRule, bool) {
+	if s == nil || len(rules) == 0 || rc == nil {
 		return compiledCELRule{}, false
 	}
 	current := rc.Actor.Class
-	matches := s.matchReadings(rc)
-	baseIdx, best := matches[0], s.strictest(matches, current)
+	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery)
+	baseIdx, best := matches[0], s.strictest(rules, matches, current)
 
-	if best == len(s.rules) {
-		return s.withheld(baseIdx, current)
+	if best == len(rules) {
+		return s.withheld(rules, baseIdx, current)
 	}
 	if best == baseIdx {
-		return s.rules[best], true
+		return rules[best], true
 	}
-	return s.relabeled(best, baseIdx, current), true
+	return s.relabeled(rules, best, baseIdx, current), true
 }
 
 // matchReadings returns the index of the first rule that matches each reading of the request,
-// the adapters' reading first. len(s.rules) stands for no match, also for a reading the budget
+// the adapters' reading first. len(rules) stands for no match, also for a reading the budget
 // does not reach: a lenient verdict that could not be confirmed on every reading does not stand.
-func (s *CELRuleStage) matchReadings(rc *RequestContext) []int {
-	vars := s.buildVars(rc)
+func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool) []int {
+	vars := s.buildVarsWithBody(rc, bodyFields, decodeQuery)
 	readings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
-	current, noMatch := rc.Actor.Class, len(s.rules)
+	current, noMatch := rc.Actor.Class, len(rules)
 	matches := slices.Repeat([]int{noMatch}, len(readings))
 	var spentCost uint64
 
 	// Rules that act get every reading before an observe rule can use up the budget. They run on
 	// the adapters' reading first, so the other readings never cost one its turn there.
 	for i := range readings {
-		if s.firstMatch(rc, readings, matches, i, celOrderAct, &spentCost) {
+		if s.firstMatch(rc, rules, readings, matches, i, celOrderAct, &spentCost) {
 			return matches
 		}
 		// An enforcing verdict cannot be tightened. The adapters' reading may still label it.
-		if s.verdict(matches[i], current) == celVerdictEnforce {
+		if s.verdict(rules, matches[i], current) == celVerdictEnforce {
 			readings = readings[:1]
 			break
 		}
@@ -568,12 +731,12 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext) []int {
 	// An allow that another reading denies no longer keeps observe rules from the adapters'
 	// reading, unless it left a label of its own.
 	acted := matches[0]
-	if _, labeled := s.withheld(acted, current); !labeled && s.strictest(matches, current) != acted {
+	if _, labeled := s.withheld(rules, acted, current); !labeled && s.strictest(rules, matches, current) != acted {
 		matches[0] = noMatch
 	}
 
 	for i := range readings {
-		if matches[i] == noMatch && s.firstMatch(rc, readings, matches, i, celOrderObserve, &spentCost) {
+		if matches[i] == noMatch && s.firstMatch(rc, rules, readings, matches, i, celOrderObserve, &spentCost) {
 			return matches
 		}
 	}
@@ -589,9 +752,9 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext) []int {
 // strictest returns the match with the most restrictive verdict, the earliest among equals.
 // Origins differ on which line of a repeated header they act on, so an allow or a vouching
 // label holds only if every reading ends in one.
-func (s *CELRuleStage) strictest(matches []int, current ActorClass) int {
+func (s *CELRuleStage) strictest(rules []compiledCELRule, matches []int, current ActorClass) int {
 	return slices.MaxFunc(matches, func(a, b int) int {
-		return cmp.Compare(s.verdict(a, current), s.verdict(b, current))
+		return cmp.Compare(s.verdict(rules, a, current), s.verdict(rules, b, current))
 	})
 }
 
@@ -611,16 +774,16 @@ func (r compiledCELRule) vouches(current ActorClass) bool {
 // the label the adapters' reading entitles it to. A label that vouches for the client is
 // not granted, and the restrictive label (e.g. ai_agent) of the rule the adapters' reading
 // matched is kept.
-func (s *CELRuleStage) relabeled(idx, baseIdx int, current ActorClass) compiledCELRule {
-	picked := s.rules[idx]
+func (s *CELRuleStage) relabeled(rules []compiledCELRule, idx, baseIdx int, current ActorClass) compiledCELRule {
+	picked := rules[idx]
 	if picked.vouches(current) {
 		picked.spec.ActorType = ""
 	}
-	if baseIdx >= len(s.rules) {
+	if baseIdx >= len(rules) {
 		return picked
 	}
 
-	if base := s.rules[baseIdx]; base.spec.ActorType != "" && !base.vouches(current) {
+	if base := rules[baseIdx]; base.spec.ActorType != "" && !base.vouches(current) {
 		picked.spec.ActorType = base.spec.ActorType
 	}
 	return picked
@@ -629,12 +792,12 @@ func (s *CELRuleStage) relabeled(idx, baseIdx int, current ActorClass) compiledC
 // withheld returns what is left of the rule the adapters' reading matched once another
 // reading has denied its allow: a restrictive label still applies, recorded as an observe
 // match. Otherwise nothing is left.
-func (s *CELRuleStage) withheld(baseIdx int, current ActorClass) (compiledCELRule, bool) {
-	if baseIdx >= len(s.rules) {
+func (s *CELRuleStage) withheld(rules []compiledCELRule, baseIdx int, current ActorClass) (compiledCELRule, bool) {
+	if baseIdx >= len(rules) {
 		return compiledCELRule{}, false
 	}
 
-	base := s.rules[baseIdx]
+	base := rules[baseIdx]
 	if base.spec.ActorType == "" || base.vouches(current) {
 		return compiledCELRule{}, false
 	}
@@ -653,17 +816,17 @@ const (
 	celVerdictEnforce                   // shadow, labyrinth or decoy
 )
 
-// verdict ranks the rule at idx for a client of class current; len(s.rules) stands for no match.
-func (s *CELRuleStage) verdict(idx int, current ActorClass) celVerdict {
-	if idx >= len(s.rules) {
+// verdict ranks the rule at idx for a client of class current; len(rules) stands for no match.
+func (s *CELRuleStage) verdict(rules []compiledCELRule, idx int, current ActorClass) celVerdict {
+	if idx >= len(rules) {
 		return celVerdictNone
 	}
 
-	switch s.rules[idx].spec.Action {
+	switch rules[idx].spec.Action {
 	case CELActionAllow:
 		return celVerdictAllow
 	case CELActionObserve:
-		if s.rules[idx].vouches(current) {
+		if rules[idx].vouches(current) {
 			return celVerdictVouch
 		}
 		return celVerdictObserve
@@ -682,8 +845,8 @@ func (r compiledCELRule) readsSame(a, b map[string]any) bool {
 // firstMatch runs the rules of one order against readings[i] and stores the index of the first
 // that matches in matches[i]. A rule that reads the same values in the adapters' reading, which
 // comes first, keeps its verdict from there and is not run again.
-func (s *CELRuleStage) firstMatch(rc *RequestContext, readings []map[string]any, matches []int, i int, order celOrder, spentCost *uint64) (exhausted bool) {
-	for idx, r := range s.rules {
+func (s *CELRuleStage) firstMatch(rc *RequestContext, rules []compiledCELRule, readings []map[string]any, matches []int, i int, order celOrder, spentCost *uint64) (exhausted bool) {
+	for idx, r := range rules {
 		if r.evalOrder() != order {
 			continue
 		}
@@ -747,8 +910,8 @@ func (s *CELRuleStage) evalRule(r compiledCELRule, vars map[string]any, spentCos
 	return matched, false
 }
 
-func (s *CELRuleStage) hydrateFormRenderedIfNeeded(rc *RequestContext) {
-	if !s.usesFormRendered || rc.FormRendered {
+func (s *CELRuleStage) hydrateFormRenderedIfNeeded(rc *RequestContext, needed bool) {
+	if !needed || rc.FormRendered {
 		return
 	}
 	now := time.Now()
@@ -808,7 +971,7 @@ func (s *CELRuleStage) matchesAllow(rc *RequestContext) bool {
 	if s == nil || len(s.rules) == 0 || rc == nil {
 		return false
 	}
-	s.hydrateFormRenderedIfNeeded(rc)
+	s.hydrateFormRenderedIfNeeded(rc, s.usesFormRendered)
 	r, ok := s.evalFirstMatch(rc)
 	return ok && r.spec.Action == CELActionAllow && s.allowPermitted(rc)
 }
@@ -846,20 +1009,50 @@ func (s *CELRuleStage) overURLLimit(rc *RequestContext) bool {
 }
 
 func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
-	if s == nil || len(s.rules) == 0 {
+	if s == nil || (len(s.rules) == 0 && len(s.bodyRules) == 0) {
 		return Decision{Kind: DecisionContinue}
 	}
 	// Checked first: in shadow and block mode no rule reads a URL over the limit.
 	if s.overURLLimit(rc) {
 		return Decision{Kind: DecisionContinue}
 	}
-	s.hydrateFormRenderedIfNeeded(rc)
+	if len(s.rules) == 0 {
+		return Decision{Kind: DecisionContinue}
+	}
+	s.hydrateFormRenderedIfNeeded(rc, s.usesFormRendered)
 
 	r, matched := s.evalFirstMatch(rc)
 	if !matched {
 		return Decision{Kind: DecisionContinue}
 	}
+	return s.applyMatch(rc, r, false)
+}
 
+func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
+	if s == nil || len(s.bodyRules) == 0 || rc == nil {
+		return Decision{Kind: DecisionContinue}
+	}
+	if rc.KYAVerified || rc.BypassFurther || rc.urlOverLimit || rc.BodyOversized {
+		return Decision{Kind: DecisionContinue}
+	}
+	// Preserve an enforcing header-phase CEL match (first matching rule wins across phases).
+	if rc.MatchedCELAction == CELActionShadow || rc.MatchedCELAction == CELActionLabyrinth || rc.MatchedCELAction == CELActionDecoy {
+		return Decision{Kind: DecisionContinue}
+	}
+	s.hydrateFormRenderedIfNeeded(rc, s.bodyUsesFormRendered)
+
+	var bodyFields map[string]any
+	if rc.BodyParsed && len(rc.BodyMap) > 0 {
+		bodyFields = rc.BodyMap
+	}
+	r, matched := s.evalFirstMatchRules(rc, s.bodyRules, bodyFields, s.bodyUsesDecodedQuery)
+	if !matched {
+		return Decision{Kind: DecisionContinue}
+	}
+	return s.applyMatch(rc, r, true)
+}
+
+func (s *CELRuleStage) applyMatch(rc *RequestContext, r compiledCELRule, bodyPhase bool) Decision {
 	rc.MatchedCELRuleID = r.spec.ID
 	rc.MatchedCELAction = r.spec.Action
 	if rc.ScannerAllowlisted && (r.spec.Action == CELActionShadow || r.spec.Action == CELActionLabyrinth || r.spec.Action == CELActionDecoy) {
@@ -877,19 +1070,29 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 		}
 	}
 	s.srv.incCELRuleMatch(r.spec.Action)
-	s.srv.logTelemetry(
-		rc,
-		"cel_rule_matched",
-		slog.String("cel.rule_id", r.spec.ID),
-		slog.String("cel.action", string(r.spec.Action)),
-	)
+	if bodyPhase {
+		s.srv.logTelemetry(
+			rc,
+			"cel_rule_matched",
+			slog.String("cel.rule_id", r.spec.ID),
+			slog.String("cel.action", string(r.spec.Action)),
+			slog.String("cel.phase", "body"),
+		)
+	} else {
+		s.srv.logTelemetry(
+			rc,
+			"cel_rule_matched",
+			slog.String("cel.rule_id", r.spec.ID),
+			slog.String("cel.action", string(r.spec.Action)),
+		)
+	}
 
 	switch r.spec.Action {
 	case CELActionAllow:
 		// Keep allow scoped cleanly: never override active CrowdSec/Valkey decisions,
 		// pending KYA body checks, protected-write body enforcement, CDN proof minting,
 		// zero-FP canary decoys, registered labyrinth hops, or shadowed sessions on CRUD paths.
-		if !s.allowPermitted(rc) {
+		if bodyPhase || !s.allowPermitted(rc) {
 			return Decision{Kind: DecisionContinue}
 		}
 		s.srv.recordActorClass(rc.Actor.Class)
@@ -971,6 +1174,9 @@ func (s *CELRuleStage) OnRequestHeaders(rc *RequestContext) Decision {
 	case CELActionShadow:
 		s.quarantine(rc, r.spec)
 		s.taintIP(rc, r.spec)
+		if bodyPhase && rc.Mode.keepsFromOrigin() && !rc.ScannerAllowlisted && s.srv.isShadowableRoute(rc.Path, rc.IsProtected) {
+			rc.ShadowBodyPending = true
+		}
 		return Decision{Kind: DecisionContinue}
 	}
 	return Decision{Kind: DecisionContinue}

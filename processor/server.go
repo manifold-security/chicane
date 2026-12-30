@@ -1079,6 +1079,11 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		webAttackVelocityStage,
 		uploadProbeStage,
 		ssrfProbeStage,
+	}
+	if s.celStage != nil && len(s.celStage.bodyRules) > 0 {
+		s.bodyStages = append(s.bodyStages, s.celStage)
+	}
+	s.bodyStages = append(s.bodyStages,
 		nearMissGateStage,
 		syntheticAuthStage,
 		syntheticGraphQLStage,
@@ -1089,7 +1094,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		decoyVHostStage,
 		&CognitiveProbeStage{srv: s},
 		s.urlLimitStage,
-	}
+	)
 	if s.entityGraphStage != nil {
 		s.bodyStages = append(s.bodyStages, s.entityGraphStage)
 	}

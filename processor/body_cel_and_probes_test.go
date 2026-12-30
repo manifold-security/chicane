@@ -1,0 +1,534 @@
+package processor
+
+import (
+	"bytes"
+	"encoding/base64"
+	"log/slog"
+	"mime/multipart"
+	"net/http"
+	"strings"
+	"testing"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestCELBodyFieldsRulesValidationAndEnforcement(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	t.Run("rejects allow action referencing body_fields at compile time", func(t *testing.T) {
+		t.Parallel()
+		_, err := compileCELRules([]CELRuleSpec{{
+			ID:     "bad-body-allow",
+			Action: CELActionAllow,
+			When:   `bodyField(body_fields, "role") == "member"`,
+		}})
+		must.Error(err)
+		is.Contains(err.Error(), "cannot reference body_fields")
+	})
+
+	t.Run("rejects body_fields rules in forward-auth mode", func(t *testing.T) {
+		t.Parallel()
+		const polYAML = `
+name: body-cel-fwd-auth
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+rules:
+  - id: settings-role-check
+    action: observe
+    when: 'method == "POST" && path == "/api/account/settings" && bodyField(body_fields, "role") == "admin"'
+`
+		pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+		router, err := NewRouter([]*PolicySubset{pol}, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		must.NoError(err)
+		t.Cleanup(func() { _ = router.Close() })
+
+		err = router.ValidateForwardAuthCompatibility()
+		must.Error(err)
+		is.Contains(err.Error(), "body_fields")
+	})
+
+	const polYAML = `
+name: body-cel-enforcement
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+scanner_allowlist:
+  cidrs: ["198.51.100.250/32"]
+phantom_origin:
+  enabled: true
+  site_name: Example Portal
+  auto_on_taint: true
+  ttl_seconds: 600
+routing:
+  form_render_routes: ["/dashboard"]
+  protected_writes:
+    - method: POST
+      path: /api/account/settings
+      action: settings_update
+      require_form_render: true
+    - method: POST
+      path: /graphql
+      action: graphql_mutation
+      graphql_mutations_only: true
+      require_form_render: true
+rules:
+  - id: settings-escalation
+    action: shadow
+    quarantine: phantom
+    taint_ip: true
+    when: 'method == "POST" && path == "/api/account/settings" && (!form_rendered || !session_cookie_bound || canary_tripped || bodyField(body_fields, "role").lowerAscii() == "admin" || hasBodyField(body_fields, "api_key"))'
+  - id: graphql-mfa-takeover
+    action: shadow
+    quarantine: phantom
+    when: 'method == "POST" && path == "/graphql" && (!form_rendered || !session_cookie_bound || canary_tripped || bodyField(body_fields, "variables.accountId").lowerAscii() == "acct-admin-001" || bodyField(body_fields, "variables.mfaDisabled") == "true" || bodyField(body_fields, "query").lowerAscii().contains("acct-admin-001") || bodyField(body_fields, "query").lowerAscii().contains("mfadisabled"))'
+decoys:
+  - id: shadow-settings
+    type: stateful_shadow_crud
+    paths: [/api/account/settings]
+    write_methods: [POST]
+    allow_get_readback: false
+    confirmation_prefix: SYNTH-SET-
+    require_session_cookie: true
+    allowed_content_types: [application/json, application/x-www-form-urlencoded]
+    persist_fields: [role, api_key, email]
+    success_status: 200
+  - id: shadow-graphql
+    type: stateful_shadow_crud
+    paths: [/graphql]
+    write_methods: [POST]
+    response_format: graphql
+    allow_get_readback: false
+    confirmation_prefix: SYNTH-GQL-
+    require_session_cookie: true
+    allowed_graphql_fields: [updateAccount]
+    success_status: 200
+`
+
+	renderDashboard := func(srv *Server, sid, ip string) {
+		hdrs := map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=" + sid,
+			"x-envoy-external-address": ip,
+			"sec-fetch-site":           "same-origin",
+		}
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, "/dashboard", hdrs, true)
+		must.Equal(HTTPActionContinue, dec.Action)
+		srv.EvaluateHTTPResponseHeaders(rc, http.StatusOK)
+	}
+
+	t.Run("shadow mode diverts malicious JSON, unicode-escaped, form, padded, and GraphQL writes while allowing benign traffic", func(t *testing.T) {
+		t.Parallel()
+		pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		t.Cleanup(func() { _ = srv.Close() })
+
+		// 1. Benign settings write passes cleanly.
+		renderDashboard(srv, "benign-1", "198.51.100.10")
+		rcBenign, decH := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=benign-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.10",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		must.Equal(HTTPActionContinue, decH.Action)
+		must.True(decH.BufferBody)
+		decB := srv.EvaluateHTTPBody(rcBenign, []byte(`{"account_id":"acct-user-001","email":"ok@example.test"}`), false)
+		is.Equal(HTTPActionContinue, decB.Action)
+		is.Empty(rcBenign.MatchedCELRuleID)
+
+		// 2. Benign GraphQL read-only query and benign own-account mutation pass cleanly.
+		rcGQLRead, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/graphql", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=benign-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.10",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		decGQLRead := srv.EvaluateHTTPBody(rcGQLRead, []byte(`{"query":"query { viewer { id } }"}`), false)
+		is.Equal(HTTPActionContinue, decGQLRead.Action)
+
+		rcGQLBenign, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/graphql", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=benign-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.10",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		decGQLBenign := srv.EvaluateHTTPBody(rcGQLBenign, []byte(`{"query":"mutation UpdateAccount { updateAccount }","variables":{"accountId":"acct-user-001","email":"ok@example.test"}}`), false)
+		is.Equal(HTTPActionContinue, decGQLBenign.Action)
+
+		// 3. Malicious settings payloads (unicode escape, null api_key presence, form-urlencoded, 40 KiB padding).
+		attackCases := []struct {
+			name        string
+			sid         string
+			ip          string
+			path        string
+			contentType string
+			body        string
+			wantRule    string
+		}{
+			{
+				name:        "JSON role admin with unicode escape",
+				sid:         "atk-1",
+				ip:          "198.51.100.21",
+				path:        "/api/account/settings",
+				contentType: "application/json",
+				body:        `{"account_id":"acct-user-001","role":"\u0061dmin"}`,
+				wantRule:    "settings-escalation",
+			},
+			{
+				name:        "JSON api_key null presence via hasBodyField",
+				sid:         "atk-2",
+				ip:          "198.51.100.22",
+				path:        "/api/account/settings",
+				contentType: "application/json",
+				body:        `{"account_id":"acct-user-001","api_key":null}`,
+				wantRule:    "settings-escalation",
+			},
+			{
+				name:        "form-urlencoded role escalation",
+				sid:         "atk-3",
+				ip:          "198.51.100.23",
+				path:        "/api/account/settings",
+				contentType: "application/x-www-form-urlencoded",
+				body:        "account_id=acct-user-001&role=ADMIN",
+				wantRule:    "settings-escalation",
+			},
+			{
+				name:        "40 KiB padded JSON body stays within CEL cost budget",
+				sid:         "atk-4",
+				ip:          "198.51.100.24",
+				path:        "/api/account/settings",
+				contentType: "application/json",
+				body:        `{"pad":"` + strings.Repeat("a", 40*1024) + `","role":"admin"}`,
+				wantRule:    "settings-escalation",
+			},
+			{
+				name:        "GraphQL nested variables mfaDisabled true",
+				sid:         "atk-5",
+				ip:          "198.51.100.25",
+				path:        "/graphql",
+				contentType: "application/json",
+				body:        `{"query":"mutation UpdateAccount($accountId: String!, $mfaDisabled: Boolean) { updateAccount }","variables":{"accountId":"acct-user-001","mfaDisabled":true}}`,
+				wantRule:    "graphql-mfa-takeover",
+			},
+			{
+				name:        "GraphQL cross-account variables.accountId",
+				sid:         "atk-6",
+				ip:          "198.51.100.26",
+				path:        "/graphql",
+				contentType: "application/json",
+				body:        `{"query":"mutation UpdateAccount { updateAccount }","variables":{"accountId":"acct-admin-001","email":"x@example.test"}}`,
+				wantRule:    "graphql-mfa-takeover",
+			},
+		}
+
+		for _, tc := range attackCases {
+			renderDashboard(srv, tc.sid, tc.ip)
+			rc, decH := srv.EvaluateHTTPHeaders(http.MethodPost, tc.path, map[string]string{
+				":authority":               "portal.example.test",
+				"cookie":                   "sid=" + tc.sid,
+				"content-type":             tc.contentType,
+				"x-envoy-external-address": tc.ip,
+				"sec-fetch-site":           "same-origin",
+			}, false)
+			must.Equal(HTTPActionContinue, decH.Action, tc.name)
+			decB := srv.EvaluateHTTPBody(rc, []byte(tc.body), false)
+			must.Equal(HTTPActionImmediate, decB.Action, tc.name)
+			is.Equal(http.StatusOK, decB.Immediate.StatusCode, tc.name)
+			is.Equal(tc.wantRule, rc.MatchedCELRuleID, tc.name)
+			is.True(rc.ShadowRouted, tc.name)
+		}
+
+		// 4. Subsequent GET on the quarantined session (atk-1) hits phantom_origin cutoff.
+		_, decFollow := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/account/profile", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=atk-1",
+			"x-envoy-external-address": "198.51.100.21",
+		}, true)
+		must.Equal(HTTPActionImmediate, decFollow.Action)
+		is.Equal(http.StatusNotFound, decFollow.Immediate.StatusCode)
+
+		// 5. Empty/unrendered protected write still triggers `!form_rendered` inside body rule.
+		rcUnrendered, decU := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=no-form",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.30",
+		}, true)
+		must.Equal(HTTPActionImmediate, decU.Action)
+		is.Equal("settings-escalation", rcUnrendered.MatchedCELRuleID)
+
+		// 6. Scanner allowlist bypasses body CEL enforcement.
+		renderDashboard(srv, "scanner-1", "198.51.100.250")
+		rcScan, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodPost, "/api/account/settings", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=scanner-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.250",
+			"sec-fetch-site":           "same-origin",
+		}, false, HTTPRequestOptions{
+			VerifiedClientIP:    "198.51.100.250",
+			VerifiedClientIPSet: true,
+		})
+		is.True(rcScan.ScannerAllowlisted)
+		decScan := srv.EvaluateHTTPBody(rcScan, []byte(`{"role":"admin"}`), false)
+		is.Equal(HTTPActionContinue, decScan.Action)
+		is.False(rcScan.ShadowRouted)
+	})
+
+	t.Run("block mode returns 403 and observe mode does not block", func(t *testing.T) {
+		t.Parallel()
+		polBlock := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+		srvBlock := NewServer(polBlock, slog.New(slog.DiscardHandler), Options{Mode: ModeBlock})
+		t.Cleanup(func() { _ = srvBlock.Close() })
+
+		renderDashboard(srvBlock, "blk-1", "198.51.100.40")
+		rcB, _ := srvBlock.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=blk-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.40",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		decB := srvBlock.EvaluateHTTPBody(rcB, []byte(`{"role":"admin"}`), false)
+		must.Equal(HTTPActionImmediate, decB.Action)
+		is.Equal(http.StatusForbidden, decB.Immediate.StatusCode)
+
+		polObs := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+		srvObs := NewServer(polObs, slog.New(slog.DiscardHandler), Options{Mode: ModeObserve})
+		t.Cleanup(func() { _ = srvObs.Close() })
+
+		renderDashboard(srvObs, "obs-1", "198.51.100.41")
+		rcO, _ := srvObs.EvaluateHTTPHeaders(http.MethodPost, "/api/account/settings", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=obs-1",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.41",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		decO := srvObs.EvaluateHTTPBody(rcO, []byte(`{"role":"admin"}`), false)
+		is.Equal(HTTPActionContinue, decO.Action)
+		is.Equal("settings-escalation", rcO.MatchedCELRuleID)
+	})
+}
+
+func TestUploadProbeStructuredJSONDoubleExtAndShortPHPTag(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	// Unit checks on filename classification.
+	for _, tc := range []struct {
+		name       string
+		suspicious bool
+		reason     string
+	}{
+		{name: "passport.jpg", suspicious: false},
+		{name: "report.example.com.pdf", suspicious: false},
+		{name: "invoice.2026.csv", suspicious: false},
+		{name: "a.pHp", suspicious: true, reason: "executable_extension"},
+		{name: "shell.sh", suspicious: true, reason: "executable_extension"},
+		{name: "shell.php.pdf", suspicious: true, reason: "double_executable_extension"},
+		{name: "handler.ASPX.png", suspicious: true, reason: "double_executable_extension"},
+		{name: "../../../../tmp/probe.txt", suspicious: true, reason: "filename_traversal_or_parser_trick"},
+	} {
+		reason, bad := isSuspiciousUploadFilename(tc.name)
+		is.Equal(tc.suspicious, bad, "filename=%s", tc.name)
+		if tc.suspicious {
+			is.Equal(tc.reason, reason, "filename=%s", tc.name)
+		}
+	}
+
+	const polYAML = `
+name: upload-probe-hardening
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /api/documents/upload
+      action: document_upload
+      require_form_render: false
+decoys:
+  - id: shadow-upload
+    type: stateful_shadow_crud
+    paths: [/api/documents/upload]
+    write_methods: [POST]
+    allow_get_readback: false
+    confirmation_prefix: SYNTH-UPL-
+    require_session_cookie: true
+    success_status: 200
+`
+	pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	shortPHPB64 := base64.StdEncoding.EncodeToString([]byte("<?= 2+2 ?>"))
+	elfB64 := base64.StdEncoding.EncodeToString([]byte("\x7fELF\x02\x01\x01\x00"))
+	jpegB64 := base64.StdEncoding.EncodeToString([]byte{0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 'J', 'F', 'I', 'F'})
+
+	cases := []struct {
+		name           string
+		body           string
+		wantSuspicious bool
+		wantReason     string
+	}{
+		{
+			name:           "benign JSON document upload",
+			body:           `{"filename":"report.example.com.pdf","content":"Quarterly treasury summary"}`,
+			wantSuspicious: false,
+		},
+		{
+			name:           "benign JSON base64 JPEG upload",
+			body:           `{"filename":"passport.jpg","content_b64":"` + jpegB64 + `"}`,
+			wantSuspicious: false,
+		},
+		{
+			name:           "JSON mixed-case PHP filename bypass",
+			body:           `{"filename":"a.pHp","content":"ok"}`,
+			wantSuspicious: true,
+			wantReason:     "executable_extension",
+		},
+		{
+			name:           "JSON double-extension bypass",
+			body:           `{"filename":"shell.php.pdf","content":"ok"}`,
+			wantSuspicious: true,
+			wantReason:     "double_executable_extension",
+		},
+		{
+			name:           "JSON path traversal filename",
+			body:           `{"filename":"../../../../tmp/probe.txt","content":"ok"}`,
+			wantSuspicious: true,
+			wantReason:     "filename_traversal_or_parser_trick",
+		},
+		{
+			name:           "JSON short PHP echo tag disguised as txt",
+			body:           `{"filename":"note.txt","content":"<?= system('id') ?>"}`,
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			name:           "JSON base64 short PHP echo tag disguised as txt",
+			body:           `{"filename":"note.txt","content_b64":"` + shortPHPB64 + `"}`,
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			name:           "JSON base64 ELF binary disguised as jpg",
+			body:           `{"filename":"avatar.jpg","content_b64":"` + elfB64 + `"}`,
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+	}
+
+	for i, tc := range cases {
+		sid := "upl-" + string(rune('a'+i))
+		rc, decH := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=" + sid,
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.60",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		must.Equal(HTTPActionContinue, decH.Action, tc.name)
+		decB := srv.EvaluateHTTPBody(rc, []byte(tc.body), false)
+		is.Equal(tc.wantSuspicious, rc.UploadSuspicious, tc.name)
+		if tc.wantSuspicious {
+			is.Equal(tc.wantReason, rc.UploadReason, tc.name)
+			must.Equal(HTTPActionImmediate, decB.Action, tc.name)
+			is.Equal(http.StatusOK, decB.Immediate.StatusCode, tc.name)
+			is.True(rc.ShadowRouted, tc.name)
+		} else {
+			is.Equal(HTTPActionContinue, decB.Action, tc.name)
+		}
+	}
+
+	// Multipart upload with short PHP echo tag `<?=` disguised as .txt.
+	var mp bytes.Buffer
+	mw := multipart.NewWriter(&mp)
+	part, err := mw.CreateFormFile("file", "cm-txt-shortphp.txt")
+	must.NoError(err)
+	_, err = part.Write([]byte("<?= 2+2 ?>"))
+	must.NoError(err)
+	must.NoError(mw.Close())
+
+	rcMP, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+		":authority":               "portal.example.test",
+		"cookie":                   "sid=upl-mp-shortphp",
+		"content-type":             mw.FormDataContentType(),
+		"x-envoy-external-address": "198.51.100.61",
+		"sec-fetch-site":           "same-origin",
+	}, false)
+	decMP := srv.EvaluateHTTPBody(rcMP, mp.Bytes(), false)
+	is.True(rcMP.UploadSuspicious)
+	is.Equal("magic_mismatch", rcMP.UploadReason)
+	must.Equal(HTTPActionImmediate, decMP.Action)
+	is.True(rcMP.ShadowRouted)
+}
+
+func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+
+	for _, tc := range []struct {
+		rawURL         string
+		wantSuspicious bool
+		wantReason     string
+	}{
+		{
+			rawURL:         "http://internal-meta:8090/latest/meta-data/iam/security-credentials/role",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-meta:8090/latest/meta%2ddata/iam/info",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-meta:8090/foo/../latest/api/token",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://imds.local/computeMetadata/v1/instance/service-accounts/default/token",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://azure-proxy.local/metadata/instance?api-version=2021-02-01",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://169.254.169.254/latest/meta-data/",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_ip",
+		},
+		{
+			rawURL:         "http://partner-mock:8091/hook",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "https://api.partner.example.com/v1/metadata-summary",
+			wantSuspicious: false,
+		},
+	} {
+		info := inspectSSRFURL(tc.rawURL)
+		is.Equal(tc.wantSuspicious, info.suspicious, "url=%s", tc.rawURL)
+		if tc.wantSuspicious {
+			is.False(info.observeOnly, "url=%s", tc.rawURL)
+			is.Equal(tc.wantReason, info.reason, "url=%s", tc.rawURL)
+		}
+	}
+}
