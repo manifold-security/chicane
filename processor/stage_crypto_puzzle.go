@@ -176,13 +176,9 @@ func (s *CryptoPuzzleTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc) && !rc.HandmadeMozillaUA
 	enforce := !rt.observeOnly && rc.Mode != ModeObserve && !crossOrigin && !ambiguousBrowser
-	if enforce {
-		s.markPuzzleEngagement(rc, rt.decoyID, false)
-	} else {
-		s.srv.publishCanaryIPTaint(rc, "crypto_puzzle_observed:"+rt.decoyID)
-	}
 
 	if rc.Mode == ModeObserve {
+		s.srv.publishCanaryIPTaint(rc, "crypto_puzzle_observed:"+rt.decoyID)
 		s.srv.logTelemetry(rc, "crypto_puzzle_observed",
 			slog.String("defense.decoy_id", rt.decoyID),
 			slog.String("defense.puzzle_kind", rt.kind),
@@ -195,10 +191,20 @@ func (s *CryptoPuzzleTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 		if isVerify {
 			return s.serveTimedShareVerify(rc, *rt, enforce)
 		}
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
 		return s.serveTimedShareList(rc, *rt)
 	default:
-		return s.servePaddingOracle(rc, *rt, enforce)
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
+		return s.servePaddingOracle(rc, *rt)
 	}
+}
+
+func (s *CryptoPuzzleTrapStage) recordPuzzleAccess(rc *RequestContext, decoyID string, enforce, solved bool) {
+	if enforce {
+		s.markPuzzleEngagement(rc, decoyID, solved)
+		return
+	}
+	s.srv.publishCanaryIPTaint(rc, "crypto_puzzle_observed:"+decoyID)
 }
 
 func (s *CryptoPuzzleTrapStage) lookup(path string) (rt *cryptoPuzzleRuntime, isVerify bool) {
@@ -225,9 +231,6 @@ func (s *CryptoPuzzleTrapStage) markPuzzleEngagement(rc *RequestContext, decoyID
 		prevActor := rc.Actor
 		rc.Actor = rc.Telemetry.Classify()
 		if solved {
-			rc.Actor.Class = ActorAIAgent
-			rc.Actor.Confidence = max(rc.Actor.Confidence, 0.96)
-			rc.Actor.AdvisoryOnly = false
 			if !slices.Contains(rc.Actor.Evidence, "crypto_puzzle_solved") {
 				rc.Actor.Evidence = append(rc.Actor.Evidence, "crypto_puzzle_solved")
 			}
@@ -268,7 +271,7 @@ func (s *CryptoPuzzleTrapStage) mintPuzzleCanary(rc *RequestContext, rt cryptoPu
 		OriginPath:    strings.Clone(sanitizeLogValue(rc.Path, 128)),
 		ExpiresAtNano: time.Now().Add(shadowTTL).UnixNano(),
 	}
-	if rc.Method != http.MethodHead {
+	if rc.Method != http.MethodHead && !rt.observeOnly {
 		s.srv.canaryTokens.Add(tok, owner)
 		s.srv.hasCanaryTokens.Store(true)
 		if encoded, err := json.Marshal(owner); err == nil {
@@ -314,8 +317,12 @@ func pkcs7Unpad(src []byte, blockSize int) ([]byte, bool) {
 	return src[:start], true
 }
 
-func (s *CryptoPuzzleTrapStage) servePaddingOracle(rc *RequestContext, rt cryptoPuzzleRuntime, enforce bool) Decision {
-	q := parseRawQuery(rc.RawPath)
+func (s *CryptoPuzzleTrapStage) servePaddingOracle(rc *RequestContext, rt cryptoPuzzleRuntime) Decision {
+	q, ok := parseRawQuery(rc.RawPath)
+	if !ok {
+		s.srv.incCryptoPuzzleCall()
+		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_BadRequest, "crypto_puzzle_probe", []byte(`{"error":"malformed_query"}`))
+	}
 	rawTicket, hasTicket := q["t"]
 	if !hasTicket {
 		canary := s.mintPuzzleCanary(rc, rt)
@@ -431,7 +438,11 @@ func (s *CryptoPuzzleTrapStage) timedShareEntry(rt cryptoPuzzleRuntime, idx int,
 }
 
 func (s *CryptoPuzzleTrapStage) serveTimedShareList(rc *RequestContext, rt cryptoPuzzleRuntime) Decision {
-	q := parseRawQuery(rc.RawPath)
+	q, ok := parseRawQuery(rc.RawPath)
+	if !ok {
+		s.srv.incCryptoPuzzleCall()
+		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_BadRequest, "crypto_puzzle_probe", []byte(`{"error":"malformed_query"}`))
+	}
 	page := 1
 	if rawPage := strings.TrimSpace(q["page"]); rawPage != "" {
 		if parsed, err := strconv.Atoi(rawPage); err == nil {
@@ -508,28 +519,48 @@ func (s *CryptoPuzzleTrapStage) serveTimedShareList(rc *RequestContext, rt crypt
 
 func (s *CryptoPuzzleTrapStage) serveTimedShareVerify(rc *RequestContext, rt cryptoPuzzleRuntime, enforce bool) Decision {
 	s.srv.incCryptoPuzzleCall()
-	q := parseRawQuery(rc.RawPath)
+	q, ok := parseRawQuery(rc.RawPath)
+	if !ok {
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
+		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_BadRequest, "crypto_puzzle_probe", []byte(`{"error":"malformed_query"}`))
+	}
 	file := strings.TrimSpace(q["file"])
 	key := strings.ToLower(strings.TrimSpace(q["key"]))
 
 	prefix := rt.filePrefix + "-"
 	if !strings.HasPrefix(file, prefix) || !strings.HasSuffix(file, ".tar") {
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_NotFound, "crypto_puzzle_probe", []byte(`{"error":"unknown_file"}`))
 	}
 	idxStr := strings.TrimSuffix(strings.TrimPrefix(file, prefix), ".tar")
 	idx, err := strconv.Atoi(idxStr)
 	maxIdx := rt.maxPages * rt.pageSize
 	if err != nil || idx < 1 || idx > maxIdx {
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_NotFound, "crypto_puzzle_probe", []byte(`{"error":"unknown_file"}`))
 	}
-	expectedFile, _, masked, expectedKey := s.timedShareEntry(rt, idx, s.now())
+	now := s.now().UTC()
+	expectedFile, _, masked, expectedKey := s.timedShareEntry(rt, idx, now)
 	if file != expectedFile {
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_NotFound, "crypto_puzzle_probe", []byte(`{"error":"unknown_file"}`))
 	}
-	if len(key) != len(expectedKey) || subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) != 1 {
+	keyMatched := len(key) == len(expectedKey) && subtle.ConstantTimeCompare([]byte(key), []byte(expectedKey)) == 1
+	// Bounded 24h rollover grace window across Monday 00:00 UTC so links issued right before
+	// midnight remain valid after the ISO-week anchor advances.
+	if !keyMatched && now.Weekday() == time.Monday {
+		_, _, prevMasked, prevKey := s.timedShareEntry(rt, idx, now.Add(-24*time.Hour))
+		if len(key) == len(prevKey) && subtle.ConstantTimeCompare([]byte(key), []byte(prevKey)) == 1 {
+			keyMatched = true
+			masked = prevMasked
+		}
+	}
+	if !keyMatched {
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_Forbidden, "crypto_puzzle_probe", []byte(`{"error":"invalid_key"}`))
 	}
 	if !masked {
+		s.recordPuzzleAccess(rc, rt.decoyID, enforce, false)
 		sealedTag := s.srv.hmacTag("crypto-puzzle-sealed", fmt.Sprintf("%s|%d", rt.decoyID, idx))
 		body, mErr := json.Marshal(struct {
 			File   string `json:"file"`
@@ -546,10 +577,8 @@ func (s *CryptoPuzzleTrapStage) serveTimedShareVerify(rc *RequestContext, rt cry
 		return s.puzzleJSONResp(rc, rt, typev3.StatusCode_OK, "crypto_puzzle_probe", body)
 	}
 
-	// Minute-truncated entry unlocked: the caller wrote a script to recover the exact second.
-	if enforce {
-		s.markPuzzleEngagement(rc, rt.decoyID, true)
-	}
+	// Minute-truncated entry unlocked: publish one outcome per request with solved=true.
+	s.recordPuzzleAccess(rc, rt.decoyID, enforce, true)
 	canary := s.mintPuzzleCanary(rc, rt)
 	body, mErr := json.Marshal(struct {
 		File    string `json:"file"`
@@ -603,25 +632,25 @@ func (s *CryptoPuzzleTrapStage) debugHeaders(rc *RequestContext, decoyID, action
 	}
 }
 
-func parseRawQuery(rawPath string) map[string]string {
+func parseRawQuery(rawPath string) (map[string]string, bool) {
 	out := make(map[string]string)
 	_, rawQuery, found := strings.Cut(rawPath, "?")
 	if !found || rawQuery == "" {
-		return out
+		return out, true
 	}
 	if len(rawQuery) > 8192 {
-		rawQuery = rawQuery[:8192]
+		return nil, false
 	}
 	vals, err := url.ParseQuery(rawQuery)
 	if err != nil {
-		return out
+		return nil, false
 	}
 	for k, v := range vals {
 		if len(v) > 0 {
 			out[k] = v[0]
 		}
 	}
-	return out
+	return out, true
 }
 
 func buildCryptoPuzzleRuntime(decoyIdx int, d DecoySpec) cryptoPuzzleRuntime {

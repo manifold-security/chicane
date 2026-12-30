@@ -144,6 +144,11 @@ func (c *auditStealthCmd) Run(opts *Options) error {
 	if _, err := fmt.Fprintf(eff.Stdout, "  high=%d medium=%d low=%d\n", rep.HighCount, rep.MediumCount, rep.LowCount); err != nil {
 		return err
 	}
+	if len(rep.SkippedSurfaces) > 0 {
+		if _, err := fmt.Fprintf(eff.Stdout, "  skipped (uncaptured): %s\n", strings.Join(rep.SkippedSurfaces, ", ")); err != nil {
+			return err
+		}
+	}
 	for _, f := range rep.Findings {
 		if _, err := fmt.Fprintf(eff.Stdout, "  [%s] %s: %s\n", strings.ToUpper(string(f.Severity)), f.Check, f.Detail); err != nil {
 			return err

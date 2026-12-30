@@ -18,6 +18,7 @@ var captureProbeValues = []string{`'"{{7*7}}`, "1"}
 // against a rendered policy deception surface.
 type DecoyTranscriptExchange struct {
 	Surface         string            `json:"surface"`
+	DecoyID         string            `json:"decoy_id,omitempty"`
 	DecoyType       string            `json:"decoy_type"`
 	Method          string            `json:"method"`
 	Path            string            `json:"path"`
@@ -82,6 +83,7 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 	}
 
 	var exchanges []DecoyTranscriptExchange
+	currentDecoyID := ""
 	run := func(surface, decoyType, method, path string, extraHdrs map[string]string, reqBody string) (DecoyTranscriptExchange, bool) {
 		hdrs := maps.Clone(baseHdrs)
 		maps.Copy(hdrs, extraHdrs)
@@ -119,6 +121,7 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 		}
 		ex := DecoyTranscriptExchange{
 			Surface:         surface,
+			DecoyID:         currentDecoyID,
 			DecoyType:       decoyType,
 			Method:          method,
 			Path:            path,
@@ -152,6 +155,7 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 	}
 
 	for _, d := range polCopy.Decoys {
+		currentDecoyID = d.ID
 		if len(d.Paths) == 0 {
 			continue
 		}
@@ -280,59 +284,77 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 			}
 
 		case "crypto_puzzle_trap":
+			var firstListingBody string
 			for idx, p := range d.Paths {
 				surf := d.ID + ":issued"
 				if idx > 0 {
 					surf = fmt.Sprintf("%s:issued[%d]", d.ID, idx)
 				}
-				if _, err := mustRun(surf, d.Type, http.MethodGet, p, nil, ""); err != nil {
+				ex, err := mustRun(surf, d.Type, http.MethodGet, p, nil, "")
+				if err != nil {
 					return nil, err
+				}
+				if idx == 0 {
+					firstListingBody = ex.ResponseBody
 				}
 			}
 			rt := buildCryptoPuzzleRuntime(0, d)
 			if rt.kind == cryptoPuzzleKindTimedShare && rt.verifyPath != "" {
-				if _, err := mustRun(d.ID+":verify", d.Type, http.MethodGet, rt.verifyPath, nil, ""); err != nil {
+				if _, err := mustRun(d.ID+":verify", d.Type, http.MethodGet, escapeURLPath(rt.verifyPath), nil, ""); err != nil {
 					return nil, err
+				}
+				var listDoc struct {
+					Items []struct {
+						Link *string `json:"link"`
+					} `json:"items"`
+				}
+				if json.Unmarshal([]byte(firstListingBody), &listDoc) == nil {
+					for _, item := range listDoc.Items {
+						if item.Link != nil && strings.HasPrefix(*item.Link, "/") {
+							if _, err := mustRun(d.ID+":verify_link", d.Type, http.MethodGet, *item.Link, nil, ""); err != nil {
+								return nil, err
+							}
+							break
+						}
+					}
 				}
 			}
 
 		case "shibboleth_tripwire":
-			var shibPaths []struct {
-				suffix string
-				path   string
+			seenShib := make(map[string]struct{})
+			addShib := func(suffix, rawPath string) error {
+				p := strings.TrimSpace(rawPath)
+				if p == "" {
+					return nil
+				}
+				norm, _ := normalizePath(p)
+				if _, dup := seenShib[norm]; dup {
+					return nil
+				}
+				seenShib[norm] = struct{}{}
+				_, err := mustRun(d.ID+suffix, d.Type, http.MethodGet, p, nil, "")
+				return err
+			}
+			for idx, p := range d.Paths {
+				sfx := ":openapi"
+				if idx > 0 {
+					sfx = fmt.Sprintf(":openapi[%d]", idx)
+				}
+				if err := addShib(sfx, p); err != nil {
+					return nil, err
+				}
 			}
 			if d.ShibbolethTripwire != nil {
-				if p := strings.TrimSpace(d.ShibbolethTripwire.OpenAPIPath); p != "" {
-					shibPaths = append(shibPaths, struct {
-						suffix string
-						path   string
-					}{":openapi", p})
-				} else if len(d.Paths) > 0 {
-					shibPaths = append(shibPaths, struct {
-						suffix string
-						path   string
-					}{":openapi", d.Paths[0]})
+				if err := addShib(":openapi_explicit", d.ShibbolethTripwire.OpenAPIPath); err != nil {
+					return nil, err
 				}
-				if p := strings.TrimSpace(d.ShibbolethTripwire.LogPath); p != "" {
-					shibPaths = append(shibPaths, struct {
-						suffix string
-						path   string
-					}{":log", p})
+				if err := addShib(":log", d.ShibbolethTripwire.LogPath); err != nil {
+					return nil, err
 				}
-				if p := strings.TrimSpace(d.ShibbolethTripwire.APIPath); p != "" {
-					shibPaths = append(shibPaths, struct {
-						suffix string
-						path   string
-					}{":api", p})
+				if err := addShib(":api", d.ShibbolethTripwire.APIPath); err != nil {
+					return nil, err
 				}
-			} else if len(d.Paths) > 0 {
-				shibPaths = append(shibPaths, struct {
-					suffix string
-					path   string
-				}{":openapi", d.Paths[0]})
-			}
-			for _, sp := range shibPaths {
-				if _, err := mustRun(d.ID+sp.suffix, d.Type, http.MethodGet, sp.path, nil, ""); err != nil {
+				if err := addShib(":timeout_probe", d.ShibbolethTripwire.TimeoutProbePath); err != nil {
 					return nil, err
 				}
 			}

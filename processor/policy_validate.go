@@ -612,6 +612,20 @@ func (p *PolicySubset) Validate() error {
 				if len(nu) > maxCryptoPuzzleURLLen || !strings.HasPrefix(nu, "/") || strings.HasPrefix(nu, "//") || !paddingOracleNextURLRe.MatchString(nu) {
 					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q must be a safe origin-relative path matching %s", i, d.ID, nu, paddingOracleNextURLRe.String())
 				}
+				parsedNext, parseErr := url.ParseRequestURI(nu)
+				if parseErr != nil || parsedNext.Scheme != "" || parsedNext.Host != "" {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid URL syntax or percent-escapes", i, d.ID, nu)
+				}
+				if rawPathPart, rawQueryPart, hasQ := strings.Cut(nu, "?"); hasQ {
+					if _, err := url.PathUnescape(rawPathPart); err != nil {
+						return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid path percent-escape: %w", i, d.ID, nu, err)
+					}
+					if _, err := url.ParseQuery(rawQueryPart); err != nil {
+						return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid query percent-escape: %w", i, d.ID, nu, err)
+					}
+				} else if _, err := url.PathUnescape(nu); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) crypto_puzzle.next_url %q contains invalid path percent-escape: %w", i, d.ID, nu, err)
+				}
 			}
 			if err := validateDecoyTokenPrefix(i, d.ID, "crypto_puzzle.token_prefix", d.CryptoPuzzle.TokenPrefix, maxCryptoPuzzlePrefixLen); err != nil {
 				return err

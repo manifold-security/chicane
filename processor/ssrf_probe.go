@@ -183,7 +183,7 @@ func inspectBodyMapForSSRF(bodyMap map[string]any) ssrfProbeInfo {
 				if !info.observeOnly {
 					return info
 				}
-				if !observed.suspicious {
+				if !observed.suspicious || (observed.campaign == "" && info.campaign != "") {
 					observed = info
 				}
 			}

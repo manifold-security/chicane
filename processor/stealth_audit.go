@@ -117,7 +117,10 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 
 	capturedDecoys := make(map[string]struct{}, len(bundle.Exchanges))
 	for _, ex := range bundle.Exchanges {
-		root, _, _ := strings.Cut(ex.Surface, ":")
+		root := ex.DecoyID
+		if root == "" {
+			root, _, _ = strings.Cut(ex.Surface, ":")
+		}
 		if root != "" {
 			capturedDecoys[root] = struct{}{}
 		}
@@ -130,11 +133,23 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 	}
 	slices.Sort(skippedSurfaces)
 
+	hasCatchAll := pol.DecoyVHost.Enabled
+	for _, d := range pol.Decoys {
+		if d.Type == "intent_probe" && d.IntentProbe != nil && d.IntentProbe.CatchAllVHost {
+			hasCatchAll = true
+			break
+		}
+	}
+
 	totalChecks := 10
 	if len(bundle.Exchanges) == 0 {
 		// Only static checks (nonsense-path probe, /credentials suffix, static date staleness) apply
 		// when no decoy exchanges were captured.
 		totalChecks = 3
+	}
+	if hasCatchAll {
+		// Nonsense-path check is not applicable on catch-all decoy vhosts.
+		totalChecks--
 	}
 
 	rep := &StealthAuditReport{
@@ -168,13 +183,6 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 	}
 
 	// Check 1: nonsense paths must not return 200 OK (unless catch-all decoy_vhost / intent_probe).
-	hasCatchAll := pol.DecoyVHost.Enabled
-	for _, d := range pol.Decoys {
-		if d.Type == "intent_probe" && d.IntentProbe != nil && d.IntentProbe.CatchAllVHost {
-			hasCatchAll = true
-			break
-		}
-	}
 	if !hasCatchAll {
 		polCopy := *pol
 		polCopy.DeceptionTiming = DeceptionTimingConfig{}
@@ -248,20 +256,17 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			credSuffixSurfaces)
 	}
 
-	// Check 9 (source-level static date staleness): inspect each static decoy template directly
-	// so dynamic {{persona_now_rfc3339}} or STS expiration dates in one decoy never mask stale
-	// hardcoded dates in another decoy.
+	// Check 9 (source-level static date staleness): inspect literal ISO dates in each static
+	// decoy template directly so dynamic {{persona_now_rfc3339}} or STS expiration dates never
+	// mask stale hardcoded dates elsewhere.
 	var staleDateSurfaces []string
 	for _, d := range pol.Decoys {
 		rawTemplate := decoyStaticTemplateSource(d)
 		if rawTemplate == "" {
 			continue
 		}
-		if strings.Contains(rawTemplate, "{{persona_now_rfc3339}}") || strings.Contains(rawTemplate, "{{persona_latest_unix}}") {
-			continue
-		}
 		var newestDecoyDate time.Time
-		for _, m := range stealthISOStampRe.FindAllStringSubmatch(rawTemplate, 32) {
+		for _, m := range stealthISOStampRe.FindAllStringSubmatch(rawTemplate, -1) {
 			if dt, parseErr := time.Parse("2006-01-02", m[1]); parseErr == nil && !dt.After(now.Add(48*time.Hour)) {
 				if dt.After(newestDecoyDate) {
 					newestDecoyDate = dt
@@ -293,7 +298,10 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 	)
 
 	for _, ex := range bundle.Exchanges {
-		decoyRoot, _, _ := strings.Cut(ex.Surface, ":")
+		decoyRoot := ex.DecoyID
+		if decoyRoot == "" {
+			decoyRoot, _, _ = strings.Cut(ex.Surface, ":")
+		}
 
 		// Check 3: unexpected 5xx on captured decoy responses (ignoring configured page-1 labyrinth dead-end status).
 		if ex.StatusCode >= 500 && expectedDeadEndStatus[decoyRoot] != ex.StatusCode {
@@ -530,7 +538,7 @@ func checkItemTimestamps(items []any) string {
 			continue
 		}
 		if parsed, ok := parseFlexibleISO(rawStr); ok {
-			stamps = append(stamps, parsed.Unix())
+			stamps = append(stamps, parsed.UnixNano())
 		}
 	}
 	if len(stamps) < 5 {

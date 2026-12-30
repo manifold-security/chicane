@@ -791,7 +791,9 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 			if bytes.Contains(bodyBytes, personaPlaceholderPrefix) {
 				bodyBytes = expandPersonaBytes(bodyBytes, s.srv.personaForCaller(rc))
 			}
-			bodyBytes = s.srv.expandCryptoDecoyPlaceholders(bodyBytes, s.srv.callerPersonaSeed(rc), d.ID, d.Type == "json_template")
+			if bytes.Contains(bodyBytes, lockedPKCS8PEMPlaceholder) || bytes.Contains(bodyBytes, bcryptDecoyHashPlaceholder) {
+				bodyBytes = s.srv.expandCryptoDecoyPlaceholders(bodyBytes, s.srv.callerPersonaSeed(rc), d.ID, d.Type == "json_template")
+			}
 		}
 	} else {
 		bodyBytes = []byte("{}")

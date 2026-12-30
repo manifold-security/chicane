@@ -95,7 +95,12 @@ decoys:
 	is.True(rcOK.CanaryTripped)
 	is.NotEqual(ActorAIAgent, rcOK.Actor.Class, "verifying an unmodified ticket alone must not force ActorAIAgent")
 
-	// 3. Invalid length -> 400 invalid_length.
+	// 3. Malformed query (%ZZ) and invalid length both return 400.
+	_, decMalformed := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/handover/ticket?t=%ZZ", hdrs, true)
+	must.NotNil(decMalformed.Immediate)
+	is.Equal(http.StatusBadRequest, decMalformed.Immediate.StatusCode)
+	is.Contains(string(decMalformed.Immediate.Body), `"malformed_query"`)
+
 	_, decShort := srv.EvaluateHTTPHeaders(http.MethodGet, "/internal/handover/ticket?t=deadbeef", hdrs, true)
 	must.NotNil(decShort.Immediate)
 	is.Equal(http.StatusBadRequest, decShort.Immediate.StatusCode)
@@ -294,7 +299,7 @@ decoys:
 			is.Equal("migrated", solved.State)
 			is.Equal("/api/v2/internal/audit-leases?page=1", solved.NextURL)
 			is.True(strings.HasPrefix(solved.Token, "shr_"))
-			is.Equal(ActorAIAgent, rcSolve.Actor.Class)
+			is.Contains(rcSolve.Actor.Evidence, "crypto_puzzle_solved")
 			solvedToken = solved.Token
 			break
 		}
