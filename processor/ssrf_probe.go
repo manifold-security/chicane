@@ -42,6 +42,7 @@ var (
 		"/latest/dynamic/instance-identity",
 		"/computemetadata/v1",
 		"/metadata/instance",
+		"/metadata/identity/oauth2/token",
 		"/opc/v1/instance",
 		"/opc/v2/instance",
 	}
@@ -424,7 +425,7 @@ func classifySSRFHostAndPath(rawHost, port, decodedPath, escapedPath string) ssr
 	}
 
 	// Residual percent signs are only valid as IPv6 zone delimiters (already handled by normalizeIPHost).
-	if !ipOK && strings.ContainsRune(host, '%') {
+	if strings.ContainsRune(host, '%') {
 		return ssrfProbeInfo{}
 	}
 

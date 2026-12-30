@@ -419,7 +419,7 @@ func appendStructuredStringValues(dst []string, raw any) []string {
 
 func hasStructuredUploadPayloadField(bodyMap map[string]any) bool {
 	for _, key := range [...]string{"content", "data", "content_b64", "content_base64"} {
-		if _, ok := bodyMap[key]; ok {
+		if v, ok := bodyMap[key]; ok && v != nil {
 			return true
 		}
 	}
@@ -513,7 +513,7 @@ func decodeLeadingBase64(raw string) []byte {
 		compact[n] = c
 		n++
 	}
-	if n < 4 {
+	if n < 3 {
 		return nil
 	}
 	// When we truncated mid-stream, align to a 4-char quantum so StdEncoding decodes the prefix.

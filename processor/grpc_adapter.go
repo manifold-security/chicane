@@ -443,11 +443,13 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				rc.UploadReason = up.reason
 			}
 		}
-		if !rc.UploadSuspicious {
+		if !rc.UploadSuspicious || rc.UploadObserveOnly {
 			if osProbe := inspectWebshellOSProbeBody(rc.Headers["content-type"], rc.BodyMap, rc.BodyParsed, rc.RawBody); osProbe.matched {
-				rc.UploadSuspicious = true
-				rc.UploadObserveOnly = osProbe.observeOnly
-				rc.UploadReason = "webshell_os_probe"
+				if !rc.UploadSuspicious || !osProbe.observeOnly {
+					rc.UploadSuspicious = true
+					rc.UploadObserveOnly = osProbe.observeOnly
+					rc.UploadReason = "webshell_os_probe"
+				}
 			}
 		}
 		if rc.BodyParsed && len(rc.BodyMap) > 0 {

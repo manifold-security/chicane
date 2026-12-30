@@ -754,10 +754,15 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 		rc.CELSpentCost = spentCost
 	}()
 
+	phaseBudget := uint64(maxPerRequestCELCost)
+	if reserveForBody > 0 && reserveForBody < phaseBudget {
+		phaseBudget -= reserveForBody
+	}
+
 	// Rules that act get every reading before an observe rule can use up the budget. They run on
 	// the adapters' reading first, so the other readings never cost one its turn there.
 	for i := range readings {
-		if s.firstMatch(rc, rules, readings, matches, i, celOrderAct, &spentCost, maxPerRequestCELCost) {
+		if s.firstMatch(rc, rules, readings, matches, i, celOrderAct, &spentCost, phaseBudget) {
 			return matches
 		}
 		// An enforcing verdict cannot be tightened. The adapters' reading may still label it.
@@ -774,12 +779,8 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 		matches[0] = noMatch
 	}
 
-	observeBudget := uint64(maxPerRequestCELCost)
-	if reserveForBody > 0 && reserveForBody < observeBudget {
-		observeBudget -= reserveForBody
-	}
 	for i := range readings {
-		if matches[i] == noMatch && s.firstMatch(rc, rules, readings, matches, i, celOrderObserve, &spentCost, observeBudget) {
+		if matches[i] == noMatch && s.firstMatch(rc, rules, readings, matches, i, celOrderObserve, &spentCost, phaseBudget) {
 			return matches
 		}
 	}

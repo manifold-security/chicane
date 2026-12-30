@@ -29,10 +29,10 @@ func TestCELBodyFieldsRulesValidationAndEnforcement(t *testing.T) {
 		is.Contains(err.Error(), "cannot reference body_fields")
 	})
 
-	t.Run("rejects body_fields rules in forward-auth mode", func(t *testing.T) {
+	t.Run("rejects body_fields rules without protected_writes at policy validation", func(t *testing.T) {
 		t.Parallel()
 		const polYAML = `
-name: body-cel-fwd-auth
+name: body-cel-no-protected
 hosts: ["portal.example.test"]
 session:
   cookie_name: sid
@@ -42,14 +42,10 @@ rules:
     action: observe
     when: 'method == "POST" && path == "/api/account/settings" && bodyField(body_fields, "role") == "admin"'
 `
-		pol := loadPolicyFromTempYAML(t, t.TempDir(), polYAML)
-		router, err := NewRouter([]*PolicySubset{pol}, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
-		must.NoError(err)
-		t.Cleanup(func() { _ = router.Close() })
-
-		err = router.ValidateForwardAuthCompatibility()
+		_, err := loadPolicyFromYAML(t, polYAML)
 		must.Error(err)
 		is.Contains(err.Error(), "body_fields")
+		is.Contains(err.Error(), "protected_writes")
 	})
 
 	const polYAML = `
@@ -555,19 +551,35 @@ decoys:
 	is.Equal("executable_extension", rcRep.UploadReason)
 	must.Equal(HTTPActionImmediate, decRep.Action)
 
-	// Filename-only JSON metadata payload (no content/data key) stays observe-only so editor
-	// rename/metadata endpoints are never disrupted.
-	rcMeta, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+	// Filename-only JSON metadata payload (no content/data key, or explicit null content) stays
+	// observe-only so editor rename/metadata endpoints are never disrupted.
+	for _, metaBody := range []string{`{"filename":"index.php"}`, `{"filename":"index.php","content":null}`} {
+		rcMeta, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
+			":authority":               "portal.example.test",
+			"cookie":                   "sid=upl-meta-only",
+			"content-type":             "application/json",
+			"x-envoy-external-address": "198.51.100.64",
+			"sec-fetch-site":           "same-origin",
+		}, false)
+		decMeta := srv.EvaluateHTTPBody(rcMeta, []byte(metaBody), false)
+		is.True(rcMeta.UploadSuspicious, metaBody)
+		is.True(rcMeta.UploadObserveOnly, metaBody)
+		is.Equal(HTTPActionContinue, decMeta.Action, metaBody)
+	}
+
+	// Enforced OS-probe signal still overrides an observe-only filename-only match.
+	rcBoth, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
 		":authority":               "portal.example.test",
-		"cookie":                   "sid=upl-meta-only",
+		"cookie":                   "sid=upl-both",
 		"content-type":             "application/json",
-		"x-envoy-external-address": "198.51.100.64",
+		"x-envoy-external-address": "198.51.100.65",
 		"sec-fetch-site":           "same-origin",
 	}, false)
-	decMeta := srv.EvaluateHTTPBody(rcMeta, []byte(`{"filename":"index.php"}`), false)
-	is.True(rcMeta.UploadSuspicious)
-	is.True(rcMeta.UploadObserveOnly)
-	is.Equal(HTTPActionContinue, decMeta.Action)
+	decBoth := srv.EvaluateHTTPBody(rcBoth, []byte(`{"filename":"index.php","cmd":"echo OSPROBE_99ab"}`), false)
+	is.True(rcBoth.UploadSuspicious)
+	is.False(rcBoth.UploadObserveOnly)
+	is.Equal("webshell_os_probe", rcBoth.UploadReason)
+	must.Equal(HTTPActionImmediate, decBoth.Action)
 
 	// Explicit text/plain media type carrying JSON-like text is not misclassified as a structured upload.
 	rcPlain, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/documents/upload", map[string]string{
@@ -614,6 +626,11 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 		},
 		{
 			rawURL:         "http://azure-proxy.local/metadata/instance?api-version=2021-02-01",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://azure-proxy.local/metadata/identity/oauth2/token?api-version=2018-02-01",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_path",
 		},
