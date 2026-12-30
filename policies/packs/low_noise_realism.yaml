@@ -1,7 +1,8 @@
 # yaml-language-server: $schema=../pack.schema.json
 # Graduated low/info realism pack for decoy_vhost and staging-decoy deployments so an exposed
-# host presents a realistic mix of minor findings alongside deeper interactive traps.
-description: Low/info realism endpoints (security.txt, build-info, .gitignore) for decoy vhosts.
+# host presents a realistic mix of live operational telemetry and minor findings alongside deeper
+# interactive traps.
+description: Low/info realism endpoints (security.txt, build-info, version, health, metrics, nginx_status, .gitignore, CHANGELOG) for decoy vhosts.
 
 decoys:
   - id: realism-security-txt
@@ -32,6 +33,57 @@ decoys:
       observed_at: "{{persona_now_rfc3339}}"
       shard: "p{{persona_shard}}"
 
+  - id: realism-version
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /version
+    content_type: application/json; charset=utf-8
+    body: |
+      {"service":"edge-gateway","version":"2.14.3","commit":"{{persona_commit_sha}}","environment":"{{persona_env_id}}","shard":"p{{persona_shard}}","uptime_seconds":{{persona_uptime_sec}}}
+
+  - id: realism-api-health
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /api/health
+    content_type: application/json; charset=utf-8
+    body: |
+      {"status":"ok","service":"edge-gateway","environment":"{{persona_env_id}}","shard":"p{{persona_shard}}","uptime_seconds":{{persona_uptime_sec}},"requests_served":{{persona_req_count}},"timestamp":"{{persona_now_rfc3339}}"}
+
+  - id: realism-metrics
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /metrics
+    content_type: text/plain; version=0.0.4; charset=utf-8
+    body: |
+      # HELP process_uptime_seconds Process uptime in seconds.
+      # TYPE process_uptime_seconds gauge
+      process_uptime_seconds {{persona_uptime_sec}}
+      # HELP http_requests_total Total HTTP requests handled by edge-gateway.
+      # TYPE http_requests_total counter
+      http_requests_total{service="edge-gateway",environment="{{persona_env_id}}",shard="p{{persona_shard}}"} {{persona_req_count}}
+      # HELP app_build_info Build and deployment metadata.
+      # TYPE app_build_info gauge
+      app_build_info{service="edge-gateway",environment="{{persona_env_id}}",commit="{{persona_commit_sha}}",shard="p{{persona_shard}}"} 1
+
+  - id: realism-nginx-status
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /nginx_status
+    content_type: text/plain; charset=utf-8
+    body: |
+      Active connections: 14
+      server accepts handled requests
+       {{persona_req_count}} {{persona_req_count}} {{persona_req_count}}
+      Reading: 0 Writing: 2 Waiting: 12
+
   - id: realism-gitignore-leak
     type: text_template
     read_only: true
@@ -47,3 +99,22 @@ decoys:
       .env.local
       tmp/exports/
       certs/dev/
+
+  - id: realism-changelog
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /CHANGELOG.md
+    content_type: text/markdown; charset=utf-8
+    body: |
+      # Changelog
+
+      ## v2.14.3 ({{persona_env_id}})
+      - Refreshed edge TLS session ticket rotation and upstream connection pooling.
+      - Improved read-replica failover backoff on shard p{{persona_shard}} (revision `{{persona_commit_sha}}`).
+      - Snapshot rendered at {{persona_now_rfc3339}}.
+
+      ## v2.14.2
+      - Tightened health-probe timeout thresholds and request-id header forwarding.
+      - Reduced tail latency on paginated audit log queries.

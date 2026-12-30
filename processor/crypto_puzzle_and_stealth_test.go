@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -549,4 +550,117 @@ decoys:
 	}
 	is.True(staleChecks["stale_newest_date"])
 	is.False(staleRep.PassesThreshold("medium"))
+}
+
+func TestPersonaLiveTickingCountersAndRealismPack(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	tmpDir := t.TempDir()
+	must.NoError(os.MkdirAll(filepath.Join(tmpDir, "packs"), 0o755))
+	rawPack, err := os.ReadFile(filepath.Join("../policies/packs", "low_noise_realism.yaml"))
+	must.NoError(err)
+	must.NoError(os.WriteFile(filepath.Join(tmpDir, "packs", "low_noise_realism.yaml"), rawPack, 0o600))
+
+	polPath := filepath.Join(tmpDir, "realism_live.yaml")
+	must.NoError(os.WriteFile(polPath, []byte(`
+name: realism-live-counters-test
+hosts: ["staging.example.test"]
+imports:
+  - packs/low_noise_realism.yaml
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - method: POST
+      path: /api/orders
+      action: order_create
+`), 0o600))
+
+	pol, err := LoadPolicy(polPath)
+	must.NoError(err)
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// 1. Time-based deterministic persona ticking across replicas (rc == nil).
+	t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
+	t2 := t1.Add(45 * time.Second)
+	p1 := srv.personaForSeedAt("seed-tick", t1, "req-1")
+	p2 := srv.personaForSeedAt("seed-tick", t2, "req-2")
+	u1, err := strconv.ParseInt(p1.UptimeSec, 10, 64)
+	must.NoError(err)
+	u2, err := strconv.ParseInt(p2.UptimeSec, 10, 64)
+	must.NoError(err)
+	r1, err := strconv.ParseInt(p1.ReqCount, 10, 64)
+	must.NoError(err)
+	r2, err := strconv.ParseInt(p2.ReqCount, 10, 64)
+	must.NoError(err)
+	is.Equal(int64(45), u2-u1)
+	is.Greater(r2, r1)
+
+	// 2. Same RequestContext yields identical ReqCount across repeated personaForCaller calls.
+	rcSame := &RequestContext{
+		SessionHash:      "sess-stable",
+		HeaderReceivedAt: t1,
+	}
+	psA := srv.personaForCaller(rcSame)
+	psB := srv.personaForCaller(rcSame)
+	is.Equal(psA.UptimeSec, psB.UptimeSec)
+	is.Equal(psA.ReqCount, psB.ReqCount)
+
+	// 3. Consecutive GET /api/health calls return valid JSON with strictly advancing requests_served.
+	fetchHealth := func() map[string]any {
+		rc, dec := srv.EvaluateHTTPHeadersWithOptions(
+			http.MethodGet,
+			"/api/health",
+			map[string]string{"user-agent": "curl/8.7.1"},
+			true,
+			HTTPRequestOptions{ClientIP: "198.51.100.91", ClientIPResolved: true},
+		)
+		must.Equal(HTTPActionImmediate, dec.Action)
+		must.NotNil(dec.Immediate)
+		is.Equal(http.StatusOK, dec.Immediate.StatusCode)
+		is.False(rc.HasEnforcedCanaryIPTaint())
+		is.NotContains(string(dec.Immediate.Body), "{{persona_")
+		var parsed map[string]any
+		must.NoError(json.Unmarshal(dec.Immediate.Body, &parsed))
+		return parsed
+	}
+	h1 := fetchHealth()
+	h2 := fetchHealth()
+	is.Equal("ok", h1["status"])
+	is.Greater(h1["uptime_seconds"].(float64), float64(60))
+	is.Greater(h2["requests_served"].(float64), h1["requests_served"].(float64))
+
+	// 4. Expanded realism endpoints (/version, /metrics, /nginx_status, /CHANGELOG.md) all render cleanly.
+	for _, tc := range []struct {
+		path    string
+		wantSub string
+		isJSON  bool
+	}{
+		{path: "/version", wantSub: `"uptime_seconds":`, isJSON: true},
+		{path: "/metrics", wantSub: "http_requests_total{", isJSON: false},
+		{path: "/nginx_status", wantSub: "server accepts handled requests", isJSON: false},
+		{path: "/CHANGELOG.md", wantSub: "# Changelog", isJSON: false},
+	} {
+		rc, dec := srv.EvaluateHTTPHeadersWithOptions(
+			http.MethodGet,
+			tc.path,
+			map[string]string{"user-agent": "curl/8.7.1"},
+			true,
+			HTTPRequestOptions{ClientIP: "198.51.100.92", ClientIPResolved: true},
+		)
+		must.Equal(HTTPActionImmediate, dec.Action, tc.path)
+		must.NotNil(dec.Immediate, tc.path)
+		is.Equal(http.StatusOK, dec.Immediate.StatusCode, tc.path)
+		is.False(rc.HasEnforcedCanaryIPTaint(), tc.path)
+		body := string(dec.Immediate.Body)
+		is.Contains(body, tc.wantSub, tc.path)
+		is.NotContains(body, "{{persona_", tc.path)
+		if tc.isJSON {
+			is.True(json.Valid(dec.Immediate.Body), tc.path)
+		}
+	}
 }

@@ -35,6 +35,8 @@ var (
 	personaLatestUnixPlaceholder   = []byte("{{persona_latest_unix}}")
 	personaNowPlaceholder          = []byte("{{persona_now_rfc3339}}")
 	personaRequestIDPlaceholder    = []byte("{{persona_request_id}}")
+	personaUptimeSecPlaceholder    = []byte("{{persona_uptime_sec}}")
+	personaReqCountPlaceholder     = []byte("{{persona_req_count}}")
 	gitIndexV2Placeholder          = []byte("{{git_index_v2}}")
 	gitLooseObjectPlaceholder      = []byte("{{git_loose_object}}")
 )
@@ -55,6 +57,8 @@ type decoyPersona struct {
 	LatestUnix      string
 	NowRFC3339      string
 	RequestID       string
+	UptimeSec       string
+	ReqCount        string
 }
 
 func extractPersonaDomain(hosts []string) string {
@@ -170,6 +174,13 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 	initialDays := 14 + (parseHex16(parentTag[48:52]) % 32)
 	latestTS := weekAnchor.Add(-(time.Duration(latestHours)*time.Hour + time.Duration(latestMins)*time.Minute)).Unix()
 	initialTS := weekAnchor.Add(-time.Duration(initialDays) * 24 * time.Hour).Unix()
+	bootDays := int64(3 + (parseHex16(commitTag[40:44]) % 25))
+	bootSecsOffset := int64(parseHex16(commitTag[44:48]) % 86400)
+	bootTime := weekAnchor.Add(-(time.Duration(bootDays)*24*time.Hour + time.Duration(bootSecsOffset)*time.Second))
+	uptimeSec := max(int64(nowUTC.Sub(bootTime).Seconds()), 60)
+	rateTenths := int64(4 + (parseHex16(commitTag[48:52]) % 16))
+	reqBase := (uptimeSec*rateTenths)/10 + int64(1000+(parseHex16(commitTag[52:56])%9000))
+	reqCount := reqBase + s.ensurePersonaReqSeq(rc)
 	p := decoyPersona{
 		CommitSHA:       commitTag[:40],
 		ParentCommitSHA: parentTag[:40],
@@ -183,6 +194,8 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 		LatestUnix:      strconv.FormatInt(latestTS, 10),
 		NowRFC3339:      nowUTC.Format(time.RFC3339),
 		RequestID:       reqID,
+		UptimeSec:       strconv.FormatInt(uptimeSec, 10),
+		ReqCount:        strconv.FormatInt(reqCount, 10),
 	}
 	if s != nil && s.gitObjectPrefixDecoyIdx >= 0 {
 		smapDomain := s.sourceMapCanaryDomain()
@@ -255,6 +268,16 @@ func personaEnvTier(hosts []string, policyName string) string {
 	return "prd"
 }
 
+func (s *Server) ensurePersonaReqSeq(rc *RequestContext) int64 {
+	if s == nil || rc == nil {
+		return 0
+	}
+	if rc.PersonaReqSeq <= 0 {
+		rc.PersonaReqSeq = s.personaReqCounter.Add(1)
+	}
+	return rc.PersonaReqSeq
+}
+
 func (s *Server) personaForSeed(seed string) decoyPersona {
 	return s.personaForSeedAt(seed, time.Now(), "")
 }
@@ -283,6 +306,8 @@ func expandPersonaBytes(raw []byte, p decoyPersona) []byte {
 	out = bytes.ReplaceAll(out, personaLatestUnixPlaceholder, []byte(p.LatestUnix))
 	out = bytes.ReplaceAll(out, personaNowPlaceholder, []byte(p.NowRFC3339))
 	out = bytes.ReplaceAll(out, personaRequestIDPlaceholder, []byte(p.RequestID))
+	out = bytes.ReplaceAll(out, personaUptimeSecPlaceholder, []byte(p.UptimeSec))
+	out = bytes.ReplaceAll(out, personaReqCountPlaceholder, []byte(p.ReqCount))
 	return out
 }
 
@@ -303,6 +328,8 @@ func expandPersonaString(raw string, p decoyPersona) string {
 		"{{persona_latest_unix}}", p.LatestUnix,
 		"{{persona_now_rfc3339}}", p.NowRFC3339,
 		"{{persona_request_id}}", p.RequestID,
+		"{{persona_uptime_sec}}", p.UptimeSec,
+		"{{persona_req_count}}", p.ReqCount,
 	)
 	return r.Replace(raw)
 }

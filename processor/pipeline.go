@@ -101,6 +101,11 @@ type RequestContext struct {
 	SSRFReason                  string
 	SSRFTarget                  string
 	SSRFCampaign                string // normalized OOB callback campaign prefix (e.g. Interactsh <20-char>*.oast.pro)
+	SSRFSurface                 string // detection surface ("body", "query", or "header")
+	ssrfHeaderDeferred          bool   // true when header/query OOB scan awaits KYA body verification
+	ssrfHeaderRecorded          bool   // true once header/query OOB telemetry/taint has been emitted
+	ssrfBodyDetected            bool   // true when body inspection recorded or upgraded an SSRF hit
+	ssrfMetricRecorded          bool   // ensures ssrf_probe signal counter increments at most once per request
 	HeaderOrderFingerprint      string // 8-hex SHA-256 of wire header-name arrival order (Envoy ext_proc)
 	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
@@ -113,6 +118,7 @@ type RequestContext struct {
 	EntityShadowAudited         bool
 	DeceptionResponse           bool
 	PersonaRequestID            string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
+	PersonaReqSeq               int64  // per-request monotonic increment shared across {{persona_req_count}} expansions on the same request
 	NearMissGatePending         bool
 	NearMissGateDecoyIdx        int
 	SyntheticAuthPending        bool
