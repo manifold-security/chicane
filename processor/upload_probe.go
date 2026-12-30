@@ -2,6 +2,7 @@ package processor
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/binary"
 	"io"
 	"log/slog"
@@ -12,9 +13,10 @@ import (
 )
 
 const (
-	maxMultipartInspectParts   = 16
-	maxMultipartMagicPeekBytes = 512
-	maxMultipartFilenameLogLen = 96
+	maxMultipartInspectParts     = 16
+	maxMultipartMagicPeekBytes   = 512
+	maxMultipartFilenameLogLen   = 96
+	maxStructuredBase64PeekChars = 768
 )
 
 var (
@@ -27,6 +29,15 @@ var (
 		"jsp": {}, "jspx": {}, "cgi": {}, "pl": {}, "sh": {}, "bat": {}, "cmd": {},
 		"ps1": {}, "exe": {}, "dll": {}, "com": {}, "msi": {}, "vbs": {}, "hta": {},
 		"config": {}, "htaccess": {},
+	}
+
+	// doubleExtScriptExtensions matches unmistakable server-side script extensions embedded before
+	// a benign document extension (e.g. shell.php.pdf, handler.aspx.png), excluding extensions
+	// such as .com/.pl/.sh that can legitimately appear in middle labels (e.g. example.com.pdf).
+	doubleExtScriptExtensions = map[string]struct{}{
+		"ashx": {}, "aspx": {}, "asmx": {}, "asp": {},
+		"php": {}, "phtml": {}, "php3": {}, "php4": {}, "php5": {}, "phar": {},
+		"jsp": {}, "jspx": {},
 	}
 
 	// benignDocumentExtensions lists upload extensions where an executable or server-script magic
@@ -283,9 +294,10 @@ func inspectWebshellOSProbeBody(contentType string, bodyMap map[string]any, body
 }
 
 type multipartUploadInfo struct {
-	filenames  []string
-	suspicious bool
-	reason     string
+	filenames   []string
+	suspicious  bool
+	observeOnly bool
+	reason      string
 }
 
 func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool) {
@@ -312,6 +324,20 @@ func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool)
 		ext := base[dot+1:]
 		if _, bad := executableUploadExtensions[ext]; bad {
 			return "executable_extension", true
+		}
+		if _, isDoc := benignDocumentExtensions[ext]; isDoc {
+			stem := base[:dot]
+			for stem != "" {
+				prevDot := strings.LastIndexByte(stem, '.')
+				if prevDot < 0 {
+					break
+				}
+				mid := stem[prevDot+1:]
+				if _, badMid := doubleExtScriptExtensions[mid]; badMid {
+					return "double_executable_extension", true
+				}
+				stem = stem[:prevDot]
+			}
 		}
 	}
 	return "", false
@@ -347,11 +373,161 @@ func hasExecutableOrScriptMagic(head []byte) bool {
 	if len(trimmed) < 2 {
 		return false
 	}
-	if bytes.HasPrefix(trimmed, []byte("#!")) || bytes.HasPrefix(trimmed, []byte("<%@")) {
+	if bytes.HasPrefix(trimmed, []byte("#!")) || bytes.HasPrefix(trimmed, []byte("<%@")) || bytes.HasPrefix(trimmed, []byte("<?=")) {
 		return true
 	}
 	low := bytes.ToLower(trimmed)
 	return bytes.HasPrefix(low, []byte("<?php"))
+}
+
+// isStructuredUploadContentType aligns with parseInspectableBody's lenient media-type extraction
+// (stripping parameters after ';' when mime.ParseMediaType fails) while explicitly excluding
+// non-structured media types such as text/plain.
+func isStructuredUploadContentType(contentType string, bodyFormat BodyFormat) bool {
+	ct := strings.TrimSpace(contentType)
+	if ct == "" {
+		return bodyFormat == BodyFormatJSON
+	}
+	mediaType := ""
+	if mt, _, err := mime.ParseMediaType(ct); err == nil {
+		mediaType = mt
+	} else {
+		mediaType, _, _ = strings.Cut(ct, ";")
+		mediaType = strings.TrimSpace(mediaType)
+	}
+	low := strings.ToLower(mediaType)
+	return low == "application/json" ||
+		strings.HasSuffix(low, "+json") ||
+		low == "application/x-www-form-urlencoded"
+}
+
+func appendStructuredStringValues(dst []string, raw any) []string {
+	switch typed := raw.(type) {
+	case string:
+		if typed != "" {
+			dst = append(dst, typed)
+		}
+	case []string:
+		for _, item := range typed {
+			if item != "" {
+				dst = append(dst, item)
+			}
+		}
+	}
+	return dst
+}
+
+func hasStructuredUploadPayloadField(bodyMap map[string]any) bool {
+	for _, key := range [...]string{"content", "data", "content_b64", "content_base64"} {
+		if v, ok := bodyMap[key]; ok && v != nil {
+			return true
+		}
+	}
+	return false
+}
+
+// inspectStructuredUpload inspects parsed JSON or form-urlencoded upload payloads carrying a
+// top-level `filename`/`file_name` field (including repeated form values) and optional
+// `content`/`data`/`content_b64`/`content_base64` payload with the same filename and leading
+// magic-byte checks applied to multipart uploads. Filename-only metadata payloads without any
+// sibling content/data field remain observe-only so editor rename/metadata APIs are never disrupted.
+func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
+	if len(bodyMap) == 0 {
+		return multipartUploadInfo{}
+	}
+	var rawFilenames []string
+	for _, key := range [...]string{"filename", "file_name"} {
+		rawFilenames = appendStructuredStringValues(rawFilenames, bodyMap[key])
+	}
+	if len(rawFilenames) == 0 {
+		return multipartUploadInfo{}
+	}
+	hasPayload := hasStructuredUploadPayloadField(bodyMap)
+	var out multipartUploadInfo
+	hasBenignDocExt := false
+	for _, rawFilename := range rawFilenames {
+		if len(out.filenames) < maxMultipartInspectParts {
+			out.filenames = append(out.filenames, sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen))
+		}
+		if !out.suspicious {
+			if reason, bad := isSuspiciousUploadFilename(rawFilename); bad {
+				out.suspicious = true
+				out.observeOnly = !hasPayload
+				out.reason = reason
+			}
+		}
+		if !hasBenignDocExt {
+			low := strings.ToLower(strings.TrimSpace(rawFilename))
+			if dot := strings.LastIndexByte(low, '.'); dot >= 0 && dot+1 < len(low) {
+				if _, isDoc := benignDocumentExtensions[low[dot+1:]]; isDoc {
+					hasBenignDocExt = true
+				}
+			}
+		}
+	}
+	if out.suspicious || !hasBenignDocExt || !hasPayload {
+		return out
+	}
+	var rawContents []string
+	for _, key := range [...]string{"content", "data"} {
+		rawContents = appendStructuredStringValues(rawContents, bodyMap[key])
+	}
+	for _, v := range rawContents {
+		head := v
+		if len(head) > maxMultipartMagicPeekBytes {
+			head = head[:maxMultipartMagicPeekBytes]
+		}
+		if hasExecutableOrScriptMagic([]byte(head)) {
+			out.suspicious = true
+			out.reason = "magic_mismatch"
+			return out
+		}
+	}
+	var b64Contents []string
+	for _, key := range [...]string{"content_b64", "content_base64"} {
+		b64Contents = appendStructuredStringValues(b64Contents, bodyMap[key])
+	}
+	for _, v := range b64Contents {
+		if decoded := decodeLeadingBase64(v); len(decoded) > 0 && hasExecutableOrScriptMagic(decoded) {
+			out.suspicious = true
+			out.reason = "magic_mismatch"
+			return out
+		}
+	}
+	return out
+}
+
+func decodeLeadingBase64(raw string) []byte {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	// Strip ASCII whitespace inside the bounded leading window so wrapped base64 decodes cleanly.
+	var compact [maxStructuredBase64PeekChars]byte
+	n := 0
+	for i := 0; i < len(trimmed) && n < len(compact); i++ {
+		c := trimmed[i]
+		if c == ' ' || c == '\t' || c == '\r' || c == '\n' {
+			continue
+		}
+		compact[n] = c
+		n++
+	}
+	if n < 3 {
+		return nil
+	}
+	// When we truncated mid-stream, align to a 4-char quantum so StdEncoding decodes the prefix.
+	prefix := compact[:n]
+	if n == len(compact) && len(trimmed) > n {
+		prefix = prefix[:(n/4)*4]
+	}
+	if decoded, err := base64.StdEncoding.DecodeString(string(prefix)); err == nil {
+		return decoded
+	}
+	if decoded, err := base64.RawStdEncoding.DecodeString(strings.TrimRight(string(prefix), "=")); err == nil {
+		return decoded
+	}
+	return nil
 }
 
 // inspectMultipartUpload inspects bounded multipart/form-data part filenames and leading magic

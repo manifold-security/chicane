@@ -404,7 +404,7 @@ func TestOOBCallbackNormalizationAndHeaderOrderFingerprint(t *testing.T) {
 	// dnslog.cn and ceye.io recognized as observe-only oob_callback; campaign stays empty when
 	// no structured Interactsh prefix exists (target still preserves raw host).
 	for _, host := range []string{"abc123.dnslog.cn", "test99.ceye.io"} {
-		info := classifySSRFHostAndPath(host, "", "/")
+		info := classifySSRFHostAndPath(host, "", "/", "/")
 		is.True(info.suspicious, host)
 		is.True(info.observeOnly, host)
 		is.Equal("oob_callback", info.reason, host)

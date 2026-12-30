@@ -208,8 +208,16 @@ func (p *PolicySubset) Validate() error {
 	if len(p.Routing.ProtectedWrites) == 0 && len(p.Decoys) == 0 && len(p.Rules) == 0 && !p.DecoyVHost.Enabled && (!p.EntityGraph.Enabled || len(p.Routing.TrackedActions) == 0) {
 		return errors.New("policy must define at least one protected_writes route, decoy, CEL rule, enabled decoy_vhost, or enabled entity_graph tracked_actions route")
 	}
-	if _, err := compileCELRules(p.Rules); err != nil {
+	compiledCEL, err := compileCELRules(p.Rules)
+	if err != nil {
 		return fmt.Errorf("validate CEL rules: %w", err)
+	}
+	if len(p.Routing.ProtectedWrites) == 0 {
+		for i, r := range compiledCEL {
+			if r.usesBodyFields {
+				return fmt.Errorf("rules[%d] (%q) references %s, which requires at least one routing.protected_writes route", i, r.spec.ID, celVarBodyFields)
+			}
+		}
 	}
 	hasStatefulShadow := false
 	for _, d := range p.Decoys {

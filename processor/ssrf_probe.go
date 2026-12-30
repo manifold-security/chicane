@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/netip"
 	"net/url"
+	stdpath "path"
 	"slices"
 	"strconv"
 	"strings"
@@ -29,6 +30,30 @@ var (
 		"metadata.google.internal": {},
 		"metadata.goog":            {},
 		"metadata.azure.internal":  {},
+	}
+
+	// cloudMetadataPathPrefixes matches cloud IMDS endpoint paths (AWS/EC2, GCP, Azure, OCI)
+	// when paired with an internal or non-public target host (single-label DNS alias, internal
+	// domain suffix, or loopback/private/link-local IP).
+	cloudMetadataPathPrefixes = []string{
+		"/latest/meta-data",
+		"/latest/user-data",
+		"/latest/api/token",
+		"/latest/dynamic/instance-identity",
+		"/computemetadata/v1",
+		"/metadata/instance",
+		"/metadata/identity/oauth2/token",
+		"/opc/v1/instance",
+		"/opc/v2/instance",
+	}
+
+	internalHostSuffixes = []string{
+		".internal",
+		".local",
+		".localhost",
+		".cluster.local",
+		".lan",
+		".home.arpa",
 	}
 
 	wildcardDNSSuffixes = []string{
@@ -281,7 +306,7 @@ func inspectSSRFURL(raw string) ssrfProbeInfo {
 	var observed ssrfProbeInfo
 	u, err := url.Parse(candidate)
 	if err == nil && u != nil && u.Host != "" {
-		if info := classifySSRFHostAndPath(u.Hostname(), u.Port(), u.Path); info.suspicious {
+		if info := classifySSRFHostAndPath(u.Hostname(), u.Port(), u.Path, u.EscapedPath()); info.suspicious {
 			if !info.observeOnly {
 				return info
 			}
@@ -298,11 +323,24 @@ func inspectSSRFURL(raw string) ssrfProbeInfo {
 	pathPart := ""
 	if authEnd >= 0 {
 		authority = rest[:authEnd]
-		pathPart = rest[authEnd:]
+		if rest[authEnd] == '/' {
+			rawRestPath := rest[authEnd:]
+			if qIdx := strings.IndexAny(rawRestPath, "?#"); qIdx >= 0 {
+				pathPart = rawRestPath[:qIdx]
+			} else {
+				pathPart = rawRestPath
+			}
+		}
+	}
+	decodedPathPart := pathPart
+	if strings.ContainsRune(pathPart, '%') {
+		if unescaped, uerr := url.PathUnescape(pathPart); uerr == nil {
+			decodedPathPart = unescaped
+		}
 	}
 	rawHost, rawPort := splitHostPortLenient(authority)
 	if strings.Contains(rawHost, "%") {
-		if info := classifySSRFHostAndPath(rawHost, rawPort, pathPart); info.suspicious {
+		if info := classifySSRFHostAndPath(rawHost, rawPort, decodedPathPart, pathPart); info.suspicious {
 			if !info.observeOnly {
 				return info
 			}
@@ -313,7 +351,7 @@ func inspectSSRFURL(raw string) ssrfProbeInfo {
 	}
 	if idx := strings.LastIndexAny(authority, "@\\"); idx >= 0 && idx+1 < len(authority) {
 		altHost, altPort := splitHostPortLenient(authority[idx+1:])
-		if info := classifySSRFHostAndPath(altHost, altPort, pathPart); info.suspicious {
+		if info := classifySSRFHostAndPath(altHost, altPort, decodedPathPart, pathPart); info.suspicious {
 			if !info.observeOnly {
 				return info
 			}
@@ -398,14 +436,15 @@ func extractWildcardDNSIP(prefix string) (netip.Addr, bool) {
 	return netip.Addr{}, false
 }
 
-func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
+func classifySSRFHostAndPath(rawHost, port, decodedPath, escapedPath string) ssrfProbeInfo {
 	host, hostEncoded := normalizeRawHostLabel(rawHost)
 	if host == "" {
 		return ssrfProbeInfo{}
 	}
 
-	if addr, ipEncoded, ok := normalizeIPHost(host); ok {
-		if _, isIMDS := cloudMetadataIPs[addr]; isIMDS {
+	parsedAddr, ipEncoded, ipOK := normalizeIPHost(host)
+	if ipOK {
+		if _, isIMDS := cloudMetadataIPs[parsedAddr]; isIMDS {
 			reason := "cloud_metadata_ip"
 			if ipEncoded || hostEncoded {
 				reason = "cloud_metadata_encoded_ip"
@@ -413,7 +452,16 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 			return ssrfProbeInfo{
 				suspicious: true,
 				reason:     reason,
-				target:     sanitizeLogValue(addr.String(), maxSSRFTargetLen),
+				target:     sanitizeLogValue(parsedAddr.String(), maxSSRFTargetLen),
+			}
+		}
+		// Scoped IPv6 link-local / loopback / RFC1918 destinations targeting cloud IMDS paths
+		// (checked here before the residual-'%' guard so IPv6 zone delimiters stay covered).
+		if isInternalIP(parsedAddr) && isCloudMetadataPath(escapedPath) {
+			return ssrfProbeInfo{
+				suspicious: true,
+				reason:     "cloud_metadata_path",
+				target:     sanitizeLogValue(parsedAddr.String(), maxSSRFTargetLen),
 			}
 		}
 	}
@@ -453,10 +501,22 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 		}
 	}
 
+	// Enforce cloud IMDS endpoint paths when paired with an internal/non-public hostname
+	// (single-label DNS alias or .internal/.local suffix). Evaluated before observe-only kubelet
+	// so enforced IMDS hits take precedence on port 10250 while public APIs and capture services
+	// (multi-label public FQDNs) never match.
+	if !ipOK && isInternalHostname(host) && isCloudMetadataPath(escapedPath) {
+		return ssrfProbeInfo{
+			suspicious: true,
+			reason:     "cloud_metadata_path",
+			target:     sanitizeLogValue(host, maxSSRFTargetLen),
+		}
+	}
+
 	// Kubelet, OOB callback, and public tunnel/capture hosts remain observe-only in parity with
 	// policies/packs/ssrf_traps.yaml so internal ops and developer webhook testing are undisturbed.
 	if port == "10250" {
-		lowPath := strings.ToLower(path)
+		lowPath := strings.ToLower(decodedPath)
 		if strings.HasPrefix(lowPath, "/pods") ||
 			strings.HasPrefix(lowPath, "/run/") ||
 			strings.HasPrefix(lowPath, "/logs/") {
@@ -505,6 +565,49 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 	}
 
 	return ssrfProbeInfo{}
+}
+
+func isInternalIP(addr netip.Addr) bool {
+	return addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() || addr.IsUnspecified()
+}
+
+func isInternalHostname(host string) bool {
+	if host == "" {
+		return false
+	}
+	if !strings.ContainsRune(host, '.') {
+		return true
+	}
+	for _, suffix := range internalHostSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			return true
+		}
+	}
+	return false
+}
+
+// isCloudMetadataPath expects an escaped URL path without query or fragment (e.g. u.EscapedPath()),
+// percent-decoding it exactly once so encoded '?'/'#' characters stay part of the path segment.
+func isCloudMetadataPath(escapedPath string) bool {
+	if escapedPath == "" {
+		return false
+	}
+	p := escapedPath
+	if strings.ContainsRune(p, '%') {
+		if unescaped, err := url.PathUnescape(p); err == nil {
+			p = unescaped
+		}
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	clean := strings.ToLower(stdpath.Clean(p))
+	for _, prefix := range cloudMetadataPathPrefixes {
+		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return false
 }
 
 // normalizeIPHost parses standard IPv4/IPv6 (unmapping IPv4-mapped and deprecated IPv4-compatible

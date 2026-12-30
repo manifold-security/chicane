@@ -437,11 +437,23 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			rc.UploadSuspicious = up.suspicious
 			rc.UploadReason = up.reason
 		}
-		if !rc.UploadSuspicious {
+		if !rc.UploadSuspicious && rc.BodyParsed && len(rc.BodyMap) > 0 && isStructuredUploadContentType(rc.Headers["content-type"], rc.BodyFormat) {
+			if up := inspectStructuredUpload(rc.BodyMap); len(up.filenames) > 0 || up.suspicious {
+				if len(rc.UploadFilenames) == 0 {
+					rc.UploadFilenames = up.filenames
+				}
+				rc.UploadSuspicious = up.suspicious
+				rc.UploadObserveOnly = up.observeOnly
+				rc.UploadReason = up.reason
+			}
+		}
+		if !rc.UploadSuspicious || rc.UploadObserveOnly {
 			if osProbe := inspectWebshellOSProbeBody(rc.Headers["content-type"], rc.BodyMap, rc.BodyParsed, rc.RawBody); osProbe.matched {
-				rc.UploadSuspicious = true
-				rc.UploadObserveOnly = osProbe.observeOnly
-				rc.UploadReason = "webshell_os_probe"
+				if !rc.UploadSuspicious || !osProbe.observeOnly {
+					rc.UploadSuspicious = true
+					rc.UploadObserveOnly = osProbe.observeOnly
+					rc.UploadReason = "webshell_os_probe"
+				}
 			}
 		}
 		if rc.BodyParsed && len(rc.BodyMap) > 0 {
