@@ -100,6 +100,7 @@ type RequestContext struct {
 	SSRFScanTruncated           bool
 	SSRFReason                  string
 	SSRFTarget                  string
+	ssrfRawTarget               string // untruncated normalized target host for dedup before 96-char log truncation
 	SSRFCampaign                string // normalized OOB callback campaign prefix (e.g. Interactsh <20-char>*.oast.pro)
 	SSRFSurface                 string // detection surface ("body", "query", or "header")
 	ssrfHeaderDeferred          bool   // true when header/query OOB scan awaits KYA body verification

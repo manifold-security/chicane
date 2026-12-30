@@ -425,6 +425,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		rc.SSRFObserveOnly = false
 		rc.SSRFReason = ""
 		rc.SSRFTarget = ""
+		rc.ssrfRawTarget = ""
 		rc.SSRFCampaign = ""
 		rc.SSRFSurface = ""
 	}
@@ -465,12 +466,21 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			ssrf := inspectBodyMapForSSRF(rc.BodyMap)
 			rc.SSRFScanTruncated = ssrf.truncated
 			if ssrf.suspicious {
-				sameAsHeader := priorHeaderSSRF && ssrf.observeOnly && ssrf.reason == rc.SSRFReason && ssrf.target == rc.SSRFTarget
+				bodyRaw := ssrf.rawTarget
+				if bodyRaw == "" {
+					bodyRaw = ssrf.target
+				}
+				headerRaw := rc.ssrfRawTarget
+				if headerRaw == "" {
+					headerRaw = rc.SSRFTarget
+				}
+				sameAsHeader := priorHeaderSSRF && ssrf.observeOnly && ssrf.reason == rc.SSRFReason && bodyRaw == headerRaw
 				if !sameAsHeader {
 					rc.SSRFSuspicious = true
 					rc.SSRFObserveOnly = ssrf.observeOnly
 					rc.SSRFReason = ssrf.reason
 					rc.SSRFTarget = ssrf.target
+					rc.ssrfRawTarget = bodyRaw
 					rc.SSRFCampaign = ssrf.campaign
 					rc.SSRFSurface = "body"
 					rc.ssrfBodyDetected = true

@@ -177,7 +177,7 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 	// Derive uptime and request count from a stable, replica-independent persona lifecycle
 	// (28-42 day rolling cycle) rather than weekly Git rotation or per-Server local counters so
 	// scrapes stay continuous across Mondays and monotonic across replica switches/restarts.
-	cycleLen := int64(28*86400) + int64(parseHex16(tag[12:16])%(14*86400))
+	cycleLen := int64(28*86400) + (int64(parseHex16(tag[12:16]))*(14*86400))/(1<<16)
 	phase := int64(parseHex16(tag[16:20]))*60 + int64(parseHex16(tag[20:24])%60)
 	rawMod := (nowUTC.Unix() + phase) % cycleLen
 	if rawMod < 0 {

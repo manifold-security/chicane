@@ -118,6 +118,7 @@ type ssrfProbeInfo struct {
 	truncated   bool
 	reason      string
 	target      string
+	rawTarget   string
 	campaign    string
 	surface     string
 }
@@ -541,6 +542,7 @@ func classifySSRFHostAndPath(rawHost, port, decodedPath, escapedPath string) ssr
 				observeOnly: true,
 				reason:      "oob_callback",
 				target:      sanTarget,
+				rawTarget:   host,
 				campaign:    sanitizeLogValue(NormalizeOOBCallbackTarget(host), maxSSRFTargetLen),
 			}
 		}
@@ -861,22 +863,25 @@ func extractOOBCallbackFromText(raw string, truncated bool) ssrfProbeInfo {
 			pos = matchEnd
 
 			// When the input was truncated at maxSSRFValueLen and no post-suffix terminator
-			// byte was inspected, reject the boundary match rather than falsely accepting a
-			// cut-off parent domain such as "probe.oast.pro|.example.com".
-			if truncated && (matchEnd >= len(low) || (matchEnd == len(low)-1 && low[matchEnd] == '.')) {
+			// byte was inspected (including a split trailing '%' escape), reject the boundary
+			// match rather than falsely accepting a cut-off parent domain.
+			if truncated && (matchEnd >= len(low) ||
+				(matchEnd == len(low)-1 && (low[matchEnd] == '.' || low[matchEnd] == '%')) ||
+				(matchEnd == len(low)-2 && low[matchEnd] == '%')) {
 				continue
 			}
 
-			// Enforce right boundary so ".oast.pro" never matches ".oast.proxy.com" or
-			// "sub.oast.pro.example.com", while permitting a trailing DNS root dot.
+			// Enforce right boundary (including non-ASCII IDN continuations) so ".oast.pro"
+			// never matches ".oast.proxy.com", "sub.oast.pro.example.com", or IDN suffixes,
+			// while permitting a trailing DNS root dot.
 			if matchEnd < len(low) {
 				next := low[matchEnd]
-				if isDNSLabelByte(next) || next == '_' {
+				if isDNSLabelByte(next) || next == '_' || next >= 0x80 {
 					continue
 				}
 				if next == '.' && matchEnd+1 < len(low) {
 					afterDot := low[matchEnd+1]
-					if isDNSLabelByte(afterDot) || afterDot == '_' {
+					if isDNSLabelByte(afterDot) || afterDot == '_' || afterDot >= 0x80 {
 						continue
 					}
 				}
@@ -884,8 +889,9 @@ func extractOOBCallbackFromText(raw string, truncated bool) ssrfProbeInfo {
 
 			// Walk backwards across valid subdomain labels, stopping at non-DNS delimiters
 			// (such as '/', '@', '=', '"', whitespace, '{', '}', or empty double-dots).
+			maxPrefix := maxOOBHostTotalLen - len(suffix)
 			start := matchStart
-			for start > 0 && matchStart-start < maxOOBHostTotalLen {
+			for start > 0 && matchStart-start < maxPrefix {
 				c := low[start-1]
 				if c == '.' {
 					if start == matchStart || low[start] == '.' {
@@ -900,8 +906,16 @@ func extractOOBCallbackFromText(raw string, truncated bool) ssrfProbeInfo {
 				}
 				break
 			}
-			prefix := strings.TrimLeft(low[start:matchStart], ".-")
-			if !isValidOOBPrefix(prefix) || !isDNSAlphaNum(prefix[len(prefix)-1]) {
+			// Reject candidates whose left side hit the full hostname cap before a delimiter
+			// or continues into a non-ASCII IDN label.
+			if start > 0 {
+				before := low[start-1]
+				if (matchStart-start >= maxPrefix && (isDNSLabelByte(before) || before == '.')) || before >= 0x80 {
+					continue
+				}
+			}
+			prefix := strings.TrimLeft(low[start:matchStart], ".")
+			if len(prefix)+len(suffix) > maxOOBHostTotalLen || !isValidOOBPrefix(prefix) || !isDNSAlphaNum(prefix[len(prefix)-1]) {
 				continue
 			}
 			host := prefix + suffix
@@ -910,6 +924,7 @@ func extractOOBCallbackFromText(raw string, truncated bool) ssrfProbeInfo {
 				observeOnly: true,
 				reason:      "oob_callback",
 				target:      sanitizeLogValue(host, maxSSRFTargetLen),
+				rawTarget:   host,
 				campaign:    sanitizeLogValue(NormalizeOOBCallbackTarget(host), maxSSRFTargetLen),
 			}
 			if cand.campaign != "" {
@@ -1065,6 +1080,7 @@ func (s *SSRFProbeStage) OnRequestHeaders(rc *RequestContext) Decision {
 	rc.SSRFObserveOnly = true
 	rc.SSRFReason = info.reason
 	rc.SSRFTarget = info.target
+	rc.ssrfRawTarget = info.rawTarget
 	rc.SSRFCampaign = info.campaign
 	rc.SSRFSurface = info.surface
 	rc.ssrfHeaderRecorded = true
@@ -1120,16 +1136,25 @@ func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decis
 		rc.ssrfHeaderDeferred = false
 		hdrInfo := inspectQueryAndHeadersForOOB(rc.RawPath, rc.Headers, rc.RepeatedHeaderLines, s.srv.originVerifyHeader)
 		if hdrInfo.suspicious {
+			hdrRaw := hdrInfo.rawTarget
+			if hdrRaw == "" {
+				hdrRaw = hdrInfo.target
+			}
+			curRaw := rc.ssrfRawTarget
+			if curRaw == "" {
+				curRaw = rc.SSRFTarget
+			}
 			if !rc.SSRFSuspicious {
 				rc.SSRFSuspicious = true
 				rc.SSRFObserveOnly = true
 				rc.SSRFReason = hdrInfo.reason
 				rc.SSRFTarget = hdrInfo.target
+				rc.ssrfRawTarget = hdrRaw
 				rc.SSRFCampaign = hdrInfo.campaign
 				rc.SSRFSurface = hdrInfo.surface
 				rc.ssrfHeaderRecorded = true
 				s.emitObservedHeaderOOB(rc, hdrInfo)
-			} else if !rc.SSRFObserveOnly || rc.SSRFReason != hdrInfo.reason || rc.SSRFTarget != hdrInfo.target {
+			} else if !rc.SSRFObserveOnly || rc.SSRFReason != hdrInfo.reason || curRaw != hdrRaw {
 				// Emit the deferred observe-only header/query hit independently without
 				// overwriting the body detection fields needed for enforcement or telemetry.
 				s.emitObservedHeaderOOB(rc, hdrInfo)

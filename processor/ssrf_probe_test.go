@@ -663,6 +663,12 @@ routing:
 			headers: map[string]string{"user-agent": "curl/8.7.1"},
 			wantHit: false,
 		},
+		{
+			name:    "leading hyphen label and IDN continuation rejected",
+			path:    "/search?a=-bad.oast.pro&b=probe.oast.pro.\u00fc.com",
+			headers: map[string]string{"user-agent": "curl/8.7.1"},
+			wantHit: false,
+		},
 	}
 
 	for i, tc := range cases {
