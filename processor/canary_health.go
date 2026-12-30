@@ -39,6 +39,7 @@ func (s *Server) initDecoyHitCounters() {
 		id := cmp.Or(d.ID, d.Type)
 		if _, exists := s.decoyHits[id]; !exists {
 			s.decoyHits[id] = &atomic.Int64{}
+			s.metrics.registerCanaryHits(cmp.Or(s.pol.Name, "default"), id, d.Type, s.decoyHits[id])
 		}
 	}
 }

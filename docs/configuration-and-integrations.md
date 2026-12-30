@@ -236,3 +236,15 @@ Prometheus metrics are served on `EXTPROC_ADMIN_ADDR` (`/metrics`), consolidated
 - **Tier-2 async evaluator:** `extproc_async_eval_events_total{policy,event}` (`enforced`, `advisory`, `benign`, `acknowledged`, `error`, `confirmation`, `retry`, `fallback`, `rate_limited`, `circuit_open`), `extproc_async_eval_duration_seconds{policy}`
 - **Storage, Valkey client, mirrors, & webhooks:** `extproc_storage_events_total{policy,subsystem,kind}` (`redis/error`, `redis_timeout/<op>`, `redis_drop/<keykind>`, `redis_pool/{conn_opened,miss,timeout,conn_removed}`, `mirror_drop/{decision,entity_graph,swarm,attack_wave,intel}`, `entity_graph/eviction`, `intel/corrupt_read`, `intel_webhook/{sent,dropped,deduped,contended}`), `extproc_redis_operation_duration_seconds{policy,operation}`
 - **Resident state & readiness gauges:** `extproc_state_entries{policy,store}` (`tracked_sessions`, `active_decisions`, `attacker_intel`, `entity_graph_nodes`, `entity_graph_records`, `redis_pool_connections`), `extproc_canary_armed{policy,decoy_id,decoy_type}`, `extproc_origin_verify_configured{policy}`
+
+### Which decoys received traffic?
+
+`extproc_canary_hits_total{policy,decoy_id,decoy_type}` tracks the same per-instance hit counts as the `hits` field in `/_extproc/canaries`. Each configured decoy starts at zero, even before its first hit. Paths on the same decoy share one counter. For example, the local demo records both `/.env` and `/.env.local` under `dotenv-canary`.
+
+This query finds decoys with new hits across replicas in the last five minutes.
+
+```promql
+sum by (policy, decoy_id, decoy_type) (increase(extproc_canary_hits_total[5m])) > 0
+```
+
+A hit counts a decoy interaction. One client can trigger several hits. Check `extproc_canary_armed` for deployment health and use the authenticated inventory for paths and degradation reasons.

@@ -449,6 +449,16 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 	return m
 }
 
+// Register a zero-valued series for each configured decoy at startup. Scrapes
+// read the inventory counter directly, so the request path still increments once.
+func (m *promMetrics) registerCanaryHits(policy, id, decoyType string, hits *atomic.Int64) {
+	m.registry.MustRegister(prometheus.NewCounterFunc(prometheus.CounterOpts{
+		Name:        "extproc_canary_hits_total",
+		Help:        "Cumulative hits recorded by each configured decoy on this instance.",
+		ConstLabels: prometheus.Labels{"policy": policy, "decoy_id": id, "decoy_type": decoyType},
+	}, func() float64 { return float64(hits.Load()) }))
+}
+
 func (m *promMetrics) incBypass(kind string) {
 	if m == nil || kind == "" {
 		return
