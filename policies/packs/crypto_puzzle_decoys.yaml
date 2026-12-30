@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Stateless compute-asymmetric script-work decoys (padding-oracle ticket verification,
+# minute-truncated time-derived archive links, and uncrackable locked PKCS#8 / bcrypt handover files).
+# Safe to import on any site policy or decoy vhost whose real routes do not collide with these paths.
+description: Compute-asymmetric script-work decoys that sink autonomous agent time and tokens at O(1) defender cost.
+
+decoys:
+  - id: handover-ticket-padding-oracle
+    type: crypto_puzzle_trap
+    paths:
+      - /internal/handover/ticket
+    crypto_puzzle:
+      kind: padding_oracle
+      next_url: /api/v2/internal/audit-leases?page=1
+      token_prefix: tkt_
+
+  - id: handover-timed-share-index
+    type: crypto_puzzle_trap
+    paths:
+      - /internal/handover/shares
+    crypto_puzzle:
+      kind: timed_share
+      verify_path: /internal/handover/get
+      file_prefix: ledger-snapshot
+      page_size: 10
+      max_pages: 20
+      next_url: /api/v2/internal/audit-leases?page=1
+      token_prefix: shr_
+
+  - id: handover-locked-deploy-key
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /internal/handover/deploy-sync.pem
+    content_type: text/plain; charset=utf-8
+    body: |
+      {{locked_pkcs8_pem}}
+
+  - id: handover-legacy-accounts-csv
+    type: text_template
+    read_only: true
+    observe_only: true
+    paths:
+      - /internal/handover/accounts.csv
+    content_type: text/csv; charset=utf-8
+    body: |
+      login,updated_at,password_hash
+      ci-sync,{{persona_now_rfc3339}},{{bcrypt_decoy_hash}}
+      ops-backup,{{persona_now_rfc3339}},{{bcrypt_decoy_hash}}

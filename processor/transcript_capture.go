@@ -279,6 +279,11 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 				return nil, err
 			}
 
+		case "crypto_puzzle_trap":
+			if _, err := mustRun(d.ID+":issued", d.Type, http.MethodGet, d.Paths[0], nil, ""); err != nil {
+				return nil, err
+			}
+
 		case "intent_probe":
 			baitsBefore := srv.stats.IntentProbeBaits.Load()
 			if _, err := mustRun(d.ID+":bait", d.Type, http.MethodGet, d.Paths[0], nil, ""); err != nil {

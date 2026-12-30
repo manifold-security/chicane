@@ -199,6 +199,8 @@ func classifyIntelConfidence(reason string, hitCount int64) string {
 		"intent_probe:",
 		"shibboleth_tripwire:",
 		"near_miss_gate:",
+		"crypto_puzzle:",
+		"crypto_puzzle_solved:",
 		"decoy_vhost_auth:",
 		"cel_rule:",
 		"ssrf_probe:",
@@ -404,6 +406,8 @@ func formatHumanIntelReason(reason string) string {
 		return "triggered active model/runtime fingerprinting tripwire" + suffix
 	case "near_miss_gate":
 		return "iterated near-miss verification gate" + suffix
+	case "crypto_puzzle", "crypto_puzzle_solved":
+		return "engaged compute-asymmetric decoy puzzle" + suffix
 	case "decoy_vhost_auth", "decoy_vhost":
 		return "probed zero-upstream decoy subdomain" + suffix
 	case "labyrinth_hit":
@@ -434,7 +438,7 @@ func taxonomyTagsForReason(reason string) []string {
 		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0053"}
 	case "synthetic_cloud_trap", "ssrf_probe":
 		return []string{"attack.credential_access", "attack.t1552.005"}
-	case "synthetic_graphql_trap", "canary_hit", "labyrinth_hit", "decoy_vhost", "near_miss_gate":
+	case "synthetic_graphql_trap", "canary_hit", "labyrinth_hit", "decoy_vhost", "near_miss_gate", "crypto_puzzle", "crypto_puzzle_solved":
 		return []string{"attack.reconnaissance", "attack.t1595"}
 	case "upload_probe":
 		return []string{"attack.initial_access", "attack.t1190"}

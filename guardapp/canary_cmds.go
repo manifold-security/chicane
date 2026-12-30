@@ -96,6 +96,62 @@ func (c *auditCoverageCmd) Run(opts *Options) error {
 	return nil
 }
 
+type auditStealthCmd struct {
+	JSON         bool   `help:"Emit structured JSON stealth audit report instead of human-readable summary."`
+	FailOn       string `name:"fail-on" default:"high" help:"Fail with exit status 1 if any finding meets or exceeds this severity (high, medium, low, none)."`
+	MaxStaleDays int    `name:"max-stale-days" default:"365" help:"Maximum age in days for the newest hardcoded date across decoys before flagging stale_newest_date."`
+	Path         string `arg:"" optional:"" help:"Path to YAML policy file (defaults to POLICY_PATH)."`
+}
+
+func (c *auditStealthCmd) Run(opts *Options) error {
+	var eff Options
+	if opts != nil {
+		eff = *opts
+	}
+	eff = eff.withDefaults()
+	failOn := strings.ToLower(strings.TrimSpace(c.FailOn))
+	switch failOn {
+	case "", "none", "high", "medium", "low":
+	default:
+		return fmt.Errorf("--fail-on %q must be one of high, medium, low, or none", c.FailOn)
+	}
+	policyPath := cmp.Or(strings.TrimSpace(c.Path), strings.TrimSpace(os.Getenv("POLICY_PATH")), eff.resolveDefaultPolicyPath())
+	pol, err := processor.LoadPolicy(policyPath)
+	if err != nil {
+		return fmt.Errorf("load policy %q: %w", policyPath, err)
+	}
+	rep, err := processor.AuditPolicyStealth(pol, processor.StealthAuditOptions{
+		MaxStaleAgeDays: c.MaxStaleDays,
+	})
+	if err != nil {
+		return fmt.Errorf("audit stealth %q: %w", policyPath, err)
+	}
+	if c.JSON {
+		enc := json.NewEncoder(eff.Stdout)
+		enc.SetIndent("", "  ")
+		if err := enc.Encode(rep); err != nil {
+			return err
+		}
+		if !rep.PassesThreshold(failOn) {
+			return fmt.Errorf("policy %q stealth audit failed threshold %q (high=%d medium=%d low=%d)", rep.Policy, failOn, rep.HighCount, rep.MediumCount, rep.LowCount)
+		}
+		return nil
+	}
+	_, _ = fmt.Fprintf(eff.Stdout, "Policy %q — Structural Stealth Audit: %d/%d checks passed (%d exchanges)\n",
+		rep.Policy, rep.PassedChecks, rep.TotalChecks, rep.ExchangesChecked)
+	_, _ = fmt.Fprintf(eff.Stdout, "  high=%d medium=%d low=%d\n", rep.HighCount, rep.MediumCount, rep.LowCount)
+	for _, f := range rep.Findings {
+		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s: %s\n", strings.ToUpper(string(f.Severity)), f.Check, f.Detail)
+		if len(f.Surfaces) > 0 {
+			_, _ = fmt.Fprintf(eff.Stdout, "         surfaces: %s\n", strings.Join(f.Surfaces, ", "))
+		}
+	}
+	if !rep.PassesThreshold(failOn) {
+		return fmt.Errorf("policy %q stealth audit failed threshold %q (high=%d medium=%d low=%d)", rep.Policy, failOn, rep.HighCount, rep.MediumCount, rep.LowCount)
+	}
+	return nil
+}
+
 type genLuresCmd struct {
 	Policy           string `help:"Path to YAML policy file defining synthetic_mcp_trap/synthetic_auth_trap/synthetic_graphql_trap/synthetic_cloud_trap decoys (required unless --standalone is set)."`
 	Standalone       bool   `help:"Generate an offline standalone .env.decoy lure pack (outside repo .env.local auto-load paths) without requiring a YAML policy file."`

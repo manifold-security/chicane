@@ -51,6 +51,8 @@ var (
 		".oast.me",
 		".interact.sh",
 		".burpcollaborator.net",
+		".dnslog.cn",
+		".ceye.io",
 	}
 
 	publicTunnelSubdomainSuffixes = []string{
@@ -88,6 +90,45 @@ type ssrfProbeInfo struct {
 	truncated   bool
 	reason      string
 	target      string
+	campaign    string
+}
+
+// NormalizeOOBCallbackTarget collapses per-probe random suffixes on Interactsh OAST domains
+// (<20-char campaign id><13-char nonce>.oast.<tld> or .interact.sh -> <20-char campaign id>*.<domain>)
+// so forensics and campaign clustering can attribute rotating-IP probes to the same operator.
+func NormalizeOOBCallbackTarget(rawHost string) string {
+	host := strings.ToLower(strings.TrimSuffix(strings.TrimSpace(rawHost), "."))
+	if host == "" {
+		return ""
+	}
+	for _, suffix := range []string{
+		".oast.pro", ".oast.live", ".oast.site", ".oast.online", ".oast.fun", ".oast.me", ".interact.sh",
+	} {
+		prefix, ok := strings.CutSuffix(host, suffix)
+		if !ok || prefix == "" {
+			continue
+		}
+		// Take the rightmost subdomain label immediately preceding the OAST suffix.
+		label := prefix
+		if _, after, found := strings.CutLast(prefix, "."); found {
+			label = after
+		}
+		if len(label) == 33 && isLowerAlphaNum(label) {
+			return label[:20] + "*" + suffix
+		}
+		return host
+	}
+	return host
+}
+
+func isLowerAlphaNum(s string) bool {
+	for i := range len(s) {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') {
+			return false
+		}
+	}
+	return len(s) > 0
 }
 
 type ssrfWalkFrame struct {
@@ -429,11 +470,13 @@ func classifySSRFHostAndPath(rawHost, port, path string) ssrfProbeInfo {
 
 	for _, suffix := range oobCallbackSuffixes {
 		if strings.HasSuffix(host, suffix) {
+			sanTarget := sanitizeLogValue(host, maxSSRFTargetLen)
 			return ssrfProbeInfo{
 				suspicious:  true,
 				observeOnly: true,
 				reason:      "oob_callback",
-				target:      sanitizeLogValue(host, maxSSRFTargetLen),
+				target:      sanTarget,
+				campaign:    sanitizeLogValue(NormalizeOOBCallbackTarget(host), maxSSRFTargetLen),
 			}
 		}
 	}
@@ -649,15 +692,17 @@ func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decis
 		s.srv.markShadowed(rc.SessionHash)
 	}
 
-	s.srv.logTelemetry(
-		rc,
-		"ssrf_probe_detected",
+	attrs := []slog.Attr{
 		slog.String("defense.ssrf_reason", reason),
 		slog.String("defense.ssrf_target", rc.SSRFTarget),
 		slog.Bool("defense.ssrf_observe_only", rc.SSRFObserveOnly),
 		slog.Bool("defense.ssrf_scan_truncated", rc.SSRFScanTruncated),
 		slog.Bool("defense.ssrf_streamed_tracked", !allowImmediate),
-	)
+	}
+	if rc.SSRFCampaign != "" {
+		attrs = append(attrs, slog.String("defense.ssrf_campaign", rc.SSRFCampaign))
+	}
+	s.srv.logTelemetry(rc, "ssrf_probe_detected", attrs...)
 
 	if !allowImmediate {
 		return Decision{Kind: DecisionContinue}

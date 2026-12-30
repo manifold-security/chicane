@@ -105,6 +105,7 @@ var (
 		"shadow_response",
 		"shadow_write",
 		"near_miss_gate",
+		"crypto_puzzle",
 		"synthetic_auth",
 		"synthetic_graphql",
 		"synthetic_mcp",

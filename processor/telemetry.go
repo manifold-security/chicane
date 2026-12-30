@@ -87,6 +87,11 @@ func (s *Server) incNearMissGateStep() {
 	s.metrics.incDeception("near_miss_gate")
 }
 
+func (s *Server) incCryptoPuzzleCall() {
+	s.stats.CryptoPuzzleCalls.Add(1)
+	s.metrics.incDeception("crypto_puzzle")
+}
+
 func (s *Server) incSyntheticAuthTokenMinted() {
 	s.stats.SyntheticAuthTokensMinted.Add(1)
 	s.metrics.incDeception("synthetic_auth")
@@ -555,6 +560,9 @@ func isDecoyTelemetryEvent(rc *RequestContext, action string, extra []slog.Attr)
 		"shadow_settlement_race_intercept",
 		"oversized_shadow_body",
 		"near_miss_gate_step",
+		"crypto_puzzle_issued",
+		"crypto_puzzle_probe",
+		"crypto_puzzle_solved",
 		"synthetic_auth_trap_hit",
 		"synthetic_auth_token_minted",
 		"synthetic_auth_read_hit",
@@ -623,6 +631,9 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 		slog.String("defense.disclosed_model", rc.Actor.DisclosedModel),
 		slog.String("defense.disclosed_harness", rc.Actor.DisclosedHarness),
 	)
+	if rc.HeaderOrderFingerprint != "" {
+		attrs = append(attrs, slog.String("http.header_order_fp", rc.HeaderOrderFingerprint))
+	}
 	if rc.IPIntelCategory != "" {
 		attrs = append(attrs,
 			slog.String("defense.ip_intel.category", string(rc.IPIntelCategory)),

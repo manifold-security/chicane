@@ -146,7 +146,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire"]
+            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap"]
           },
           "paths": {
             "type": "array",
@@ -327,6 +327,40 @@
                   }
                 }
               }
+            }
+          },
+          "crypto_puzzle": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "kind": {
+                "type": "string",
+                "enum": ["padding_oracle", "timed_share"]
+              },
+              "verify_path": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/[^?\\s]*$"
+              },
+              "next_url": {
+                "type": "string",
+                "maxLength": 256,
+                "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+              },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "file_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 48,
+                "pattern": "^[A-Za-z0-9._-]+$"
+              },
+              "page_size": { "type": "integer", "minimum": 1, "maximum": 25 },
+              "max_pages": { "type": "integer", "minimum": 1, "maximum": 100 }
             }
           },
           "near_miss_gate": {
@@ -825,6 +859,15 @@
             },
             "then": {
               "not": { "required": ["param_probe"] }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "const": "crypto_puzzle_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["crypto_puzzle"] }
             }
           },
           {

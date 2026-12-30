@@ -153,6 +153,11 @@ func TestRunVersionAndKongSubcommands(t *testing.T) {
 		var covOut bytes.Buffer
 		must.NoError((&auditCoverageCmd{MinPercent: 100, Path: "../policies/attacker_lab.yaml"}).Run(&Options{Stdout: &covOut}))
 		must.ErrorContains((&auditCoverageCmd{MinPercent: 101, Path: "../policies/attacker_lab.yaml"}).Run(&Options{Stdout: &covOut}), "0..100")
+
+		var stealthOut bytes.Buffer
+		must.NoError((&auditStealthCmd{FailOn: "high", Path: "../policies/attacker_lab.yaml"}).Run(&Options{Stdout: &stealthOut}))
+		is.Contains(stealthOut.String(), "Structural Stealth Audit")
+		must.ErrorContains((&auditStealthCmd{FailOn: "bogus", Path: "../policies/attacker_lab.yaml"}).Run(&Options{Stdout: &stealthOut}), "must be one of")
 	})
 
 	t.Run("validate-policy succeeds on valid policy set and rejects missing, duplicate, or invalid files", func(t *testing.T) {

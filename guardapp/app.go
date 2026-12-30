@@ -120,6 +120,7 @@ type cli struct {
 	ForwardAuth    forwardAuthCmd    `cmd:"" name:"forward-auth" help:"Run as an HTTP ForwardAuth subrequest server for NGINX auth_request, Traefik, Caddy, and HAProxy."`
 	ValidatePolicy validatePolicyCmd `cmd:"" name:"validate-policy" help:"Validate declarative YAML policy files (from positional args or POLICY_PATH / EXTRA_POLICY_PATHS)."`
 	AuditCoverage  auditCoverageCmd  `cmd:"" name:"audit-coverage" help:"Audit kill-chain canary coverage and suggest collision-free decoys for a policy."`
+	AuditStealth   auditStealthCmd   `cmd:"" name:"audit-stealth" help:"Run offline deterministic structural stealth/giveaway checks across all rendered decoys for a policy."`
 	VerifyCutoff   verifyCutoffCmd   `cmd:"" name:"verify-cutoff" help:"Run a repeatable observe-vs-shadow NIST SP 800-53 SC-26 origin-cutoff verification check against a policy."`
 	GenLures       genLuresCmd       `cmd:"" name:"gen-lures" help:"Generate self-hosted developer-laptop/repo canary lure files (.mcp.json, .env.local)."`
 	GenCanaries    genCanariesCmd    `cmd:"" name:"gen-canaries" help:"Generate log-derived site-native canary routes, fake webpack lazy-chunk lures, and a Chicane YAML pack."`

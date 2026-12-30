@@ -100,7 +100,9 @@ type RequestContext struct {
 	SSRFScanTruncated           bool
 	SSRFReason                  string
 	SSRFTarget                  string
-	DisallowBodyHeaderMutation  bool // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
+	SSRFCampaign                string // normalized OOB callback campaign prefix (e.g. Interactsh <20-char>*.oast.pro)
+	HeaderOrderFingerprint      string // 8-hex SHA-256 of wire header-name arrival order (Envoy ext_proc)
+	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool
 	RouteShieldPending          bool
@@ -293,6 +295,7 @@ func isObservedOnlyIPTaint(reason string) bool {
 		strings.HasPrefix(reason, "intent_probe_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_bait_observed:") ||
 		strings.HasPrefix(reason, "shibboleth_tripwire_observed:") ||
+		strings.HasPrefix(reason, "crypto_puzzle_observed:") ||
 		strings.HasPrefix(reason, "decoy_vhost_observed:") ||
 		strings.HasPrefix(reason, "attack_wave_observed:") ||
 		strings.HasPrefix(reason, "cel_rule_observed:") ||

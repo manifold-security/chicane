@@ -78,7 +78,7 @@ func decoyAttackPhase(d DecoySpec) string {
 			}
 		}
 		return "recon"
-	case "near_miss_gate":
+	case "near_miss_gate", "crypto_puzzle_trap":
 		return "credential_pivot"
 	case "synthetic_auth_trap":
 		return "auth_pivot"
@@ -128,6 +128,12 @@ func decoyEffectivePaths(d DecoySpec) []string {
 			if norm, _ := normalizePath(pp); norm != "" && !slices.Contains(out, norm) {
 				out = append(out, norm)
 			}
+		}
+	}
+	if d.Type == "crypto_puzzle_trap" {
+		rt := buildCryptoPuzzleRuntime(0, d)
+		if rt.verifyPath != "" && !slices.Contains(out, rt.verifyPath) {
+			out = append(out, rt.verifyPath)
 		}
 	}
 	if d.Type == "intent_probe" {

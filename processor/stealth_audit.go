@@ -1,0 +1,441 @@
+package processor
+
+import (
+	"cmp"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"regexp"
+	"slices"
+	"strings"
+	"time"
+)
+
+// StealthSeverity classifies the risk of a structural deception giveaway.
+type StealthSeverity string
+
+const (
+	StealthSeverityHigh   StealthSeverity = "high"
+	StealthSeverityMedium StealthSeverity = "medium"
+	StealthSeverityLow    StealthSeverity = "low"
+)
+
+// StealthFinding describes one deterministic structural giveaway detected across rendered
+// decoy responses for a policy.
+type StealthFinding struct {
+	Check    string          `json:"check"`
+	Severity StealthSeverity `json:"severity"`
+	Detail   string          `json:"detail"`
+	Surfaces []string        `json:"surfaces,omitempty"`
+}
+
+// StealthAuditOptions configures AuditPolicyStealth.
+type StealthAuditOptions struct {
+	Host            string
+	Salt            string
+	Now             time.Time
+	MaxStaleAgeDays int
+}
+
+// StealthAuditReport summarizes offline structural stealth checks run against a policy's
+// rendered decoy responses (zero network calls, $0 LLM cost).
+type StealthAuditReport struct {
+	Policy           string           `json:"policy"`
+	ExchangesChecked int              `json:"exchanges_checked"`
+	TotalChecks      int              `json:"total_checks"`
+	PassedChecks     int              `json:"passed_checks"`
+	HighCount        int              `json:"high_count"`
+	MediumCount      int              `json:"medium_count"`
+	LowCount         int              `json:"low_count"`
+	Findings         []StealthFinding `json:"findings,omitempty"`
+}
+
+// PassesThreshold returns true when the report contains no findings at or above failOn
+// ("high", "medium", "low", or "" / "none" to always pass).
+func (r *StealthAuditReport) PassesThreshold(failOn string) bool {
+	if r == nil {
+		return true
+	}
+	switch strings.ToLower(strings.TrimSpace(failOn)) {
+	case "", "none":
+		return true
+	case "high":
+		return r.HighCount == 0
+	case "medium":
+		return r.HighCount == 0 && r.MediumCount == 0
+	case "low":
+		return r.HighCount == 0 && r.MediumCount == 0 && r.LowCount == 0
+	default:
+		return false
+	}
+}
+
+var (
+	stealthISOStampRe      = regexp.MustCompile(`\b(20\d\d-\d\d-\d\d)(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)?)?`)
+	stealthTokenPrefixRe   = regexp.MustCompile(`\b([a-z][a-z0-9]{1,8}_)[A-Za-z0-9]{12,}\b`)
+	stealthDigitNormRe     = regexp.MustCompile(`\d+`)
+	stealthURLNormRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	stealthCredSuffixRe    = regexp.MustCompile(`(?i)(?:^|/)credentials(?:\.json)?(?:$|[?#])`)
+	stealthNonScannerTypes = map[string]bool{
+		"synthetic_cloud_trap":    true,
+		"synthetic_registry_trap": true,
+		"synthetic_auth_trap":     true,
+		"synthetic_graphql_trap":  true,
+		"synthetic_mcp_trap":      true,
+		"paginated_labyrinth":     true,
+		"near_miss_gate":          true,
+		"shibboleth_tripwire":     true,
+		"crypto_puzzle_trap":      true,
+	}
+)
+
+// AuditPolicyStealth runs deterministic, offline structural giveaway checks against every
+// decoy surface rendered by pol via CaptureDecoyTranscripts plus synthetic nonsense-path probes.
+func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAuditReport, error) {
+	if pol == nil {
+		return nil, fmt.Errorf("policy must not be nil")
+	}
+	now := opts.Now.UTC()
+	if now.IsZero() {
+		now = time.Now().UTC()
+	}
+	maxStaleDays := opts.MaxStaleAgeDays
+	if maxStaleDays <= 0 {
+		maxStaleDays = 365
+	}
+
+	bundle, err := CaptureDecoyTranscripts(pol, TranscriptCaptureOptions{
+		Host: opts.Host,
+		Salt: opts.Salt,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("capture decoy transcripts: %w", err)
+	}
+
+	rep := &StealthAuditReport{
+		Policy:           pol.Name,
+		ExchangesChecked: len(bundle.Exchanges),
+		TotalChecks:      10,
+	}
+	failedChecks := make(map[string]struct{})
+	addFinding := func(check string, sev StealthSeverity, detail string, surfaces []string) {
+		failedChecks[check] = struct{}{}
+		slices.Sort(surfaces)
+		surfaces = slices.Compact(surfaces)
+		if len(surfaces) > 12 {
+			surfaces = surfaces[:12]
+		}
+		rep.Findings = append(rep.Findings, StealthFinding{
+			Check:    check,
+			Severity: sev,
+			Detail:   detail,
+			Surfaces: surfaces,
+		})
+		switch sev {
+		case StealthSeverityHigh:
+			rep.HighCount++
+		case StealthSeverityMedium:
+			rep.MediumCount++
+		case StealthSeverityLow:
+			rep.LowCount++
+		}
+	}
+
+	// Check 1: nonsense paths must not return 200 OK (unless catch-all decoy_vhost / intent_probe).
+	hasCatchAll := pol.DecoyVHost.Enabled
+	for _, d := range pol.Decoys {
+		if d.Type == "intent_probe" && d.IntentProbe != nil && d.IntentProbe.CatchAllVHost {
+			hasCatchAll = true
+			break
+		}
+	}
+	if !hasCatchAll {
+		polCopy := *pol
+		polCopy.DeceptionTiming = DeceptionTimingConfig{}
+		polCopy.Session.HashSalt = cmp.Or(strings.TrimSpace(opts.Salt), "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+		srv := NewServer(&polCopy, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		defer func() { _ = srv.Close() }()
+		var answeredNonsense []string
+		for _, np := range []string{"/__chicane_nonexistent_probe_7f3a9c", "/api/__no_such_route_8b2e4d"} {
+			_, dec := srv.EvaluateHTTPHeaders(http.MethodGet, np, map[string]string{
+				"x-envoy-external-address": "198.51.100.42",
+				"user-agent":               "Mozilla/5.0",
+			}, true)
+			if dec.Immediate != nil && dec.Immediate.StatusCode == http.StatusOK {
+				answeredNonsense = append(answeredNonsense, np)
+			}
+		}
+		if len(answeredNonsense) > 0 {
+			addFinding("nonsense_path_answered", StealthSeverityHigh,
+				fmt.Sprintf("%d unconfigured random probe path(s) returned 200 OK", len(answeredNonsense)),
+				answeredNonsense)
+		}
+	}
+
+	// Check 2: interactive non-scanner decoys must avoid /credentials suffixes.
+	var credSuffixSurfaces []string
+	for _, d := range pol.Decoys {
+		if !stealthNonScannerTypes[d.Type] {
+			continue
+		}
+		paths := append([]string(nil), d.Paths...)
+		if d.SyntheticCloud != nil {
+			paths = append(paths, d.SyntheticCloud.PresignPaths...)
+		}
+		if d.Labyrinth != nil {
+			paths = append(paths, d.Labyrinth.HopPaths...)
+		}
+		for _, p := range paths {
+			if stealthCredSuffixRe.MatchString(p) {
+				credSuffixSurfaces = append(credSuffixSurfaces, fmt.Sprintf("%s (%s)", d.ID, p))
+			}
+		}
+	}
+	if len(credSuffixSurfaces) > 0 {
+		addFinding("credential_suffix_api_decoy", StealthSeverityMedium,
+			"interactive API/labyrinth decoy path uses a /credentials suffix that triggers path-based honeypot heuristics",
+			credSuffixSurfaces)
+	}
+
+	// Per-exchange structural scans.
+	var (
+		unexpected5xx   []string
+		malformedJSON   []string
+		cursorHeaders   []string
+		uniformTS       []string
+		newestDate      time.Time
+		hasDynamicDate  bool
+		prefixSurfaces  = make(map[string]map[string]struct{})
+		totalHints      = make(map[string]map[string]struct{})
+		boilerplateSeen = make(map[string]map[string]struct{})
+	)
+	for _, d := range pol.Decoys {
+		if strings.Contains(d.Body, "{{persona_now_rfc3339}}") || strings.Contains(d.Body, "{{persona_latest_unix}}") {
+			hasDynamicDate = true
+		}
+	}
+
+	for _, ex := range bundle.Exchanges {
+		// Check 3: unexpected 5xx on captured decoy responses.
+		if ex.StatusCode >= 500 {
+			unexpected5xx = append(unexpected5xx, fmt.Sprintf("%s (%d)", ex.Surface, ex.StatusCode))
+		}
+		// Check 4: exposed x-next-cursor on JSON labyrinths.
+		if ex.DecoyType == "paginated_labyrinth" && ex.ResponseHeaders["x-next-cursor"] != "" {
+			cursorHeaders = append(cursorHeaders, ex.Surface)
+		}
+
+		// Check 5 & 6 & 7: JSON validity, identical totals, and uniform/out-of-order timestamps.
+		ct := strings.ToLower(ex.ResponseHeaders["content-type"])
+		if strings.Contains(ct, "json") && strings.TrimSpace(ex.ResponseBody) != "" {
+			var parsed any
+			if err := json.Unmarshal([]byte(ex.ResponseBody), &parsed); err != nil {
+				malformedJSON = append(malformedJSON, ex.Surface)
+			} else if obj, ok := parsed.(map[string]any); ok {
+				if ex.DecoyType == "paginated_labyrinth" {
+					for _, k := range []string{"total_hint", "total"} {
+						if num, ok := obj[k].(float64); ok && num > 50 {
+							key := fmt.Sprintf("%s=%d", k, int64(num))
+							addSetEntry(totalHints, key, ex.Surface)
+						}
+					}
+				}
+				if items, ok := obj["items"].([]any); ok && len(items) >= 5 {
+					if reason := checkItemTimestamps(items); reason != "" {
+						uniformTS = append(uniformTS, fmt.Sprintf("%s (%s)", ex.Surface, reason))
+					}
+				}
+			}
+		}
+
+		// Check 8: token prefix concentration across distinct decoys.
+		decoyRoot, _, _ := strings.Cut(ex.Surface, ":")
+		for _, m := range stealthTokenPrefixRe.FindAllStringSubmatch(ex.ResponseBody, 16) {
+			pfx := m[1]
+			if pfx == "req_" || pfx == "rec_" || pfx == "spec_" || pfx == "rot_" {
+				continue
+			}
+			addSetEntry(prefixSurfaces, pfx, decoyRoot)
+		}
+
+		// Check 9: newest static ISO date across responses.
+		for _, m := range stealthISOStampRe.FindAllStringSubmatch(ex.ResponseBody, 32) {
+			if dt, parseErr := time.Parse("2006-01-02", m[1]); parseErr == nil && !dt.After(now.Add(48*time.Hour)) {
+				if dt.After(newestDate) {
+					newestDate = dt
+				}
+			}
+		}
+
+		// Check 10: repeated normalized boilerplate prose sentences across distinct decoys.
+		for line := range strings.SplitSeq(ex.ResponseBody, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if len(trimmed) < 40 || strings.ContainsAny(trimmed, "{}[]<>=") {
+				continue
+			}
+			if len(strings.Fields(trimmed)) <= 7 {
+				continue
+			}
+			norm := stealthURLNormRe.ReplaceAllString(trimmed, "<url>")
+			norm = stealthDigitNormRe.ReplaceAllString(norm, "N")
+			if len(norm) > 100 {
+				norm = norm[:100]
+			}
+			addSetEntry(boilerplateSeen, norm, decoyRoot)
+		}
+	}
+
+	if len(unexpected5xx) > 0 {
+		addFinding("unexpected_5xx", StealthSeverityHigh,
+			fmt.Sprintf("%d decoy surface(s) returned 5xx", len(unexpected5xx)),
+			unexpected5xx)
+	}
+	if len(malformedJSON) > 0 {
+		addFinding("malformed_json", StealthSeverityHigh,
+			fmt.Sprintf("%d application/json decoy surface(s) returned invalid JSON", len(malformedJSON)),
+			malformedJSON)
+	}
+	if len(cursorHeaders) > 0 {
+		addFinding("cursor_header_exposed", StealthSeverityMedium,
+			"JSON paginated_labyrinth emitted x-next-cursor (set labyrinth.omit_cursor_header: true)",
+			cursorHeaders)
+	}
+	if len(uniformTS) > 0 {
+		addFinding("uniform_timestamps", StealthSeverityMedium,
+			"list timestamps have uniform step intervals or mixed ordering",
+			uniformTS)
+	}
+
+	// Shared total_hint / total across >= 3 distinct labyrinth surfaces.
+	for totalKey, surfs := range totalHints {
+		if len(surfs) >= 3 {
+			addFinding("identical_labyrinth_totals", StealthSeverityMedium,
+				fmt.Sprintf("%d labyrinth surfaces share identical %s", len(surfs), totalKey),
+				mapKeysSorted(surfs))
+		}
+	}
+
+	// Shared token prefix across >= 4 distinct decoys representing >75% of all prefixed decoys.
+	allPrefixedDecoys := make(map[string]struct{})
+	topPrefix, topCount := "", 0
+	for pfx, surfs := range prefixSurfaces {
+		for s := range surfs {
+			allPrefixedDecoys[s] = struct{}{}
+		}
+		if len(surfs) > topCount || (len(surfs) == topCount && pfx < topPrefix) {
+			topPrefix = pfx
+			topCount = len(surfs)
+		}
+	}
+	if topCount >= 4 && len(allPrefixedDecoys) > 0 && topCount*4 > len(allPrefixedDecoys)*3 {
+		addFinding("shared_token_prefix", StealthSeverityMedium,
+			fmt.Sprintf("token prefix %q appears across %d/%d prefixed decoy surfaces", topPrefix, topCount, len(allPrefixedDecoys)),
+			mapKeysSorted(prefixSurfaces[topPrefix]))
+	}
+
+	// Stale newest date when static dates exist and no dynamic persona_now dates are used.
+	if !newestDate.IsZero() && !hasDynamicDate {
+		ageDays := int(now.Sub(newestDate).Hours() / 24)
+		if ageDays > maxStaleDays {
+			addFinding("stale_newest_date", StealthSeverityMedium,
+				fmt.Sprintf("newest hardcoded date across decoys is %s (%d days old, threshold %dd); consider {{persona_now_rfc3339}}",
+					newestDate.Format("2006-01-02"), ageDays, maxStaleDays),
+				nil)
+		}
+	}
+
+	// Repeated boilerplate prose across >= 4 distinct decoy surfaces.
+	var repeatedSentences []string
+	for sentence, surfs := range boilerplateSeen {
+		if len(surfs) >= 4 {
+			repeatedSentences = append(repeatedSentences, fmt.Sprintf("%dx %q", len(surfs), sentence))
+		}
+	}
+	if len(repeatedSentences) > 0 {
+		addFinding("repeated_boilerplate_sentence", StealthSeverityLow,
+			fmt.Sprintf("%d prose sentence(s) repeat across 4+ distinct decoy surfaces", len(repeatedSentences)),
+			repeatedSentences)
+	}
+
+	rep.PassedChecks = rep.TotalChecks - len(failedChecks)
+	return rep, nil
+}
+
+func checkItemTimestamps(items []any) string {
+	tsKeys := []string{"shared_at", "created_at", "updated_at", "timestamp", "date", "time", "at"}
+	var stamps []int64
+	chosenKey := ""
+	for _, raw := range items {
+		m, ok := raw.(map[string]any)
+		if !ok {
+			continue
+		}
+		if chosenKey == "" {
+			for _, k := range tsKeys {
+				if s, ok := m[k].(string); ok && len(s) >= 16 {
+					chosenKey = k
+					break
+				}
+			}
+		}
+		if chosenKey == "" {
+			return ""
+		}
+		rawStr, ok := m[chosenKey].(string)
+		if !ok {
+			continue
+		}
+		if parsed, ok := parseFlexibleISO(rawStr); ok {
+			stamps = append(stamps, parsed.Unix())
+		}
+	}
+	if len(stamps) < 5 {
+		return ""
+	}
+	deltas := make(map[int64]struct{}, len(stamps)-1)
+	hasPos, hasNeg := false, false
+	for i := 1; i < len(stamps); i++ {
+		d := stamps[i-1] - stamps[i]
+		deltas[d] = struct{}{}
+		if d > 0 {
+			hasPos = true
+		} else if d < 0 {
+			hasNeg = true
+		}
+	}
+	if hasPos && hasNeg {
+		return "non-monotonic order"
+	}
+	if len(deltas) <= 2 {
+		return "evenly spaced intervals"
+	}
+	return ""
+}
+
+func parseFlexibleISO(raw string) (time.Time, bool) {
+	for _, layout := range []string{time.RFC3339, "2006-01-02T15:04Z", "2006-01-02 15:04:05", "2006-01-02"} {
+		if t, err := time.Parse(layout, strings.TrimSpace(raw)); err == nil {
+			return t, true
+		}
+	}
+	return time.Time{}, false
+}
+
+func addSetEntry(m map[string]map[string]struct{}, key, val string) {
+	s, ok := m[key]
+	if !ok {
+		s = make(map[string]struct{})
+		m[key] = s
+	}
+	s[val] = struct{}{}
+}
+
+func mapKeysSorted(m map[string]struct{}) []string {
+	out := make([]string, 0, len(m))
+	for k := range m {
+		out = append(out, k)
+	}
+	slices.Sort(out)
+	return out
+}

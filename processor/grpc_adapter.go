@@ -3,6 +3,8 @@ package processor
 import (
 	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -131,6 +133,7 @@ func (s *Server) handleRequestHeaders(
 	reqHdrs *extprocv3.HttpHeaders,
 ) (bool, error) {
 	rc.Headers, rc.DuplicateUserAgent, rc.DuplicateOriginVerify, rc.SyntheticAuthHeaderValues, rc.SyntheticAuthHeaderOverflow, rc.DuplicateHeaders, rc.ConnectionHeaders = headerMapWithShadowMeta(reqHdrs.GetHeaders(), s.originVerifyHeader, s.shadowTrackedHeaders, s.shadowTrackedMaxLen)
+	rc.HeaderOrderFingerprint = computeHeaderOrderFingerprint(reqHdrs.GetHeaders())
 	// More lines than names means some header was repeated; only then pay for the second pass.
 	if len(reqHdrs.GetHeaders().GetHeaders()) > len(rc.Headers) {
 		rc.RepeatedHeaderLines = repeatedHeaderLines(reqHdrs.GetHeaders())
@@ -419,6 +422,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.SSRFScanTruncated = false
 	rc.SSRFReason = ""
 	rc.SSRFTarget = ""
+	rc.SSRFCampaign = ""
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		parsed := parseInspectableBody(rc.Headers["content-type"], rc.RawBody)
 		rc.BodyMap = parsed.fields
@@ -448,6 +452,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				rc.SSRFObserveOnly = ssrf.observeOnly
 				rc.SSRFReason = ssrf.reason
 				rc.SSRFTarget = ssrf.target
+				rc.SSRFCampaign = ssrf.campaign
 			}
 		}
 	}
@@ -972,6 +977,44 @@ func (s *Server) immediateResponse(
 			},
 		},
 	}
+}
+
+// computeHeaderOrderFingerprint hashes the arrival order of stable HTTP header names
+// (excluding pseudo-headers, Envoy/proxy headers, and per-request variable headers) into an
+// 8-hex digest so HTTP client libraries can be distinguished even when User-Agent is spoofed.
+func computeHeaderOrderFingerprint(hm *corev3.HeaderMap) string {
+	if hm == nil {
+		return ""
+	}
+	hdrs := hm.GetHeaders()
+	if len(hdrs) == 0 {
+		return ""
+	}
+	var sb strings.Builder
+	count := 0
+	for _, h := range hdrs {
+		k := strings.ToLower(strings.TrimSpace(h.GetKey()))
+		if k == "" || strings.HasPrefix(k, ":") ||
+			strings.HasPrefix(k, "x-envoy-") ||
+			strings.HasPrefix(k, "x-forwarded-") ||
+			strings.HasPrefix(k, "content-") ||
+			k == "authorization" || k == "cookie" || k == "via" || k == "referer" {
+			continue
+		}
+		if count > 0 {
+			sb.WriteByte('|')
+		}
+		sb.WriteString(k)
+		count++
+		if count >= 32 {
+			break
+		}
+	}
+	if count == 0 {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(sb.String()))
+	return hex.EncodeToString(sum[:4])
 }
 
 func headerMap(hm *corev3.HeaderMap) map[string]string {

@@ -173,6 +173,18 @@ type CDNFormProofConfig struct {
 	ViewerScheme              string `json:"viewer_scheme"`
 }
 
+// CryptoPuzzleConfig configures a stateless, O(1) compute-asymmetric decoy trap
+// ("padding_oracle" AES-128-CBC tickets or "timed_share" minute-truncated MD5 archive links).
+type CryptoPuzzleConfig struct {
+	Kind        string `json:"kind,omitempty"`
+	VerifyPath  string `json:"verify_path,omitempty"`
+	NextURL     string `json:"next_url,omitempty"`
+	TokenPrefix string `json:"token_prefix,omitempty"`
+	FilePrefix  string `json:"file_prefix,omitempty"`
+	PageSize    int    `json:"page_size,omitempty"`
+	MaxPages    int    `json:"max_pages,omitempty"`
+}
+
 // DecoySpec configures an extensible decoy endpoint without writing Go code.
 type DecoySpec struct {
 	ID                   string                    `json:"id"`
@@ -213,6 +225,7 @@ type DecoySpec struct {
 	SyntheticRegistry    *SyntheticRegistryConfig  `json:"synthetic_registry,omitempty"`
 	IntentProbe          *IntentProbeConfig        `json:"intent_probe"`
 	ShibbolethTripwire   *ShibbolethTripwireConfig `json:"shibboleth_tripwire,omitempty"`
+	CryptoPuzzle         *CryptoPuzzleConfig       `json:"crypto_puzzle,omitempty"`
 }
 
 // ProtectedWriteSpec configures a protected state-changing route inspected by ext_proc.

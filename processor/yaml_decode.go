@@ -81,6 +81,15 @@ var (
 		"next_url":        {},
 		"token_prefix":    {},
 	}
+	allowedCryptoPuzzleKeys = map[string]struct{}{
+		"kind":         {},
+		"verify_path":  {},
+		"next_url":     {},
+		"token_prefix": {},
+		"file_prefix":  {},
+		"page_size":    {},
+		"max_pages":    {},
+	}
 	allowedLabyrinthKeys = map[string]struct{}{
 		"format":                       {},
 		"hop_paths":                    {},
@@ -387,6 +396,7 @@ var (
 		"synthetic_registry":     {},
 		"intent_probe":           {},
 		"shibboleth_tripwire":    {},
+		"crypto_puzzle":          {},
 	}
 )
 
@@ -1226,6 +1236,21 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				for gk, gval := range gateFields {
 					if string(bytes.TrimSpace(gval)) == "null" {
 						return fmt.Errorf("%s decoys[%d].near_miss_gate.%s must not be null", scope, i, gk)
+					}
+				}
+				continue
+			}
+			if k == "crypto_puzzle" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].crypto_puzzle must be an object, not null", scope, i)
+				}
+				pzlFields, err := validateExactKeys(rawVal, allowedCryptoPuzzleKeys, fmt.Sprintf("%s decoys[%d].crypto_puzzle", scope, i))
+				if err != nil {
+					return err
+				}
+				for pk, pval := range pzlFields {
+					if string(bytes.TrimSpace(pval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].crypto_puzzle.%s must not be null", scope, i, pk)
 					}
 				}
 				continue

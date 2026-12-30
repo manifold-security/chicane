@@ -56,6 +56,8 @@ func decoyTrapClasses(d DecoySpec) []string {
 		return classes
 	case "near_miss_gate":
 		return []string{trapClassReason}
+	case "crypto_puzzle_trap":
+		return []string{trapClassReason, trapClassAct}
 	case "stateful_shadow_crud", "paginated_labyrinth":
 		return []string{trapClassRemember}
 	case "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap":

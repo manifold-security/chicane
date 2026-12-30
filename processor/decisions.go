@@ -659,7 +659,7 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 			s.srv.incDecisionEnforced()
 			return Decision{Kind: DecisionContinue}
 		}
-		if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate {
+		if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isCryptoPuzzlePath(rc.Path) {
 			s.srv.incDecisionEnforced()
 			return Decision{Kind: DecisionContinue}
 		}
