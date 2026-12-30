@@ -118,7 +118,6 @@ type RequestContext struct {
 	EntityShadowAudited         bool
 	DeceptionResponse           bool
 	PersonaRequestID            string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
-	PersonaReqSeq               int64  // per-request monotonic increment shared across {{persona_req_count}} expansions on the same request
 	NearMissGatePending         bool
 	NearMissGateDecoyIdx        int
 	SyntheticAuthPending        bool

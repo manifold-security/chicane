@@ -560,7 +560,6 @@ type Server struct {
 	intentProbeBaits         *ttlCache[string, struct{}]
 	canaryTokens             *ttlCache[string, canaryTokenOwner]
 	hasCanaryTokens          atomic.Bool
-	personaReqCounter        atomic.Int64
 	canaryCredBackoffUntil   atomic.Int64
 	canaryReplayBackoffUntil atomic.Int64
 	canaryIPTaint            *canaryIPTaintStore

@@ -583,12 +583,17 @@ routing:
 	must.NoError(err)
 	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
 	t.Cleanup(func() { _ = srv.Close() })
+	srvReplica := NewServer(pol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srvReplica.Close() })
 
-	// 1. Time-based deterministic persona ticking across replicas (rc == nil).
+	// 1. Replica-independent deterministic persona ticking across time and replicas.
 	t1 := time.Date(2026, 12, 30, 12, 0, 0, 0, time.UTC)
 	t2 := t1.Add(45 * time.Second)
 	p1 := srv.personaForSeedAt("seed-tick", t1, "req-1")
-	p2 := srv.personaForSeedAt("seed-tick", t2, "req-2")
+	p1Replica := srvReplica.personaForSeedAt("seed-tick", t1, "req-1b")
+	p2 := srvReplica.personaForSeedAt("seed-tick", t2, "req-2")
+	is.Equal(p1.UptimeSec, p1Replica.UptimeSec)
+	is.Equal(p1.ReqCount, p1Replica.ReqCount)
 	u1, err := strconv.ParseInt(p1.UptimeSec, 10, 64)
 	must.NoError(err)
 	u2, err := strconv.ParseInt(p2.UptimeSec, 10, 64)
@@ -600,39 +605,40 @@ routing:
 	is.Equal(int64(45), u2-u1)
 	is.Greater(r2, r1)
 
-	// 2. Same RequestContext yields identical ReqCount across repeated personaForCaller calls.
-	rcSame := &RequestContext{
-		SessionHash:      "sess-stable",
-		HeaderReceivedAt: t1,
-	}
-	psA := srv.personaForCaller(rcSame)
-	psB := srv.personaForCaller(rcSame)
-	is.Equal(psA.UptimeSec, psB.UptimeSec)
-	is.Equal(psA.ReqCount, psB.ReqCount)
+	// 2. Uptime and request count remain continuous across Monday 00:00 UTC Git rotation.
+	sunBefore := time.Date(2026, 12, 27, 23, 59, 58, 0, time.UTC)
+	monAfter := time.Date(2026, 12, 28, 0, 0, 2, 0, time.UTC)
+	pSun := srv.personaForSeedAt("seed-monday", sunBefore, "req-sun")
+	pMon := srvReplica.personaForSeedAt("seed-monday", monAfter, "req-mon")
+	uSun, err := strconv.ParseInt(pSun.UptimeSec, 10, 64)
+	must.NoError(err)
+	uMon, err := strconv.ParseInt(pMon.UptimeSec, 10, 64)
+	must.NoError(err)
+	rSun, err := strconv.ParseInt(pSun.ReqCount, 10, 64)
+	must.NoError(err)
+	rMon, err := strconv.ParseInt(pMon.ReqCount, 10, 64)
+	must.NoError(err)
+	is.Equal(int64(4), uMon-uSun)
+	is.Greater(rMon, rSun)
 
-	// 3. Consecutive GET /api/health calls return valid JSON with strictly advancing requests_served.
-	fetchHealth := func() map[string]any {
-		rc, dec := srv.EvaluateHTTPHeadersWithOptions(
-			http.MethodGet,
-			"/api/health",
-			map[string]string{"user-agent": "curl/8.7.1"},
-			true,
-			HTTPRequestOptions{ClientIP: "198.51.100.91", ClientIPResolved: true},
-		)
-		must.Equal(HTTPActionImmediate, dec.Action)
-		must.NotNil(dec.Immediate)
-		is.Equal(http.StatusOK, dec.Immediate.StatusCode)
-		is.False(rc.HasEnforcedCanaryIPTaint())
-		is.NotContains(string(dec.Immediate.Body), "{{persona_")
-		var parsed map[string]any
-		must.NoError(json.Unmarshal(dec.Immediate.Body, &parsed))
-		return parsed
-	}
-	h1 := fetchHealth()
-	h2 := fetchHealth()
+	// 3. GET /api/health returns valid observe-only JSON with live numeric uptime and request counters.
+	rcHealth, decHealth := srv.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/api/health",
+		map[string]string{"user-agent": "curl/8.7.1"},
+		true,
+		HTTPRequestOptions{ClientIP: "198.51.100.91", ClientIPResolved: true},
+	)
+	must.Equal(HTTPActionImmediate, decHealth.Action)
+	must.NotNil(decHealth.Immediate)
+	is.Equal(http.StatusOK, decHealth.Immediate.StatusCode)
+	is.False(rcHealth.HasEnforcedCanaryIPTaint())
+	is.NotContains(string(decHealth.Immediate.Body), "{{persona_")
+	var h1 map[string]any
+	must.NoError(json.Unmarshal(decHealth.Immediate.Body, &h1))
 	is.Equal("ok", h1["status"])
-	is.Greater(h1["uptime_seconds"].(float64), float64(60))
-	is.Greater(h2["requests_served"].(float64), h1["requests_served"].(float64))
+	is.GreaterOrEqual(h1["uptime_seconds"].(float64), float64(60))
+	is.Greater(h1["requests_served"].(float64), float64(100))
 
 	// 4. Expanded realism endpoints (/version, /metrics, /nginx_status, /CHANGELOG.md) all render cleanly.
 	for _, tc := range []struct {

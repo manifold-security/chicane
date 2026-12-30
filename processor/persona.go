@@ -174,13 +174,19 @@ func (s *Server) personaForSeedAtContext(rc *RequestContext, seed string, now ti
 	initialDays := 14 + (parseHex16(parentTag[48:52]) % 32)
 	latestTS := weekAnchor.Add(-(time.Duration(latestHours)*time.Hour + time.Duration(latestMins)*time.Minute)).Unix()
 	initialTS := weekAnchor.Add(-time.Duration(initialDays) * 24 * time.Hour).Unix()
-	bootDays := int64(3 + (parseHex16(commitTag[40:44]) % 25))
-	bootSecsOffset := int64(parseHex16(commitTag[44:48]) % 86400)
-	bootTime := weekAnchor.Add(-(time.Duration(bootDays)*24*time.Hour + time.Duration(bootSecsOffset)*time.Second))
-	uptimeSec := max(int64(nowUTC.Sub(bootTime).Seconds()), 60)
-	rateTenths := int64(4 + (parseHex16(commitTag[48:52]) % 16))
-	reqBase := (uptimeSec*rateTenths)/10 + int64(1000+(parseHex16(commitTag[52:56])%9000))
-	reqCount := reqBase + s.ensurePersonaReqSeq(rc)
+	// Derive uptime and request count from a stable, replica-independent persona lifecycle
+	// (28-42 day rolling cycle) rather than weekly Git rotation or per-Server local counters so
+	// scrapes stay continuous across Mondays and monotonic across replica switches/restarts.
+	cycleLen := int64(28*86400) + int64(parseHex16(tag[12:16])%(14*86400))
+	phase := int64(parseHex16(tag[16:20]))*60 + int64(parseHex16(tag[20:24])%60)
+	rawMod := (nowUTC.Unix() + phase) % cycleLen
+	if rawMod < 0 {
+		rawMod += cycleLen
+	}
+	uptimeSec := rawMod + 60
+	ratePerSec := int64(2 + (parseHex16(tag[24:28]) % 15))
+	subSecReqs := (int64(nowUTC.Nanosecond()) * ratePerSec) / int64(time.Second)
+	reqCount := uptimeSec*ratePerSec + subSecReqs
 	p := decoyPersona{
 		CommitSHA:       commitTag[:40],
 		ParentCommitSHA: parentTag[:40],
@@ -266,16 +272,6 @@ func personaEnvTier(hosts []string, policyName string) string {
 		return tier
 	}
 	return "prd"
-}
-
-func (s *Server) ensurePersonaReqSeq(rc *RequestContext) int64 {
-	if s == nil || rc == nil {
-		return 0
-	}
-	if rc.PersonaReqSeq <= 0 {
-		rc.PersonaReqSeq = s.personaReqCounter.Add(1)
-	}
-	return rc.PersonaReqSeq
 }
 
 func (s *Server) personaForSeed(seed string) decoyPersona {

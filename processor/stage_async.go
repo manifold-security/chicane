@@ -298,7 +298,7 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 	if rc.SessionSawWrite || (rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions) {
 		return true
 	}
-	if rc.ProtectedRoute != "" || rc.EntityHold || rc.SuspiciousPath || rc.UploadSuspicious || rc.SSRFSuspicious || rc.urlOverLimit {
+	if rc.ProtectedRoute != "" || rc.EntityHold || rc.SuspiciousPath || (rc.UploadSuspicious && !rc.UploadObserveOnly) || (rc.SSRFSuspicious && !rc.SSRFObserveOnly) || rc.urlOverLimit {
 		return true
 	}
 	if rc.CanaryTripped ||

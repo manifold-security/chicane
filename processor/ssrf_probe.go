@@ -829,15 +829,17 @@ func hasNonASCIIByte(s string) bool {
 // extractOOBCallbackFromText performs a bounded, linear suffix-anchored scan for both
 // scheme-bearing URLs and bare OOB/OAST callback hostnames (e.g. Interactsh, Burp Collaborator,
 // dnslog, ceye) embedded inside free-form query strings or HTTP header values. Bare root domains
-// without a valid subdomain label and parent-domain collisions (e.g. a.oast.pro.example.com) are
-// ignored. Campaign-bearing Interactsh hits take precedence over non-campaign matches.
-func extractOOBCallbackFromText(raw string) ssrfProbeInfo {
+// without a valid subdomain label, parent-domain collisions (e.g. a.oast.pro.example.com), and
+// truncated boundary matches whose terminator fell past the scan cutoff are ignored.
+// Campaign-bearing Interactsh hits take precedence over non-campaign matches.
+func extractOOBCallbackFromText(raw string, truncated bool) ssrfProbeInfo {
 	if len(raw) < 8 {
 		return ssrfProbeInfo{}
 	}
 	s := raw
 	if len(s) > maxSSRFValueLen {
 		s = s[:maxSSRFValueLen]
+		truncated = true
 	}
 	if hasNonASCIIByte(s) {
 		s = unicodeDotReplacer.Replace(s)
@@ -857,6 +859,13 @@ func extractOOBCallbackFromText(raw string) ssrfProbeInfo {
 			matchStart := pos + rel
 			matchEnd := matchStart + len(suffix)
 			pos = matchEnd
+
+			// When the input was truncated at maxSSRFValueLen and no post-suffix terminator
+			// byte was inspected, reject the boundary match rather than falsely accepting a
+			// cut-off parent domain such as "probe.oast.pro|.example.com".
+			if truncated && (matchEnd >= len(low) || (matchEnd == len(low)-1 && low[matchEnd] == '.')) {
+				continue
+			}
 
 			// Enforce right boundary so ".oast.pro" never matches ".oast.proxy.com" or
 			// "sub.oast.pro.example.com", while permitting a trailing DNS root dot.
@@ -919,15 +928,14 @@ func extractOOBCallbackDecoded(raw string, plusAsSpace bool) ssrfProbeInfo {
 		return ssrfProbeInfo{}
 	}
 	cur := raw
+	truncated := false
 	if len(cur) > maxSSRFValueLen {
 		cur = cur[:maxSSRFValueLen]
+		truncated = true
 	}
-	// Build up to 2 percent-decoded layers and inspect from most-decoded back to raw so encoded
-	// URL delimiters (e.g. %2F before a hostname in http%3A%2F%2Fprobe.oastify.com) never bleed
-	// hex characters into the extracted subdomain label.
-	var layers [3]string
-	n := 1
-	layers[0] = cur
+	// Decode up to 2 layers and match only against the final decoded view so encoded hostname
+	// continuations (e.g. probe.oast.pro%2Eexample.com) cannot bypass right-boundary checks
+	// via raw fallback, while malformed '%' escapes stay intact via lenientPercentDecode.
 	for range 2 {
 		decoded, changed := lenientPercentDecode(cur, plusAsSpace)
 		if !changed {
@@ -936,22 +944,10 @@ func extractOOBCallbackDecoded(raw string, plusAsSpace bool) ssrfProbeInfo {
 		cur = decoded
 		if len(cur) > maxSSRFValueLen {
 			cur = cur[:maxSSRFValueLen]
-		}
-		layers[n] = cur
-		n++
-	}
-	var best ssrfProbeInfo
-	for i := n - 1; i >= 0; i-- {
-		if cand := extractOOBCallbackFromText(layers[i]); cand.suspicious {
-			if cand.campaign != "" {
-				return cand
-			}
-			if !best.suspicious {
-				best = cand
-			}
+			truncated = true
 		}
 	}
-	return best
+	return extractOOBCallbackFromText(cur, truncated)
 }
 
 // inspectQueryAndHeadersForOOB scans the request query string and eligible non-Host HTTP headers
@@ -1001,8 +997,11 @@ func inspectQueryAndHeadersForOOB(rawPath string, headers map[string]string, rep
 			(skipOrigin != "" && lowKey == skipOrigin) {
 			continue
 		}
-		scanned++
 		if primary, ok := headers[k]; ok && len(primary) >= 8 {
+			if scanned >= maxOOBHeaderCount {
+				break
+			}
+			scanned++
 			if cand := extractOOBCallbackDecoded(primary, false); cand.suspicious {
 				cand.surface = "header"
 				if cand.campaign != "" {
@@ -1016,9 +1015,13 @@ func inspectQueryAndHeadersForOOB(rawPath string, headers map[string]string, rep
 		if lines := repeated[k]; len(lines) > 0 {
 			primary := headers[k]
 			for _, line := range lines {
+				if scanned >= maxOOBHeaderCount {
+					break
+				}
 				if line == primary || len(line) < 8 {
 					continue
 				}
+				scanned++
 				if cand := extractOOBCallbackDecoded(line, false); cand.suspicious {
 					cand.surface = "header"
 					if cand.campaign != "" {
@@ -1065,12 +1068,12 @@ func (s *SSRFProbeStage) OnRequestHeaders(rc *RequestContext) Decision {
 	rc.SSRFCampaign = info.campaign
 	rc.SSRFSurface = info.surface
 	rc.ssrfHeaderRecorded = true
-	s.emitObservedHeaderOOB(rc)
+	s.emitObservedHeaderOOB(rc, info)
 	return Decision{Kind: DecisionContinue}
 }
 
-func (s *SSRFProbeStage) emitObservedHeaderOOB(rc *RequestContext) {
-	reason := rc.SSRFReason
+func (s *SSRFProbeStage) emitObservedHeaderOOB(rc *RequestContext, info ssrfProbeInfo) {
+	reason := info.reason
 	if reason == "" {
 		reason = "oob_callback"
 	}
@@ -1081,16 +1084,16 @@ func (s *SSRFProbeStage) emitObservedHeaderOOB(rc *RequestContext) {
 	s.srv.publishCanaryIPTaint(rc, "ssrf_probe_observed:"+reason)
 	attrs := []slog.Attr{
 		slog.String("defense.ssrf_reason", reason),
-		slog.String("defense.ssrf_target", rc.SSRFTarget),
+		slog.String("defense.ssrf_target", info.target),
 		slog.Bool("defense.ssrf_observe_only", true),
 		slog.Bool("defense.ssrf_scan_truncated", false),
 		slog.Bool("defense.ssrf_streamed_tracked", false),
 	}
-	if rc.SSRFSurface != "" {
-		attrs = append(attrs, slog.String("defense.ssrf_surface", rc.SSRFSurface))
+	if info.surface != "" {
+		attrs = append(attrs, slog.String("defense.ssrf_surface", info.surface))
 	}
-	if rc.SSRFCampaign != "" {
-		attrs = append(attrs, slog.String("defense.ssrf_campaign", rc.SSRFCampaign))
+	if info.campaign != "" {
+		attrs = append(attrs, slog.String("defense.ssrf_campaign", info.campaign))
 	}
 	s.srv.logTelemetry(rc, "ssrf_probe_detected", attrs...)
 }
@@ -1115,16 +1118,21 @@ func (s *SSRFProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Decis
 	}
 	if rc.ssrfHeaderDeferred {
 		rc.ssrfHeaderDeferred = false
-		if !rc.SSRFSuspicious || (rc.SSRFObserveOnly && rc.SSRFCampaign == "") {
-			hdrInfo := inspectQueryAndHeadersForOOB(rc.RawPath, rc.Headers, rc.RepeatedHeaderLines, s.srv.originVerifyHeader)
-			if hdrInfo.suspicious && (!rc.SSRFSuspicious || (rc.SSRFObserveOnly && rc.SSRFCampaign == "" && hdrInfo.campaign != "")) {
+		hdrInfo := inspectQueryAndHeadersForOOB(rc.RawPath, rc.Headers, rc.RepeatedHeaderLines, s.srv.originVerifyHeader)
+		if hdrInfo.suspicious {
+			if !rc.SSRFSuspicious {
 				rc.SSRFSuspicious = true
 				rc.SSRFObserveOnly = true
 				rc.SSRFReason = hdrInfo.reason
 				rc.SSRFTarget = hdrInfo.target
 				rc.SSRFCampaign = hdrInfo.campaign
 				rc.SSRFSurface = hdrInfo.surface
-				rc.ssrfBodyDetected = true
+				rc.ssrfHeaderRecorded = true
+				s.emitObservedHeaderOOB(rc, hdrInfo)
+			} else if !rc.SSRFObserveOnly || rc.SSRFReason != hdrInfo.reason || rc.SSRFTarget != hdrInfo.target {
+				// Emit the deferred observe-only header/query hit independently without
+				// overwriting the body detection fields needed for enforcement or telemetry.
+				s.emitObservedHeaderOOB(rc, hdrInfo)
 			}
 		}
 	}

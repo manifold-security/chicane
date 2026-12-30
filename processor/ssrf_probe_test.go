@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -656,6 +657,12 @@ routing:
 			headers: map[string]string{"user-agent": "curl/8.7.1"},
 			wantHit: false,
 		},
+		{
+			name:    "percent-encoded parent-domain continuation rejected",
+			path:    "/search?a=probe.oast.pro%2Eexample.com",
+			headers: map[string]string{"user-agent": "curl/8.7.1"},
+			wantHit: false,
+		},
 	}
 
 	for i, tc := range cases {
@@ -754,4 +761,50 @@ routing:
 	is.True(rcScan.ScannerAllowlisted)
 	is.False(rcScan.SSRFSuspicious)
 	is.Equal(0, signalMetricCount(t, srvScanner, "ssrf_probe"))
+
+	// 6. Observe-only header/query OOB hit must NOT make a clean GET eligible for enforcing async eval.
+	srvAsyncCheck := NewServer(pol, nil, Options{Mode: ModeBlock})
+	t.Cleanup(func() { _ = srvAsyncCheck.Close() })
+	rcObsOnly, _ := srvAsyncCheck.EvaluateHTTPHeadersWithOptions(
+		http.MethodGet,
+		"/search?cb="+oastHost,
+		map[string]string{"user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"},
+		true,
+		HTTPRequestOptions{ClientIP: "198.51.100.84", ClientIPResolved: true},
+	)
+	is.True(rcObsOnly.SSRFSuspicious)
+	is.True(rcObsOnly.SSRFObserveOnly)
+	is.False(hasAsyncEvalSignal(rcObsOnly, 0))
+
+	// 7. Truncation right at suffix end rejects unverified boundary (e.g. probe.oast.pro|.example.com).
+	const boundaryHost = "probe.oast.pro"
+	padLen := maxSSRFValueLen - len("a=") - len(boundaryHost)
+	truncQuery := "a=" + strings.Repeat("x", padLen) + boundaryHost + ".example.com"
+	is.False(extractOOBCallbackDecoded(truncQuery, true).suspicious)
+
+	// 8. Query OOB + distinct observe-only body probe (public_tunnel) both emit telemetry while metric stays 1.
+	srvDistinctBody := NewServer(pol, nil, Options{Mode: ModeBlock})
+	t.Cleanup(func() { _ = srvDistinctBody.Close() })
+	rcDist, decDist := srvDistinctBody.EvaluateHTTPHeadersWithOptions(
+		http.MethodPost,
+		"/api/webhooks/fetch?cb="+oastHost,
+		map[string]string{"cookie": "sid=distinct-body-oob", "content-type": "application/json", "user-agent": "curl/8.7.1"},
+		false,
+		HTTPRequestOptions{ClientIP: "198.51.100.85", ClientIPResolved: true},
+	)
+	must.True(decDist.BufferBody)
+	bodyDecDist := srvDistinctBody.EvaluateHTTPBody(rcDist, []byte(`{"url":"https://demo.ngrok-free.app/hook"}`), false)
+	is.Equal(HTTPActionContinue, bodyDecDist.Action)
+	is.Equal("public_tunnel", rcDist.SSRFReason)
+	is.Equal("body", rcDist.SSRFSurface)
+	is.True(rcDist.SSRFObserveOnly)
+	is.Equal(1, signalMetricCount(t, srvDistinctBody, "ssrf_probe"))
+
+	// 9. Repeated header lines share the maxOOBHeaderCount budget.
+	repeated := make([]string, maxOOBHeaderCount+5)
+	for i := range repeated {
+		repeated[i] = "benign-value-padding"
+	}
+	repeated[len(repeated)-1] = "late.oast.pro"
+	is.False(inspectQueryAndHeadersForOOB("/ok", map[string]string{"x-custom": "primary-benign-val"}, map[string][]string{"x-custom": repeated}, "").suspicious)
 }
