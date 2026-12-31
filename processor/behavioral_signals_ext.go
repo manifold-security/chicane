@@ -6,7 +6,6 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
-	"errors"
 	"hash/fnv"
 	"io"
 	"log/slog"
@@ -1641,7 +1640,7 @@ func isValidBareEmailDomain(domain string) bool {
 // probe local-part. URI schemes (e.g. mailto:), display names, and prose strings are rejected.
 func isSyntheticFormEmailValue(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) < 5 || len(trimmed) > 254 || strings.ContainsAny(trimmed, " \t\r\n<>\"':") {
+	if len(trimmed) < 5 || len(trimmed) > 254 || strings.ContainsAny(trimmed, " \t\r\n<>\":") {
 		return false
 	}
 	local, domain, ok := strings.Cut(trimmed, "@")
@@ -1684,13 +1683,13 @@ func rawMultipartHasSyntheticFormEmail(contentType string, rawBody []byte) bool 
 		if pErr != nil {
 			break
 		}
-		if part.FileName() != "" {
+		if part.FormName() == "" || part.FileName() != "" {
 			_ = part.Close()
 			continue
 		}
 		val, rErr := io.ReadAll(io.LimitReader(part, maxMultipartEmailPartBytes+1))
 		_ = part.Close()
-		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+		if rErr != nil {
 			continue
 		}
 		if len(val) <= maxMultipartEmailPartBytes && isSyntheticFormEmailValue(string(val)) {
@@ -1958,10 +1957,13 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 		rc.webAttackHeaderDeferred = false
 		bodyMask |= classifyWebAttackClasses(rc.RawPath, rc.Headers["authorization"])
 	}
+	prevMulti := rc.MultiClassWebAttackFlagged
+	prevSynth := rc.SyntheticFormEmailFlagged
 	isWriteMethod := rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch
+	isReadOnlyGraphQL := rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyMask |= classifyWebAttackBodyMap(rc.BodyMap)
-		if !rc.syntheticFormEmailChecked && isWriteMethod && classifyGraphQLBody(rc.BodyMap) != graphqlReadOnly {
+		if !rc.syntheticFormEmailChecked && isWriteMethod && !isReadOnlyGraphQL {
 			rc.syntheticFormEmailChecked = true
 			if bodyMapHasSyntheticFormEmail(rc.BodyMap) {
 				s.srv.applySyntheticFormEmail(rc, true)
@@ -1989,5 +1991,8 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	}
 	if bodyMask != 0 || deferred {
 		s.srv.applyWebAttackClasses(rc, bodyMask)
+	}
+	if ((!prevMulti && rc.MultiClassWebAttackFlagged) || (!prevSynth && rc.SyntheticFormEmailFlagged)) && s.srv.asyncStage != nil {
+		s.srv.asyncStage.enqueueBodySignalFollowUp(rc)
 	}
 }

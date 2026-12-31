@@ -1115,12 +1115,23 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyFields = rc.BodyMap
 	}
-	r, matched := s.evalFirstMatchRules(rc, s.bodyRules, bodyFields, s.bodyUsesDecodedQuery, 0)
-	if !matched {
-		return Decision{Kind: DecisionContinue}
+	// Skip any rule ID that already matched during headers so a header-phase observe match
+	// never shadows a later body_fields rule and ModeObserve matches never replay side effects.
+	candidates := s.bodyRules
+	if rc.MatchedCELRuleID != "" {
+		filtered := make([]compiledCELRule, 0, len(s.bodyRules))
+		for _, cr := range s.bodyRules {
+			if cr.spec.ID != rc.MatchedCELRuleID {
+				filtered = append(filtered, cr)
+			}
+		}
+		if len(filtered) == 0 {
+			return Decision{Kind: DecisionContinue}
+		}
+		candidates = filtered
 	}
-	// Avoid double-recording an identical observe rule that already matched during headers.
-	if r.spec.Action == CELActionObserve && rc.MatchedCELRuleID == r.spec.ID && rc.MatchedCELAction == CELActionObserve {
+	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0)
+	if !matched {
 		return Decision{Kind: DecisionContinue}
 	}
 	return s.applyMatch(rc, r, true)

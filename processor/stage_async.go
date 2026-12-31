@@ -331,8 +331,7 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.PageReaderAttackFlagged ||
 		rc.CorrectedRetryFlagged ||
 		rc.CredentialNewIPFlagged ||
-		rc.MultiClassWebAttackFlagged ||
-		rc.SyntheticFormEmailFlagged ||
+		(rc.SessionCookieBound && (rc.MultiClassWebAttackFlagged || rc.SyntheticFormEmailFlagged)) ||
 		rc.DeclaredAssessment
 }
 
@@ -410,6 +409,23 @@ func (s *AsyncDecisionStage) enqueueErrorExplorationFollowUp(rc *RequestContext)
 	s.enqueue(rc, "err_explore:"+rc.SessionHash, true)
 }
 
+// enqueueBodySignalFollowUp dispatches a bounded, advisory-only follow-up evaluation when a
+// cookie-bound request newly flips a body-derived velocity signal (multi_class_web_attack or
+// synthetic_form_email) during OnRequestBody, ensuring Tier-2 receives the updated snapshot
+// without risking cookieless shared-NAT enforcement.
+func (s *AsyncDecisionStage) enqueueBodySignalFollowUp(rc *RequestContext) {
+	if s == nil || rc == nil || rc.SessionHash == "" || !rc.SessionCookieBound {
+		return
+	}
+	if !rc.MultiClassWebAttackFlagged && !rc.SyntheticFormEmailFlagged {
+		return
+	}
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+		return
+	}
+	s.enqueue(rc, "body_sig:"+rc.SessionHash, true)
+}
+
 func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advisoryOnly bool) {
 	// 1. Skip enqueueing when the circuit breaker is open during an upstream evaluator outage.
 	if s.breaker.State() == gobreaker.StateOpen {
@@ -428,7 +444,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	}
 	// A prior generic classification lacks the subsequent confirmed action evidence.
 	reservation := rc.SessionHash
-	if advisoryOnly && bucketKey != "" && (rc.Trajectory.Score > 0 || strings.HasPrefix(bucketKey, "err_explore:")) {
+	if advisoryOnly && bucketKey != "" && (rc.Trajectory.Score > 0 || strings.HasPrefix(bucketKey, "err_explore:") || strings.HasPrefix(bucketKey, "body_sig:")) {
 		reservation = bucketKey
 	}
 	tok, claimed := s.claimInFlightWithBucket(reservation, bucketKey, advisoryOnly)
@@ -460,6 +476,14 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	if advisoryOnly {
 		advIdentityCount = rc.IdentityBreadthCount
 		advASNCount = rc.ASNBreadthCount
+	}
+	var snapMultiClass, snapSynthEmail bool
+	var snapWebAttackCount, snapSynthEmailCount int
+	if rc.SessionCookieBound {
+		snapMultiClass = rc.MultiClassWebAttackFlagged
+		snapWebAttackCount = rc.WebAttackClassCount
+		snapSynthEmail = rc.SyntheticFormEmailFlagged
+		snapSynthEmailCount = rc.SyntheticFormEmailCount
 	}
 	host := normalizeHost(rc.Headers[":authority"])
 	if host == "" {
@@ -505,10 +529,10 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				ErrorExplorationFlagged:    rc.ErrorExplorationFlagged,
 				ErrorExplorationRetries:    rc.ErrorExplorationRetries,
 				ErrorExplorationRoutes:     rc.ErrorExplorationRoutes,
-				MultiClassWebAttackFlagged: rc.MultiClassWebAttackFlagged,
-				WebAttackClassCount:        rc.WebAttackClassCount,
-				SyntheticFormEmailFlagged:  rc.SyntheticFormEmailFlagged,
-				SyntheticFormEmailCount:    rc.SyntheticFormEmailCount,
+				MultiClassWebAttackFlagged: snapMultiClass,
+				WebAttackClassCount:        snapWebAttackCount,
+				SyntheticFormEmailFlagged:  snapSynthEmail,
+				SyntheticFormEmailCount:    snapSynthEmailCount,
 			},
 		}:
 			enqueued = true

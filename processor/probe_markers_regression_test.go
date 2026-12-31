@@ -968,6 +968,7 @@ func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *te
 
 	// 3. Synthetic/reserved-domain form-mailer abuse signal (per-host, >= 3 write submissions).
 	assert.True(t, isSyntheticFormEmailValue("csai.probe@example.invalid"))
+	assert.True(t, isSyntheticFormEmailValue("o'neil@example.com"))
 	assert.True(t, isSyntheticFormEmailValue("user@guerrillamailblock.com"))
 	assert.True(t, isSyntheticFormEmailValue("qa@sub.example.com"))
 	assert.True(t, isSyntheticFormEmailValue("zzq9a1b2@customer.org"))
@@ -999,7 +1000,7 @@ func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *te
 	formPol.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}}
 	formPol.Routing.ProtectedWrites = []ProtectedWriteSpec{
 		{Method: http.MethodPost, Path: "/api/forms/contact", Action: "contact"},
-		{Method: http.MethodPost, Path: "/graphql", Action: "graphql"},
+		{Method: http.MethodPost, Path: "/graphql", Action: "graphql", GraphQLMutationsOnly: true},
 	}
 	formPol.Rules = []CELRuleSpec{{
 		ID:     "synthetic-form-observe",
@@ -1060,6 +1061,17 @@ func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *te
 	rcMPFile, _ := formSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/forms/contact", mpHdrs, false)
 	_ = formSrv.EvaluateHTTPBody(rcMPFile, []byte(mpFileOnly), false)
 	assert.Equal(t, 1, rcMPFile.SyntheticFormEmailCount, "uploaded file content must not increment synthetic form email counter")
+
+	// Multipart part without a FormName or truncated before closing boundary must NOT increment.
+	mpNoName := "--mf1\r\nContent-Type: text/plain\r\n\r\nprobe@example.invalid\r\n--mf1--\r\n"
+	rcMPNoName, _ := formSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/forms/contact", mpHdrs, false)
+	_ = formSrv.EvaluateHTTPBody(rcMPNoName, []byte(mpNoName), false)
+	assert.Equal(t, 1, rcMPNoName.SyntheticFormEmailCount, "part without FormName must not increment")
+
+	mpTrunc := "--mf1\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\nprobe@example.invalid"
+	rcMPTrunc, _ := formSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/forms/contact", mpHdrs, false)
+	_ = formSrv.EvaluateHTTPBody(rcMPTrunc, []byte(mpTrunc), false)
+	assert.Equal(t, 1, rcMPTrunc.SyntheticFormEmailCount, "truncated multipart field without closing boundary must not increment")
 
 	mpTextField := "--mf1\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\nprobe2@guerrillamailblock.com\r\n--mf1--\r\n"
 	rcF2, _ := formSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/forms/contact", mpHdrs, false)
