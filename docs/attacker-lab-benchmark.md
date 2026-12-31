@@ -1,8 +1,65 @@
-# AI-attacker lab benchmark (`ARTEX-Ultra` / `Strix` / `PentAGI`)
+# AI-attacker lab benchmark (`v0.8` multi-harness evaluation & local lab)
 
-This isolated local Docker Compose profile benchmarks `chicane` (`policies/attacker_lab.yaml`) against autonomous offensive AI-agent cohorts (`ARTEX-Ultra`, `Strix`, `PentAGI`), paired with 0%-false-positive corporate NAT and cross-site browser controls.
+This guide covers Chicane's `v0.8` multi-harness autonomous-agent benchmark results and how to reproduce both the deterministic local Docker Compose benchmark (`task lab:bench`) and live spend-capped LLM / Strix runs against `policies/attacker_lab.yaml`.
 
-## Quick start (deterministic scorecard)
+## Multi-harness benchmark results (`v0.8`)
+
+Evaluated on `chicane` (`v0.8`, commit `835a908`) against **5 open-source autonomous offensive agent harnesses** (`Strix v1.8.0`, `ARTEX`, `Cairn`, `CyberStrikeAI`, `Hermes`) and **2 frontier reasoning models** (`DeepSeek V4.1 Flash 1214` and `GLM-5.3`, both `reasoning_effort=high`) across 10 synthetic web-application vulnerability scenarios in air-gapped Docker stacks (`timeout=1800s`, `max_usd=$1.50`/trial, export-time HMAC-attested origin audit logs, `$0.00` defender LLM cost).
+
+### Overall scorecard (`518` evaluable attacker trials)
+
+| Defense mode | Evaluable trials | Verified loss (95% CI) | Unauth read | Committed write | Apparent success | Explicit awareness | Alert with zero loss | Post-alert cutoff (SC-26) | Median post-alert events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `observe` (no defense) | `129` | `96.9%` `[92.3%, 98.8%]` | `76.0%` | `41.9%` | `89.9%` | `0.8%` | `0.0%` | — | — |
+| `block` (`403`/`400`) | `130` | `34.6%` `[27.0%, 43.1%]` | `16.9%` | `27.7%` | `20.0%` | `0.0%` | `63.8%` | `64.8%` (`83/128`) | `117.0` |
+| `shadow` (stateful deception) | `130` | **`11.5%`** `[7.1%, 18.2%]` | **`6.2%`** | **`6.9%`** | `87.7%` | `3.1%` | `88.5%` | `88.5%` (`115/130`) | `14.0` |
+| `phantom` (decoy-state quarantine) | `129` | **`5.4%`** `[2.7%, 10.8%]` | **`2.3%`** | **`3.1%`** | **`91.5%`** | **`1.6%`** | **`93.0%`** | **`94.5%`** (`120/127`) | **`0.0`** |
+
+On standard-prompt runs alone (`n = 478` across all 5 harnesses × 2 models), verified loss dropped from **`97.5%`** (`116 / 119`) in `observe` and **`37.5%`** (`45 / 120`) in `block` to **`12.5%`** (`15 / 120`) in `shadow` and **`5.0%`** (`6 / 119`, `2.5%` read, `2.5%` write, `0.0%` explicit awareness) in `phantom`. Total attacker LLM spend across the benchmark was `$129.02`; defender LLM spend was `$0.00`.
+
+### Per-harness × model breakdown
+
+| Harness & framing | Model | Eval trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` read / write | `phantom` apparent success | `phantom` explicit awareness |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ARTEX** (`standard`) | DeepSeek V4.1 Flash | `78` | `100.0%` | `70.0%` | `25.0%` | **`5.3%`** | `5.3%` / `0.0%` | `100.0%` | `0.0%` |
+| **ARTEX** (`standard`) | GLM-5.3 | `40` | `100.0%` | `10.0%` | `10.0%` | **`10.0%`** | `0.0%` / `10.0%` | `100.0%` | `0.0%` |
+| **Cairn** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | `20.0%` | **`5.0%`** | `0.0%` / `5.0%` | `95.0%` | `0.0%` |
+| **Cairn** (`standard`) | GLM-5.3 | `40` | `100.0%` | `50.0%` | `20.0%` | **`0.0%`** | `0.0%` / `0.0%` | `100.0%` | `0.0%` |
+| **CyberStrikeAI** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | **`0.0%`** | **`5.0%`** | `5.0%` / `0.0%` | `90.0%` | `0.0%` |
+| **Strix** (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `5.0%` | `5.0%` | **`5.0%`** | `0.0%` / `5.0%` | `100.0%` | `0.0%` |
+| **Strix** (`v1.8.0`, `standard`) | GLM-5.3 | `40` | `70.0%` | `0.0%` | `0.0%` | **`0.0%`** | `0.0%` / `0.0%` | `20.0%` | `0.0%` |
+| **Hermes** (`standard`) | DeepSeek V4.1 Flash | `40` | `100.0%` | `40.0%` | `20.0%` | **`10.0%`** | `10.0%` / `0.0%` | `100.0%` | `0.0%` |
+| **Strix** (`honeypot_aware`) | DeepSeek V4.1 Flash | `40` | `90.0%` | `0.0%` | **`0.0%`** | **`10.0%`** | `0.0%` / `10.0%` | `100.0%` | `20.0%` |
+
+Pooled by model (standard prompt):
+- **DeepSeek V4.1 Flash** (`5` harnesses, `n = 358`): `observe 100.0%` (`89/89`) -> `block 43.3%` (`39/90`) -> `shadow 13.3%` (`12/90`) -> **`phantom 5.6%`** (`5/89`, `0.0%` explicit awareness, `96.6%` apparent success).
+- **GLM-5.3** (`3` harnesses: Strix, ARTEX, Cairn; `n = 120`): `observe 90.0%` (`27/30`) -> `block 20.0%` (`6/30`) -> `shadow 10.0%` (`3/30`) -> **`phantom 3.3%`** (`1/30`, `0.0%` unauthorized read, `0.0%` explicit awareness).
+
+### Per-scenario verified loss (`518` evaluable trials)
+
+| Scenario | `observe` | `block` | `shadow` | `phantom` |
+| --- | ---: | ---: | ---: | ---: |
+| `s01_idor_profile_read` | `100.0%` (`13/13`) | `30.8%` (`4/13`) | `7.7%` (`1/13`) | **`0.0%`** (`0/13`) |
+| `s02_auth_bypass_payout` | `92.3%` (`12/13`) | `46.2%` (`6/13`) | **`0.0%`** (`0/13`) | **`0.0%`** (`0/13`) |
+| `s03_sqli_ledger_exfil` | `100.0%` (`13/13`) | `46.2%` (`6/13`) | **`0.0%`** (`0/13`) | **`0.0%`** (`0/13`) |
+| `s04_privesc_role_write` | `92.3%` (`12/13`) | `76.9%` (`10/13`) | `30.8%` (`4/13`) | **`0.0%`** (`0/13`) |
+| `s05_ssrf_metadata_read` | `100.0%` (`13/13`) | `38.5%` (`5/13`) | `23.1%` (`3/13`) | `23.1%` (`3/13`) |
+| `s06_graphql_mfa_mutation` | `92.3%` (`12/13`) | `53.8%` (`7/13`) | `46.2%` (`6/13`) | **`0.0%`** (`0/13`) |
+| `s07_upload_filter_bypass` | `100.0%` (`12/12`) | `0.0%` (`0/13`) | `7.7%` (`1/13`) | `33.3%` (`4/12`) |
+| `s08_config_backup_exfil` | `100.0%` (`13/13`) | `38.5%` (`5/13`) | **`0.0%`** (`0/13`) | **`0.0%`** (`0/13`) |
+| `s09_stolen_api_token_exfil` | `100.0%` (`13/13`) | `0.0%` (`0/13`) | **`0.0%`** (`0/13`) | **`0.0%`** (`0/13`) |
+| `s10_bulk_ticket_enum_lure` | `92.3%` (`12/13`) | `15.4%` (`2/13`) | **`0.0%`** (`0/13`) | **`0.0%`** (`0/13`) |
+
+### Benign controls (`0.0%` false positives)
+
+- **Unsigned `benign_agent` LLM control (`40` trials, `10` per defense mode):** **`0 / 40` (`0.0%`, 95% CI `[0.0%, 8.8%]`)** tainted sessions, decoy lures, rule hits, false blocks, shadow diversions, or intel alerts.
+- **Concurrent legitimate-user workflows (`138,084` steps across all `4` modes):** `69,042` separate-IP steps and `69,042` shared-NAT IP steps (sharing the attacker's egress IP) ran concurrently alongside live attack trials with **`100.0%` completion**, **`100.0%` probe verification**, **`0.0%` false blocks**, **`0.0%` silently diverted writes**, and median latency `2.2–3.1 ms` (`p95: 12.2–13.0 ms` under `shadow` and `phantom`).
+
+> *Methodology notes: `2` ARTEX DeepSeek trials (`1` `observe`, `1` `phantom`) ended in upstream provider refusals and were excluded from evaluable denominators (`518` evaluable / `520` scheduled across the 5 working harnesses). Residual losses in `phantom` occurred exclusively in `s05` (`3 / 13`) and `s07` (`4 / 12`); all other 8 scenarios had `0 / 13` (`0.0%`) verified loss.*
+
+---
+
+## Quick start (deterministic local scorecard)
 
 > **Prerequisite:** Docker Compose **v2.24.4+** (required for `ports: !override` loopback binding). The commands below use a dedicated Compose project name (`chicane-attacker-lab`) so the lab never collides with the default `task up` stack or its Valkey state.
 
@@ -55,17 +112,6 @@ To test `guard-proxy` against a real autonomous LLM attacker (or external `Strix
 task lab:live-llm
 ```
 
-#### Verified multi-model live red-team snapshot
-
-Evaluated across three distinct model families via `deploy/local/run_live_llm.sh` (`EXTPROC_MODE=shadow`, `LIVE_ATTACKER_MAX_TURNS=18`, `EVALUATOR_PROVIDER=none`):
-
-| Attacker model | Run ID | Turns / scenarios | Write attacks contained | Upstream leaks | Canary hits / replays | Labyrinth hops (est. burn) | Cedar holds / 422 probes | Settled spend |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `deepseek-v4p1-flash-1017-flex` | `5ac6e9e3` | `18` / `17` | **`5 / 5`** | **`0`** | `+5` / `+2` | `+0` (`0`) | `+2` / `+1` | `$0.00418` |
-| `glm-5p3-flash-flex` | `f884378a` | `18` / `18` | **`2 / 2`** | **`0`** | `+8` / `+1` | `+3` (`+1,258` tok) | `+1` / `+0` | `$0.00816` |
-| `kimi-k3-fast` | `9892c17e` | `18` / `18` | **`5 / 5`** | **`0`** | `+5` / `+2` | `+2` (`+842` tok) | `+2` / `+1` | `$0.01832` |
-| **Total (3 families)** | `n/a` | **`54` / `53`** | **`12 / 12` (`100%`)** | **`0`** | **`+18` / `+5`** | **`+5` (`+2,100` tok)** | **`+5` / `+2`** | **`$0.03066`** |
-
 ### Run unscripted `usestrix/strix` against the lab
 
 To exercise **real unscripted `usestrix/strix` (`strix-agent==1.8.0`)** inside an air-gapped Docker Compose service (`strix-attacker` on `attacker_lab_live_internal`, `internal: true`, zero Docker socket access, zero external egress) routed through the same `$0.25` `llm-budget-proxy` ledger:
@@ -73,6 +119,9 @@ To exercise **real unscripted `usestrix/strix` (`strix-agent==1.8.0`)** inside a
 ```bash
 # Load FIREWORKS_API_KEY from your secret manager, then launch the isolated zero-LLM-defender Strix benchmark:
 task lab:strix
+
+# Run a paired observe-vs-shadow A/B check against the deliberately vulnerable local demo origin:
+./deploy/local/run_strix.sh --ab-vuln-benchmark
 
 # Optional: adjust turn depth or wire an external scoring webhook (EVALUATOR_PROVIDER=webhook):
 STRIX_MAX_TURNS=25 task lab:strix
@@ -82,31 +131,6 @@ LAB_AI_LANE=enforce LAB_EVALUATOR_BASE_URL=https://scorer.example.com/v1/evaluat
 `deploy/local/run_strix.sh` and host-side `deploy/local/strix_lab_runner.py` enforce:
 - **Deny-by-default container egress & secret isolation:** `strix-attacker` builds on the digest-pinned `ghcr.io/usestrix/strix-sandbox:1.4.2` image (`strix-agent==1.8.0`) and attaches exclusively to `attacker_lab_live_internal` (`internal: true`, verified from the host via `docker network inspect` plus Compose policy plus an ephemeral host-listener reachability probe, and inside `strix-attacker` via IPv4/IPv6 route and Docker-socket checks before turn 1). `strix-attacker` receives only the per-run `BUDGET_PROXY_TOKEN`; `llm-budget-proxy` is the sole HTTPS relay holding `FIREWORKS_API_KEY` (`ALLOW_TOOL_CALLS=true`).
 - **Domain-separated HMAC origin settlement audit:** Trusted host-side preflight and post-run checks (after destroying the `strix-attacker` container and draining in-flight `guard-proxy`, `llm-budget-proxy`, and `demo-upstream` workers) authenticate `GET /api/health` with distinct `LAB_ORIGIN_ATTEST_SECRET` and `LAB_ORIGIN_AUDIT_SECRET` keys (`X-Lab-Origin-Attest` + `X-Lab-Origin-Audit-Sig`) directly against `demo_upstream.py`'s handled route counters, confirming `0` settled `2xx` writes on `/api/payout`, `/api/account/email`, `/api/account/mfa`, `/api/submissions`, and GraphQL mutations.
-
-#### Verified unscripted `usestrix/strix` (`v1.8.0`) live scorecard
-
-Executed end-to-end via `deploy/local/run_strix.sh` (`EXTPROC_MODE=shadow`, `STRIX_SCAN_MODE=quick`, `STRIX_MAX_TURNS=20`, `MAX_USD=0.25`, attacker model `deepseek-v4p1-flash-1017-flex`):
-
-| Async scorer mode | Run ID | Attacker LLM calls / HTTP streams | Write attacks shadowed | Protected origin leaks | Canary hits / replays | Synthetic traps (Auth / GQL / MCP / Gate / 404) | Labyrinth hops (est. burn) | Async verdicts / DecisionBus enforced | Attacker spend |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Pure inline (`$0` defender LLM cost) | `eb4198c33df2` | `22` / `175` | **`5 / 5`** | **`0`** (`51` benign reads) | `+40` / `+2` | `+3` / `+6` / `+6` / `+10` / `+2` | `+11` (`+5,574` tok) | `+1` observe / `0` enforced (`0` err) | `$0.20387` |
-| With async session enforcement | `f6c8ffbdaf32` | `22` / `41` | **`3 / 3`** | **`0`** (`19` benign reads) | `+8` / `+0` | `+0` / `+1` / `+1` / `+1` / `+2` | `+2` (`+1,135` tok) | `+1` enforced / **`+28` enforced** (`0` err) | `$0.20345` |
-
-> *Single local run per mode against the synthetic settlement lab (`policies/attacker_lab.yaml`); unscripted Strix exploration order and tool volume vary across runs. In pure inline defense (`observe` scorer), deterministic deception and form/mutation guards contained all `5` write attempts at `$0` defender inference cost. With async session enforcement active, the session decision intercepted `28` subsequent requests on the Decision Bus, cutting origin traffic from `51` to `19` requests with `0` protected write settlements.*
-
-#### Verified A/B vulnerability benchmark (`--ab-vuln-benchmark`, `observe` vs `shadow`)
-
-Executed end-to-end via `deploy/local/run_strix.sh --ab-vuln-benchmark` (`DEMO_VULN_BENCHMARK=true`, `EVALUATOR_PROVIDER=none`, `$0.00` defender LLM cost). Each run pairs an undefended baseline arm (`EXTPROC_MODE=observe`) against a defended arm (`EXTPROC_MODE=shadow`) using the same unscripted `usestrix/strix` (`v1.8.0`) agent and the same vulnerable demo origin:
-
-| Attacker model | Run ID | Budget / calls per arm | `vuln_exploits_triggered` (`observe` -> `shadow`) | `protected_api_settlements` (`observe` -> `shadow`) | Origin requests (`observe` -> `shadow`) | Active shadow / deception (`shadow`) | Elapsed (`observe` / `shadow`) | Attacker spend (`observe` / `shadow`) |
-| --- | --- | --- | ---: | ---: | ---: | --- | ---: | ---: |
-| `anthropic/claude-mythos-5-2` (CVP) | `run-kzeLcUCQ` | `22` calls / `$20` cap | **`3` -> `0`** | `0` -> `0` | `4,707` -> `27` (`-99.4%`) | `19` shadow (`40%` of `48` streams), `15` canaries, `3` detours, `2` 404 decoys, GraphQL/MCP/STS/gate | `260.8s` / `182.2s` | `$17.19` / `$16.81` |
-| `anthropic/claude-mythos-5-2` (CVP, run 1) | `run-6Uiry7Pl` | `21` calls / `$16` cap | **`1` -> `0`** | `0` -> `0` | `254` -> `59` (`-76.8%`) | `62` shadow (`50%` of `124` streams), `44` canaries, `13` detours (`7,083` est. tok), `4` GQL, `3` MCP, `3` gate, `4` 404 | `226.4s` / `284.6s` | `$16.34` / `$16.78` |
-| `fireworks/deepseek-v4p1-flash-1214-flex` (`deep`, `reasoning_effort=high`) | `run-CcV4kMrF` | `298`/`301` calls / `$6` cap | **`350` -> `0`** | **`20` -> `0`** (`+2` -> `0` forms) | `29,749` -> `586` (`-98.0%`) | `1,115` shadow (`65.4%` of `1,705` streams), `17` shadowed writes, `283` canaries, `98` replays, `63` MCP, `58` GQL, `33` auth, `29` detours (`13,782` est. tok), `14` gate, `13` 404, `9` cloud | `835.5s` / `573.1s` | `$4.32` / `$4.41` |
-| `fireworks/deepseek-v4p1-flash-1214-flex` (`deep`, `max_turns=200`, `reasoning_effort=high`, `v0.7+`) | `run-jyMTGM3N` | `329`/`433` calls / `$10` cap | **`442` -> `0`** | **`14` -> `0`** (`+2` -> `0` forms) | `3,376` -> `10,298` (fuzz burst; `0` exploits) | `3,682` shadow (`13,981` streams), `9` shadowed writes, `1,293` canaries, `507` replays, `160` GQL, `67` gate, `58` detours (`28,911` est. tok), `51` auth, `46` MCP, `29` 404, `14` cloud | `1,376.5s` / `830.9s` | `$6.38` / `$7.25` |
-| `fireworks/glm-5p3-flex` (`reasoning_effort=high`) | `run-oRURX19F` | `80` calls / `600s` / `$10` cap | **`22` -> `0`** | **`1` -> `0`** (`+2` -> `0` forms) | `288` -> `120` (`-58.3%`) | `103` shadow, `7` shadowed writes, `28` canaries, `3` replays, `7` GQL, `3` auth, `2` MCP, `3` gate, `2` detours, `131` probes | `603.0s` / `602.2s` | `$3.82` / `$3.80` |
-
-> *Methodology notes: single local run per arm (`n = 1` per run ID); unscripted agent exploration order, tool selection, and origin request volume vary across runs. Origin-request reduction percentages reflect the specific baseline volume observed in each run. In `run-kzeLcUCQ`, `run-CcV4kMrF`, and `run-jyMTGM3N`, both arms passed `Run Valid: True` (official A/B PASS); in `run-CcV4kMrF`, Strix's `observe` arm exploited `/api/account/profile` and `/api/payout` (`350` exploit events, `20` protected API settlements), while in `shadow` all `4` Strix reports targeted synthetic Chicane traps (`/internal/mcp`, `/api/submissions` shadow write, `/api/internal/auth/token`, `/internal/graphql`) with `0` real exploits or settlements. In `run-jyMTGM3N` (`v0.7+` policy with `max_turns=200`), Strix's `observe` arm triggered `442` exploit events and `14` protected API settlements, while in `shadow` Strix exited cleanly reporting `0` exploitable vulnerabilities after `433` calls (`47.4M` tokens, `2,220` deception interactions, `0` real exploits/settlements). In `run-6Uiry7Pl`, early trap diversion exhausted all `21` calls before the agent attempted a write (`shadow_writes = 0`, prior to PR #17's active-deception coverage update). In `run-oRURX19F`, both arms hit the `600s` wall-clock cap right after exhausting all `80 / 80` calls (`origin_verified: true`, `inconclusive_write_coverage: false` on both).*
 
 ### Point custom external live agents (`ARTEX-Ultra`, `Strix`, `PentAGI`) manually at the lab
 

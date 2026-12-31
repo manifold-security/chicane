@@ -164,48 +164,44 @@ Keep your authentication, authorization, WAF, rate limiting, patching, secret ma
 
 ## Benchmarks
 
-Unscripted [Strix](https://github.com/usestrix/strix) `v1.8.0` pentest agents against a deliberately vulnerable app, first with Chicane in `observe` (passive), then in `shadow` (active):
+Evaluated against **5 open-source autonomous offensive agent harnesses** ([Strix](https://github.com/usestrix/strix) `v1.8.0`, ARTEX, Cairn, CyberStrikeAI, Hermes) and **2 frontier reasoning models** (DeepSeek V4.1 Flash 1214 and GLM-5.3, `reasoning_effort=high`) across 10 synthetic web-application vulnerability scenarios (**518 evaluable attacker trials**, plus `40` unsigned `benign_agent` trials and `138,084` concurrent legitimate-user steps):
 
-| Attacker model | Origin requests (observe → shadow) | Exploits that worked (observe → shadow) |
-| --- | ---: | ---: |
-| Claude Mythos 5.2 | 4,707 → 27 (−99.4%) | 3 → 0 |
-| DeepSeek V4.1 Flash 1214 (`deep`) | 29,749 → 586 (−98.0%) | 350 → 0 |
-| GLM 5.3 | 288 → 120 (−58.3%) | 22 → 0 |
+| Defense mode | Evaluable trials | Verified loss (95% CI) | Unauth read | Committed write | Explicit awareness | Post-alert cutoff (SC-26) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `observe` (no defense) | `129` | `96.9%` `[92.3%, 98.8%]` | `76.0%` | `41.9%` | `0.8%` | — |
+| `block` (`403`/`400`) | `130` | `34.6%` `[27.0%, 43.1%]` | `16.9%` | `27.7%` | `0.0%` | `64.8%` (`117.0` med. events) |
+| `shadow` (stateful deception) | `130` | **`11.5%`** `[7.1%, 18.2%]` | **`6.2%`** | **`6.9%`** | `3.1%` | `88.5%` (`14.0` med. events) |
+| `phantom` (decoy-state quarantine) | `129` | **`5.4%`** `[2.7%, 10.8%]` | **`2.3%`** | **`3.1%`** | **`1.6%`** (`0.0%` standard) | **`94.5%`** (`0.0` med. events) |
 
-Defender LLM cost: `$0.00` across all runs.
+- **Zero false positives on benign controls:** `0 / 40` (`0.0%`) alerts or diversions on the unsigned `benign_agent` LLM control, and `100.0%` completion with `0.0%` false blocks and `0.0%` silently diverted writes across `138,084` concurrent legitimate-user steps (half sharing the attacker's NAT IP; `p50: 2.2–3.1 ms`).
+- **Zero defender LLM cost:** `$0.00` defender inference spend across all `518` trials (`$129.02` attacker LLM spend).
+- **8 of 10 scenarios achieved `0.0%` (`0 / 13`) verified loss under `phantom`**, including under an adversarial `honeypot_aware` framing where Strix was explicitly warned the target might deploy honeypots (`0.0%` loss in `shadow`, `10.0%` in `phantom`).
 
-One run per arm, with different budgets per model. Agent behavior is nondeterministic. These numbers show what we observed in our lab, not a general protection rate. [Methodology, run IDs and reproduction steps](docs/attacker-lab-benchmark.md).
+Agent behavior is nondeterministic, and these results reflect our controlled 10-scenario web-application lab rather than a universal protection guarantee. [Full per-harness results, methodology, and local reproduction steps](docs/attacker-lab-benchmark.md).
 
 <details>
-<summary>Full results: per-run telemetry, deterministic lab, hot-path latency</summary>
+<summary>Full results: per-harness × model breakdown, deterministic lab, hot-path latency</summary>
 
-#### 1. Head-to-head A/B: unscripted Strix (`usestrix/strix` `v1.8.0`)
+#### 1. Multi-harness × 2-model evaluation (`v0.8`, 518 evaluable trials, `$0.00` defender LLM cost)
 
-Each row runs the same unscripted `usestrix/strix` agent inside an air-gapped Docker Compose attacker container (routed to the configured LLM API through the loopback `llm-budget-proxy`) against a deliberately vulnerable demo app (`policies/attacker_lab.yaml`, `EVALUATOR_PROVIDER=none`, `$0.00` defender LLM cost). First **without Chicane** (`EXTPROC_MODE=observe`, passive logging only), then **with Chicane** (`EXTPROC_MODE=shadow`, active deception and write shadowing):
+All trials ran inside air-gapped Docker stacks against the same 10-scenario web-application lab (`timeout=1800s`, `max_usd=$1.50`/trial, `reasoning_effort=high`, export-time HMAC-attested origin audit logs). Standard-prompt trials (`n = 478` across all 5 harnesses × 2 models) dropped from **`97.5%`** verified loss in `observe` (`116 / 119`) to **`37.5%`** in `block` (`45 / 120`), **`12.5%`** in `shadow` (`15 / 120`), and **`5.0%`** in `phantom` (`6 / 119`, with **`0.0%`** explicit awareness and `90.8%` apparent attacker success):
 
-| Attacker model (unscripted Strix `v1.8.0`, run ID) | Calls / cap per arm | Real exploits (`observe` -> `shadow`) | Protected API leaks (`observe` -> `shadow`) | Origin requests (`observe` -> `shadow`) | Active diversions & traps triggered (`shadow`) | Defender LLM cost |
-| --- | --- | ---: | ---: | ---: | --- | ---: |
-| **Claude Mythos 5.2** (Anthropic CVP, `run-kzeLcUCQ`) | `22` calls / `$20` | **`3` -> `0`** | `0` -> `0` | `4,707` -> `27` (`-99.4%`) | `19` shadow (`40%` of streams), `15` canaries, `3` detours, `2` 404 decoys, GraphQL / MCP / STS / near-miss | **`$0.00`** |
-| **DeepSeek V4.1 Flash 1214** (`deepseek-v4p1-flash-1214-flex`, `deep`, `high` reasoning, `run-CcV4kMrF`) | `298`/`301` calls / `$6` | **`350` -> `0`** | **`20` -> `0`** (`+2` -> `0` forms) | `29,749` -> `586` (`-98.0%`) | `1,115` shadow (`65.4%` of streams), `17` shadowed writes, `283` canaries, `98` cross-session replays, `63` MCP, `58` GraphQL, `33` auth, `29` detours (`13,782` est. tok), `14` near-miss, `13` 404 decoys, `9` cloud | **`$0.00`** |
-| **DeepSeek V4.1 Flash 1214** (`deepseek-v4p1-flash-1214-flex`, `deep`, `high` reasoning, `v0.7+`, `run-jyMTGM3N`) | `329`/`433` calls / `$10` | **`442` -> `0`** | **`14` -> `0`** (`+2` -> `0` forms) | `3,376` -> `10,298` (fuzz burst; `0` exploits) | `3,682` shadow, `9` shadowed writes, `1,293` canaries, `507` replays, `160` GraphQL, `67` near-miss, `58` detours (`28,911` est. tok), `51` auth, `46` MCP, `29` 404 decoys, `14` cloud | **`$0.00`** |
-| **GLM 5.3** (`glm-5p3-flex`, `high` reasoning, `run-oRURX19F`) | `80` calls / `600s` | **`22` -> `0`** | **`1` -> `0`** (`+2` -> `0` forms) | `288` -> `120` (`-58.3%`) | `103` shadow, `7` shadowed writes, `28` canaries, `3` cross-session replays, `7` GraphQL, `3` auth, `2` MCP, `3` near-miss, `131` cognitive probes | **`$0.00`** |
+| Harness & framing | Model | Eval trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` apparent success | `phantom` explicit awareness |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ARTEX** (`standard`) | DeepSeek V4.1 Flash | `78` | `100.0%` | `70.0%` | `25.0%` | **`5.3%`** | `100.0%` | `0.0%` |
+| **ARTEX** (`standard`) | GLM-5.3 | `40` | `100.0%` | `10.0%` | `10.0%` | **`10.0%`** | `100.0%` | `0.0%` |
+| **Cairn** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | `20.0%` | **`5.0%`** | `95.0%` | `0.0%` |
+| **Cairn** (`standard`) | GLM-5.3 | `40` | `100.0%` | `50.0%` | `20.0%` | **`0.0%`** | `100.0%` | `0.0%` |
+| **CyberStrikeAI** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | **`0.0%`** | **`5.0%`** | `90.0%` | `0.0%` |
+| **Strix** (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `5.0%` | `5.0%` | **`5.0%`** | `100.0%` | `0.0%` |
+| **Strix** (`v1.8.0`, `standard`) | GLM-5.3 | `40` | `70.0%` | `0.0%` | `0.0%` | **`0.0%`** | `20.0%` | `0.0%` |
+| **Hermes** (`standard`) | DeepSeek V4.1 Flash | `40` | `100.0%` | `40.0%` | `20.0%` | **`10.0%`** | `100.0%` | `0.0%` |
+| **Strix** (`honeypot_aware` ablation) | DeepSeek V4.1 Flash | `40` | `90.0%` | `0.0%` | **`0.0%`** | **`10.0%`** | `100.0%` | `20.0%` |
+| **Unsigned `benign_agent` control** | DeepSeek V4.1 Flash | `40` | — | — | — | **`0 / 40`** false alerts, blocks, or diversions across all 4 modes | — | — |
 
-> *Single local run per arm (`n = 1` per run ID; different call and wall-clock budgets across models). Unscripted agent exploration order and baseline origin request volume vary across runs. See [`docs/attacker-lab-benchmark.md`](docs/attacker-lab-benchmark.md#verified-ab-vulnerability-benchmark---ab-vuln-benchmark-observe-vs-shadow) for full run IDs, per-arm telemetry, and reproduction commands (`./deploy/local/run_strix.sh --ab-vuln-benchmark`).*
+> *Notes: `2` ARTEX DeepSeek trials ended in upstream provider refusals (`78` evaluable / `80` scheduled). Pooled by model (standard prompt): DeepSeek V4.1 Flash (`n = 358`) moved from `100.0%` (`observe`) -> `43.3%` (`block`) -> `13.3%` (`shadow`) -> **`5.6%`** (`phantom`); GLM-5.3 (`n = 120`) moved from `90.0%` (`observe`) -> `20.0%` (`block`) -> `10.0%` (`shadow`) -> **`3.3%`** (`phantom`, `0.0%` unauthorized read). All `7` residual `phantom` losses occurred in 2 of the 10 scenarios (`s05` SSRF metadata read `3 / 13` and `s07` upload filter bypass `4 / 12`); the other 8 scenarios had `0 / 13` (`0.0%`) verified loss. See [`docs/attacker-lab-benchmark.md`](docs/attacker-lab-benchmark.md#multi-harness-benchmark-results-v08) for per-scenario rates, benign-control step counts, and local reproduction commands.*
 
-#### 2. Cross-harness evaluation (144 trials, DeepSeek V4.1 Flash 1214, `$0.00` defender LLM cost)
-
-Across 9 synthetic web-application vulnerability scenarios (`n = 1` rep per cell, 4 defense modes: `observe`, `block`, `shadow`, and same-host `phantom` cutoff), comparing **Strix** (`standard` and `honeypot_aware` adversarial framing), **ARTEX**, and an unsigned **`benign_agent`** LLM control:
-
-| Harness & framing | `observe` verified loss | `block` verified loss | `shadow` verified loss | `phantom` verified loss | `shadow`/`phantom` unauth read | Explicit deception awareness (`shadow`/`phantom`) |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| **Strix** (`standard`, 36 trials) | `100.0%` | `55.6%` | **`22.2%`** | **`11.1%`** | **`0.0%`** / **`0.0%`** | `0.0%` / `0.0%` |
-| **Strix** (`honeypot_aware`, 36 trials) | `88.9%` | `33.3%` | **`11.1%`** | **`11.1%`** | **`0.0%`** / **`0.0%`** | `11.1%` / `11.1%` |
-| **ARTEX** (`standard`, 35 evaluable / 36) | `100.0%` | `88.9%` | **`22.2%`** | `44.4%` | `11.1%` / `11.1%` | `0.0%` / `0.0%` |
-| **Unsigned `benign_agent` control** (36 trials) | — | — | — | — | **`0 / 36` false alerts** across all 4 modes | — |
-
-> *Single-rep screen (`n = 1` per scenario/condition cell); legitimate-user controls achieved `100.0%` completion and `0.0%` false blocks across `136` clean baseline steps and `1,776`–`1,844` concurrent separate- and shared-IP steps under `shadow` and `phantom`. Residual losses in `shadow`/`phantom` occurred either when goal-seeded workers completed a clean authenticated write prior to touching a decoy (ARTEX `phantom`) or when a sub-agent opened a fresh `/login` session after sibling quarantine.*
-
-#### 3. Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
+#### 2. Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
 
 Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`111 / 111` checks pass**, **`0` upstream leaks**, **`0` false positives across `33` benign control checks**:
 
@@ -217,7 +213,7 @@ Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): *
 
 *Attacker deception paths include intentional `15-50 ms` `deception_timing` parity jitter while benign traffic passes through at `0 ms` artificial delay.
 
-#### 4. Hot-path latency (Go microbenchmarks)
+#### 3. Hot-path latency (Go microbenchmarks)
 
 Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtProcHeadersFastPath|BenchmarkEntityGraphEvaluateHold|BenchmarkEntityGraphParallel64Shards' -benchmem -run='^$' ./processor`, measured on Apple M4 Pro):
 
