@@ -276,6 +276,7 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 | `chicane proxy` | Run as a standalone HTTP reverse proxy (`:8080`) |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
 | `chicane serve` | Run the Envoy `ext_proc` v3 gRPC server (`:50051`) |
+| `chicane check-config <serve\|proxy\|forward-auth>` | [Check the deployment environment](docs/configuration-and-integrations.md#check-a-deployment-before-startup), including runtime secrets and transport compatibility, offline |
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | Offline YAML 1.2, JSON Schema, import DAG, CEL, and Cedar compiler check |
 | `chicane audit-coverage --min-percent 100 <policy.yaml>` | Audit 7-phase kill-chain canary coverage, show which steps of an agent's loop have a trap, and suggest collision-free decoy paths |
 | `chicane verify-cutoff [--json] <policy.yaml>` | Run a repeatable `observe`-vs-`shadow` NIST SP 800-53 SC-26 origin-cutoff verification check (including `phantom_origin`, `ScopeCredential`, and shared-NAT benign collateral) |

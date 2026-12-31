@@ -13,10 +13,24 @@ For step-by-step setup across standalone Docker, systemd, NGINX, Traefik, Caddy,
 | `chicane serve` | Envoy `ext_proc` gRPC (`:50051`) | Full pipeline: headers, buffered bodies (`protected_writes`, GraphQL, watermarks, 422 probes), response headers (`form_render_routes`, CDN proof), CEL rules, Valkey Decision Bus | Envoy Gateway and Kubernetes ingress |
 | `chicane proxy` | Standalone HTTP reverse proxy (`:8080`) | Full pipeline (same stages as `chicane serve`, without Envoy) | Single services, Docker Compose, non-Envoy origins |
 | `chicane forward-auth` | HTTP ForwardAuth (`127.0.0.1:8082`) | Headers-only: CEL rules, high-confidence canary decoys, labyrinth triggers, Valkey Decision Bus, KYA header verification | NGINX `auth_request`, Traefik `ForwardAuth`, Caddy `forward_auth`, HAProxy |
+| `chicane check-config <serve\|proxy\|forward-auth>` | Offline runtime check | Environment, policy set, runtime secrets and transport compatibility | Deployment preflight with secrets mounted |
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | CLI offline check | Strict YAML 1.2 + import DAG + CEL compilation + schema checks | CI gates and pre-deploy validation |
 | `chicane scaffold-policy` | CLI terrain-first scaffolder | Two-phase OpenAPI 3.x / Swagger 2.0 (`--openapi`), route-manifest (`--routes`), or `--route` terrain mapper + multi-step decoy synthesis with fail-closed `0%`-overlap distinguishability verification and self-validation | Onboarding APIs without colliding with real routes |
 | `chicane kya-sign` | CLI header signer | Audience-bound v2 KYA HMAC-SHA256 headers (`EXTPROC_KYA_SECRET`, JSON or `curl`) | Authorized internal agents, CI, and e2e checks |
 | `chicane healthcheck` | HTTP probe (`HEALTHCHECK_URL`) | Isolated container liveness/readiness probe | Distroless containers without `curl` |
+
+### Check a deployment before startup
+
+Run `check-config` with the same environment, policy files and secrets as the intended server. Choose the command you plan to deploy. For example, from the repository root in a clean shell, check the bundled headers-only example in observe mode.
+
+```sh
+POLICY_PATH=policies/forward_auth_example.yaml EXTPROC_MODE=observe chicane check-config forward-auth
+# OK: forward-auth (mode=observe, policies=1)
+```
+
+Use `chicane check-config proxy` to check the upstream URL and multi-policy host forwarding. Use `chicane check-config serve` to check the gateway stripping settings for monitor and scanner tokens. All three commands apply environment overrides, validate `POLICY_PATH` and `EXTRA_POLICY_PATHS` together, check secrets for the selected `EXTPROC_MODE` and exit nonzero on failure. For example, `policies/local_demo.yaml` passes `validate-policy` on its own but needs `EXTPROC_CDN_ATTESTATION_SECRET` at runtime, even in observe mode.
+
+The check runs offline. It skips listener binding, Redis initialization, network requests and custom evaluator or classifier factories. It validates built-in webhook settings locally. Use `healthcheck` after startup to probe the running process.
 
 ---
 

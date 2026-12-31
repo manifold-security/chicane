@@ -171,7 +171,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 		return nil, errors.New("upstream host is required")
 	}
 	if (upstream.Path != "" && upstream.Path != "/") || upstream.RawQuery != "" || upstream.Fragment != "" {
-		return nil, fmt.Errorf("upstream URL %q must be origin-only without a path prefix, query, or fragment", upstream.Redacted())
+		return nil, errors.New("upstream URL must be origin-only without a path prefix, query, or fragment")
 	}
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)

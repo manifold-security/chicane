@@ -9,6 +9,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/manifold-security/chicane/config"
 	"github.com/manifold-security/chicane/observability"
+	"github.com/manifold-security/chicane/processor"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health"
 	healthpb "google.golang.org/grpc/health/grpc_health_v1"
@@ -43,6 +44,13 @@ func (c *serveCmd) Run(opts *Options) error {
 	return err
 }
 
+func validateServeConfig(cfg *config.Config, router *processor.Router) error {
+	if err := router.ValidateExtProcServeCompatibility(cfg.MonitorGatewayStrip); err != nil {
+		return err
+	}
+	return router.ValidateScannerServeCompatibility(cfg.ScannerGatewayStrip)
+}
+
 func runServe(cfg *config.Config, logger *slog.Logger, opts Options) error {
 	router, mode, err := InitRouter(cfg, logger, opts)
 	if err != nil {
@@ -53,10 +61,7 @@ func runServe(cfg *config.Config, logger *slog.Logger, opts Options) error {
 			logger.Warn("close ext_proc router failed", "err", cerr)
 		}
 	}()
-	if err = router.ValidateExtProcServeCompatibility(cfg.MonitorGatewayStrip); err != nil {
-		return err
-	}
-	if err = router.ValidateScannerServeCompatibility(cfg.ScannerGatewayStrip); err != nil {
+	if err = validateServeConfig(cfg, router); err != nil {
 		return err
 	}
 	if mode.DecoysEnabled() {

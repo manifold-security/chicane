@@ -35,16 +35,24 @@ func (c *proxyCmd) Run(opts *Options) error {
 	return err
 }
 
-func runProxy(cfg *config.Config, logger *slog.Logger, opts Options) error {
+func proxyUpstream(cfg *config.Config) (*url.URL, error) {
 	rawUpstream := strings.TrimSpace(cfg.ProxyUpstreamURL)
 	if rawUpstream == "" {
-		return errors.New("PROXY_UPSTREAM_URL is required in proxy mode")
+		return nil, errors.New("PROXY_UPSTREAM_URL is required in proxy mode")
 	}
 	upstream, err := url.Parse(rawUpstream)
 	if err != nil {
-		return fmt.Errorf("parse PROXY_UPSTREAM_URL: %w", err)
+		return nil, errors.New("invalid PROXY_UPSTREAM_URL syntax")
 	}
 
+	return upstream, nil
+}
+
+func runProxy(cfg *config.Config, logger *slog.Logger, opts Options) error {
+	upstream, err := proxyUpstream(cfg)
+	if err != nil {
+		return err
+	}
 	router, mode, err := InitRouter(cfg, logger, opts)
 	if err != nil {
 		return err

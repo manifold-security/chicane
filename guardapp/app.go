@@ -118,6 +118,7 @@ type cli struct {
 	Serve          serveCmd          `cmd:"" default:"1" help:"Run the Envoy ext_proc defense gRPC server (configured via env vars)."`
 	Proxy          proxyCmd          `cmd:"" name:"proxy" help:"Run as a standalone HTTP reverse proxy (configured via env vars, no Envoy required)."`
 	ForwardAuth    forwardAuthCmd    `cmd:"" name:"forward-auth" help:"Run as an HTTP ForwardAuth subrequest server for NGINX auth_request, Traefik, Caddy, and HAProxy."`
+	CheckConfig    checkConfigCmd    `cmd:"" name:"check-config" help:"Check runtime settings, policies, and secrets for a deployment without listening or contacting services."`
 	ValidatePolicy validatePolicyCmd `cmd:"" name:"validate-policy" help:"Validate declarative YAML policy files (from positional args or POLICY_PATH / EXTRA_POLICY_PATHS)."`
 	AuditCoverage  auditCoverageCmd  `cmd:"" name:"audit-coverage" help:"Audit kill-chain canary coverage and suggest collision-free decoys for a policy."`
 	AuditStealth   auditStealthCmd   `cmd:"" name:"audit-stealth" help:"Run offline deterministic structural stealth/giveaway checks across sampled decoy surfaces for a policy."`
@@ -196,9 +197,9 @@ func LoadPolicies(primaryPath string, extraPaths []string, entityHoldActionOverr
 	return policies, nil
 }
 
-// InitRouter initializes a multi-policy Router from cfg and opts.
-func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*processor.Router, processor.Mode, error) {
-	opts = opts.withDefaults()
+// loadRuntimePolicies applies the same environment overrides and secret checks at startup
+// and during offline deployment checks, before initializing any external integrations.
+func loadRuntimePolicies(cfg *config.Config, logger *slog.Logger, opts Options) ([]*processor.PolicySubset, processor.Mode, error) {
 	mode, err := processor.ParseMode(cfg.Mode)
 	if err != nil {
 		return nil, "", fmt.Errorf("parse mode: %w", err)
@@ -213,6 +214,16 @@ func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*process
 		}
 	}
 
+	return policies, mode, nil
+}
+
+// InitRouter initializes a multi-policy Router from cfg and opts.
+func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*processor.Router, processor.Mode, error) {
+	opts = opts.withDefaults()
+	policies, mode, err := loadRuntimePolicies(cfg, logger, opts)
+	if err != nil {
+		return nil, "", err
+	}
 	evalMode, err := processor.ParseEvaluatorMode(cfg.EvaluatorMode)
 	if err != nil {
 		return nil, "", fmt.Errorf("parse evaluator mode: %w", err)

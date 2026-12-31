@@ -38,9 +38,16 @@ func (c *forwardAuthCmd) Run(opts *Options) error {
 	return err
 }
 
-func runForwardAuth(cfg *config.Config, faCfg *config.ForwardAuthConfig, logger *slog.Logger, opts Options) error {
+func requireForwardAuthPolicy(cfg *config.Config) error {
 	if strings.TrimSpace(cfg.PolicyPath) == "" {
 		return errors.New("POLICY_PATH is required for forward-auth mode (bundled site policies declare protected_writes/form_render_routes; provide a headers-only YAML policy with decoys and/or CEL rules)")
+	}
+	return nil
+}
+
+func runForwardAuth(cfg *config.Config, faCfg *config.ForwardAuthConfig, logger *slog.Logger, opts Options) error {
+	if err := requireForwardAuthPolicy(cfg); err != nil {
+		return err
 	}
 	router, mode, err := InitRouter(cfg, logger, opts)
 	if err != nil {
