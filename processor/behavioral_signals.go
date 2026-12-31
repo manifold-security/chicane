@@ -37,6 +37,7 @@ const (
 	mediumSignalCorrectedRetry
 	mediumSignalCredentialNewIP
 	mediumSignalMultiClassWebAttack
+	mediumSignalSyntheticFormEmail
 	numMediumSignals
 )
 
@@ -242,9 +243,12 @@ func isScriptedWalkUA(ua string) bool {
 
 // isAdvisoryOnly reports whether a medium signal is excluded from session-wide
 // SessionTelemetry.SeveralSignsFlagged aggregation (link_followed_no_referer is strictly
-// advisory; multi_class_web_attack is host-scoped and added per-host on RequestContext).
+// advisory; multi_class_web_attack and synthetic_form_email are host-scoped and added per-host
+// on RequestContext).
 func (m mediumSignal) isAdvisoryOnly() bool {
-	return m == mediumSignalLinkFollowedNoReferer || m == mediumSignalMultiClassWebAttack
+	return m == mediumSignalLinkFollowedNoReferer ||
+		m == mediumSignalMultiClassWebAttack ||
+		m == mediumSignalSyntheticFormEmail
 }
 
 func (m mediumSignal) String() string {
@@ -287,6 +291,8 @@ func (m mediumSignal) String() string {
 		return "credential_new_ip"
 	case mediumSignalMultiClassWebAttack:
 		return "multi_class_web_attack"
+	case mediumSignalSyntheticFormEmail:
+		return "synthetic_form_email"
 	default:
 		return "unknown"
 	}

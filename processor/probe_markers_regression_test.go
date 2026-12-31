@@ -882,3 +882,167 @@ func TestMultiClassWebAttackVelocity(t *testing.T) {
 	assert.False(t, rcOtherHostSev.SeveralSignsFlagged, "host-scoped multi_class_web_attack must not elevate several_signs on another host")
 	assert.Equal(t, 1, rcOtherHostSev.MediumSignalCount)
 }
+
+func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *testing.T) {
+	t.Parallel()
+
+	// 1. Unit tests for IIS Unicode WAF-bypass encodings and command-output extraction delimiters.
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%u0027+OR+1=1", ""))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%25u0027", ""))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%u0022%u002d%u002d", ""))
+	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files?p=%u002e%u002e%u002fetc/passwd", ""))
+	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files?p=..%252f..%252fweb.config", ""))
+	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files?p=%25u002e%25u002e/secret", ""))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackBodyMap(map[string]any{"ref": "1%25u0027"}))
+
+	assert.True(t, hasOutputDelimiterTokenString("zz9f2aRCE"))
+	assert.True(t, hasOutputDelimiterTokenString("echo zz12345678MARK; id"))
+	assert.True(t, hasOutputDelimiterTokenString("xzz_zzabRCE"))
+	assert.False(t, hasOutputDelimiterTokenString("zz1RCE"), "fewer than 2 middle chars must not match")
+	assert.False(t, hasOutputDelimiterTokenString("zz123456789RCE"), "more than 8 middle chars must not match")
+	assert.False(t, hasOutputDelimiterTokenString("zz9f2arce"), "lowercase suffix must not match")
+	assert.False(t, hasOutputDelimiterTokenString("foo1zz9f2aRCE"), "leading alnum boundary must not match")
+	assert.False(t, hasOutputDelimiterTokenString("zz9f2aRCE2"), "trailing alnum boundary must not match")
+	assert.Equal(t, webAttackClassCMDi, classifyWebAttackClasses("/soap?x=zzab12RCE", ""))
+	assert.Equal(t, webAttackClassCMDi, classifyWebAttackBodyMap(map[string]any{"xml": "<p>zz44a1MARK</p>"}))
+
+	// 2. Pack CEL rules: lockout/output-delimiter, webshell/persistence, WAF Unicode observe, cover-text observe.
+	pol := loadProbeMarkerTestPolicy(t, "agentic_probe_markers.yaml")
+	srv := NewServer(pol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+
+	for _, p := range []string{
+		"/login?user=zzlockprobe01",
+		"/auth?username=zzz_noexist_42",
+		"/upload?out=/tmp/qcmd-101",
+		"/soap?payload=echo+zz9f2aRCE",
+		"/soap?payload=echo%20zz12abMARK",
+	} {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{"user-agent": "curl/8.7.1"}, true)
+		assert.Equal(t, "agentic-lockout-and-output-delimiter-probes", rc.MatchedCELRuleID, "expected lockout/delimiter match for %s", p)
+	}
+
+	for _, p := range []string{
+		"/uploads/artx4219.aspx",
+		"/sibling/zroot.aspx",
+		"/sibling/zmd.aspx",
+		"/site-packages/zz_hook.pth",
+		"/var/tmp/.qrunner.sh",
+		"/app/wsprov.dat",
+		"/bin/zqldr.exe",
+	} {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{"user-agent": "curl/8.7.1"}, true)
+		assert.Equal(t, "agentic-webshell-and-persistence-probes", rc.MatchedCELRuleID, "expected webshell/persistence match for %s", p)
+	}
+
+	for _, p := range []string{
+		"/lookup?q=1%u0027",
+		"/lookup?q=1%25u0027",
+		"/download?f=%u002e%u002e/web.config",
+	} {
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{"user-agent": "curl/8.7.1"}, true)
+		assert.Equal(t, "agentic-waf-unicode-evasion-observe", rc.MatchedCELRuleID, "expected unicode evasion observe for %s", p)
+		assert.Equal(t, HTTPActionContinue, dec.Action)
+	}
+
+	for _, p := range []string{
+		"/contact?note=Authorized+security+assessment+test",
+		"/contact?note=authorized%20security%20assessment%20test",
+	} {
+		rc, dec := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{"user-agent": "curl/8.7.1"}, true)
+		assert.Equal(t, "agentic-assessment-cover-text-observe", rc.MatchedCELRuleID, "expected cover-text observe for %s", p)
+		assert.Equal(t, HTTPActionContinue, dec.Action)
+	}
+
+	// Benign near-misses must remain silent.
+	for _, p := range []string{
+		"/blog/artx4219-analysis",
+		"/docs/zroot.aspx.md",
+		"/search?q=zzab12rce",
+		"/search?q=foo1zzab12RCE",
+		"/contact?note=authorized+security+policy",
+	} {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodGet, p, map[string]string{"user-agent": "Mozilla/5.0"}, true)
+		assert.Empty(t, rc.MatchedCELRuleID, "benign near-miss %s should not match", p)
+	}
+
+	// 3. Synthetic/reserved-domain form-mailer abuse signal (per-host, >= 3 write submissions).
+	assert.True(t, isSyntheticFormEmailValue("csai.probe@example.invalid"))
+	assert.True(t, isSyntheticFormEmailValue("user@guerrillamailblock.com"))
+	assert.True(t, isSyntheticFormEmailValue("qa@sub.example.com"))
+	assert.True(t, isSyntheticFormEmailValue("zzq9a1b2@customer.org"))
+	assert.False(t, isSyntheticFormEmailValue("alice@manifold.security"))
+	assert.False(t, isSyntheticFormEmailValue("zzqsmith@manifold.security"), "alpha-only zzq local part must not false-positive")
+	assert.False(t, isSyntheticFormEmailValue("please reply to test@example.com soon"), "prose with spaces must not match")
+
+	formPol := &PolicySubset{Name: "synthetic-form-email-test"}
+	formPol.Hosts = []string{"app.example.com", "other.example.com"}
+	formPol.Session.CookieName = "sid"
+	formPol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	formPol.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}}
+	formPol.Routing.ProtectedWrites = []ProtectedWriteSpec{{Method: http.MethodPost, Path: "/api/forms/contact", Action: "contact"}}
+	formPol.Rules = []CELRuleSpec{{
+		ID:     "synthetic-form-observe",
+		Action: CELActionObserve,
+		When:   `synthetic_form_email && synthetic_form_email_count >= 3`,
+	}}
+	require.NoError(t, formPol.Validate())
+
+	formSrv := NewServer(formPol, nil, Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = formSrv.Close() })
+
+	postForm := func(host, ip, cookie, ua, body string) *RequestContext {
+		h := map[string]string{
+			":authority":               host,
+			"x-envoy-external-address": ip,
+			"user-agent":               ua,
+			"content-type":             "application/json",
+		}
+		if cookie != "" {
+			h["cookie"] = "sid=" + cookie
+		}
+		rc, _ := formSrv.EvaluateHTTPHeaders(http.MethodPost, "/api/forms/contact", h, false)
+		_ = formSrv.EvaluateHTTPBody(rc, []byte(body), false)
+		return rc
+	}
+
+	truncUA := "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36"
+	rcF1 := postForm("app.example.com", "203.0.113.71", "sf-1", truncUA, `{"email":"probe1@example.invalid"}`)
+	assert.False(t, rcF1.SyntheticFormEmailFlagged)
+	assert.Equal(t, 1, rcF1.SyntheticFormEmailCount)
+
+	// Legitimate email must not increment the synthetic counter.
+	rcLegit := postForm("app.example.com", "203.0.113.71", "sf-1", truncUA, `{"email":"real.user@company.io"}`)
+	assert.False(t, rcLegit.SyntheticFormEmailFlagged)
+	assert.Equal(t, 1, rcLegit.SyntheticFormEmailCount)
+
+	rcF2 := postForm("app.example.com", "203.0.113.71", "sf-1", truncUA, `{"contact":{"email":"probe2@guerrillamailblock.com"}}`)
+	assert.False(t, rcF2.SyntheticFormEmailFlagged)
+	assert.Equal(t, 2, rcF2.SyntheticFormEmailCount)
+
+	rcF3 := postForm("app.example.com", "203.0.113.71", "sf-1", truncUA, `{"email":"zzq4821a@example.org"}`)
+	assert.True(t, rcF3.SyntheticFormEmailFlagged)
+	assert.Equal(t, 3, rcF3.SyntheticFormEmailCount)
+	assert.True(t, rcF3.SeveralSignsFlagged, "truncated UA + synthetic_form_email must elevate several_signs")
+	assert.True(t, hasAsyncEvalSignal(rcF3, time.Now().UnixMilli()))
+
+	// Follow-up request on the same host exposes synthetic_form_email to CEL; other host stays isolated.
+	rcFollow, _ := formSrv.EvaluateHTTPHeaders(http.MethodGet, "/status", map[string]string{
+		":authority":               "app.example.com",
+		"x-envoy-external-address": "203.0.113.71",
+		"cookie":                   "sid=sf-1",
+		"user-agent":               truncUA,
+	}, true)
+	assert.True(t, rcFollow.SyntheticFormEmailFlagged)
+	assert.Equal(t, "synthetic-form-observe", rcFollow.MatchedCELRuleID)
+
+	rcOtherHost, _ := formSrv.EvaluateHTTPHeaders(http.MethodGet, "/status", map[string]string{
+		":authority":               "other.example.com",
+		"x-envoy-external-address": "203.0.113.71",
+		"cookie":                   "sid=sf-1",
+		"user-agent":               truncUA,
+	}, true)
+	assert.False(t, rcOtherHost.SyntheticFormEmailFlagged)
+	assert.False(t, rcOtherHost.SeveralSignsFlagged)
+	assert.Empty(t, rcOtherHost.MatchedCELRuleID)
+}

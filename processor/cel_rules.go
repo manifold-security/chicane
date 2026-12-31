@@ -101,6 +101,8 @@ type compiledCELRule struct {
 	usesBodyFields   bool
 }
 
+var celCompileMu sync.Mutex
+
 var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 	return cel.NewEnv(
 		ext.Strings(ext.StringsVersion(1)),
@@ -148,6 +150,8 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("credential_ip_count", cel.IntType),
 		cel.Variable("multi_class_web_attack", cel.BoolType),
 		cel.Variable("web_attack_class_count", cel.IntType),
+		cel.Variable("synthetic_form_email", cel.BoolType),
+		cel.Variable("synthetic_form_email_count", cel.IntType),
 		cel.Variable("ua_family_count", cel.IntType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
@@ -408,14 +412,18 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			return nil, fmt.Errorf("rules[%d] (%q) when expression exceeds %d bytes", i, id, maxCELExprLen)
 		}
 
+		celCompileMu.Lock()
 		ast, iss := env.Compile(expr)
+		celCompileMu.Unlock()
 		if iss != nil && iss.Err() != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) compile CEL: %w", i, id, iss.Err())
 		}
 		if !ast.OutputType().IsExactType(cel.BoolType) {
 			return nil, fmt.Errorf("rules[%d] (%q) CEL expression must return bool, got %s", i, id, ast.OutputType())
 		}
+		celCompileMu.Lock()
 		prg, err := env.Program(ast, cel.CostTracking(nil), cel.CostLimit(maxCELCostLimit))
+		celCompileMu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
 		}
@@ -597,6 +605,8 @@ func (s *CELRuleStage) buildVarsWithBody(rc *RequestContext, bodyFields map[stri
 		"credential_ip_count":           int64(rc.CredentialIPCount),
 		"multi_class_web_attack":        rc.MultiClassWebAttackFlagged,
 		"web_attack_class_count":        int64(rc.WebAttackClassCount),
+		"synthetic_form_email":          rc.SyntheticFormEmailFlagged,
+		"synthetic_form_email_count":    int64(rc.SyntheticFormEmailCount),
 		"ua_family_count":               int64(rc.UAFamilyCount),
 	}
 }

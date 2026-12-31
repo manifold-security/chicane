@@ -331,6 +331,8 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.PageReaderAttackFlagged ||
 		rc.CorrectedRetryFlagged ||
 		rc.CredentialNewIPFlagged ||
+		rc.MultiClassWebAttackFlagged ||
+		rc.SyntheticFormEmailFlagged ||
 		rc.DeclaredAssessment
 }
 

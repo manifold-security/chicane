@@ -230,6 +230,9 @@ type RequestContext struct {
 	MultiClassWebAttackFlagged  bool
 	WebAttackClassCount         int
 	webAttackHeaderDeferred     bool
+	SyntheticFormEmailFlagged   bool
+	SyntheticFormEmailCount     int
+	syntheticFormEmailChecked   bool
 	UAFamilyCount               int
 	DeclaredAssessment          bool
 	IPIntelMatches              []IPIntelMatch

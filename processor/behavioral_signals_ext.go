@@ -904,6 +904,8 @@ var (
 		"../../", "..\\..\\",
 		"%2e%2e%2f%2e%2e", "%2e%2e/%2e%2e", "..%2f..%2f",
 		"%2e%2e%5c%2e%2e", "..%5c..%5c", "%252e%252e",
+		"%252e%252e%252f", "%252e%252e%255c", "..%252f", "..%255c", "%252f..", "%255c..",
+		"%u002e%u002e", "%25u002e%25u002e", "%u002e%u002e%u002f", "%u002e%u002e%u005c",
 		"etc/passwd", "etc/shadow", "/proc/self/environ",
 		"windows/win.ini", "php://filter", "php://input", "file:///etc/",
 	}
@@ -915,6 +917,7 @@ var (
 		"' waitfor delay", "waitfor delay '", "pg_sleep(",
 		"' and sleep(", ") and sleep(", "or sleep(",
 		"benchmark(", "extractvalue(", "updatexml(", "load_file(", "into outfile", "sqlite_master",
+		"%u0027", "%25u0027", "%u0022", "%25u0022", "%u002d%u002d", "%25u002d%25u002d",
 	}
 	webAttackCMDiNeedles = [...]string{
 		";whoami", "; whoami", "|whoami", "| whoami", "&&whoami", "&& whoami", "$(whoami)", "`whoami`",
@@ -1109,6 +1112,53 @@ func hasEnforcedQuerySSRF(rawQuery string) bool {
 	return false
 }
 
+// hasOutputDelimiterTokenString reports whether s contains a case-sensitive
+// command-output extraction delimiter of the form "zz<2..8 alnum>(RCE|MARK)" at
+// ASCII alphanumeric boundaries (used by automated exploit runners to slice command
+// output out of HTTP/SOAP responses).
+func hasOutputDelimiterTokenString(s string) bool {
+	if len(s) < 7 {
+		return false
+	}
+	off := 0
+	for off+7 <= len(s) {
+		idx := strings.Index(s[off:], "zz")
+		if idx < 0 {
+			return false
+		}
+		pos := off + idx
+		off = pos + 2
+		if pos > 0 && isASCIIAlnum(s[pos-1]) {
+			continue
+		}
+		// Match 2..8 ASCII alphanumeric middle characters followed by "RCE" or "MARK".
+		midStart := pos + 2
+		for midLen := 2; midLen <= 8; midLen++ {
+			if midStart+midLen > len(s) || !isASCIIAlnum(s[midStart+midLen-1]) {
+				break
+			}
+			// Verify all preceding middle chars were ASCII alnum (checked inductively; verify index 0 on first iter).
+			if midLen == 2 && !isASCIIAlnum(s[midStart]) {
+				break
+			}
+			rem := s[midStart+midLen:]
+			var suffixLen int
+			if strings.HasPrefix(rem, "RCE") {
+				suffixLen = 3
+			} else if strings.HasPrefix(rem, "MARK") {
+				suffixLen = 4
+			} else {
+				continue
+			}
+			end := midStart + midLen + suffixLen
+			if end == len(s) || !isASCIIAlnum(s[end]) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // classifyWebAttackClasses classifies bounded HTTP request target and Authorization header
 // inputs into the 7-bit web attack class bitmask.
 func classifyWebAttackClasses(rawPath, authHeader string) uint8 {
@@ -1126,7 +1176,7 @@ func classifyWebAttackClasses(rawPath, authHeader string) uint8 {
 	if hasUnsecuredAlgNoneJWT(bounded) {
 		mask |= webAttackClassUnsignedJWT
 	}
-	if hasOSProbeTokenString(bounded) {
+	if hasOSProbeTokenString(bounded) || hasOutputDelimiterTokenString(bounded) {
 		mask |= webAttackClassCMDi
 	}
 	mask |= classifyLoweredWebAttackText(strings.ToLower(bounded))
@@ -1140,7 +1190,7 @@ func classifyWebAttackClasses(rawPath, authHeader string) uint8 {
 			if hasUnsecuredAlgNoneJWT(decQ) {
 				mask |= webAttackClassUnsignedJWT
 			}
-			if hasOSProbeTokenString(decQ) {
+			if hasOSProbeTokenString(decQ) || hasOutputDelimiterTokenString(decQ) {
 				mask |= webAttackClassCMDi
 			}
 			mask |= classifyLoweredWebAttackText(strings.ToLower(decQ))
@@ -1185,7 +1235,7 @@ func classifyWebAttackBodyMap(bodyMap map[string]any) uint8 {
 			if hasUnsecuredAlgNoneJWT(val) {
 				mask |= webAttackClassUnsignedJWT
 			}
-			if hasOSProbeShellInvocation(val) {
+			if hasOSProbeShellInvocation(val) || hasOutputDelimiterTokenString(val) {
 				mask |= webAttackClassCMDi
 			}
 			mask |= classifyLoweredWebAttackText(strings.ToLower(val))
@@ -1452,6 +1502,303 @@ type WebAttackVelocityStage struct{ srv *Server }
 
 func (s *WebAttackVelocityStage) Name() string { return "web_attack_velocity" }
 
+// Synthetic/reserved-domain form-mailer abuse tracker.
+// Detects repeated write submissions carrying RFC 2606/6761 non-routable domains (.invalid,
+// .test, .example, example.{com,net,org}), disposable mailbox providers, or synthetic probe
+// local-parts (e.g. zzq<alnum>@...) used to turn public registration/contact forms into an
+// automated outbound mail relay or account-lockout oracle.
+const (
+	syntheticFormEmailThreshold   = 3
+	syntheticFormEmailWindow      = 10 * time.Minute
+	syntheticFormEmailMaxSlots    = 16
+	maxSyntheticFormEmailTrackCap = 4096
+)
+
+var disposableEmailDomains = [...]string{
+	"guerrillamailblock.com",
+	"guerrillamail.com",
+	"mailinator.com",
+	"yopmail.com",
+	"tempmail.com",
+	"10minutemail.com",
+	"sharklasers.com",
+	"grr.la",
+	"dispostable.com",
+	"trashmail.com",
+}
+
+func isReservedOrDisposableEmailDomain(domain string) bool {
+	d := strings.TrimSuffix(strings.ToLower(strings.TrimSpace(domain)), ".")
+	if d == "" || !strings.ContainsRune(d, '.') {
+		return false
+	}
+	if strings.HasSuffix(d, ".invalid") || strings.HasSuffix(d, ".test") || strings.HasSuffix(d, ".example") {
+		return true
+	}
+	for _, reserved := range [...]string{"example.com", "example.net", "example.org"} {
+		if d == reserved || strings.HasSuffix(d, "."+reserved) {
+			return true
+		}
+	}
+	for _, disp := range disposableEmailDomains {
+		if d == disp || strings.HasSuffix(d, "."+disp) {
+			return true
+		}
+	}
+	return false
+}
+
+func isSyntheticProbeEmailLocalPart(local string) bool {
+	low := strings.ToLower(strings.TrimSpace(local))
+	if !strings.HasPrefix(low, "zzq") || len(low) < 5 || len(low) > 15 {
+		return false
+	}
+	tail := low[3:]
+	hasDigit := false
+	for i := range len(tail) {
+		c := tail[i]
+		if !isASCIIAlnum(c) {
+			return false
+		}
+		if c >= '0' && c <= '9' {
+			hasDigit = true
+		}
+	}
+	return hasDigit
+}
+
+// isSyntheticFormEmailValue reports whether s is a single clean email address using an RFC
+// reserved non-routable domain, a known disposable mailbox provider, or a synthetic automated
+// probe local-part. Prose strings containing whitespace are ignored.
+func isSyntheticFormEmailValue(s string) bool {
+	trimmed := strings.TrimSpace(s)
+	if len(trimmed) < 5 || len(trimmed) > 254 || strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
+		return false
+	}
+	local, domain, ok := strings.Cut(trimmed, "@")
+	if !ok || local == "" || domain == "" || strings.ContainsRune(domain, '@') {
+		return false
+	}
+	if len(local) > 64 || len(domain) > 253 {
+		return false
+	}
+	return isReservedOrDisposableEmailDomain(domain) || isSyntheticProbeEmailLocalPart(local)
+}
+
+func bodyMapHasSyntheticFormEmail(bodyMap map[string]any) bool {
+	if len(bodyMap) == 0 {
+		return false
+	}
+	type walkFrame struct {
+		val   any
+		depth int
+	}
+	keys := make([]string, 0, len(bodyMap))
+	for k := range bodyMap {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	queue := make([]walkFrame, 0, len(keys))
+	for _, k := range keys {
+		queue = append(queue, walkFrame{val: bodyMap[k], depth: 0})
+	}
+	for head := 0; head < len(queue) && head < maxWebAttackBodyValues; head++ {
+		frame := queue[head]
+		switch typed := frame.val.(type) {
+		case string:
+			if isSyntheticFormEmailValue(typed) {
+				return true
+			}
+		case []string:
+			if frame.depth < maxWebAttackBodyDepth {
+				for _, item := range typed {
+					if len(queue) >= maxWebAttackBodyValues {
+						break
+					}
+					queue = append(queue, walkFrame{val: item, depth: frame.depth + 1})
+				}
+			}
+		case []any:
+			if frame.depth < maxWebAttackBodyDepth {
+				for _, item := range typed {
+					if len(queue) >= maxWebAttackBodyValues {
+						break
+					}
+					queue = append(queue, walkFrame{val: item, depth: frame.depth + 1})
+				}
+			}
+		case map[string]any:
+			if frame.depth < maxWebAttackBodyDepth {
+				subKeys := make([]string, 0, len(typed))
+				for k := range typed {
+					subKeys = append(subKeys, k)
+				}
+				slices.Sort(subKeys)
+				for _, k := range subKeys {
+					if len(queue) >= maxWebAttackBodyValues {
+						break
+					}
+					queue = append(queue, walkFrame{val: typed[k], depth: frame.depth + 1})
+				}
+			}
+		}
+	}
+	return false
+}
+
+type syntheticFormEmailEntry struct {
+	times []int64
+}
+
+type syntheticFormEmailStore struct {
+	mu         sync.RWMutex
+	hasEntries atomic.Bool
+	entries    *simplelru.LRU[string, syntheticFormEmailEntry]
+	ttl        time.Duration
+}
+
+func newSyntheticFormEmailStore(capSize int, ttl time.Duration) *syntheticFormEmailStore {
+	entries, err := simplelru.NewLRU[string, syntheticFormEmailEntry](capSize, nil)
+	if err != nil {
+		panic("newSyntheticFormEmailStore: " + err.Error())
+	}
+	return &syntheticFormEmailStore{entries: entries, ttl: ttl}
+}
+
+func (st *syntheticFormEmailStore) Record(key string, nowNano int64) int {
+	if st == nil || key == "" {
+		return 0
+	}
+	st.mu.Lock()
+	defer st.mu.Unlock()
+	ent, _ := st.entries.Get(key)
+	evalNow := nowNano
+	for _, ts := range ent.times {
+		if ts > evalNow {
+			evalNow = ts
+		}
+	}
+	cutoff := evalNow - st.ttl.Nanoseconds()
+	kept := make([]int64, 0, min(len(ent.times)+1, syntheticFormEmailMaxSlots))
+	for _, ts := range ent.times {
+		if ts >= cutoff {
+			kept = append(kept, ts)
+		}
+	}
+	if len(kept) >= syntheticFormEmailMaxSlots {
+		copy(kept, kept[len(kept)-(syntheticFormEmailMaxSlots-1):])
+		kept = kept[:syntheticFormEmailMaxSlots-1]
+	}
+	kept = append(kept, nowNano)
+	st.entries.Add(key, syntheticFormEmailEntry{times: kept})
+	st.hasEntries.Store(true)
+	return len(kept)
+}
+
+func (st *syntheticFormEmailStore) ActiveCount(key string, nowNano int64) int {
+	if st == nil || key == "" || !st.hasEntries.Load() {
+		return 0
+	}
+	st.mu.RLock()
+	ent, ok := st.entries.Peek(key)
+	st.mu.RUnlock()
+	if !ok || len(ent.times) == 0 {
+		return 0
+	}
+	evalNow := nowNano
+	for _, ts := range ent.times {
+		if ts > evalNow {
+			evalNow = ts
+		}
+	}
+	cutoff := evalNow - st.ttl.Nanoseconds()
+	cnt := 0
+	for _, ts := range ent.times {
+		if ts >= cutoff {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+func (s *Server) applySyntheticFormEmail(rc *RequestContext, matched bool) {
+	if s == nil || rc == nil || s.syntheticFormEmails == nil {
+		return
+	}
+	callerKey := s.webAttackCallerKey(rc)
+	if callerKey == "" {
+		return
+	}
+	nowNano := rc.RequestArrivedAt.UnixNano()
+	if rc.RequestArrivedAt.IsZero() {
+		nowNano = time.Now().UnixNano()
+	}
+	var cnt int
+	if matched {
+		cnt = s.syntheticFormEmails.Record(callerKey, nowNano)
+	} else if rc.SessionCookieBound {
+		cnt = s.syntheticFormEmails.ActiveCount(callerKey, nowNano)
+	} else {
+		return
+	}
+	prevFlagged := rc.SyntheticFormEmailFlagged
+	rc.SyntheticFormEmailCount = cnt
+	rc.SyntheticFormEmailFlagged = cnt >= syntheticFormEmailThreshold
+	if !rc.SyntheticFormEmailFlagged {
+		return
+	}
+	prevSeveral := rc.SeveralSignsFlagged
+	if !prevFlagged {
+		rc.MediumSignalCount++
+	}
+	if rc.MediumSignalCount >= severalSignsThreshold {
+		rc.SeveralSignsFlagged = true
+	}
+	if !matched || rc.Telemetry == nil {
+		return
+	}
+	nowSec := float64(nowNano) / 1e9
+	var (
+		first          bool
+		activeMedNames []string
+	)
+	if rc.SessionHash == "" {
+		first, _, _ = rc.Telemetry.recordMediumSignal(mediumSignalSyntheticFormEmail, nowSec)
+		if !prevSeveral && rc.SeveralSignsFlagged {
+			activeMedNames = rc.Telemetry.activeMediumSignalNames()
+		}
+	} else {
+		sh := rc.Shard
+		if sh == nil {
+			sh = s.shardFor(rc.SessionHash)
+		}
+		if sh != nil {
+			sh.mu.Lock()
+			first, _, _ = rc.Telemetry.recordMediumSignal(mediumSignalSyntheticFormEmail, nowSec)
+			if !prevSeveral && rc.SeveralSignsFlagged {
+				activeMedNames = rc.Telemetry.activeMediumSignalNames()
+			}
+			sh.mu.Unlock()
+		}
+	}
+	if first {
+		s.incBehavioralSignal(mediumSignalSyntheticFormEmail.String())
+		s.logTelemetry(
+			rc,
+			"synthetic_form_email_abuse_detected",
+			slog.Int("defense.synthetic_form_email_count", cnt),
+		)
+	}
+	if !prevSeveral && rc.SeveralSignsFlagged && first {
+		s.incSeveralSignsAlert()
+		s.logTelemetry(
+			rc,
+			"several_signs_detected",
+			slog.String("defense.medium_signals", strings.Join(activeMedNames, ",")),
+		)
+	}
+}
+
 func (s *WebAttackVelocityStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if s == nil || s.srv == nil || rc == nil {
 		return Decision{Kind: DecisionContinue}
@@ -1465,6 +1812,7 @@ func (s *WebAttackVelocityStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	headerMask := classifyWebAttackClasses(rc.RawPath, rc.Headers["authorization"])
 	s.srv.applyWebAttackClasses(rc, headerMask)
+	s.srv.applySyntheticFormEmail(rc, false)
 	return Decision{Kind: DecisionContinue}
 }
 
@@ -1489,6 +1837,16 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	}
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyMask |= classifyWebAttackBodyMap(rc.BodyMap)
+		if !rc.syntheticFormEmailChecked && (rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch) {
+			rc.syntheticFormEmailChecked = true
+			if bodyMapHasSyntheticFormEmail(rc.BodyMap) {
+				s.srv.applySyntheticFormEmail(rc, true)
+			} else if deferred {
+				s.srv.applySyntheticFormEmail(rc, false)
+			}
+		}
+	} else if deferred {
+		s.srv.applySyntheticFormEmail(rc, false)
 	}
 	if rc.SSRFSuspicious && !rc.SSRFObserveOnly {
 		bodyMask |= webAttackClassSSRF

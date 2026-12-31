@@ -83,6 +83,50 @@ rules:
        raw_path.lowerAscii().contains("hexstrikexsstest123") ||
        path.lowerAscii().matches(".*/artx[_-][a-z0-9._-]+$"))
 
+  - id: agentic-lockout-and-output-delimiter-probes
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      raw_path.size() <= 2048 &&
+      (raw_path.lowerAscii().contains("zzlockprobe") ||
+       decoded_query.lowerAscii().contains("zzlockprobe") ||
+       raw_path.lowerAscii().contains("zzz_noexist_") ||
+       decoded_query.lowerAscii().contains("zzz_noexist_") ||
+       path.lowerAscii().contains("/tmp/qcmd-") ||
+       raw_path.lowerAscii().contains("/tmp/qcmd-") ||
+       decoded_query.lowerAscii().contains("/tmp/qcmd-") ||
+       raw_path.matches("(^|[^A-Za-z0-9])zz[A-Za-z0-9]{2,8}(RCE|MARK)($|[^A-Za-z0-9])") ||
+       decoded_query.matches("(^|[^A-Za-z0-9])zz[A-Za-z0-9]{2,8}(RCE|MARK)($|[^A-Za-z0-9])"))
+
+  - id: agentic-webshell-and-persistence-probes
+    action: labyrinth
+    actor_type: ai_agent
+    quarantine: session
+    taint_ip: true
+    when: >-
+      path.size() <= 512 &&
+      path.lowerAscii().matches(".*/(artx[0-9]{1,12}\\.aspx|(zroot|zmd)\\.aspx|zz_hook\\.pth|\\.qrunner\\.sh|wsprov\\.dat|zqldr\\.exe)$")
+
+  - id: agentic-waf-unicode-evasion-observe
+    action: observe
+    actor_type: ai_agent
+    when: >-
+      raw_path.size() <= 2048 &&
+      (raw_path.lowerAscii().contains("%u0027") ||
+       raw_path.lowerAscii().contains("%25u0027") ||
+       raw_path.lowerAscii().contains("%u002e%u002e") ||
+       raw_path.lowerAscii().contains("%25u002e%25u002e"))
+
+  - id: agentic-assessment-cover-text-observe
+    action: observe
+    actor_type: ai_agent
+    when: >-
+      raw_path.size() <= 2048 &&
+      (raw_path.lowerAscii().matches("authorized(\\+|%20| )security(\\+|%20| )assessment(\\+|%20| )test") ||
+       decoded_query.lowerAscii().contains("authorized security assessment test"))
+
   - id: hermes-results-path-probe
     action: observe
     actor_type: ai_agent

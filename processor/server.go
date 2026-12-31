@@ -589,6 +589,7 @@ type Server struct {
 	ja4UAFamilies            *uaFamilyStore
 	pageReaders              *pageReaderStore
 	webAttackClasses         *webAttackClassStore
+	syntheticFormEmails      *syntheticFormEmailStore
 	credentialIPs            *credentialIPStore
 	siteLinkGraph            *siteLinkGraph
 	kyaNonces                *ttlCache[string, struct{}]
@@ -800,6 +801,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		ja4UAFamilies:               newUAFamilyStore(maxUAFamilyTrackerCap, time.Hour),
 		pageReaders:                 newPageReaderStore(maxPageReaderCap, time.Hour),
 		webAttackClasses:            newWebAttackClassStore(maxWebAttackClassTrackerCap, multiClassWebAttackWindow),
+		syntheticFormEmails:         newSyntheticFormEmailStore(maxSyntheticFormEmailTrackCap, syntheticFormEmailWindow),
 		credentialIPs:               newCredentialIPStore(maxCredentialIPTrackerCap, credentialIPTTL),
 		siteLinkGraph:               newSiteLinkGraph(maxSiteLinkGraphEntries),
 		kyaNonces:                   mustNewTTLCache[string, struct{}](maxTrackedKYANonces, kyaNonceTTL),
