@@ -412,8 +412,9 @@ func (s *AsyncDecisionStage) enqueueErrorExplorationFollowUp(rc *RequestContext)
 // enqueueBodySignalFollowUp dispatches a bounded, advisory-only follow-up evaluation when a
 // cookie-bound request newly flips a body-derived velocity signal (multi_class_web_attack or
 // synthetic_form_email) during OnRequestBody, ensuring Tier-2 receives the updated snapshot
-// without risking cookieless shared-NAT enforcement.
-func (s *AsyncDecisionStage) enqueueBodySignalFollowUp(rc *RequestContext) {
+// without risking cookieless shared-NAT enforcement. signalKind ("web" or "email") isolates
+// reservations so one signal crossing first cannot suppress the other crossing later.
+func (s *AsyncDecisionStage) enqueueBodySignalFollowUp(rc *RequestContext, signalKind string) {
 	if s == nil || rc == nil || rc.SessionHash == "" || !rc.SessionCookieBound {
 		return
 	}
@@ -423,7 +424,7 @@ func (s *AsyncDecisionStage) enqueueBodySignalFollowUp(rc *RequestContext) {
 	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
 		return
 	}
-	s.enqueue(rc, "body_sig:"+rc.SessionHash, true)
+	s.enqueue(rc, "body_sig:"+signalKind+":"+rc.SessionHash, true)
 }
 
 func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advisoryOnly bool) {
@@ -794,6 +795,8 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 			switch {
 			case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "err_explore:"):
 				event = "async_evaluator_error_exploration_advisory"
+			case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "body_sig:"):
+				event = "async_evaluator_body_signal_advisory"
 			case item.advisoryOnly && snap.Trajectory.Score > 0:
 				event = "async_evaluator_trajectory_advisory"
 			case item.advisoryOnly:

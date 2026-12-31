@@ -478,6 +478,7 @@ type CELRuleStage struct {
 	usesDecodedQuery     bool
 	bodyUsesFormRendered bool
 	bodyUsesDecodedQuery bool
+	hasBodySignals       bool
 	maxURLLen            int
 }
 
@@ -504,7 +505,9 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 	var headerRules, bodyRules []compiledCELRule
 	usesForm, usesDecodedQuery := false, false
 	bodyUsesForm, bodyUsesDecodedQuery := false, false
+	hasBodySignals := false
 	for _, r := range rules {
+		hasBodySignals = hasBodySignals || r.usesBodySignals
 		if r.usesBodyFields {
 			bodyRules = append(bodyRules, r)
 			bodyUsesForm = bodyUsesForm || r.usesFormRendered
@@ -514,8 +517,8 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 			usesForm = usesForm || r.usesFormRendered
 			usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
 			// Also evaluate non-allow rules referencing body-updated behavioral signals
-			// (e.g. synthetic_form_email) during OnRequestBody so the threshold-crossing
-			// write itself can match without requiring an unrelated body_fields reference.
+			// (e.g. synthetic_form_email) during OnRequestBody on protected_writes / shadowed
+			// body routes so the threshold-crossing write itself can match immediately.
 			if r.usesBodySignals && r.spec.Action != CELActionAllow {
 				bodyRules = append(bodyRules, r)
 				bodyUsesForm = bodyUsesForm || r.usesFormRendered
@@ -543,6 +546,7 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 		usesDecodedQuery:     usesDecodedQuery,
 		bodyUsesFormRendered: bodyUsesForm,
 		bodyUsesDecodedQuery: bodyUsesDecodedQuery,
+		hasBodySignals:       hasBodySignals,
 		maxURLLen:            cmp.Or(srv.pol.MaxURLLength, defaultURLLengthLimit),
 	}
 }
@@ -1115,23 +1119,25 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyFields = rc.BodyMap
 	}
-	// Skip any rule ID that already matched during headers so a header-phase observe match
-	// never shadows a later body_fields rule and ModeObserve matches never replay side effects.
-	candidates := s.bodyRules
-	if rc.MatchedCELRuleID != "" {
-		filtered := make([]compiledCELRule, 0, len(s.bodyRules))
+	// Evaluate body_fields rules unconditionally; only re-evaluate dual-phase body-signal rules
+	// when the buffered body actually changed synthetic_form_email / synthetic_form_email_count.
+	// Keep the full ordered candidate set intact so an earlier header winner is never removed to
+	// promote a lower-priority rule; if the same rule wins again, suppress duplicate side effects.
+	var candidates []compiledCELRule
+	if rc.syntheticFormEmailChanged {
+		candidates = s.bodyRules
+	} else {
 		for _, cr := range s.bodyRules {
-			if cr.spec.ID != rc.MatchedCELRuleID {
-				filtered = append(filtered, cr)
+			if cr.usesBodyFields {
+				candidates = append(candidates, cr)
 			}
 		}
-		if len(filtered) == 0 {
-			return Decision{Kind: DecisionContinue}
-		}
-		candidates = filtered
+	}
+	if len(candidates) == 0 {
+		return Decision{Kind: DecisionContinue}
 	}
 	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0)
-	if !matched {
+	if !matched || r.spec.ID == rc.MatchedCELRuleID {
 		return Decision{Kind: DecisionContinue}
 	}
 	return s.applyMatch(rc, r, true)

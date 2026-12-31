@@ -886,14 +886,16 @@ func TestMultiClassWebAttackVelocity(t *testing.T) {
 func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *testing.T) {
 	t.Parallel()
 
-	// 1. Unit tests for IIS Unicode WAF-bypass encodings and command-output extraction delimiters.
+	// 1. Unit tests for IIS Unicode WAF-bypass normalization and command-output extraction delimiters.
 	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%u0027+OR+1=1", ""))
-	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%25u0027", ""))
-	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%u0022%u002d%u002d", ""))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses("/lookup?id=1%25u0027%20OR%201%3D1%25u002d%25u002d", ""))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackClasses(`/lookup?id=1%u0022+OR+%u00221%u0022=%u00221`, ""))
+	assert.Equal(t, uint8(0), classifyWebAttackClasses("/profile?name=O%u0027Connor", ""), "standalone Unicode quote without SQL syntax must not classify as SQLi")
+	assert.Equal(t, uint8(0), classifyWebAttackClasses("/notes?v=item%u002d%u002dnote", ""), "standalone Unicode hyphens without SQL syntax must not classify as SQLi")
 	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files?p=%u002e%u002e%u002fetc/passwd", ""))
 	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files?p=..%252f..%252fweb.config", ""))
 	assert.Equal(t, webAttackClassLFI, classifyWebAttackClasses("/files?p=%25u002e%25u002e/secret", ""))
-	assert.Equal(t, webAttackClassSQLi, classifyWebAttackBodyMap(map[string]any{"ref": "1%25u0027"}))
+	assert.Equal(t, webAttackClassSQLi, classifyWebAttackBodyMap(map[string]any{"ref": "1%25u0027 OR 1=1--"}))
 
 	assert.True(t, hasOutputDelimiterTokenString("zz9f2aRCE"))
 	assert.True(t, hasOutputDelimiterTokenString("echo zz12345678MARK; id"))
@@ -1002,12 +1004,42 @@ func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *te
 		{Method: http.MethodPost, Path: "/api/forms/contact", Action: "contact"},
 		{Method: http.MethodPost, Path: "/graphql", Action: "graphql", GraphQLMutationsOnly: true},
 	}
-	formPol.Rules = []CELRuleSpec{{
-		ID:     "synthetic-form-observe",
-		Action: CELActionObserve,
-		When:   `synthetic_form_email && synthetic_form_email_count >= 3`,
-	}}
+	formPol.Rules = []CELRuleSpec{
+		{
+			ID:     "synthetic-form-observe",
+			Action: CELActionObserve,
+			When:   `synthetic_form_email`,
+		},
+		{
+			ID:        "synthetic-form-lower-priority",
+			Action:    CELActionObserve,
+			ActorType: ActorAIAgent,
+			When:      `synthetic_form_email_count >= 3`,
+		},
+	}
 	require.NoError(t, formPol.Validate())
+
+	// Policy validation must reject synthetic_form_email rules when no protected_writes exist.
+	noPWPol := &PolicySubset{Name: "no-pw-synth"}
+	noPWPol.Session.CookieName = "sid"
+	noPWPol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	noPWPol.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}}
+	noPWPol.Rules = []CELRuleSpec{{ID: "r1", Action: CELActionObserve, When: `synthetic_form_email`}}
+	require.ErrorContains(t, noPWPol.Validate(), "routing.protected_writes")
+
+	// Forward-auth validation must reject even an allow rule referencing synthetic_form_email.
+	faAllowPol := &PolicySubset{Name: "fa-allow-synth"}
+	faAllowPol.Hosts = []string{"fa.example.com"}
+	faAllowPol.Session.CookieName = "sid"
+	faAllowPol.Session.HashSalt = "0123456789abcdef0123456789abcdef"
+	faAllowPol.Decoys = []DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "K=1\n"}}
+	faAllowPol.Routing.ProtectedWrites = []ProtectedWriteSpec{{Method: http.MethodPost, Path: "/submit", Action: "submit"}}
+	faAllowPol.Rules = []CELRuleSpec{{ID: "allow-synth", Action: CELActionAllow, When: `!synthetic_form_email`}}
+	require.NoError(t, faAllowPol.Validate())
+	faRouter, err := NewRouter([]*PolicySubset{faAllowPol}, nil, Options{Mode: ModeShadow})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = faRouter.Close() })
+	require.ErrorContains(t, faRouter.ValidateForwardAuthCompatibility(), "forward-auth")
 
 	formSrv := NewServer(formPol, nil, Options{Mode: ModeShadow})
 	t.Cleanup(func() { _ = formSrv.Close() })
@@ -1093,6 +1125,13 @@ func TestWAFUnicodeEvasionOutputDelimitersPersistenceAndSyntheticFormEmail(t *te
 	rcCookieless3 := postForm("app.example.com", "203.0.113.79", "", truncUA, `{"email":"c3@example.invalid"}`)
 	assert.True(t, rcCookieless3.SyntheticFormEmailFlagged)
 	assert.Equal(t, "synthetic-form-observe", rcCookieless3.MatchedCELRuleID)
+
+	// Follow-up protected write with a benign email leaves count unchanged at 3: header winner
+	// "synthetic-form-observe" must stay intact and lower-priority "synthetic-form-lower-priority"
+	// must NOT be promoted during OnRequestBody.
+	rcNoChange := postForm("app.example.com", "203.0.113.71", "sf-1", truncUA, `{"email":"benign@company.io"}`)
+	assert.Equal(t, 3, rcNoChange.SyntheticFormEmailCount)
+	assert.Equal(t, "synthetic-form-observe", rcNoChange.MatchedCELRuleID, "lower-priority dual-phase rule must not overtake header winner when body left signal unchanged")
 
 	// Follow-up request on the same host exposes synthetic_form_email to CEL; other host stays isolated.
 	rcFollow, _ := formSrv.EvaluateHTTPHeaders(http.MethodGet, "/status", map[string]string{

@@ -920,8 +920,16 @@ var (
 		"' waitfor delay", "waitfor delay '", "pg_sleep(",
 		"' and sleep(", ") and sleep(", "or sleep(",
 		"benchmark(", "extractvalue(", "updatexml(", "load_file(", "into outfile", "sqlite_master",
-		"%u0027", "%25u0027", "%u0022", "%25u0022", "%u002d%u002d", "%25u002d%25u002d",
 	}
+	iisUnicodeReplacer = strings.NewReplacer(
+		"%25u0027", "'", "%u0027", "'",
+		"%25u0022", "\"", "%u0022", "\"",
+		"%25u002d", "-", "%u002d", "-",
+		"%25u002e", ".", "%u002e", ".",
+		"%25u002f", "/", "%u002f", "/",
+		"%25u005c", "\\", "%u005c", "\\",
+		"%25u0020", " ", "%u0020", " ",
+	)
 	webAttackCMDiNeedles = [...]string{
 		";whoami", "; whoami", "|whoami", "| whoami", "&&whoami", "&& whoami", "$(whoami)", "`whoami`",
 		"$(id)", "`id`",
@@ -1021,7 +1029,14 @@ func hasUnsecuredAlgNoneJWT(s string) bool {
 	return false
 }
 
-func classifyLoweredWebAttackText(low string) uint8 {
+func normalizeIISUnicodeEscapes(low string) string {
+	if !strings.Contains(low, "%u00") && !strings.Contains(low, "%25u00") {
+		return low
+	}
+	return iisUnicodeReplacer.Replace(low)
+}
+
+func classifyLoweredWebAttackTextDirect(low string) uint8 {
 	if low == "" {
 		return 0
 	}
@@ -1040,6 +1055,14 @@ func classifyLoweredWebAttackText(low string) uint8 {
 	}
 	if containsAnyString(low, webAttackSSTINeedles[:]) {
 		mask |= webAttackClassSSTI
+	}
+	return mask
+}
+
+func classifyLoweredWebAttackText(low string) uint8 {
+	mask := classifyLoweredWebAttackTextDirect(low)
+	if norm := normalizeIISUnicodeEscapes(low); norm != low {
+		mask |= classifyLoweredWebAttackTextDirect(norm)
 	}
 	return mask
 }
@@ -1882,11 +1905,14 @@ func (s *Server) applySyntheticFormEmail(rc *RequestContext, matched bool) {
 	nowSec := float64(nowNano) / 1e9
 	var (
 		first          bool
+		emitSeveral    bool
 		activeMedNames []string
 	)
 	if rc.SessionHash == "" {
 		first, _, _ = rc.Telemetry.recordMediumSignal(mediumSignalSyntheticFormEmail, nowSec)
-		if !prevSeveral && rc.SeveralSignsFlagged {
+		if !prevSeveral && rc.SeveralSignsFlagged && !rc.Telemetry.severalSignsAlerted {
+			rc.Telemetry.severalSignsAlerted = true
+			emitSeveral = true
 			activeMedNames = rc.Telemetry.activeMediumSignalNames()
 		}
 	} else {
@@ -1897,7 +1923,9 @@ func (s *Server) applySyntheticFormEmail(rc *RequestContext, matched bool) {
 		if sh != nil {
 			sh.mu.Lock()
 			first, _, _ = rc.Telemetry.recordMediumSignal(mediumSignalSyntheticFormEmail, nowSec)
-			if !prevSeveral && rc.SeveralSignsFlagged {
+			if !prevSeveral && rc.SeveralSignsFlagged && !rc.Telemetry.severalSignsAlerted {
+				rc.Telemetry.severalSignsAlerted = true
+				emitSeveral = true
 				activeMedNames = rc.Telemetry.activeMediumSignalNames()
 			}
 			sh.mu.Unlock()
@@ -1911,7 +1939,7 @@ func (s *Server) applySyntheticFormEmail(rc *RequestContext, matched bool) {
 			slog.Int("defense.synthetic_form_email_count", cnt),
 		)
 	}
-	if !prevSeveral && rc.SeveralSignsFlagged && first {
+	if emitSeveral {
 		s.incSeveralSignsAlert()
 		s.logTelemetry(
 			rc,
@@ -1959,6 +1987,7 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	}
 	prevMulti := rc.MultiClassWebAttackFlagged
 	prevSynth := rc.SyntheticFormEmailFlagged
+	prevSynthCount := rc.SyntheticFormEmailCount
 	isWriteMethod := rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch
 	isReadOnlyGraphQL := rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
@@ -1983,6 +2012,7 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	} else if deferred {
 		s.srv.applySyntheticFormEmail(rc, false)
 	}
+	rc.syntheticFormEmailChanged = rc.SyntheticFormEmailFlagged != prevSynth || rc.SyntheticFormEmailCount != prevSynthCount
 	if rc.SSRFSuspicious && !rc.SSRFObserveOnly {
 		bodyMask |= webAttackClassSSRF
 	}
@@ -1992,7 +2022,12 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	if bodyMask != 0 || deferred {
 		s.srv.applyWebAttackClasses(rc, bodyMask)
 	}
-	if ((!prevMulti && rc.MultiClassWebAttackFlagged) || (!prevSynth && rc.SyntheticFormEmailFlagged)) && s.srv.asyncStage != nil {
-		s.srv.asyncStage.enqueueBodySignalFollowUp(rc)
+	if s.srv.asyncStage != nil {
+		if !prevMulti && rc.MultiClassWebAttackFlagged {
+			s.srv.asyncStage.enqueueBodySignalFollowUp(rc, "web")
+		}
+		if !prevSynth && rc.SyntheticFormEmailFlagged {
+			s.srv.asyncStage.enqueueBodySignalFollowUp(rc, "email")
+		}
 	}
 }

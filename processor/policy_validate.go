@@ -217,6 +217,9 @@ func (p *PolicySubset) Validate() error {
 			if r.usesBodyFields {
 				return fmt.Errorf("rules[%d] (%q) references %s, which requires at least one routing.protected_writes route", i, r.spec.ID, celVarBodyFields)
 			}
+			if r.usesBodySignals {
+				return fmt.Errorf("rules[%d] (%q) references body-derived signal (synthetic_form_email / synthetic_form_email_count), which requires at least one routing.protected_writes route", i, r.spec.ID)
+			}
 		}
 	}
 	hasStatefulShadow := false

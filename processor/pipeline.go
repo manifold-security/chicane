@@ -233,6 +233,7 @@ type RequestContext struct {
 	SyntheticFormEmailFlagged   bool
 	SyntheticFormEmailCount     int
 	syntheticFormEmailChecked   bool
+	syntheticFormEmailChanged   bool
 	UAFamilyCount               int
 	DeclaredAssessment          bool
 	IPIntelMatches              []IPIntelMatch
