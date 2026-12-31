@@ -61,7 +61,7 @@ func (s *KYAStage) OnRequestHeaders(rc *RequestContext) Decision {
 		// CognitiveProbeStage must not treat its sender as an unsigned caller.
 		rc.KYAStaleBodySHA256 = res.contentHash
 		s.srv.logTelemetry(rc, "kya_timestamp_out_of_window",
-			slog.String("kya.key_id", sanitizeLogValue(res.keyID, 128)),
+			slog.String("kya.key_id", sanitizeLogValue(res.keyID, 256)),
 			slog.Int64("kya.clock_offset_seconds", res.timestamp-time.Now().Unix()),
 		)
 		return Decision{Kind: DecisionContinue}
@@ -121,6 +121,22 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	s.applyVerifiedKYA(rc, rc.kyaPendingKeyID, rc.kyaPendingPrincipal, rc.kyaPendingScope)
+	// Delegated KYA protected writes (carrying X-KYA-Principal or X-KYA-Scope) bypass deception
+	// stages while remaining subject to deterministic Cedar entity_graph scope/hold policies.
+	// Legacy undelegated KYA writes preserve existing full bypass semantics.
+	isReadOnlyGraphQL := rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly
+	if (rc.KYAPrincipal != "" || rc.KYAScope != "") && rc.IsProtected && !isReadOnlyGraphQL && s.srv.entityGraphStage != nil && rc.EntityRoute != nil {
+		egDec := s.srv.entityGraphStage.OnRequestBody(rc)
+		if egDec.Kind == DecisionImmediate {
+			return egDec
+		}
+		if len(egDec.HeaderMutation) > 0 {
+			return Decision{
+				Kind:           DecisionBypass,
+				HeaderMutation: egDec.HeaderMutation,
+			}
+		}
+	}
 	return Decision{Kind: DecisionBypass}
 }
 
@@ -443,13 +459,13 @@ func SignKYAV2HeadersWithDelegation(policyName, keyID, secret, method, rawPath s
 	} else if !isValidKYAHeaderFieldValue(nonce) {
 		return nil, errors.New("nonce must be 1..256 printable ASCII characters without control characters")
 	}
-	principal := strings.TrimSpace(delegation.Principal)
-	if principal != "" && !isValidKYAHeaderFieldValue(principal) {
-		return nil, errors.New("principal must be 1..256 printable ASCII characters without control characters")
+	principal := delegation.Principal
+	if principal != "" && (strings.TrimSpace(principal) != principal || !isValidKYAHeaderFieldValue(principal)) {
+		return nil, errors.New("principal must be 1..256 printable ASCII characters without leading/trailing whitespace or control characters")
 	}
-	scope := strings.TrimSpace(delegation.Scope)
-	if scope != "" && !isValidKYAHeaderFieldValue(scope) {
-		return nil, errors.New("scope must be 1..256 printable ASCII characters without control characters")
+	scope := delegation.Scope
+	if scope != "" && (strings.TrimSpace(scope) != scope || !isValidKYAHeaderFieldValue(scope)) {
+		return nil, errors.New("scope must be 1..256 printable ASCII characters without leading/trailing whitespace or control characters")
 	}
 	sum := sha256.Sum256(body)
 	contentHash := hex.EncodeToString(sum[:])

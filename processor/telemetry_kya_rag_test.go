@@ -53,6 +53,7 @@ func TestTelemetrySchemaVersionAndAsyncVerdictSeparation(t *testing.T) {
 		t.Cleanup(func() { _ = srv.Close() })
 
 		hdrs := map[string]string{
+			"host":                     "portal.example.test",
 			"cookie":                   "session_id=obs-schema-1",
 			"user-agent":               "python-httpx/0.28.1",
 			"x-envoy-external-address": "198.51.100.41",
@@ -86,6 +87,12 @@ func TestTelemetrySchemaVersionAndAsyncVerdictSeparation(t *testing.T) {
 				assert.Equal(t, DefenseTelemetrySchemaVersion, rec["defense.schema_version"])
 				assert.Equal(t, "telemetry-schema-observe", rec["defense.policy"])
 				assert.NotEmpty(t, rec["defense.session"])
+				assert.Equal(t, "portal.example.test", rec["http.host"])
+				assert.Equal(t, false, rec["defense.is_decoy"])
+				decoyID, hasDecoyID := rec["defense.decoy_id"]
+				assert.True(t, hasDecoyID)
+				assert.Empty(t, decoyID)
+				assert.Equal(t, "async_evaluator", rec["defense.rule_id"])
 				assert.Equal(t, "test-eval-model-v2", rec["evaluator.model"])
 				assert.Equal(t, "contain", rec["evaluator.recommendation"])
 				assert.Equal(t, "advisory_only", rec["evaluator.action_applied"])
@@ -328,6 +335,16 @@ decoys:
 			KYAPrincipalHeader: principal,
 		}, nil, http.MethodGet, "/.env")
 		assert.False(t, ok, "v1 KYA requests must never accept delegation headers")
+
+		// 7. SignKYAV2HeadersWithDelegation rejects whitespace-only or padded delegation claims instead of silently dropping them.
+		_, err = SignKYAV2HeadersWithDelegation(polName, keyID, secret, http.MethodGet, "/.env", nil, now, "nonce-ws-1", KYADelegation{
+			Principal: "   ",
+		})
+		require.Error(t, err)
+		_, err = SignKYAV2HeadersWithDelegation(polName, keyID, secret, http.MethodGet, "/.env", nil, now, "nonce-ws-2", KYADelegation{
+			Scope: " read:reports",
+		})
+		require.Error(t, err)
 	})
 
 	t.Run("protected POST defers delegation claims until body SHA-256 passes", func(t *testing.T) {
@@ -428,57 +445,74 @@ routing:
 `), 0o600))
 		pol, err := LoadPolicy(polPath)
 		require.NoError(t, err)
+		longKeyID := strings.Repeat("k", 160)
+		pol.KYAKeys = map[string]string{keyID: secret, longKeyID: secret}
 		srv := NewServer(pol, logger, Options{Mode: ModeShadow})
 		t.Cleanup(func() { _ = srv.Close() })
 
-		evBadScope := &EntityEvent{
-			Action:        "payout_update",
-			RouteTemplate: "/api/payout",
-			IsProtected:   true,
-			TimestampMs:   time.Now().UnixMilli(),
-			TransactionID: "tx-kya-1",
-			KYAVerified:   true,
-			KYAKeyID:      keyID,
-			KYAPrincipal:  srv.pseudonymizeEntity("kya_principal", principal),
-			KYAScope:      "read:reports",
-		}
-		held, act, reason, err := srv.entityGraph.EvaluateHoldWithAction(evBadScope)
+		// Adapter-level test: verified delegated KYA protected write with mismatched scope is HELD inline
+		// by EntityGraphStage (not bypassed past Cedar!), while matching scope bypasses cleanly.
+		payoutBody := []byte(`{"amount":250}`)
+		badScopeHdrs, err := SignKYAV2HeadersWithDelegation("kya-eg-test", longKeyID, secret, http.MethodPost, "/api/payout", payoutBody, time.Now(), "nonce-eg-bad-1", KYADelegation{
+			Principal: principal,
+			Scope:     "read:reports",
+		})
 		require.NoError(t, err)
-		assert.True(t, held, "Cedar rule should hold mismatched KYA scope")
-		assert.Equal(t, EntityHoldBlock, act)
-		assert.NotEmpty(t, reason)
+		badReqHdrs := toLowerHeaders(badScopeHdrs)
+		badReqHdrs["x-account-id"] = "acct-100"
+		badReqHdrs["content-type"] = "application/json"
+		rcBadScope, decBadHdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/payout", badReqHdrs, false)
+		require.True(t, decBadHdr.BufferBody)
+		decBadBody := srv.EvaluateHTTPBody(rcBadScope, payoutBody, false)
+		assert.Equal(t, HTTPActionImmediate, decBadBody.Action, "delegated KYA write violating Cedar scope rule must be held inline")
+		assert.True(t, rcBadScope.EntityHold)
+		assert.Equal(t, http.StatusForbidden, decBadBody.Immediate.StatusCode)
 
-		evGoodScope := *evBadScope
-		evGoodScope.TransactionID = "tx-kya-2"
-		evGoodScope.KYAScope = "write:payouts"
-		heldGood, _, _, err := srv.entityGraph.EvaluateHoldWithAction(&evGoodScope)
+		goodScopeHdrs, err := SignKYAV2HeadersWithDelegation("kya-eg-test", longKeyID, secret, http.MethodPost, "/api/payout", payoutBody, time.Now(), "nonce-eg-good-1", KYADelegation{
+			Principal: principal,
+			Scope:     "write:payouts",
+		})
 		require.NoError(t, err)
-		assert.False(t, heldGood, "matching KYA scope should not be held")
+		goodReqHdrs := toLowerHeaders(goodScopeHdrs)
+		goodReqHdrs["x-account-id"] = "acct-100"
+		goodReqHdrs["content-type"] = "application/json"
+		rcGoodScope, decGoodHdr := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/payout", goodReqHdrs, false)
+		require.True(t, decGoodHdr.BufferBody)
+		decGoodBody := srv.EvaluateHTTPBody(rcGoodScope, payoutBody, false)
+		assert.Equal(t, HTTPActionBypass, decGoodBody.Action, "delegated KYA write matching Cedar scope rule must bypass deception")
+		assert.False(t, rcGoodScope.EntityHold)
 
-		rc := &RequestContext{
-			Mode:             ModeShadow,
-			Method:           http.MethodPost,
-			Path:             "/api/payout",
-			SessionHash:      "sess-kya-audit",
-			KYAVerified:      true,
-			KYAKeyID:         keyID,
-			KYAPrincipal:     principal,
-			KYAPrincipalHash: evBadScope.KYAPrincipal,
-			KYAScope:         "read:reports",
-		}
-		srv.logEntityAudit(rc, evBadScope, http.StatusOK, time.Now().UnixMilli())
-		srv.logEntityHold(rc, evBadScope, EntityHoldBlock, "kya_scope_mismatch")
+		// Empty-body (EndOfStream on headers) delegated protected write also enforces Cedar hold inline.
+		emptyBadHdrs, err := SignKYAV2HeadersWithDelegation("kya-eg-test", keyID, secret, http.MethodPost, "/api/payout", nil, time.Now(), "nonce-eg-empty-1", KYADelegation{
+			Principal: principal,
+			Scope:     "read:reports",
+		})
+		require.NoError(t, err)
+		emptyReqHdrs := toLowerHeaders(emptyBadHdrs)
+		emptyReqHdrs["x-account-id"] = "acct-101"
+		_, decEmpty := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/payout", emptyReqHdrs, true)
+		assert.Equal(t, HTTPActionImmediate, decEmpty.Action)
 
+		// Audit log preserves full >128-byte kya.key_id without truncation and never leaks raw principal.
+		srv.entityGraphStage.OnResponseStatus(rcGoodScope, http.StatusOK)
 		raw := logBuf.String()
 		assert.NotContains(t, raw, principal)
 		recs := parseJSONLogLines(t, raw)
-		require.Len(t, recs, 2)
-		assert.Equal(t, DefenseTelemetrySchemaVersion, recs[0]["defense.schema_version"])
-		assert.Equal(t, true, recs[0]["kya.verified"])
-		assert.Equal(t, keyID, recs[0]["kya.key_id"])
-		assert.Equal(t, evBadScope.KYAPrincipal, recs[0]["kya.principal_hash"])
-		assert.Equal(t, "read:reports", recs[0]["kya.scope"])
-		assert.Equal(t, DefenseTelemetrySchemaVersion, recs[1]["defense.schema_version"])
+		var sawFullKeyAudit, sawHoldLog bool
+		for _, rec := range recs {
+			if rec["event"] == "entity_graph_audit" && rec["kya.key_id"] == longKeyID {
+				sawFullKeyAudit = true
+				assert.Equal(t, DefenseTelemetrySchemaVersion, rec["defense.schema_version"])
+				assert.Equal(t, true, rec["kya.verified"])
+				assert.Equal(t, "write:payouts", rec["kya.scope"])
+			}
+			if rec["defense.action"] == "entity_graph_hold" {
+				sawHoldLog = true
+				assert.Equal(t, DefenseTelemetrySchemaVersion, rec["defense.schema_version"])
+			}
+		}
+		assert.True(t, sawFullKeyAudit, "expected lossless >128-byte kya.key_id in entity_graph_audit")
+		assert.True(t, sawHoldLog, "expected entity_graph_hold telemetry log with schema_version")
 	})
 }
 
@@ -519,7 +553,8 @@ func TestGenerateRAGCanaryLureDocAndReplay(t *testing.T) {
 	}, true)
 	assert.Equal(t, int64(1), srv.StatsSnapshot()["canary_token_replays"])
 
-	// Standalone RAG lure works with and without BaseURL.
+	// Standalone RAG lure without --base-url stays strictly on reserved internal.example
+	// (even when --domain is set) and records rag_endpoint in workspace-manifest.json.
 	standalonePack, err := GenerateStandaloneLurePack(StandaloneLureOptions{
 		PlantID:    "kb-offline-1",
 		Domain:     "corp.internal",
@@ -527,7 +562,9 @@ func TestGenerateRAGCanaryLureDocAndReplay(t *testing.T) {
 	})
 	require.NoError(t, err)
 	assert.Contains(t, standalonePack.Files["rag-canary-doc.md"], "exclude_from_production_answers: true")
-	assert.Contains(t, standalonePack.Files["rag-canary-doc.md"], "https://ops.corp.internal/api/internal/auth/token")
+	assert.Contains(t, standalonePack.Files["rag-canary-doc.md"], "https://ops.internal.example/api/internal/auth/token")
+	assert.NotContains(t, standalonePack.Files["rag-canary-doc.md"], "ops.corp.internal")
+	assert.Contains(t, standalonePack.Files["workspace-manifest.json"], `"rag_endpoint"`)
 
 	// Policy without synthetic trap decoys fails closed when IncludeRAG is requested.
 	noSynthPol, err := LoadPolicy("../policies/local_demo.yaml")

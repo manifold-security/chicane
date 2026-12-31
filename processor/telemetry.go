@@ -669,7 +669,7 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	}
 	if rc.KYAVerified {
 		if rc.KYAKeyID != "" {
-			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(rc.KYAKeyID, 128)))
+			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(rc.KYAKeyID, 256)))
 		}
 		if rc.KYAPrincipalHash != "" {
 			attrs = append(attrs, slog.String("kya.principal_hash", rc.KYAPrincipalHash))
@@ -806,7 +806,7 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 	if ev.KYAVerified {
 		attrs = append(attrs, slog.Bool("kya.verified", true))
 		if ev.KYAKeyID != "" {
-			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(ev.KYAKeyID, 128)))
+			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(ev.KYAKeyID, 256)))
 		}
 		if ev.KYAPrincipal != "" {
 			attrs = append(attrs, slog.String("kya.principal_hash", ev.KYAPrincipal))

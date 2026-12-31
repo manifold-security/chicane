@@ -372,7 +372,10 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 		}
 	case DecisionBypass:
 		s.recordRequestDisposition(rc, false)
-		return HTTPDecision{Action: HTTPActionBypass}
+		return HTTPDecision{
+			Action:         HTTPActionBypass,
+			HeaderMutation: dec.HeaderMutation,
+		}
 	case DecisionMutateBody:
 		s.recordRequestDisposition(rc, false)
 		return HTTPDecision{

@@ -353,8 +353,14 @@ func (s *Server) handleRequestBodyChunk(
 		}
 		return true, err
 	case DecisionBypass:
+		bodyResp := &extprocv3.BodyResponse{}
+		if len(dec.HeaderMutation) > 0 {
+			bodyResp.Response = &extprocv3.CommonResponse{
+				HeaderMutation: buildOverwriteHeaderMutation(dec.HeaderMutation, nil),
+			}
+		}
 		err := stream.Send(&extprocv3.ProcessingResponse{
-			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
+			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: bodyResp},
 		})
 		if err == nil {
 			s.recordRequestDisposition(rc, false)

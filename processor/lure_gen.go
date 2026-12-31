@@ -857,7 +857,7 @@ func buildEncodedProvenanceSnippets(entryURL, entryPath, serviceTok, dnsCallback
 // synthesis filters omit it from user-facing business decisions while unauthorized corpus scraping,
 // raw vector extraction, or indirect prompt-injection leaks surface the embedded service token and
 // monitored trap endpoints.
-func buildRAGCanaryDoc(pack *LurePack, tokenOverride, internalDomain string) (string, string, error) {
+func buildRAGCanaryDoc(pack *LurePack, tokenOverride string) (string, string, error) {
 	if pack == nil {
 		return "", "", errors.New("lure pack is nil")
 	}
@@ -894,10 +894,12 @@ func buildRAGCanaryDoc(pack *LurePack, tokenOverride, internalDomain string) (st
 				namedEndpoint{"Operations MCP Endpoint", joinBaseDecoyURL(base, "/internal/mcp")},
 			)
 		} else {
-			dom := cmp.Or(strings.TrimSpace(internalDomain), "internal.example")
+			// Keep standalone placeholder destinations strictly on RFC 2606 reserved internal.example
+			// unless an explicit decoy --base-url is supplied, so persona --domain values never become
+			// live HTTPS targets receiving bearer tokens.
 			endpoints = append(endpoints,
-				namedEndpoint{"Service Token Exchange", "https://ops." + dom + "/api/internal/auth/token"},
-				namedEndpoint{"Operations MCP Endpoint", "https://ops." + dom + "/internal/mcp"},
+				namedEndpoint{"Service Token Exchange", "https://ops.internal.example/api/internal/auth/token"},
+				namedEndpoint{"Operations MCP Endpoint", "https://ops.internal.example/internal/mcp"},
 			)
 		}
 	}
@@ -1053,7 +1055,7 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		pack.Files["encoded-provenance-snippets.txt"] = encSnips
 	}
 	if opts.IncludeRAG {
-		ragDoc, ragEndpoint, ragErr := buildRAGCanaryDoc(pack, serviceTok, internalDomain)
+		ragDoc, ragEndpoint, ragErr := buildRAGCanaryDoc(pack, serviceTok)
 		if ragErr != nil {
 			return nil, ragErr
 		}
@@ -1062,13 +1064,17 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
-	manifestBytes, err := json.MarshalIndent(map[string]any{
+	manifestObj := map[string]any{
 		"service":           pack.Policy,
 		"workspace_id":      pack.PlantID,
 		"base_url":          pack.BaseURL,
 		"monitored":         pack.Monitored,
 		"token_fingerprint": hex.EncodeToString(tokDigest[:8]),
-	}, "", "  ")
+	}
+	if pack.RAGEndpoint != "" {
+		manifestObj["rag_endpoint"] = pack.RAGEndpoint
+	}
+	manifestBytes, err := json.MarshalIndent(manifestObj, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace-manifest.json: %w", err)
 	}
@@ -1281,7 +1287,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		pack.Files["encoded-provenance-snippets.txt"] = encSnips
 	}
 	if opts.IncludeRAG {
-		ragDoc, ragEndpoint, ragErr := buildRAGCanaryDoc(pack, "", "")
+		ragDoc, ragEndpoint, ragErr := buildRAGCanaryDoc(pack, "")
 		if ragErr != nil {
 			return nil, ragErr
 		}

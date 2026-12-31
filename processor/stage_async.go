@@ -82,6 +82,7 @@ type queuedClusterSnapshot struct {
 	token          uint64
 	bucketKey      string
 	credentialHash string // internal-only HMAC pseudonym; never serialized into ClusterSnapshot sent to external evaluators
+	host           string // internal-only normalized request host for SIEM telemetry; never sent to external evaluators
 	advisoryOnly   bool   // review only, never shadow or void
 }
 
@@ -458,6 +459,10 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 		advIdentityCount = rc.IdentityBreadthCount
 		advASNCount = rc.ASNBreadthCount
 	}
+	host := normalizeHost(rc.Headers[":authority"])
+	if host == "" {
+		host = normalizeHost(rc.Headers["host"])
+	}
 	enqueued := false
 	s.mu.Lock()
 	if !s.closed {
@@ -467,6 +472,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 			token:          tok,
 			bucketKey:      bucketKey,
 			credentialHash: rc.CredentialHash,
+			host:           sanitizeLogValue(host, 128),
 			advisoryOnly:   advisoryOnly,
 			snap: ClusterSnapshot{
 				Trajectory:                rc.Trajectory,
@@ -735,69 +741,49 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 	switch {
 	case verdict.AcknowledgedOnly:
 		s.srv.incAsyncEvalAcknowledged()
-		if s.srv.logger != nil {
-			s.srv.logger.Debug(
-				"defense telemetry",
-				slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
-				slog.String("event", "async_evaluator_acknowledged"),
-				slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
-				slog.String("defense.policy", s.srv.pol.Name),
-				slog.String("defense.session", snap.ClusterKey),
-				slog.String("policy", s.srv.pol.Name),
-				slog.String("session_hash", snap.ClusterKey),
-				slog.Bool("session_cookie_bound", snap.SessionCookieBound),
-				slog.String("evaluator.model", evalModel),
-				slog.String("evaluator.recommendation", "acknowledged"),
-				slog.String("evaluator.action_applied", "none"),
-				slog.Bool("evaluator.overridden", false),
-				slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
-				slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
-				slog.Int("evaluator.retries", verdict.Retries),
-				slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
-				slog.Int64("evaluator.latency_ms", evalLatencyMs),
-			)
-		}
+		s.logAsyncVerdict(
+			slog.LevelDebug,
+			"async_evaluator_acknowledged",
+			item,
+			verdict,
+			evalModel,
+			confirmThreshold,
+			false,
+			"acknowledged",
+			"none",
+			false,
+			evalLatencyMs,
+		)
 	case verdict.MeanRisk >= confirmThreshold:
 		s.srv.incAsyncConfirmation()
 		switch {
 		case item.advisoryOnly || observeOnly:
 			s.srv.incAsyncEvalAdvisory()
-			if s.srv.logger != nil {
-				event := "async_evaluator_observe"
-				switch {
-				case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "err_explore:"):
-					event = "async_evaluator_error_exploration_advisory"
-				case item.advisoryOnly && snap.Trajectory.Score > 0:
-					event = "async_evaluator_trajectory_advisory"
-				case item.advisoryOnly:
-					event = "async_evaluator_swarm_advisory"
-				}
-				s.srv.logger.Info(
-					"defense telemetry",
-					slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
-					slog.String("event", event),
-					slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
-					slog.Int("trajectory.score", snap.Trajectory.Score),
-					slog.String("defense.policy", s.srv.pol.Name),
-					slog.String("defense.session", snap.ClusterKey),
-					slog.String("policy", s.srv.pol.Name),
-					slog.String("session_hash", snap.ClusterKey),
-					slog.Bool("session_cookie_bound", snap.SessionCookieBound),
-					slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
-					slog.Float64("evaluator.confirm_threshold", confirmThreshold),
-					slog.String("evaluator.model", evalModel),
-					slog.String("evaluator.recommendation", "contain"),
-					slog.String("evaluator.action_applied", "advisory_only"),
-					slog.Bool("evaluator.overridden", true),
-					slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
-					slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
-					slog.Int("evaluator.retries", verdict.Retries),
-					slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
-					slog.Int64("evaluator.latency_ms", evalLatencyMs),
-					slog.Int("defense.swarm_sessions", snap.SwarmSessions),
-					slog.String("defense.swarm_scope", snap.SwarmScope),
-				)
+			event := "async_evaluator_observe"
+			switch {
+			case item.advisoryOnly && strings.HasPrefix(item.bucketKey, "err_explore:"):
+				event = "async_evaluator_error_exploration_advisory"
+			case item.advisoryOnly && snap.Trajectory.Score > 0:
+				event = "async_evaluator_trajectory_advisory"
+			case item.advisoryOnly:
+				event = "async_evaluator_swarm_advisory"
 			}
+			s.logAsyncVerdict(
+				slog.LevelInfo,
+				event,
+				item,
+				verdict,
+				evalModel,
+				confirmThreshold,
+				true,
+				"contain",
+				"advisory_only",
+				true,
+				evalLatencyMs,
+				slog.Int("trajectory.score", snap.Trajectory.Score),
+				slog.Int("defense.swarm_sessions", snap.SwarmSessions),
+				slog.String("defense.swarm_scope", snap.SwarmScope),
+			)
 		case s.srv.mode.keepsFromOrigin():
 			enforced = true
 			s.srv.incAsyncEvalEnforced()
@@ -854,96 +840,115 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 				})
 			}
 			s.srv.addPatientZeroVoided(voided)
-			if s.srv.logger != nil {
-				s.srv.logger.Info(
-					"defense telemetry",
-					slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
-					slog.String("event", "async_evaluator_confirmed"),
-					slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
-					slog.String("defense.action", string(enforcedAction)),
-					slog.String("defense.policy", s.srv.pol.Name),
-					slog.String("defense.session", snap.ClusterKey),
-					slog.String("policy", s.srv.pol.Name),
-					slog.String("session_hash", snap.ClusterKey),
-					slog.Bool("session_cookie_bound", snap.SessionCookieBound),
-					slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
-					slog.Float64("evaluator.confirm_threshold", confirmThreshold),
-					slog.String("evaluator.model", evalModel),
-					slog.String("evaluator.recommendation", "contain"),
-					slog.String("evaluator.action_applied", string(enforcedAction)),
-					slog.Bool("evaluator.overridden", false),
-					slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
-					slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
-					slog.Int("evaluator.retries", verdict.Retries),
-					slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
-					slog.Int64("evaluator.latency_ms", evalLatencyMs),
-					slog.Int("defense.voided_writes", voided),
-				)
-			}
+			s.logAsyncVerdict(
+				slog.LevelInfo,
+				"async_evaluator_confirmed",
+				item,
+				verdict,
+				evalModel,
+				confirmThreshold,
+				true,
+				"contain",
+				string(enforcedAction),
+				false,
+				evalLatencyMs,
+				slog.String("defense.action", string(enforcedAction)),
+				slog.Int("defense.voided_writes", voided),
+			)
 		default:
 			s.srv.incAsyncEvalAdvisory()
-			if s.srv.logger != nil {
-				s.srv.logger.Info(
-					"defense telemetry",
-					slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
-					slog.String("event", "async_evaluator_observe"),
-					slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
-					slog.String("defense.policy", s.srv.pol.Name),
-					slog.String("defense.session", snap.ClusterKey),
-					slog.String("policy", s.srv.pol.Name),
-					slog.String("session_hash", snap.ClusterKey),
-					slog.Bool("session_cookie_bound", snap.SessionCookieBound),
-					slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
-					slog.Float64("evaluator.confirm_threshold", confirmThreshold),
-					slog.String("evaluator.model", evalModel),
-					slog.String("evaluator.recommendation", "contain"),
-					slog.String("evaluator.action_applied", "advisory_only"),
-					slog.Bool("evaluator.overridden", true),
-					slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
-					slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
-					slog.Int("evaluator.retries", verdict.Retries),
-					slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
-					slog.Int64("evaluator.latency_ms", evalLatencyMs),
-				)
-			}
+			s.logAsyncVerdict(
+				slog.LevelInfo,
+				"async_evaluator_policy_advisory",
+				item,
+				verdict,
+				evalModel,
+				confirmThreshold,
+				true,
+				"contain",
+				"advisory_only",
+				true,
+				evalLatencyMs,
+			)
 		}
 	default:
 		s.srv.incAsyncEvalBenign()
-		if s.srv.logger != nil {
-			lvl := slog.LevelDebug
-			event := "async_evaluator_below_threshold"
-			if observeOnly {
-				lvl = slog.LevelInfo
-				event = "async_evaluator_observe_below_threshold"
-			}
-			s.srv.logger.Log(
-				context.Background(),
-				lvl,
-				"defense telemetry",
-				slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
-				slog.String("event", event),
-				slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
-				slog.String("defense.policy", s.srv.pol.Name),
-				slog.String("defense.session", snap.ClusterKey),
-				slog.String("policy", s.srv.pol.Name),
-				slog.String("session_hash", snap.ClusterKey),
-				slog.Bool("session_cookie_bound", snap.SessionCookieBound),
-				slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
-				slog.Float64("evaluator.confirm_threshold", confirmThreshold),
-				slog.String("evaluator.model", evalModel),
-				slog.String("evaluator.recommendation", "benign"),
-				slog.String("evaluator.action_applied", "none"),
-				slog.Bool("evaluator.overridden", false),
-				slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
-				slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
-				slog.Int("evaluator.retries", verdict.Retries),
-				slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
-				slog.Int64("evaluator.latency_ms", evalLatencyMs),
-			)
+		lvl := slog.LevelDebug
+		event := "async_evaluator_below_threshold"
+		if observeOnly {
+			lvl = slog.LevelInfo
+			event = "async_evaluator_observe_below_threshold"
 		}
+		s.logAsyncVerdict(
+			lvl,
+			event,
+			item,
+			verdict,
+			evalModel,
+			confirmThreshold,
+			true,
+			"benign",
+			"none",
+			false,
+			evalLatencyMs,
+		)
 	}
 	s.invokeVerdictHookSafe(snap, verdict, enforced)
 	return false
+}
+
+func (s *AsyncDecisionStage) logAsyncVerdict(
+	level slog.Level,
+	event string,
+	item queuedClusterSnapshot,
+	verdict EvaluatorVerdict,
+	evalModel string,
+	confirmThreshold float64,
+	includeScores bool,
+	recommendation string,
+	actionApplied string,
+	overridden bool,
+	evalLatencyMs int64,
+	extra ...slog.Attr,
+) {
+	if s.srv.logger == nil || !s.srv.logger.Enabled(context.Background(), level) {
+		return
+	}
+	snap := item.snap
+	attrs := make([]slog.Attr, 0, 24+len(extra))
+	attrs = append(attrs,
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
+		slog.String("event", event),
+		slog.String("evaluator.mode", string(s.srv.evaluatorMode)),
+		slog.String("defense.policy", s.srv.pol.Name),
+		slog.String("defense.session", snap.ClusterKey),
+		slog.String("http.host", item.host),
+		slog.Bool("defense.is_decoy", false),
+		slog.String("defense.decoy_id", ""),
+		slog.String(ruleIDAttr, "async_evaluator"),
+		slog.String("policy", s.srv.pol.Name),
+		slog.String("session_hash", snap.ClusterKey),
+		slog.Bool("session_cookie_bound", snap.SessionCookieBound),
+	)
+	if includeScores {
+		attrs = append(attrs,
+			slog.Float64("evaluator.mean_risk", verdict.MeanRisk),
+			slog.Float64("evaluator.confirm_threshold", confirmThreshold),
+		)
+	}
+	attrs = append(attrs,
+		slog.String("evaluator.model", evalModel),
+		slog.String("evaluator.recommendation", recommendation),
+		slog.String("evaluator.action_applied", actionApplied),
+		slog.Bool("evaluator.overridden", overridden),
+		slog.String("evaluator.archetype", sanitizeLogValue(verdict.Archetype, 64)),
+		slog.String("evaluator.source", sanitizeLogValue(verdict.Source, 128)),
+		slog.Int("evaluator.retries", verdict.Retries),
+		slog.Bool("evaluator.fallback_used", verdict.FallbackUsed),
+		slog.Int64("evaluator.latency_ms", evalLatencyMs),
+	)
+	attrs = append(attrs, extra...)
+	s.srv.logger.LogAttrs(context.Background(), level, "defense telemetry", attrs...)
 }
 
 func evaluatorModelName(v EvaluatorVerdict) string {
