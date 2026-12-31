@@ -22,7 +22,28 @@ const (
 	// EXTPROC_MONITOR_TOKENS / EXTPROC_MONITOR_POLICY_TOKENS for read-only non-decoy synthetic checks
 	// (such as external synthetic uptime checks that cannot sign per-request ±60s KYA nonces).
 	MonitorTokenHeader = "x-chicane-monitor-token"
+
+	// KYAPrincipalHeader carries an optional initiating human/service principal bound into KYA v2 MACs.
+	KYAPrincipalHeader = "x-kya-principal"
+	// KYAScopeHeader carries an optional delegated permission scope bound into KYA v2 MACs.
+	KYAScopeHeader = "x-kya-scope"
 )
+
+// KYADelegation carries optional KYA v2 delegation context (initiating principal and delegated
+// scope) cryptographically bound into the request HMAC when either field is non-empty.
+type KYADelegation struct {
+	Principal string
+	Scope     string
+}
+
+type verifiedKYAResult struct {
+	keyID       string
+	principal   string
+	scope       string
+	contentHash string
+	nonce       string
+	timestamp   int64
+}
 
 // KYAStage verifies symmetric HMAC-SHA256 KYA headers (±60s freshness + anti-replay nonce +
 // body SHA-256 binding on protected mutations) so authorized agents bypass deception stages.
@@ -31,35 +52,36 @@ type KYAStage struct{ srv *Server }
 func (s *KYAStage) Name() string { return "kya_verify" }
 
 func (s *KYAStage) OnRequestHeaders(rc *RequestContext) Decision {
-	contentHash, nonce, ts, ok := s.srv.verifyKYA(rc.Headers, rc.Method, rc.RawPath)
+	res, ok := s.srv.verifyKYADelegated(rc.Headers, rc.RepeatedHeaderLines, rc.Method, rc.RawPath)
 	if !ok {
 		return Decision{Kind: DecisionContinue}
 	}
-	if !kyaTimestampFresh(ts) {
+	if !kyaTimestampFresh(res.timestamp) {
 		// The signature is right and only its timestamp is off. The request gets no bypass, but
 		// CognitiveProbeStage must not treat its sender as an unsigned caller.
-		rc.KYAStaleBodySHA256 = contentHash
+		rc.KYAStaleBodySHA256 = res.contentHash
 		s.srv.logTelemetry(rc, "kya_timestamp_out_of_window",
-			slog.String("kya.key_id", sanitizeLogValue(rc.Headers["x-kya-key-id"], 128)),
-			slog.Int64("kya.clock_offset_seconds", ts-time.Now().Unix()),
+			slog.String("kya.key_id", sanitizeLogValue(res.keyID, 128)),
+			slog.Int64("kya.clock_offset_seconds", res.timestamp-time.Now().Unix()),
 		)
 		return Decision{Kind: DecisionContinue}
 	}
-	// For protected write routes, defer BypassFurther & nonce consumption until body SHA-256 matches x-kya-content-sha256.
+	// For protected write routes, defer BypassFurther, verified identity attributes, & nonce
+	// consumption until body SHA-256 matches x-kya-content-sha256.
 	if rc.IsProtected {
-		rc.KYABodySHA256 = contentHash
-		rc.KYANonce = nonce
-		rc.KYATimestamp = ts
+		rc.KYABodySHA256 = res.contentHash
+		rc.KYANonce = res.nonce
+		rc.KYATimestamp = res.timestamp
+		rc.kyaPendingKeyID = res.keyID
+		rc.kyaPendingPrincipal = res.principal
+		rc.kyaPendingScope = res.scope
 		return Decision{Kind: DecisionContinue}
 	}
-	if !s.srv.consumeKYANonce(nonce) {
+	if !s.srv.consumeKYANonce(res.nonce) {
 		s.srv.logTelemetry(rc, "kya_replay_rejected")
 		return Decision{Kind: DecisionContinue}
 	}
-	s.srv.incKYAVerified()
-	s.srv.recordActorClass(ActorAIAgent)
-	rc.KYAVerified = true
-	rc.BypassFurther = true
+	s.applyVerifiedKYA(rc, res.keyID, res.principal, res.scope)
 	var hdrs map[string]string
 	if s.srv.debugHeaders {
 		hdrs = map[string]string{"x-defense-action": "kya_verified"}
@@ -98,11 +120,24 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 		s.srv.logTelemetry(rc, "kya_replay_rejected")
 		return Decision{Kind: DecisionContinue}
 	}
+	s.applyVerifiedKYA(rc, rc.kyaPendingKeyID, rc.kyaPendingPrincipal, rc.kyaPendingScope)
+	return Decision{Kind: DecisionBypass}
+}
+
+func (s *KYAStage) applyVerifiedKYA(rc *RequestContext, keyID, principal, scope string) {
 	s.srv.incKYAVerified()
 	s.srv.recordActorClass(ActorAIAgent)
 	rc.KYAVerified = true
+	rc.KYAKeyID = keyID
+	rc.KYAPrincipal = principal
+	if principal != "" {
+		rc.KYAPrincipalHash = s.srv.pseudonymizeEntity("kya_principal", principal)
+	}
+	rc.KYAScope = scope
 	rc.BypassFurther = true
-	return Decision{Kind: DecisionBypass}
+	if principal != "" || scope != "" {
+		s.srv.logTelemetry(rc, "kya_delegated_verified")
+	}
 }
 
 // kyaTimestampFresh reports whether a signed timestamp is inside the accepted window.
@@ -151,26 +186,77 @@ func buildKYAMACInput(audience, keyID, method, rawPath, tsRaw, contentHash, reqN
 	return appendLengthPrefixedFields(audience, keyID, method, rawPath, tsRaw, contentHash, reqNonce)
 }
 
+// buildKYAMACInputWithDelegation constructs the v2 audience-bound canonical HMAC input binding
+// optional initiating-principal and delegated-scope claims. Because every field is length-prefixed,
+// this 9-field input is domain-separated from the 7-field buildKYAMACInput format so delegation
+// headers can neither be stripped from nor injected onto a signed request.
+func buildKYAMACInputWithDelegation(audience, keyID, method, rawPath, tsRaw, contentHash, reqNonce, principal, scope string) string {
+	return appendLengthPrefixedFields(audience, keyID, method, rawPath, tsRaw, contentHash, reqNonce, principal, scope)
+}
+
+func hasRepeatedKYAHeader(repeated map[string][]string) bool {
+	if len(repeated) == 0 {
+		return false
+	}
+	for _, name := range []string{
+		"x-kya-version",
+		"x-kya-key-id",
+		"x-kya-timestamp",
+		"x-kya-signature",
+		"x-kya-nonce",
+		"x-kya-content-sha256",
+		KYAPrincipalHeader,
+		KYAScopeHeader,
+	} {
+		if len(repeated[name]) > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // verifyKYA validates symmetric HMAC-SHA256 KYA headers and returns the signed body hash, the replay key
 // and the timestamp. Callers check the timestamp with kyaTimestampFresh before granting anything.
-// Multi-policy deployments strictly enforce audience-bound v2 MACs (never accepting audience-less v1
-// signatures across policies). Single-policy deployments accept both v2 (x-kya-version: 2) and legacy v1
-// so existing single-policy signers survive rolling upgrades without disruption.
 func (s *Server) verifyKYA(hdrs map[string]string, method string, rawPath string) (string, string, int64, bool) {
+	res, ok := s.verifyKYADelegated(hdrs, nil, method, rawPath)
+	if !ok {
+		return "", "", 0, false
+	}
+	return res.contentHash, res.nonce, res.timestamp, true
+}
+
+// verifyKYADelegated validates symmetric HMAC-SHA256 KYA headers plus optional v2 delegation
+// headers (x-kya-principal, x-kya-scope), rejecting duplicate KYA headers and any delegation
+// header carried on legacy v1 requests.
+func (s *Server) verifyKYADelegated(hdrs map[string]string, repeated map[string][]string, method string, rawPath string) (verifiedKYAResult, bool) {
+	if hasRepeatedKYAHeader(repeated) {
+		return verifiedKYAResult{}, false
+	}
 	keyID := hdrs["x-kya-key-id"]
 	tsRaw := hdrs["x-kya-timestamp"]
 	sig := hdrs["x-kya-signature"]
 	secret, ok := s.pol.KYAKeys[keyID]
 	if !ok || strings.TrimSpace(secret) == "" || tsRaw == "" || sig == "" {
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
 	}
 	ts, err := strconv.ParseInt(tsRaw, 10, 64)
 	if err != nil {
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
 	}
 	contentHash := hdrs["x-kya-content-sha256"]
 	if method != http.MethodGet && method != http.MethodHead && contentHash == "" {
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
+	}
+	principal, hasPrincipal := hdrs[KYAPrincipalHeader]
+	scope, hasScope := hdrs[KYAScopeHeader]
+	hasDelegation := hasPrincipal || hasScope
+	if hasDelegation {
+		if hasPrincipal && (strings.TrimSpace(principal) != principal || !isValidKYAHeaderFieldValue(principal)) {
+			return verifiedKYAResult{}, false
+		}
+		if hasScope && (strings.TrimSpace(scope) != scope || !isValidKYAHeaderFieldValue(scope)) {
+			return verifiedKYAResult{}, false
+		}
 	}
 	// Optional client-supplied x-kya-nonce lets callers safely retry identical requests within the same second.
 	reqNonce := hdrs["x-kya-nonce"]
@@ -178,17 +264,21 @@ func (s *Server) verifyKYA(hdrs map[string]string, method string, rawPath string
 	var replayKeyPrefix string
 	switch strings.TrimSpace(hdrs["x-kya-version"]) {
 	case "2":
-		macInput = buildKYAMACInput(s.pol.Name, keyID, method, rawPath, tsRaw, contentHash, reqNonce)
+		if hasDelegation {
+			macInput = buildKYAMACInputWithDelegation(s.pol.Name, keyID, method, rawPath, tsRaw, contentHash, reqNonce, principal, scope)
+		} else {
+			macInput = buildKYAMACInput(s.pol.Name, keyID, method, rawPath, tsRaw, contentHash, reqNonce)
+		}
 		replayKeyPrefix = "v2:" + s.pol.Name + "|"
 	case "", "1":
-		// Keep KYA version semantics fixed: v1 (or omitted) is always audience-less and is rejected
-		// in multi-policy routers so signers must explicitly migrate to x-kya-version: 2 first.
-		if s.multiPolicy {
-			return "", "", 0, false
+		// Keep KYA version semantics fixed: v1 (or omitted) is always audience-less, never accepts
+		// delegation claims, and is rejected in multi-policy routers so signers explicitly migrate to v2.
+		if s.multiPolicy || hasDelegation {
+			return verifiedKYAResult{}, false
 		}
 		macInput = buildKYAMACInputV1(keyID, method, rawPath, tsRaw, contentHash, reqNonce)
 	default:
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
 	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(macInput))
@@ -196,17 +286,24 @@ func (s *Server) verifyKYA(hdrs map[string]string, method string, rawPath string
 	mac.Sum(sum[:0])
 	var sigBytes [sha256.Size]byte
 	if len(sig) != sha256.Size*2 {
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
 	}
 	if _, err := hex.Decode(sigBytes[:], []byte(sig)); err != nil {
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
 	}
 	if !hmac.Equal(sum[:], sigBytes[:]) {
-		return "", "", 0, false
+		return verifiedKYAResult{}, false
 	}
 	// Key replay detection on signature version + audience + canonical lowercase hex so case permutations
 	// map to the same entry AND v2 replay keys stay identical even when adding/removing secondary policies.
-	return contentHash, replayKeyPrefix + keyID + "|" + hex.EncodeToString(sigBytes[:]), ts, true
+	return verifiedKYAResult{
+		keyID:       keyID,
+		principal:   principal,
+		scope:       scope,
+		contentHash: contentHash,
+		nonce:       replayKeyPrefix + keyID + "|" + hex.EncodeToString(sigBytes[:]),
+		timestamp:   ts,
+	}, true
 }
 
 // MonitorBypassStage runs AFTER CanaryReplayStage and DecisionBusStage so canary-token / synthetic
@@ -312,6 +409,13 @@ func isValidOriginFormTarget(rawPath string) bool {
 // already-escaped origin-form request target (including any ?query, without URL #fragments),
 // optional request body bytes, timestamp, and optional nonce.
 func SignKYAV2Headers(policyName, keyID, secret, method, rawPath string, body []byte, now time.Time, nonce string) (map[string]string, error) {
+	return SignKYAV2HeadersWithDelegation(policyName, keyID, secret, method, rawPath, body, now, nonce, KYADelegation{})
+}
+
+// SignKYAV2HeadersWithDelegation signs an audience-bound v2 KYA request header set, optionally
+// MAC-binding initiating-principal (X-KYA-Principal) and delegated-scope (X-KYA-Scope) claims.
+// When both delegation fields are empty, the output is identical to SignKYAV2Headers.
+func SignKYAV2HeadersWithDelegation(policyName, keyID, secret, method, rawPath string, body []byte, now time.Time, nonce string, delegation KYADelegation) (map[string]string, error) {
 	if strings.TrimSpace(policyName) == "" {
 		return nil, errors.New("policy name (audience) is required")
 	}
@@ -339,10 +443,23 @@ func SignKYAV2Headers(policyName, keyID, secret, method, rawPath string, body []
 	} else if !isValidKYAHeaderFieldValue(nonce) {
 		return nil, errors.New("nonce must be 1..256 printable ASCII characters without control characters")
 	}
+	principal := strings.TrimSpace(delegation.Principal)
+	if principal != "" && !isValidKYAHeaderFieldValue(principal) {
+		return nil, errors.New("principal must be 1..256 printable ASCII characters without control characters")
+	}
+	scope := strings.TrimSpace(delegation.Scope)
+	if scope != "" && !isValidKYAHeaderFieldValue(scope) {
+		return nil, errors.New("scope must be 1..256 printable ASCII characters without control characters")
+	}
 	sum := sha256.Sum256(body)
 	contentHash := hex.EncodeToString(sum[:])
 	tsRaw := strconv.FormatInt(now.Unix(), 10)
-	macInput := buildKYAMACInput(policyName, keyID, method, rawPath, tsRaw, contentHash, nonce)
+	var macInput string
+	if principal != "" || scope != "" {
+		macInput = buildKYAMACInputWithDelegation(policyName, keyID, method, rawPath, tsRaw, contentHash, nonce, principal, scope)
+	} else {
+		macInput = buildKYAMACInput(policyName, keyID, method, rawPath, tsRaw, contentHash, nonce)
+	}
 	mac := hmac.New(sha256.New, []byte(secret))
 	mac.Write([]byte(macInput))
 	sig := hex.EncodeToString(mac.Sum(nil))
@@ -354,6 +471,12 @@ func SignKYAV2Headers(policyName, keyID, secret, method, rawPath string, body []
 		"X-KYA-Nonce":          nonce,
 		"X-KYA-Content-SHA256": contentHash,
 		"X-KYA-Signature":      sig,
+	}
+	if principal != "" {
+		out["X-KYA-Principal"] = principal
+	}
+	if scope != "" {
+		out["X-KYA-Scope"] = scope
 	}
 	return out, nil
 }

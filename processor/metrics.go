@@ -75,6 +75,7 @@ var (
 		"object_enumeration",
 		"upload_probe",
 		"ssrf_probe",
+		"mcp_invalid_params",
 		"header_anomaly",
 		"several_signs",
 		"swarm_breadth",

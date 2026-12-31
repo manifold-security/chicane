@@ -309,6 +309,7 @@ func (s *EntityGraphStage) OnResponseStatus(rc *RequestContext, statusCode int) 
 		(rc.Method == http.MethodGet || rc.Method == http.MethodHead) &&
 		rc.EntityRoute.extract == nil
 	if s.srv.entityGraph.emitAuditLogs && !suppressReadOnlyAudit {
+		stampEntityKYA(ev, rc)
 		ev.ReconTainted = ev.ReconTainted || rc.HasSessionConfirmedReconTaint()
 		ev.CanaryIPTainted = ev.CanaryIPTainted || rc.HasEnforcedCanaryIPTaint()
 		if int64(rc.SwarmSessionCount) > ev.SwarmSessions {
@@ -337,6 +338,7 @@ func (s *EntityGraphStage) AuditShadowWrite(rc *RequestContext, statusCode int) 
 		return
 	}
 	ev.GraphIndexed = false
+	stampEntityKYA(ev, rc)
 	ev.ReconTainted = ev.ReconTainted || rc.HasSessionConfirmedReconTaint()
 	ev.CanaryIPTainted = ev.CanaryIPTainted || rc.HasEnforcedCanaryIPTaint()
 	if int64(rc.SwarmSessionCount) > ev.SwarmSessions {
@@ -516,7 +518,18 @@ func (s *EntityGraphStage) extractEvent(rc *RequestContext, route *entityRouteCo
 	if ev.IsProtected && ev.TransactionID == "" {
 		ev.TransactionID = s.srv.entityGraph.nextTxID()
 	}
+	stampEntityKYA(ev, rc)
 	return ev
+}
+
+func stampEntityKYA(ev *EntityEvent, rc *RequestContext) {
+	if ev == nil || rc == nil || !rc.KYAVerified {
+		return
+	}
+	ev.KYAVerified = true
+	ev.KYAKeyID = rc.KYAKeyID
+	ev.KYAPrincipal = rc.KYAPrincipalHash
+	ev.KYAScope = rc.KYAScope
 }
 
 func (s *Server) pseudonymizeEntity(kind, raw string) string {

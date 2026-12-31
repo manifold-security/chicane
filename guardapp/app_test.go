@@ -602,6 +602,60 @@ decoys:
 		must.Error(err)
 		is.Contains(err.Error(), "--include-encoded cannot be combined with --format quiet-hint")
 	})
+
+	t.Run("gen-lures --format rag emits retrieval-corpus doc with production-answer exclusion frontmatter", func(t *testing.T) {
+		must := require.New(t)
+		is := assert.New(t)
+
+		var out bytes.Buffer
+		must.NoError(Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--base-url", "https://decoy.example.test",
+			"--plant-id", "kb-01",
+			"--format", "rag",
+		}, &out, Options{}))
+		rendered := out.String()
+		is.Contains(rendered, "exclude_from_production_answers: true")
+		is.Contains(rendered, "https://decoy.example.test/api/internal/auth/token")
+		is.Contains(rendered, "https://decoy.example.test/internal/mcp")
+		is.NotContains(strings.ToLower(rendered), "honeypot")
+
+		out.Reset()
+		err := Run([]string{
+			"gen-lures",
+			"--standalone",
+			"--include-rag",
+			"--format", "encoded",
+		}, &out, Options{})
+		must.Error(err)
+		is.Contains(err.Error(), "--include-rag cannot be combined with --format encoded")
+	})
+
+	t.Run("kya-sign supports optional --principal and --scope delegation headers", func(t *testing.T) {
+		must := require.New(t)
+		is := assert.New(t)
+
+		t.Setenv("EXTPROC_KYA_SECRET", "kya-cli-delegation-secret-123456")
+		var out bytes.Buffer
+		cmd := &kyaSignCmd{
+			Policy:    "saas-scanner-example",
+			KeyID:     "ci-agent",
+			Principal: "ops-user@example.test",
+			Scope:     "read:reports write:drafts",
+			Method:    "GET",
+			Path:      "/api/status",
+			Nonce:     "cli-del-nonce-1",
+			Format:    "json",
+		}
+		must.NoError(cmd.runWith(strings.NewReader(""), &out, func() time.Time { return time.Unix(1790000000, 0) }))
+		var hdrs map[string]string
+		must.NoError(json.Unmarshal(out.Bytes(), &hdrs))
+		is.Equal("2", hdrs["X-KYA-Version"])
+		is.Equal("ops-user@example.test", hdrs["X-KYA-Principal"])
+		is.Equal("read:reports write:drafts", hdrs["X-KYA-Scope"])
+		is.NotEmpty(hdrs["X-KYA-Signature"])
+	})
 }
 
 type stubPolicyRubricEval struct {

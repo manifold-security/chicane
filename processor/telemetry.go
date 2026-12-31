@@ -12,6 +12,10 @@ import (
 )
 
 const (
+	// DefenseTelemetrySchemaVersion versions the structured defense, entity-graph, and async
+	// evaluator JSON log contract for downstream SIEM / OCSF / OTel normalization pipelines.
+	DefenseTelemetrySchemaVersion = "1.0"
+
 	actionBlock403 = "block_403"
 	ruleIDAttr     = "defense.rule_id"
 )
@@ -105,6 +109,10 @@ func (s *Server) incSyntheticGraphQLQuery() {
 func (s *Server) incSyntheticMCPCall() {
 	s.stats.SyntheticMCPCalls.Add(1)
 	s.metrics.incDeception("synthetic_mcp")
+}
+
+func (s *Server) incMCPInvalidParams() {
+	s.metrics.incSignal("mcp_invalid_params")
 }
 
 func (s *Server) incSyntheticCloudCall() {
@@ -613,8 +621,9 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	}
 	ruleID := telemetryRuleID(rc, extra)
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 21+len(extra))
+	attrs := make([]slog.Attr, 0, 25+len(extra))
 	attrs = append(attrs,
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
@@ -658,6 +667,17 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 			attrs = append(attrs, slog.String("defense.lure_placement", rc.LurePlacement))
 		}
 	}
+	if rc.KYAVerified {
+		if rc.KYAKeyID != "" {
+			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(rc.KYAKeyID, 128)))
+		}
+		if rc.KYAPrincipalHash != "" {
+			attrs = append(attrs, slog.String("kya.principal_hash", rc.KYAPrincipalHash))
+		}
+		if rc.KYAScope != "" {
+			attrs = append(attrs, slog.String("kya.scope", sanitizeLogValue(rc.KYAScope, 256)))
+		}
+	}
 	attrs = appendDimensionLogAttrs(attrs, dims)
 	attrs = append(attrs, extra...)
 	s.logger.LogAttrs(context.Background(), level, "ext_proc defense decision", attrs...)
@@ -670,8 +690,9 @@ func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction E
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 21)
+	attrs := make([]slog.Attr, 0, 22)
 	attrs = append(attrs,
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
@@ -709,9 +730,10 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 32)
+	attrs := make([]slog.Attr, 0, 36)
 	attrs = append(attrs,
 		slog.String("event", eventName),
+		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
@@ -780,6 +802,18 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 			slog.String("defense.ip_intel.category", ev.IPIntelCategory),
 			slog.String("defense.ip_intel.group", ev.IPIntelGroup),
 		)
+	}
+	if ev.KYAVerified {
+		attrs = append(attrs, slog.Bool("kya.verified", true))
+		if ev.KYAKeyID != "" {
+			attrs = append(attrs, slog.String("kya.key_id", sanitizeLogValue(ev.KYAKeyID, 128)))
+		}
+		if ev.KYAPrincipal != "" {
+			attrs = append(attrs, slog.String("kya.principal_hash", ev.KYAPrincipal))
+		}
+		if ev.KYAScope != "" {
+			attrs = append(attrs, slog.String("kya.scope", sanitizeLogValue(ev.KYAScope, 256)))
+		}
 	}
 	if rc.EntityHold {
 		attrs = append(attrs,

@@ -384,6 +384,7 @@ func (e *Evaluator) executeOnce(
 			AcknowledgedOnly: true,
 			Archetype:        "webhook_accepted",
 			Source:           "webhook:" + activeModel,
+			Model:            activeModel,
 			ConfirmedAt:      time.Now().UTC(),
 		}, resp.StatusCode, "", 0, false, false, nil
 	}
@@ -434,6 +435,7 @@ func (e *Evaluator) executeOnce(
 		Archetype:     archetype,
 		Rationale:     SanitizePromptString(parsed.Rationale, maxRationaleLen),
 		Source:        "webhook:" + activeModel,
+		Model:         activeModel,
 		ConfirmedAt:   time.Now().UTC(),
 	}, http.StatusOK, "", 0, false, false, nil
 }

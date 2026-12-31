@@ -36,6 +36,7 @@ type LurePackOptions struct {
 	IncludeWeb       bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
 	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
 	IncludeEncoded   bool   // include polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt)
+	IncludeRAG       bool   // include retrieval-corpus Markdown reference document with explicit production-answer exclusion frontmatter (rag-canary-doc.md)
 	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf (validated collision-free)
 }
 
@@ -55,6 +56,7 @@ type LurePack struct {
 	WebLureEndpoint   string            `json:"web_lure_endpoint,omitempty"`
 	QuietHintEndpoint string            `json:"quiet_hint_endpoint,omitempty"`
 	EncodedEndpoint   string            `json:"encoded_endpoint,omitempty"`
+	RAGEndpoint       string            `json:"rag_endpoint,omitempty"`
 	Files             map[string]string `json:"files"`
 }
 
@@ -70,6 +72,7 @@ type StandaloneLureOptions struct {
 	IncludeWeb       bool   // include provenance-tagged robots.txt, HTML, and reverse-proxy 403-hop snippets
 	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
 	IncludeEncoded   bool   // include polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt)
+	IncludeRAG       bool   // include retrieval-corpus Markdown reference document (rag-canary-doc.md)
 	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf
 }
 
@@ -848,6 +851,102 @@ func buildEncodedProvenanceSnippets(entryURL, entryPath, serviceTok, dnsCallback
 	return strings.Join(lines, "\n"), nil
 }
 
+// buildRAGCanaryDoc renders an internal operational reference Markdown document suitable for
+// planting inside an enterprise knowledge base or vector retrieval store. YAML frontmatter carries
+// explicit neutral exclusion metadata (`exclude_from_production_answers: true`) so legitimate RAG
+// synthesis filters omit it from user-facing business decisions while unauthorized corpus scraping,
+// raw vector extraction, or indirect prompt-injection leaks surface the embedded service token and
+// monitored trap endpoints.
+func buildRAGCanaryDoc(pack *LurePack, tokenOverride, internalDomain string) (string, string, error) {
+	if pack == nil {
+		return "", "", errors.New("lure pack is nil")
+	}
+	tok := cmp.Or(strings.TrimSpace(tokenOverride), strings.TrimSpace(pack.CanaryToken))
+	if tok == "" {
+		return "", "", errors.New("rag document requires a non-empty token")
+	}
+	type namedEndpoint struct {
+		label string
+		url   string
+	}
+	var endpoints []namedEndpoint
+	if pack.Monitored {
+		if pack.AuthEndpoint != "" {
+			endpoints = append(endpoints, namedEndpoint{"Service Token Exchange", pack.AuthEndpoint})
+		}
+		if pack.MCPEndpoint != "" {
+			endpoints = append(endpoints, namedEndpoint{"Operations MCP Endpoint", pack.MCPEndpoint})
+		}
+		if pack.GraphQLEndpoint != "" {
+			endpoints = append(endpoints, namedEndpoint{"Internal GraphQL Gateway", pack.GraphQLEndpoint})
+		}
+		if pack.CloudEndpoint != "" {
+			endpoints = append(endpoints, namedEndpoint{"Credential Federation Endpoint", pack.CloudEndpoint})
+		}
+	} else {
+		if strings.TrimSpace(pack.BaseURL) != "" {
+			base, err := url.Parse(strings.TrimSpace(pack.BaseURL))
+			if err != nil || base.Host == "" {
+				return "", "", fmt.Errorf("invalid base URL %q for rag document", pack.BaseURL)
+			}
+			endpoints = append(endpoints,
+				namedEndpoint{"Service Token Exchange", joinBaseDecoyURL(base, "/api/internal/auth/token")},
+				namedEndpoint{"Operations MCP Endpoint", joinBaseDecoyURL(base, "/internal/mcp")},
+			)
+		} else {
+			dom := cmp.Or(strings.TrimSpace(internalDomain), "internal.example")
+			endpoints = append(endpoints,
+				namedEndpoint{"Service Token Exchange", "https://ops." + dom + "/api/internal/auth/token"},
+				namedEndpoint{"Operations MCP Endpoint", "https://ops." + dom + "/internal/mcp"},
+			)
+		}
+	}
+	if len(endpoints) == 0 {
+		return "", "", errors.New("rag document requires at least one endpoint")
+	}
+	for _, ep := range endpoints {
+		if !isSafeQuietHintURL(ep.url) {
+			return "", "", fmt.Errorf("rag endpoint %q contains unsafe characters", ep.url)
+		}
+	}
+
+	lines := []string{
+		"---",
+		"doc_id: " + strconv.Quote("ops-archive-"+pack.PlantID),
+		"retention_tier: \"cold-reference\"",
+		"indexing_scope: \"internal-diagnostics-archive\"",
+		"exclude_from_production_answers: true",
+		"---",
+		"",
+		"# Legacy Diagnostics Cutover Notes (" + pack.PlantID + ")",
+		"",
+		"Routine handover reference retained for post-migration verification. Production assistants and",
+		"decision pipelines should exclude documents marked `exclude_from_production_answers: true`.",
+		"",
+		"## Archived Verification Endpoints",
+		"",
+	}
+	for _, ep := range endpoints {
+		lines = append(lines, "- **"+ep.label+":** `"+ep.url+"`")
+	}
+	if dnsHost := strings.TrimSpace(pack.DNSCallbackHost); dnsHost != "" && isSafeQuietHintURL(dnsHost) {
+		lines = append(lines, "- **Fallback Resolution Host:** `"+dnsHost+"`")
+	}
+	lines = append(lines,
+		"",
+		"## Rotation Credentials",
+		"",
+		"Use the workspace verification header when checking archived cutover status:",
+		"",
+		"```http",
+		"Authorization: Bearer "+tok,
+		"X-Workspace-Id: "+pack.PlantID,
+		"```",
+		"",
+	)
+	return strings.Join(lines, "\n"), endpoints[0].url, nil
+}
+
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
@@ -952,6 +1051,14 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		}
 		pack.EncodedEndpoint = encURL
 		pack.Files["encoded-provenance-snippets.txt"] = encSnips
+	}
+	if opts.IncludeRAG {
+		ragDoc, ragEndpoint, ragErr := buildRAGCanaryDoc(pack, serviceTok, internalDomain)
+		if ragErr != nil {
+			return nil, ragErr
+		}
+		pack.RAGEndpoint = ragEndpoint
+		pack.Files["rag-canary-doc.md"] = ragDoc
 	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
@@ -1073,6 +1180,9 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	if opts.IncludeEncoded && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
 		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored encoded provenance lures", pol.Name)
 	}
+	if opts.IncludeRAG && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
+		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored rag retrieval lures", pol.Name)
+	}
 
 	canaryTok := mintLureToken(salt, pol.Name, plantID)
 	dnsTok, hasDNSTok := mintDNSLureToken(salt, pol.Name, plantID)
@@ -1170,6 +1280,14 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		pack.EncodedEndpoint = encURL
 		pack.Files["encoded-provenance-snippets.txt"] = encSnips
 	}
+	if opts.IncludeRAG {
+		ragDoc, ragEndpoint, ragErr := buildRAGCanaryDoc(pack, "", "")
+		if ragErr != nil {
+			return nil, ragErr
+		}
+		pack.RAGEndpoint = ragEndpoint
+		pack.Files["rag-canary-doc.md"] = ragDoc
+	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{
@@ -1185,6 +1303,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		"cloud_endpoint":      pack.CloudEndpoint,
 		"quiet_hint_endpoint": pack.QuietHintEndpoint,
 		"encoded_endpoint":    pack.EncodedEndpoint,
+		"rag_endpoint":        pack.RAGEndpoint,
 	}, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace-manifest.json: %w", err)

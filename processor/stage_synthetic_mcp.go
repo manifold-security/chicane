@@ -903,6 +903,9 @@ func (s *SyntheticMCPTrapStage) handleJSONRPC(rc *RequestContext, mcp syntheticM
 	rc.DeceptionResponse = true
 	s.srv.incSyntheticMCPCall()
 	s.srv.incShadowResponse()
+	if action == "synthetic_mcp_invalid_params" {
+		s.srv.incMCPInvalidParams()
+	}
 	primaryFP := s.srv.canaryTokenFingerprint(bareTok)
 	logAttrs := []slog.Attr{
 		slog.String("defense.decoy_id", mcp.decoyID),

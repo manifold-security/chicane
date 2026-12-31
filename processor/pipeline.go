@@ -129,6 +129,13 @@ type RequestContext struct {
 	SyntheticCloudHandled       bool
 	SyntheticRegistryHandled    bool
 	VerifiedPlantID             string // verified HMAC-authenticated plant ID from lure token replay or trap header
+	KYAKeyID                    string // verified KYA key ID (populated only after signature + freshness + body/nonce verification)
+	KYAPrincipal                string // optional verified KYA initiating principal (never logged raw)
+	KYAPrincipalHash            string // policy-salted HMAC pseudonym of verified KYAPrincipal for zero-PII audit logs
+	KYAScope                    string // optional verified KYA delegated scope
+	kyaPendingKeyID             string // deferred until protected write body SHA-256 + nonce verification succeeds
+	kyaPendingPrincipal         string
+	kyaPendingScope             string
 	KYABodySHA256               string
 	KYANonce                    string
 	KYATimestamp                int64
@@ -407,6 +414,7 @@ type EvaluatorVerdict struct {
 	Archetype        string
 	Rationale        string
 	Source           string
+	Model            string // optional model identifier; when empty, derived from Source suffix after ':'
 	ConfirmedAt      time.Time
 	AcknowledgedOnly bool // true when a webhook sink returned 202/204 without scoring
 	Retries          int  // transient retry attempts executed before returning this verdict

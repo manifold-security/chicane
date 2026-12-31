@@ -14,14 +14,16 @@ import (
 )
 
 type kyaSignCmd struct {
-	Policy   string `name:"policy" required:"" help:"Target policy name / audience (e.g. saas-scanner-example or marketing-site-example)."`
-	KeyID    string `name:"key-id" required:"" help:"KYA key identifier matching EXTPROC_KYA_POLICY_KEYS / EXTPROC_KYA_KEYS."`
-	Method   string `name:"method" default:"GET" help:"HTTP request method."`
-	Path     string `name:"path" default:"/" help:"Raw HTTP request path including any query string."`
-	Body     string `name:"body" optional:"" help:"Optional inline request body string (prefer --body-file or '-' stdin for sensitive payloads)."`
-	BodyFile string `name:"body-file" optional:"" help:"Optional path to request body file (or '-' to read exact bytes from stdin without exposing payloads in argv)."`
-	Nonce    string `name:"nonce" optional:"" help:"Optional explicit request nonce (defaults to CSPRNG nonce)."`
-	Format   string `name:"format" default:"json" enum:"json,curl" help:"Output format: json or curl."`
+	Policy    string `name:"policy" required:"" help:"Target policy name / audience (e.g. saas-scanner-example or marketing-site-example)."`
+	KeyID     string `name:"key-id" required:"" help:"KYA key identifier matching EXTPROC_KYA_POLICY_KEYS / EXTPROC_KYA_KEYS."`
+	Principal string `name:"principal" optional:"" help:"Optional initiating human/service principal bound into the KYA v2 MAC via X-KYA-Principal."`
+	Scope     string `name:"scope" optional:"" help:"Optional delegated permission scope bound into the KYA v2 MAC via X-KYA-Scope."`
+	Method    string `name:"method" default:"GET" help:"HTTP request method."`
+	Path      string `name:"path" default:"/" help:"Raw HTTP request path including any query string."`
+	Body      string `name:"body" optional:"" help:"Optional inline request body string (prefer --body-file or '-' stdin for sensitive payloads)."`
+	BodyFile  string `name:"body-file" optional:"" help:"Optional path to request body file (or '-' to read exact bytes from stdin without exposing payloads in argv)."`
+	Nonce     string `name:"nonce" optional:"" help:"Optional explicit request nonce (defaults to CSPRNG nonce)."`
+	Format    string `name:"format" default:"json" enum:"json,curl" help:"Output format: json or curl."`
 }
 
 func (c *kyaSignCmd) Run(opts *Options) error {
@@ -70,7 +72,10 @@ func (c *kyaSignCmd) runWith(in io.Reader, out io.Writer, nowFn func() time.Time
 	if nowFn == nil {
 		nowFn = time.Now
 	}
-	hdrs, err := processor.SignKYAV2Headers(c.Policy, c.KeyID, secret, c.Method, c.Path, bodyBytes, nowFn(), c.Nonce)
+	hdrs, err := processor.SignKYAV2HeadersWithDelegation(c.Policy, c.KeyID, secret, c.Method, c.Path, bodyBytes, nowFn(), c.Nonce, processor.KYADelegation{
+		Principal: c.Principal,
+		Scope:     c.Scope,
+	})
 	if err != nil {
 		return err
 	}

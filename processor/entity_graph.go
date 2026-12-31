@@ -226,6 +226,10 @@ type EntityEvent struct {
 	IPIntelNonSwarmCategory   string
 	IPIntelNonSwarmGroup      string
 	SchemaRepair              bool
+	KYAVerified               bool
+	KYAKeyID                  string
+	KYAPrincipal              string // HMAC-pseudonymized initiating principal when X-KYA-Principal was verified
+	KYAScope                  string
 	StagedUnconfirmed         bool
 	MissingAccount            bool
 	ExtractionError           string
@@ -2493,6 +2497,10 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 			"ipIntelCategory":           cedar.String(ctxIPIntelCategory),
 			"ipIntelGroup":              cedar.String(ctxIPIntelGroup),
 			"schemaRepair":              cedar.Boolean(ev.SchemaRepair),
+			"kyaVerified":               cedar.Boolean(ev.KYAVerified),
+			"kyaKeyId":                  cedar.String(ev.KYAKeyID),
+			"kyaPrincipal":              cedar.String(ev.KYAPrincipal),
+			"kyaScope":                  cedar.String(ev.KYAScope),
 			"extractionFailed":          cedar.Boolean(ev.ExtractionError != ""),
 			"destination":               dstRec,
 			"credential":                crdRec,
@@ -2617,6 +2625,10 @@ func (g *entityGraphStore) EvaluateHoldWithAction(ev *EntityEvent) (bool, Entity
 			"ipIntelCategory":           cedar.String(ctxIPIntelCategory),
 			"ipIntelGroup":              cedar.String(ctxIPIntelGroup),
 			"schemaRepair":              cedar.Boolean(ev.SchemaRepair),
+			"kyaVerified":               cedar.Boolean(ev.KYAVerified),
+			"kyaKeyId":                  cedar.String(ev.KYAKeyID),
+			"kyaPrincipal":              cedar.String(ev.KYAPrincipal),
+			"kyaScope":                  cedar.String(ev.KYAScope),
 			"extractionFailed":          cedar.Boolean(ev.ExtractionError != ""),
 			"destination":               dstRec,
 			"credential":                crdRec,

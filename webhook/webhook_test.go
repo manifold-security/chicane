@@ -80,6 +80,7 @@ func TestWebhookEvaluatorSecurityRetriesAndModelSwitching(t *testing.T) {
 		assert.InDelta(t, 0.82, verdict.MeanRisk, 1e-6)
 		assert.InDelta(t, 0.91, verdict.AIAttribution, 1e-6)
 		assert.Equal(t, "strix_swarm", verdict.Archetype)
+		assert.Equal(t, "fallback-v1", verdict.Model)
 		assert.NotContains(t, verdict.Rationale, "<")
 		assert.Equal(t, 1, verdict.Retries)
 		assert.True(t, verdict.FallbackUsed)
