@@ -102,6 +102,7 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 	t.Parallel()
 	got := SanitizeSnapshot(processor.ClusterSnapshot{
 		ClusterKey:                "sess-ip",
+		SessionSawWrite:           true,
 		IPIntelCategory:           "known_swarm<x>",
 		IPIntelGroup:              "cluster-1\n<tag>",
 		IPIntelProvider:           "openai.gptbot",
@@ -118,6 +119,7 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 		ErrorExplorationRetries:   3,
 		ErrorExplorationRoutes:    2,
 	})
+	assert.True(t, got.SessionSawWrite)
 	assert.Equal(t, "known_swarmx", got.IPIntelCategory)
 	assert.Equal(t, "cluster-1tag", got.IPIntelGroup)
 	assert.Equal(t, "openai.gptbot", got.IPIntelProvider)

@@ -484,6 +484,7 @@ func SanitizeSnapshot(snap processor.ClusterSnapshot) processor.ClusterSnapshot 
 		IdentityBreadthCount:      snap.IdentityBreadthCount,
 		ASNBreadthCount:           snap.ASNBreadthCount,
 		SessionCookieBound:        snap.SessionCookieBound,
+		SessionSawWrite:           snap.SessionSawWrite,
 		ReconTainted:              snap.ReconTainted,
 		CanaryIPTainted:           snap.CanaryIPTainted,
 		IPIntelCategory:           SanitizePromptString(snap.IPIntelCategory, 32),

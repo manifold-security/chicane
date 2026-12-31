@@ -26,10 +26,9 @@ func TestCompatibleAndBotContactURLUserAgents(t *testing.T) {
 		"Mozilla/5.0 (compatible; ENV-Finder/2.0)",
 		"Mozilla/5.0 (compatible; MapTheNetGitCheck/1.0)",
 		"SiteTools/1.0 (+https://example.com)",
-		"AuditClient/2.1 (+http://audit.example.org/info)",
+		"AuditClient/2.1 (+http://opera.example.org/info)",
 		"n8n",
 		"n8n/1.70.0",
-		"Amazon CloudFront",
 	}
 	for _, ua := range scripts {
 		info := classifyUAInfo(ua)
@@ -42,8 +41,9 @@ func TestCompatibleAndBotContactURLUserAgents(t *testing.T) {
 	assert.Equal(t, uaKindCrawlerOrScript, gbot.kind)
 	assert.True(t, gbot.quietElevatedLog)
 
-	// Legacy, custom-compatible, and modern interactive browsers must not match script rules.
+	// Legacy, custom-compatible, CDN-default, and modern interactive browsers must not match script rules.
 	browsers := []string{
+		"Amazon CloudFront",
 		"Mozilla/5.0 (compatible; NormalBrowser/1.0)",
 		"Mozilla/5.0 (compatible; MSIE 10.0; Windows NT 6.1; Trident/6.0)",
 		"Mozilla/5.0 (compatible; Konqueror/3.5; Linux) KHTML/3.5.5 (like Gecko)",
@@ -118,7 +118,7 @@ func TestCrawlerMetaStaticPathsDoNotAwardHumanCredit(t *testing.T) {
 		"x-envoy-external-address": "203.0.113.10",
 		"user-agent":               chromeUA,
 	}
-	for _, p := range []string{"/robots.txt", "/sitemap.xml", "/.well-known/security.txt"} {
+	for _, p := range []string{"/robots.txt", "/sitemap.xml", "/sitemap1.xml", "/.well-known/security.txt"} {
 		rcStatic, decStatic := srv.EvaluateHTTPHeaders(http.MethodGet, p, hdrs, true)
 		assert.Equal(t, HTTPActionContinue, decStatic.Action)
 		assert.True(t, rcStatic.StaticFastPath, "path %q should stay on static fast path", p)
@@ -305,6 +305,8 @@ func TestCrossReplicaShadowedSessionOverridesHumanAndPreservesNATCoTenant(t *tes
 	assert.Equal(t, ActorClassicScript, rcNextB.Actor.Class)
 	assert.Equal(t, evShadowedSession, rcNextB.Actor.Evidence)
 	assert.Contains(t, logBuf.String(), `"defense.actor_class":"classic_script"`)
+	// Classification lookup must NOT populate or extend the local enforcement shadow cache.
+	assert.False(t, srvB.isLocallyShadowed(rcHitA.SessionHash))
 
 	// 4. Benign NAT co-tenant with a distinct session cookie on the same tainted IP stays ActorHuman.
 	_, _ = srvB.EvaluateHTTPHeaders(http.MethodGet, "/static/app.js", map[string]string{
@@ -325,7 +327,7 @@ func TestCrossReplicaShadowedSessionOverridesHumanAndPreservesNATCoTenant(t *tes
 
 func TestRedisHotPathTimeoutBudget(t *testing.T) {
 	t.Parallel()
-	assert.Equal(t, 10*time.Millisecond, redisOpTimeout)
+	assert.Equal(t, 7*time.Millisecond, redisOpTimeout)
 }
 
 type kvRESP2Stub struct {

@@ -221,7 +221,6 @@ type SessionTelemetry struct {
 	FormExpiresAt              time.Time
 	FormSyncedAt               time.Time
 	CanaryTripped              bool
-	Shadowed                   bool      // mirrored session shadow state synced across replicas
 	ReconConfirmed             bool      // enforcement-eligible recon (origin-verified decoy/labyrinth hit or enforced token replay)
 	AttackWaveTainted          bool      // cookie-bound 404 attack wave (404-only labyrinth eligibility; never standalone Cedar hold or write shadowing)
 	AttackWaveExpiresAt        time.Time // bounded 10m TTL for AttackWaveTainted even if benign traffic keeps the 30m session alive
@@ -664,7 +663,7 @@ func classifyUACore(trimmed, uaLow string) uaClassInfo {
 	if extraMonitorFallbackRe.MatchString(nonURL) {
 		return uaClassInfo{kind: uaKindCrawlerOrScript}
 	}
-	if uaLow == "amazon cloudfront" || isBotContactURLUA(uaLow) {
+	if isBotContactURLUA(uaLow, nonURLLow) {
 		return uaClassInfo{kind: uaKindCrawlerOrScript}
 	}
 	return uaClassInfo{}
@@ -686,12 +685,13 @@ func hasBrowserEngineToken(uaLow string) bool {
 }
 
 // isBotContactURLUA detects non-browser bots/tools carrying an inline RFC contact URL
-// such as "Tool/1.0 (+https://example.com)" without any browser rendering engine token.
-func isBotContactURLUA(uaLow string) bool {
+// such as "Tool/1.0 (+https://example.com)" without any browser rendering engine token
+// outside the masked URL itself.
+func isBotContactURLUA(uaLow, nonURLLow string) bool {
 	if !strings.Contains(uaLow, "(+http://") && !strings.Contains(uaLow, "(+https://") {
 		return false
 	}
-	return !hasBrowserEngineToken(uaLow)
+	return !hasBrowserEngineToken(nonURLLow)
 }
 
 func aiProviderFamilyForToken(tok string) string {
@@ -1016,7 +1016,7 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 	if total > 0 {
 		staticRatio = float64(st.StaticCount) / float64(total)
 	}
-	if !st.CanaryTripped && !st.Shadowed && (staticRatio >= 0.20 || (st.FormRendered && st.SecFetchCount > 0)) {
+	if !st.CanaryTripped && (staticRatio >= 0.20 || (st.FormRendered && st.SecFetchCount > 0)) {
 		ev := evHumanBasic
 		if st.SecFetchCount > 0 {
 			ev = evHumanSecFetch
@@ -1033,14 +1033,6 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			Class:      ActorClassicScript,
 			Confidence: 0.72,
 			Evidence:   evCanaryFallback,
-		}
-	}
-
-	if st.Shadowed {
-		return ActorVerdict{
-			Class:      ActorClassicScript,
-			Confidence: 0.85,
-			Evidence:   evShadowedSession,
 		}
 	}
 
@@ -1141,7 +1133,7 @@ func isBurstPauseAgent(st *SessionTelemetry) bool {
 // classifyForRequestWithAnomalies evaluates session telemetry and applies request-scoped advisory
 // fallbacks (such as first-hit browser Fetch Metadata navigation, per-request benign-crawler log
 // suppression, and L7 header contradiction checks) without persisting them past the current request.
-func (st *SessionTelemetry) classifyForRequestWithAnomalies(hasBrowserNav bool, reqQuietLog bool, anomalies headerAnomalies) ActorVerdict {
+func (st *SessionTelemetry) classifyForRequestWithAnomalies(hasBrowserNav bool, reqQuietLog bool, anomalies headerAnomalies, shadowedNow bool) ActorVerdict {
 	v := st.Classify()
 	if anomalies.any() {
 		// Contradictory Client Hints / Fetch Metadata disqualify advisory browser navigation and
@@ -1159,10 +1151,17 @@ func (st *SessionTelemetry) classifyForRequestWithAnomalies(hasBrowserNav bool, 
 			reqQuietLog = false
 		}
 	}
+	if shadowedNow && (v.Class == ActorUnknown || v.Class == ActorHuman) {
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.85,
+			Evidence:   evShadowedSession,
+		}
+	}
 	if reqQuietLog && v.Class == ActorClassicScript && slices.Equal(v.Evidence, evScriptUA) {
 		v.QuietElevatedLog = true
 	}
-	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped && !st.Shadowed && !anomalies.any() {
+	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped && !shadowedNow && !anomalies.any() {
 		return ActorVerdict{
 			Class:        ActorHuman,
 			Confidence:   0.72,

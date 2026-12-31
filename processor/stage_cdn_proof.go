@@ -277,6 +277,8 @@ func (s *Server) promoteCDNProofAdvisoryHuman(rc *RequestContext, confidence flo
 		rc.HeadlessClientHints ||
 		rc.TLSNameMismatch ||
 		rc.SeveralSignsFlagged ||
+		rc.MatchedCELRuleID != "" ||
+		rc.ActiveDecision != nil ||
 		s.isLocallyShadowed(rc.SessionHash) {
 		return
 	}

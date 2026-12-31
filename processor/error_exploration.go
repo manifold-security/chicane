@@ -243,7 +243,7 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 			identityConflict: rc.HeaderIdentityConflict,
 			fetchConflict:    rc.FetchMetadataConflict,
 			headlessCH:       rc.HeadlessClientHints,
-		})
+		}, s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash))
 	}
 	sh.mu.Unlock()
 

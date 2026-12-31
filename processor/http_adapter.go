@@ -213,7 +213,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 	rc.PathTrailingSlash = hasCleanTrailingSlash(rc.RawPath, rc.SuspiciousPath)
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.SkipStaticHumanCredit = rc.IsStatic && isCrawlerMetaStaticPath(rc.Path)
-	rc.DeferStaticCredit = opts.ExpectUpstreamResponse && rc.IsStatic && !rc.SkipStaticHumanCredit &&
+	rc.DeferStaticCredit = opts.ExpectUpstreamResponse && rc.IsStatic &&
 		(strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
 	rc.SessionHash, rc.SessionCookieBound = s.sessionHashForContext(rc)
 	rc.IsFormRoute = rc.Method == http.MethodGet && s.isFormRenderPath(rc.Path)

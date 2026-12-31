@@ -149,7 +149,7 @@ func (s *Server) handleRequestHeaders(
 	// Refuse static fast-path when raw path contains traversal/dot-segment/double-slash anomalies.
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
 	rc.SkipStaticHumanCredit = rc.IsStatic && isCrawlerMetaStaticPath(rc.Path)
-	rc.DeferStaticCredit = rc.IsStatic && !rc.SkipStaticHumanCredit && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
+	rc.DeferStaticCredit = rc.IsStatic && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
 	rc.VerifiedClientIPSet = true
 	if s.pol.Session.TrustedXFFHops > 0 {
 		rc.VerifiedClientIP = extractStrictScannerXFF(rc.Headers["x-forwarded-for"], s.pol.Session.TrustedXFFHops)
@@ -768,7 +768,9 @@ func (s *Server) evaluateResponseCore(
 		if sh != nil {
 			sh.mu.Lock()
 			if respOK || statusCode == http.StatusNotModified {
-				rc.Telemetry.StaticCount++
+				if !rc.SkipStaticHumanCredit {
+					rc.Telemetry.StaticCount++
+				}
 			} else {
 				rc.Telemetry.DynamicCount++
 			}
@@ -851,7 +853,7 @@ func (s *Server) evaluateResponseCore(
 				headlessCH:       rc.HeadlessClientHints,
 				tlsNameMismatch:  rc.TLSNameMismatch,
 				severalSigns:     rc.SeveralSignsFlagged,
-			})
+			}, s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash))
 			sh.mu.Unlock()
 		} else {
 			// Always publish srepclr asynchronously on every 2xx form render (decoupled from the
@@ -887,7 +889,7 @@ func (s *Server) evaluateResponseCore(
 					headlessCH:       rc.HeadlessClientHints,
 					tlsNameMismatch:  rc.TLSNameMismatch,
 					severalSigns:     rc.SeveralSignsFlagged,
-				})
+				}, s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash))
 				sh.mu.Unlock()
 			}
 		}

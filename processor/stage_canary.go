@@ -1193,7 +1193,7 @@ func (s *Server) recordCanaryIPTaintMatch(rc *RequestContext, reason string, enf
 	rc.CanaryIPTaintEnforced = enforced
 	if enforced && rc.SessionHash != "" && !rc.CanaryTripped &&
 		(rc.Actor.Class == ActorUnknown || rc.Actor.Class == ActorHuman) &&
-		s.isShadowedCached(rc.SessionHash) {
+		s.isShadowedForActor(rc.SessionHash) {
 		s.applyShadowedSessionActor(rc)
 	}
 	s.logTelemetry(

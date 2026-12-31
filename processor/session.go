@@ -281,10 +281,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
 		rc.SessionSawWrite = tel.SawWrite
-		if s.isLocallyShadowed(rc.SessionHash) {
-			tel.Shadowed = true
-		}
-		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
+		rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies, false)
 		for _, sigName := range triggeredMedSignals {
 			s.incBehavioralSignal(sigName)
 		}
@@ -460,10 +457,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.ErrorExplorationFlagged = tel.ErrorExplorationFlagged
 	rc.ErrorExplorationRetries = tel.ErrorExplorationRetries
 	rc.ErrorExplorationRoutes = tel.ErrorExplorationRoutes
-	if s.isLocallyShadowed(rc.SessionHash) {
-		tel.Shadowed = true
-	}
-	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies)
+	shadowedNow := s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash)
+	rc.Actor = tel.classifyForRequestWithAnomalies(hasBrowserNav, reqQuietLog, anomalies, shadowedNow)
 	if declaredOffensiveHarness != "" && !rc.SessionCookieBound && rc.Actor.Class != ActorAIAgent {
 		rc.Actor = ActorVerdict{
 			Class:            ActorAIAgent,
@@ -529,60 +524,54 @@ func (s *Server) markShadowed(sessionHash string) {
 	if sessionHash == "" {
 		return
 	}
-	if s.shadowNeg != nil {
-		s.shadowNeg.Remove(sessionHash)
+	if s.shadowActorCache != nil {
+		s.shadowActorCache.Add(sessionHash, true)
 	}
 	s.shadowed.Add(sessionHash, time.Now())
 	s.redis.SetEXAsync(s.redisKey("shadow:"+sessionHash), "1", int(shadowTTL.Seconds()))
 }
 
-// isShadowedCached checks local shadow/voided caches first, then a bounded 30s negative cache
-// before consulting Valkey so NAT co-tenants sharing a tainted IP do not trigger repeated misses.
-func (s *Server) isShadowedCached(sessionHash string) bool {
+func (s *Server) isShadowActorCachedPositive(sessionHash string) bool {
+	if sessionHash == "" || s.shadowActorCache == nil {
+		return false
+	}
+	val, ok := s.shadowActorCache.Get(sessionHash)
+	return ok && val
+}
+
+// isShadowedForActor checks local enforcement caches first, then a short-lived classification-only
+// cache (60s TTL) backed by a confirmed Valkey MGet lookup (never caching transport errors and
+// never writing into or extending the enforcement `s.shadowed` cache).
+func (s *Server) isShadowedForActor(sessionHash string) bool {
 	if sessionHash == "" {
 		return false
 	}
 	if s.isLocallyShadowed(sessionHash) {
 		return true
 	}
+	if s.shadowActorCache != nil {
+		if cached, ok := s.shadowActorCache.Get(sessionHash); ok {
+			return cached
+		}
+	}
 	if !s.redis.Enabled() {
 		return false
 	}
-	if s.shadowNeg != nil {
-		if _, neg := s.shadowNeg.Get(sessionHash); neg {
-			return false
-		}
+	key := s.redisKey("shadow:" + sessionHash)
+	vals := s.redis.MGet([]string{key})
+	if vals == nil {
+		return false
 	}
-	if val, ok := s.redis.Get(s.redisKey("shadow:" + sessionHash)); ok && val == "1" {
-		s.shadowed.Add(sessionHash, time.Now())
-		return true
+	hit := vals[key] == "1"
+	if s.shadowActorCache != nil {
+		s.shadowActorCache.Add(sessionHash, hit)
 	}
-	if s.shadowNeg != nil {
-		s.shadowNeg.Add(sessionHash, struct{}{})
-	}
-	return false
+	return hit
 }
 
 func (s *Server) applyShadowedSessionActor(rc *RequestContext) {
 	if rc == nil {
 		return
-	}
-	if rc.Telemetry != nil {
-		sh := rc.Shard
-		if sh == nil && rc.SessionHash != "" {
-			sh = s.shardFor(rc.SessionHash)
-		}
-		if sh != nil {
-			sh.mu.Lock()
-			rc.Telemetry.Shadowed = true
-			prevActor := rc.Actor
-			rc.Actor = rc.Telemetry.Classify()
-			if prevActor.Class == ActorAIAgent && !prevActor.AdvisoryOnly && rc.Actor.Class != ActorAIAgent {
-				rc.Actor.Class = ActorAIAgent
-			}
-			sh.mu.Unlock()
-			return
-		}
 	}
 	if rc.Actor.Class == ActorUnknown || rc.Actor.Class == ActorHuman {
 		rc.Actor = ActorVerdict{
@@ -769,13 +758,17 @@ func (s *Server) isStaticPath(p string) bool {
 // crawlers and scanners that must never award browser subresource StaticCount human credit.
 func isCrawlerMetaStaticPath(p string) bool {
 	low := strings.ToLower(p)
-	return low == "/robots.txt" ||
-		low == "/sitemap" ||
-		strings.HasPrefix(low, "/sitemap.") ||
-		strings.HasPrefix(low, "/sitemap-") ||
-		strings.HasPrefix(low, "/sitemap_") ||
-		strings.HasPrefix(low, "/sitemap/") ||
-		low == "/.well-known/security.txt"
+	if low == "/robots.txt" || low == "/.well-known/security.txt" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(low, "/sitemap"); ok {
+		if rest == "" {
+			return true
+		}
+		c := rest[0]
+		return c == '.' || c == '-' || c == '_' || c == '/' || (c >= '0' && c <= '9')
+	}
+	return false
 }
 
 func (s *Server) setProbe(sessionHash string, probe activeProbe) {
