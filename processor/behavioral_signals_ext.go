@@ -6,9 +6,13 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"hash/fnv"
+	"io"
 	"log/slog"
 	"math/bits"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/url"
 	"slices"
@@ -1437,6 +1441,12 @@ func (s *Server) applyWebAttackClasses(rc *RequestContext, classMask uint8) {
 	rc.WebAttackClassCount = cnt
 	rc.MultiClassWebAttackFlagged = cnt >= multiClassWebAttackThreshold
 	if !rc.MultiClassWebAttackFlagged {
+		if prevFlagged {
+			if rc.MediumSignalCount > 0 {
+				rc.MediumSignalCount--
+			}
+			rc.SeveralSignsFlagged = rc.MediumSignalCount >= severalSignsThreshold
+		}
 		return
 	}
 	// Apply multi_class_web_attack strictly per-host onto RequestContext's medium-signal
@@ -1567,22 +1577,127 @@ func isSyntheticProbeEmailLocalPart(local string) bool {
 	return hasDigit
 }
 
-// isSyntheticFormEmailValue reports whether s is a single clean email address using an RFC
+func isValidBareEmailLocalPart(local string) bool {
+	if len(local) == 0 || len(local) > 64 || local[0] == '.' || local[len(local)-1] == '.' {
+		return false
+	}
+	prevDot := false
+	for i := range len(local) {
+		c := local[i]
+		if c == '.' {
+			if prevDot {
+				return false
+			}
+			prevDot = true
+			continue
+		}
+		prevDot = false
+		if isASCIIAlnum(c) {
+			continue
+		}
+		switch c {
+		case '!', '#', '$', '%', '&', '\'', '*', '+', '-', '/', '=', '?', '^', '_', '`', '{', '|', '}', '~':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func isValidBareEmailDomain(domain string) bool {
+	d := strings.TrimSuffix(domain, ".")
+	if len(d) < 3 || len(d) > 253 || !strings.ContainsRune(d, '.') {
+		return false
+	}
+	labels := 0
+	var lastLabel string
+	for label := range strings.SplitSeq(d, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for i := range len(label) {
+			c := label[i]
+			if !isASCIIAlnum(c) && c != '-' {
+				return false
+			}
+		}
+		labels++
+		lastLabel = label
+	}
+	if labels < 2 || len(lastLabel) < 2 {
+		return false
+	}
+	for i := range len(lastLabel) {
+		c := lastLabel[i]
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') {
+			return false
+		}
+	}
+	return true
+}
+
+// isSyntheticFormEmailValue reports whether s is a single bare email address using an RFC
 // reserved non-routable domain, a known disposable mailbox provider, or a synthetic automated
-// probe local-part. Prose strings containing whitespace are ignored.
+// probe local-part. URI schemes (e.g. mailto:), display names, and prose strings are rejected.
 func isSyntheticFormEmailValue(s string) bool {
 	trimmed := strings.TrimSpace(s)
-	if len(trimmed) < 5 || len(trimmed) > 254 || strings.ContainsAny(trimmed, " \t\r\n<>\"'") {
+	if len(trimmed) < 5 || len(trimmed) > 254 || strings.ContainsAny(trimmed, " \t\r\n<>\"':") {
 		return false
 	}
 	local, domain, ok := strings.Cut(trimmed, "@")
-	if !ok || local == "" || domain == "" || strings.ContainsRune(domain, '@') {
+	if !ok || strings.ContainsRune(domain, '@') {
 		return false
 	}
-	if len(local) > 64 || len(domain) > 253 {
+	if !isValidBareEmailLocalPart(local) || !isValidBareEmailDomain(domain) {
 		return false
 	}
 	return isReservedOrDisposableEmailDomain(domain) || isSyntheticProbeEmailLocalPart(local)
+}
+
+const (
+	maxMultipartEmailParts     = 32
+	maxMultipartEmailPartBytes = 320
+)
+
+// rawMultipartHasSyntheticFormEmail inspects bounded non-file text fields of a
+// multipart/form-data request body for synthetic/reserved/disposable email addresses without
+// reading uploaded file contents.
+func rawMultipartHasSyntheticFormEmail(contentType string, rawBody []byte) bool {
+	if len(rawBody) == 0 || !isMultipartContentType(contentType) {
+		return false
+	}
+	_, params, err := mime.ParseMediaType(contentType)
+	if err != nil {
+		return false
+	}
+	boundary := strings.TrimSpace(params["boundary"])
+	if boundary == "" {
+		return false
+	}
+	window := rawBody
+	if len(window) > maxInspectBodyBytes {
+		window = window[:maxInspectBodyBytes]
+	}
+	mr := multipart.NewReader(bytes.NewReader(window), boundary)
+	for range maxMultipartEmailParts {
+		part, pErr := mr.NextPart()
+		if pErr != nil {
+			break
+		}
+		if part.FileName() != "" {
+			_ = part.Close()
+			continue
+		}
+		val, rErr := io.ReadAll(io.LimitReader(part, maxMultipartEmailPartBytes+1))
+		_ = part.Close()
+		if rErr != nil && !errors.Is(rErr, io.EOF) && !errors.Is(rErr, io.ErrUnexpectedEOF) {
+			continue
+		}
+		if len(val) <= maxMultipartEmailPartBytes && isSyntheticFormEmailValue(string(val)) {
+			return true
+		}
+	}
+	return false
 }
 
 func bodyMapHasSyntheticFormEmail(bodyMap map[string]any) bool {
@@ -1679,17 +1794,19 @@ func (st *syntheticFormEmailStore) Record(key string, nowNano int64) int {
 		}
 	}
 	cutoff := evalNow - st.ttl.Nanoseconds()
-	kept := make([]int64, 0, min(len(ent.times)+1, syntheticFormEmailMaxSlots))
+	kept := make([]int64, 0, min(len(ent.times)+1, syntheticFormEmailMaxSlots+1))
 	for _, ts := range ent.times {
 		if ts >= cutoff {
 			kept = append(kept, ts)
 		}
 	}
-	if len(kept) >= syntheticFormEmailMaxSlots {
-		copy(kept, kept[len(kept)-(syntheticFormEmailMaxSlots-1):])
-		kept = kept[:syntheticFormEmailMaxSlots-1]
+	if nowNano >= cutoff {
+		kept = append(kept, nowNano)
+		slices.Sort(kept)
+		if len(kept) > syntheticFormEmailMaxSlots {
+			kept = kept[len(kept)-syntheticFormEmailMaxSlots:]
+		}
 	}
-	kept = append(kept, nowNano)
 	st.entries.Add(key, syntheticFormEmailEntry{times: kept})
 	st.hasEntries.Store(true)
 	return len(kept)
@@ -1745,6 +1862,12 @@ func (s *Server) applySyntheticFormEmail(rc *RequestContext, matched bool) {
 	rc.SyntheticFormEmailCount = cnt
 	rc.SyntheticFormEmailFlagged = cnt >= syntheticFormEmailThreshold
 	if !rc.SyntheticFormEmailFlagged {
+		if prevFlagged {
+			if rc.MediumSignalCount > 0 {
+				rc.MediumSignalCount--
+			}
+			rc.SeveralSignsFlagged = rc.MediumSignalCount >= severalSignsThreshold
+		}
 		return
 	}
 	prevSeveral := rc.SeveralSignsFlagged
@@ -1835,15 +1958,25 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 		rc.webAttackHeaderDeferred = false
 		bodyMask |= classifyWebAttackClasses(rc.RawPath, rc.Headers["authorization"])
 	}
+	isWriteMethod := rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyMask |= classifyWebAttackBodyMap(rc.BodyMap)
-		if !rc.syntheticFormEmailChecked && (rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch) {
+		if !rc.syntheticFormEmailChecked && isWriteMethod && classifyGraphQLBody(rc.BodyMap) != graphqlReadOnly {
 			rc.syntheticFormEmailChecked = true
 			if bodyMapHasSyntheticFormEmail(rc.BodyMap) {
 				s.srv.applySyntheticFormEmail(rc, true)
 			} else if deferred {
 				s.srv.applySyntheticFormEmail(rc, false)
 			}
+		} else if deferred {
+			s.srv.applySyntheticFormEmail(rc, false)
+		}
+	} else if !rc.syntheticFormEmailChecked && isWriteMethod && isMultipartContentType(rc.Headers["content-type"]) && len(rc.RawBody) > 0 {
+		rc.syntheticFormEmailChecked = true
+		if rawMultipartHasSyntheticFormEmail(rc.Headers["content-type"], rc.RawBody) {
+			s.srv.applySyntheticFormEmail(rc, true)
+		} else if deferred {
+			s.srv.applySyntheticFormEmail(rc, false)
 		}
 	} else if deferred {
 		s.srv.applySyntheticFormEmail(rc, false)

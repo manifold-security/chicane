@@ -99,6 +99,7 @@ type compiledCELRule struct {
 	headerVars       []string // the variables it reads that hold headers
 	usesDecodedQuery bool
 	usesBodyFields   bool
+	usesBodySignals  bool
 }
 
 var celCompileMu sync.Mutex
@@ -427,7 +428,7 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
 		}
-		usesFormRendered, usesDecodedQuery, usesBodyFields := false, false, false
+		usesFormRendered, usesDecodedQuery, usesBodyFields, usesBodySignals := false, false, false, false
 		var headerVars []string
 		for _, refInfo := range ast.NativeRep().ReferenceMap() {
 			if refInfo == nil {
@@ -440,6 +441,8 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 				usesDecodedQuery = true
 			case celVarBodyFields:
 				usesBodyFields = true
+			case "synthetic_form_email", "synthetic_form_email_count":
+				usesBodySignals = true
 			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite:
 				headerVars = append(headerVars, refInfo.Name)
 			}
@@ -454,6 +457,7 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			headerVars:       headerVars,
 			usesDecodedQuery: usesDecodedQuery,
 			usesBodyFields:   usesBodyFields,
+			usesBodySignals:  usesBodySignals,
 		})
 	}
 	return out, nil
@@ -509,6 +513,14 @@ func NewCELRuleStage(srv *Server, waster *TokenWasterStage, canary *CanaryShibbo
 			headerRules = append(headerRules, r)
 			usesForm = usesForm || r.usesFormRendered
 			usesDecodedQuery = usesDecodedQuery || r.usesDecodedQuery
+			// Also evaluate non-allow rules referencing body-updated behavioral signals
+			// (e.g. synthetic_form_email) during OnRequestBody so the threshold-crossing
+			// write itself can match without requiring an unrelated body_fields reference.
+			if r.usesBodySignals && r.spec.Action != CELActionAllow {
+				bodyRules = append(bodyRules, r)
+				bodyUsesForm = bodyUsesForm || r.usesFormRendered
+				bodyUsesDecodedQuery = bodyUsesDecodedQuery || r.usesDecodedQuery
+			}
 		}
 	}
 
@@ -1105,6 +1117,10 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 	r, matched := s.evalFirstMatchRules(rc, s.bodyRules, bodyFields, s.bodyUsesDecodedQuery, 0)
 	if !matched {
+		return Decision{Kind: DecisionContinue}
+	}
+	// Avoid double-recording an identical observe rule that already matched during headers.
+	if r.spec.Action == CELActionObserve && rc.MatchedCELRuleID == r.spec.ID && rc.MatchedCELAction == CELActionObserve {
 		return Decision{Kind: DecisionContinue}
 	}
 	return s.applyMatch(rc, r, true)

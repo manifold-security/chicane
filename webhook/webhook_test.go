@@ -101,23 +101,27 @@ func TestSanitizePromptStringUTF8ByteCap(t *testing.T) {
 func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 	t.Parallel()
 	got := SanitizeSnapshot(processor.ClusterSnapshot{
-		ClusterKey:                "sess-ip",
-		SessionSawWrite:           true,
-		IPIntelCategory:           "known_swarm<x>",
-		IPIntelGroup:              "cluster-1\n<tag>",
-		IPIntelProvider:           "openai.gptbot",
-		IPIntelKnownSwarm:         true,
-		IPIntelVerifiedAIProvider: true,
-		IPIntelSpoofedAIUA:        true,
-		HeaderIdentityConflict:    true,
-		FetchMetadataConflict:     true,
-		HeadlessClientHints:       true,
-		ClientASN:                 "AS13335\n",
-		IdentityBreadthCount:      9,
-		ASNBreadthCount:           28,
-		ErrorExplorationFlagged:   true,
-		ErrorExplorationRetries:   3,
-		ErrorExplorationRoutes:    2,
+		ClusterKey:                 "sess-ip",
+		SessionSawWrite:            true,
+		IPIntelCategory:            "known_swarm<x>",
+		IPIntelGroup:               "cluster-1\n<tag>",
+		IPIntelProvider:            "openai.gptbot",
+		IPIntelKnownSwarm:          true,
+		IPIntelVerifiedAIProvider:  true,
+		IPIntelSpoofedAIUA:         true,
+		HeaderIdentityConflict:     true,
+		FetchMetadataConflict:      true,
+		HeadlessClientHints:        true,
+		ClientASN:                  "AS13335\n",
+		IdentityBreadthCount:       9,
+		ASNBreadthCount:            28,
+		ErrorExplorationFlagged:    true,
+		ErrorExplorationRetries:    3,
+		ErrorExplorationRoutes:     2,
+		MultiClassWebAttackFlagged: true,
+		WebAttackClassCount:        3,
+		SyntheticFormEmailFlagged:  true,
+		SyntheticFormEmailCount:    4,
 	})
 	assert.True(t, got.SessionSawWrite)
 	assert.Equal(t, "known_swarmx", got.IPIntelCategory)
@@ -133,6 +137,10 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 	assert.Equal(t, 9, got.IdentityBreadthCount)
 	assert.Equal(t, 28, got.ASNBreadthCount)
 	assert.True(t, got.ErrorExplorationFlagged)
+	assert.True(t, got.MultiClassWebAttackFlagged)
+	assert.Equal(t, 3, got.WebAttackClassCount)
+	assert.True(t, got.SyntheticFormEmailFlagged)
+	assert.Equal(t, 4, got.SyntheticFormEmailCount)
 	assert.Equal(t, 3, got.ErrorExplorationRetries)
 	assert.Equal(t, 2, got.ErrorExplorationRoutes)
 }
