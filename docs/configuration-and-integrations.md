@@ -80,8 +80,13 @@ For the hash salt and admin token, `EXTPROC_HASH_SALT_FILE` and `EXTPROC_ADMIN_T
 | `EXTPROC_GRPC_ADDR` | `:50051` | Envoy `ext_proc` gRPC listen address |
 | `PROXY_LISTEN_ADDR` | `:8080` | Standalone reverse proxy listen address |
 | `PROXY_UPSTREAM_URL` | *(required in `proxy`)* | Origin-only upstream URL (`http://host:port` or `https://host:port`) |
+| `PROXY_UPSTREAM_TIMEOUT` | `55s` | Total upstream round trip, including streamed response bodies. Use a positive Go duration up to `15m`. |
 | `PROXY_PRESERVE_HOST` | `false` | Forward incoming `Host` header upstream (required when loading multiple policies) |
 | `PROXY_TRUSTED_PROXY` | `false` | Trust `X-Forwarded-*`, `X-Envoy-External-Address`, and `X-JA4` from a fronting proxy |
+
+For server-sent events or long downloads, set `PROXY_UPSTREAM_TIMEOUT=2m` to allow up to two minutes per request. This limit applies to all upstream requests in standalone proxy mode. Sending more events does not reset it. The origin still has 30 seconds to send response headers after the proxy finishes writing the request. The downstream write deadline starts when the proxy reads the request headers and lasts at least 60 seconds, or the configured timeout plus five seconds if longer. Allow for request upload time and check any ingress timeouts as well.
+
+When the total timeout expires before the origin sends headers, Chicane returns HTTP 504. Once the response has started, the stream ends abruptly. Clients should handle interruptions and reconnect when appropriate.
 
 The [local Envoy bootstrap](../deploy/envoy/envoy.yaml) (and Compose stack in [`deploy/envoy/`](../deploy/envoy/README.md)) starts with request body processing off and allows the processor to request buffering per route. Buffered rewrites update `Content-Length` to match the normalized bytes.
 

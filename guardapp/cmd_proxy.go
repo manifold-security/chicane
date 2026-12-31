@@ -12,6 +12,7 @@ import (
 
 	"github.com/manifold-security/chicane/config"
 	"github.com/manifold-security/chicane/observability"
+	"github.com/manifold-security/chicane/processor"
 	"github.com/manifold-security/chicane/proxy"
 )
 
@@ -55,28 +56,14 @@ func runProxy(cfg *config.Config, logger *slog.Logger, opts Options) error {
 		}
 	}()
 
-	handler, err := proxy.NewHandler(router, upstream, logger, proxy.Options{
-		PreserveHost: cfg.ProxyPreserveHost,
-		TrustedProxy: cfg.ProxyTrustedProxy,
-		ServerHeader: cfg.ProxyServerHeader,
-	})
+	proxySrv, err := newProxyServer(cfg, router, upstream, logger)
 	if err != nil {
-		return fmt.Errorf("init standalone proxy handler: %w", err)
+		return err
 	}
 
 	lis, err := net.Listen("tcp", cfg.ProxyListenAddr)
 	if err != nil {
 		return fmt.Errorf("listen proxy %q: %w", cfg.ProxyListenAddr, err)
-	}
-
-	proxySrv := &http.Server{
-		Addr:              cfg.ProxyListenAddr,
-		Handler:           handler,
-		ReadHeaderTimeout: 10 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      60 * time.Second,
-		IdleTimeout:       120 * time.Second,
-		MaxHeaderBytes:    1 << 16,
 	}
 
 	return runWithAdmin(
@@ -109,4 +96,28 @@ func runProxy(cfg *config.Config, logger *slog.Logger, opts Options) error {
 			shutdownHTTPServer(proxySrv, "proxy", 15*time.Second, logger)
 		},
 	)
+}
+
+func newProxyServer(cfg *config.Config, router *processor.Router, upstream *url.URL, logger *slog.Logger) (*http.Server, error) {
+	handler, err := proxy.NewHandler(router, upstream, logger, proxy.Options{
+		UpstreamTimeout: cfg.ProxyUpstreamTimeout,
+		PreserveHost:    cfg.ProxyPreserveHost,
+		TrustedProxy:    cfg.ProxyTrustedProxy,
+		ServerHeader:    cfg.ProxyServerHeader,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("init standalone proxy handler: %w", err)
+	}
+
+	// Keep the 60s minimum for synthetic responses. Longer upstream timeouts
+	// retain the default five seconds of headroom for downstream writes.
+	return &http.Server{
+		Addr:              cfg.ProxyListenAddr,
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       30 * time.Second,
+		WriteTimeout:      max(60*time.Second, cfg.ProxyUpstreamTimeout+5*time.Second),
+		IdleTimeout:       120 * time.Second,
+		MaxHeaderBytes:    1 << 16,
+	}, nil
 }

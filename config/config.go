@@ -14,6 +14,7 @@ import (
 	"github.com/kelseyhightower/envconfig"
 	"github.com/manifold-security/chicane/observability"
 	"github.com/manifold-security/chicane/processor"
+	"github.com/manifold-security/chicane/proxy"
 )
 
 const (
@@ -26,6 +27,7 @@ const (
 	defaultLogFormat              = "auto"
 	defaultGRPCAddr               = ":50051"
 	defaultProxyListenAddr        = ":8080"
+	maxProxyUpstreamTimeout       = 15 * time.Minute
 	defaultForwardAuthListenAddr  = "127.0.0.1:8082"
 	defaultForwardAuthBlockStatus = 403
 	defaultAdminAddr              = "127.0.0.1:9090"
@@ -129,6 +131,7 @@ type Config struct {
 	GRPCAddr                string
 	ProxyListenAddr         string
 	ProxyUpstreamURL        string
+	ProxyUpstreamTimeout    time.Duration
 	ProxyPreserveHost       bool
 	ProxyTrustedProxy       bool
 	ProxyServerHeader       string
@@ -182,6 +185,7 @@ type rawRuntimeEnv struct {
 	GRPCAddr                string            `envconfig:"EXTPROC_GRPC_ADDR"`
 	ProxyListenAddr         string            `envconfig:"PROXY_LISTEN_ADDR"`
 	ProxyUpstreamURL        string            `envconfig:"PROXY_UPSTREAM_URL"`
+	ProxyUpstreamTimeout    emptySafeDuration `envconfig:"PROXY_UPSTREAM_TIMEOUT"`
 	ProxyPreserveHost       emptySafeBool     `envconfig:"PROXY_PRESERVE_HOST"`
 	ProxyTrustedProxy       emptySafeBool     `envconfig:"PROXY_TRUSTED_PROXY"`
 	ProxyServerHeader       string            `envconfig:"PROXY_SERVER_HEADER"`
@@ -234,12 +238,13 @@ func Load() (Config, error) {
 // LoadWithOptions parses and validates runtime configuration with a customizable evaluator provider allowlist.
 func LoadWithOptions(opts LoadOptions) (Config, error) {
 	raw := rawRuntimeEnv{
-		DecisionTTL:         emptySafeDuration{val: defaultDecisionTTL},
-		EvaluatorMaxRetries: emptySafeInt{val: defaultEvaluatorMaxRetries},
-		EvaluatorTimeout:    emptySafeDuration{val: defaultEvaluatorTimeout},
-		EvaluatorRPS:        emptySafeFloat64{val: defaultEvaluatorRPS},
-		EvaluatorBurst:      emptySafeInt{val: defaultEvaluatorBurst},
-		EvaluatorMaxPerHour: emptySafeInt{val: defaultEvaluatorMaxPerHour},
+		ProxyUpstreamTimeout: emptySafeDuration{val: proxy.DefaultUpstreamTimeout},
+		DecisionTTL:          emptySafeDuration{val: defaultDecisionTTL},
+		EvaluatorMaxRetries:  emptySafeInt{val: defaultEvaluatorMaxRetries},
+		EvaluatorTimeout:     emptySafeDuration{val: defaultEvaluatorTimeout},
+		EvaluatorRPS:         emptySafeFloat64{val: defaultEvaluatorRPS},
+		EvaluatorBurst:       emptySafeInt{val: defaultEvaluatorBurst},
+		EvaluatorMaxPerHour:  emptySafeInt{val: defaultEvaluatorMaxPerHour},
 	}
 	if err := envconfig.Process("", &raw); err != nil {
 		return Config{}, fmt.Errorf("process env config: %w", err)
@@ -265,6 +270,9 @@ func LoadWithOptions(opts LoadOptions) (Config, error) {
 		fallbacks = append(fallbacks, trimmed)
 	}
 
+	if raw.ProxyUpstreamTimeout.val == 0 {
+		return Config{}, fmt.Errorf("PROXY_UPSTREAM_TIMEOUT must be positive")
+	}
 	if raw.EvaluatorTimeout.val <= 0 {
 		return Config{}, fmt.Errorf("EVALUATOR_TIMEOUT %s must be > 0 and <= %s", raw.EvaluatorTimeout.val, maxEvaluatorTimeout)
 	}
@@ -279,6 +287,7 @@ func LoadWithOptions(opts LoadOptions) (Config, error) {
 		GRPCAddr:                cmp.Or(strings.TrimSpace(raw.GRPCAddr), defaultGRPCAddr),
 		ProxyListenAddr:         cmp.Or(strings.TrimSpace(raw.ProxyListenAddr), defaultProxyListenAddr),
 		ProxyUpstreamURL:        strings.TrimSpace(raw.ProxyUpstreamURL),
+		ProxyUpstreamTimeout:    raw.ProxyUpstreamTimeout.val,
 		ProxyPreserveHost:       raw.ProxyPreserveHost.val,
 		ProxyTrustedProxy:       raw.ProxyTrustedProxy.val,
 		ProxyServerHeader:       strings.TrimSpace(raw.ProxyServerHeader),
@@ -443,6 +452,9 @@ func (c *Config) ValidateWithProviders(supportedProviders []string) error {
 	}
 	if c.EvaluatorMaxPerHour < 0 {
 		return fmt.Errorf("EVALUATOR_MAX_PER_HOUR %d must be non-negative", c.EvaluatorMaxPerHour)
+	}
+	if c.ProxyUpstreamTimeout < 0 || c.ProxyUpstreamTimeout > maxProxyUpstreamTimeout {
+		return fmt.Errorf("PROXY_UPSTREAM_TIMEOUT %s must be > 0 and <= %s", c.ProxyUpstreamTimeout, maxProxyUpstreamTimeout)
 	}
 	if c.DecisionTTL < 0 {
 		return fmt.Errorf("EXTPROC_DECISION_TTL %s must be non-negative", c.DecisionTTL)

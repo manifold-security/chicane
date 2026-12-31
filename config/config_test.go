@@ -214,3 +214,24 @@ func TestLoadValidationErrorsAndCustomProviders(t *testing.T) {
 		require.ErrorContains(t, err, "blocked")
 	})
 }
+
+func TestProxyUpstreamTimeout(t *testing.T) {
+	for _, tc := range []struct {
+		raw  string
+		want time.Duration
+	}{
+		{"", 55 * time.Second},
+		{" 1m30s ", 90 * time.Second},
+		{"15m", 15 * time.Minute},
+	} {
+		t.Setenv("PROXY_UPSTREAM_TIMEOUT", tc.raw)
+		cfg, err := Load()
+		require.NoError(t, err)
+		assert.Equal(t, tc.want, cfg.ProxyUpstreamTimeout)
+	}
+	for _, raw := range []string{"0s", "-1s", "15m1s", "invalid", "90"} {
+		t.Setenv("PROXY_UPSTREAM_TIMEOUT", raw)
+		_, err := Load()
+		require.ErrorContains(t, err, "PROXY_UPSTREAM_TIMEOUT", "input %q", raw)
+	}
+}

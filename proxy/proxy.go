@@ -22,7 +22,8 @@ import (
 	"github.com/manifold-security/chicane/processor"
 )
 
-const defaultUpstreamTimeout = 55 * time.Second
+// DefaultUpstreamTimeout bounds the full upstream exchange, including streamed bodies.
+const DefaultUpstreamTimeout = 55 * time.Second
 
 type evalContextKey struct{}
 
@@ -198,7 +199,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 
 	upstreamTimeout := cfg.UpstreamTimeout
 	if upstreamTimeout <= 0 {
-		upstreamTimeout = defaultUpstreamTimeout
+		upstreamTimeout = DefaultUpstreamTimeout
 	}
 
 	transport := cfg.Transport
