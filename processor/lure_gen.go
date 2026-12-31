@@ -912,9 +912,11 @@ func buildRAGCanaryDoc(pack *LurePack, tokenOverride string) (string, string, er
 		}
 	}
 
+	tokFP := sha256.Sum256([]byte(tok))
+	docID := "ops-archive-" + pack.PlantID + "-" + hex.EncodeToString(tokFP[:4])
 	lines := []string{
 		"---",
-		"doc_id: " + strconv.Quote("ops-archive-"+pack.PlantID),
+		"doc_id: " + strconv.Quote(docID),
 		"retention_tier: \"cold-reference\"",
 		"indexing_scope: \"internal-diagnostics-archive\"",
 		"exclude_from_production_answers: true",

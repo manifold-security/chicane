@@ -176,7 +176,7 @@ type genLuresCmd struct {
 	IncludeWeb       bool   `name:"include-web" help:"Also emit provenance-tagged robots.txt, hidden HTML link/comment, and reverse-proxy 403-hop lure snippets."`
 	IncludeQuietHint bool   `name:"include-quiet-hint" help:"Also emit low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt) without overt warning banners."`
 	IncludeEncoded   bool   `name:"include-encoded" help:"Also emit polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt) targeting automated source scanners."`
-	IncludeRAG       bool   `name:"include-rag" help:"Also emit an internal retrieval-corpus reference document (rag-canary-doc.md) carrying exclude_from_production_answers: true frontmatter."`
+	IncludeRAG       bool   `name:"include-rag" help:"Also emit an internal retrieval-corpus reference document (rag-canary-doc.md) carrying exclude_from_production_answers: true metadata (metadata only — verify your RAG indexer/retriever enforces exclusion before chunks reach production models)."`
 	WebHopPath       string `name:"web-hop-path" help:"Optional explicit unused source path for reverse-proxy-403-hop.conf (requires --include-web or --format web; validated against policy routes)."`
 	Format           string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), web (robots/HTML/403-hop snippets), quiet-hint, encoded, or rag."`
 	OutDir           string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`

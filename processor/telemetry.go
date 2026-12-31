@@ -690,16 +690,23 @@ func (s *Server) logEntityHold(rc *RequestContext, ev *EntityEvent, holdAction E
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 22)
+	host := normalizeHost(rc.Headers[":authority"])
+	if host == "" {
+		host = normalizeHost(rc.Headers["host"])
+	}
+	attrs := make([]slog.Attr, 0, 25)
 	attrs = append(attrs,
 		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.host", sanitizeLogValue(host, 128)),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),
 		slog.String("http.path", sanitizeLogValue(ev.RouteTemplate, 128)),
 		slog.String("defense.action", "entity_graph_hold"),
 		slog.String(ruleIDAttr, sanitizeLogValue(reason, 128)),
+		slog.Bool("defense.is_decoy", holdAction == EntityHoldShadow),
+		slog.String("defense.decoy_id", ""),
 		slog.String("defense.entity_hold_action", string(holdAction)),
 		slog.String("defense.tracked_action", ev.Action),
 		slog.String("defense.entity_hold_reason", sanitizeLogValue(reason, 256)),
@@ -730,13 +737,25 @@ func (s *Server) logEntityAuditEvent(eventName string, shadowRouted bool, rc *Re
 		return
 	}
 	dims := s.AssessDimensions(rc)
-	attrs := make([]slog.Attr, 0, 36)
+	host := normalizeHost(rc.Headers[":authority"])
+	if host == "" {
+		host = normalizeHost(rc.Headers["host"])
+	}
+	auditRuleID := ""
+	if rc.EntityHold {
+		auditRuleID = rc.EntityHoldReason
+	}
+	attrs := make([]slog.Attr, 0, 40)
 	attrs = append(attrs,
 		slog.String("event", eventName),
 		slog.String("defense.schema_version", DefenseTelemetrySchemaVersion),
 		slog.String("defense.policy", s.pol.Name),
 		slog.String("defense.mode", string(rc.Mode)),
 		slog.String("defense.session", rc.SessionHash),
+		slog.String("http.host", sanitizeLogValue(host, 128)),
+		slog.Bool("defense.is_decoy", shadowRouted),
+		slog.String("defense.decoy_id", ""),
+		slog.String(ruleIDAttr, sanitizeLogValue(auditRuleID, 128)),
 		slog.String("defense.tracked_action", ev.Action),
 		slog.Bool("defense.is_protected", ev.IsProtected),
 		slog.String("http.method", sanitizeLogValue(rc.Method, 16)),

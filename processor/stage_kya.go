@@ -125,7 +125,10 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 	// stages while remaining subject to deterministic Cedar entity_graph scope/hold policies.
 	// Legacy undelegated KYA writes preserve existing full bypass semantics.
 	isReadOnlyGraphQL := rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly
-	if (rc.KYAPrincipal != "" || rc.KYAScope != "") && rc.IsProtected && !isReadOnlyGraphQL && s.srv.entityGraphStage != nil && rc.EntityRoute != nil {
+	if isReadOnlyGraphQL {
+		rc.IsProtected = false
+		rc.EntityRoute = nil
+	} else if (rc.KYAPrincipal != "" || rc.KYAScope != "") && rc.IsProtected && s.srv.entityGraphStage != nil && rc.EntityRoute != nil {
 		egDec := s.srv.entityGraphStage.OnRequestBody(rc)
 		if egDec.Kind == DecisionImmediate {
 			return egDec

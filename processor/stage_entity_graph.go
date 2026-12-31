@@ -110,7 +110,7 @@ func (s *EntityGraphStage) OnRequestBody(rc *RequestContext) Decision {
 			return s.applyHoldDecision(rc, ev, ceiling, errReason)
 		}
 	}
-	if err == nil && ev.ExtractionError == "" {
+	if err == nil && ev.ExtractionError == "" && !rc.KYAVerified {
 		s.srv.scoreWrite(rc)
 	}
 	if !held {
