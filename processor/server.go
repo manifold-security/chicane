@@ -552,6 +552,7 @@ type Server struct {
 	// O(1) bounded LRU+TTL state tables backed by hashicorp/golang-lru/v2/simplelru (zero background goroutines).
 	shards                   *[numSessionShards]sessionShard
 	shadowed                 *ttlCache[string, time.Time]
+	shadowNeg                *ttlCache[string, struct{}]
 	shadowState              *ttlCache[string, map[string]any]
 	shadowIdempotency        *ttlCache[string, shadowIdempotencyEntry]
 	aliasMu                  *sync.Mutex
@@ -763,6 +764,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		hashSaltBytes:            saltBytes,
 		shards:                   shards,
 		shadowed:                 mustNewTTLCache[string, time.Time](maxShadowedSessions, shadowTTL),
+		shadowNeg:                mustNewTTLCache[string, struct{}](maxShadowedSessions, 30*time.Second),
 		shadowState:              mustNewTTLCache[string, map[string]any](maxShadowStates, shadowTTL),
 		shadowIdempotency:        mustNewTTLCache[string, shadowIdempotencyEntry](maxShadowIdempotencyEntries, shadowTTL),
 		aliasMu:                  &sync.Mutex{},

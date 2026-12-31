@@ -76,6 +76,7 @@ type RequestContext struct {
 	IsStatic                    bool
 	StaticFastPath              bool // true when RequestHeaders exited early via the static fast path
 	DeferStaticCredit           bool // true for static-prefixed .map requests whose StaticCount credit waits for upstream 2xx/304
+	SkipStaticHumanCredit       bool // true for crawler-metadata static paths (/robots.txt, /sitemap*) that never prove human rendering
 	IsProtected                 bool
 	ProtectedRoute              string // configured protected route template (bounded cardinality for metrics)
 	RequireFormRender           bool
@@ -390,6 +391,7 @@ type ClusterSnapshot struct {
 	IdentityBreadthCount      int        `json:"identity_breadth_count,omitempty"`
 	ASNBreadthCount           int        `json:"asn_breadth_count,omitempty"`
 	SessionCookieBound        bool       `json:"session_cookie_bound,omitempty"`
+	SessionSawWrite           bool       `json:"session_saw_write,omitempty"`
 	ReconTainted              bool       `json:"recon_tainted,omitempty"`
 	CanaryIPTainted           bool       `json:"canary_ip_tainted,omitempty"`
 	IPIntelCategory           string     `json:"ip_intel_category,omitempty"`

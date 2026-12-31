@@ -488,6 +488,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				IdentityBreadthCount:      advIdentityCount,
 				ASNBreadthCount:           advASNCount,
 				SessionCookieBound:        rc.SessionCookieBound,
+				SessionSawWrite:           rc.SessionSawWrite,
 				ReconTainted:              rc.HasSessionConfirmedReconTaint(),
 				CanaryIPTainted:           rc.HasEnforcedCanaryIPTaint(),
 				IPIntelCategory:           string(rc.IPIntelCategory),

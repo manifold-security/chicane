@@ -148,7 +148,8 @@ func (s *Server) handleRequestHeaders(
 	rc.PathTrailingSlash = hasCleanTrailingSlash(rc.RawPath, rc.SuspiciousPath)
 	// Refuse static fast-path when raw path contains traversal/dot-segment/double-slash anomalies.
 	rc.IsStatic = !rc.SuspiciousPath && s.isStaticPath(rc.Path)
-	rc.DeferStaticCredit = rc.IsStatic && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
+	rc.SkipStaticHumanCredit = rc.IsStatic && isCrawlerMetaStaticPath(rc.Path)
+	rc.DeferStaticCredit = rc.IsStatic && !rc.SkipStaticHumanCredit && (strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
 	rc.VerifiedClientIPSet = true
 	if s.pol.Session.TrustedXFFHops > 0 {
 		rc.VerifiedClientIP = extractStrictScannerXFF(rc.Headers["x-forwarded-for"], s.pol.Session.TrustedXFFHops)

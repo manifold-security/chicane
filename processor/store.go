@@ -19,7 +19,7 @@ const (
 	redisPoolSize             = 16
 	redisMinIdleConns         = 4
 	redisDialTimeout          = 500 * time.Millisecond // allows TLS 1.3 ML-KEM handshake during startup/pool warm-up
-	redisOpTimeout            = 5 * time.Millisecond   // strict hot-path request budget (Envoy timeout is 50ms)
+	redisOpTimeout            = 10 * time.Millisecond  // hot-path request budget (covers cross-AZ TLS jitter while staying well under Envoy's 50ms timeout)
 	redisResponseWriteTimeout = 10 * time.Millisecond  // response-phase SetMaxUnix budget (at most 2 sync calls = <=20ms << 50ms Envoy timeout)
 	redisAsyncOpTimeout       = 100 * time.Millisecond // off-hot-path worker budget; covers multi-AZ jitter and TLS 1.3 ML-KEM redials (~50-96ms)
 	redisAsyncBuf             = 2048
@@ -186,17 +186,17 @@ func parseRedisOptions(addr string, logger *slog.Logger, pqOnly bool) *redis.Opt
 	}
 	opts.DialTimeout = redisDialTimeout
 	// go-redis ConnPool.waitTurn enforces min(ctx.Deadline(), PoolTimeout). Setting PoolTimeout
-	// to redisAsyncOpTimeout keeps hot-path ops capped at 5ms while letting 100ms background
+	// to redisAsyncOpTimeout keeps hot-path ops capped at 10ms while letting 100ms background
 	// batch workers wait for a busy pool slot instead of dropping already-dequeued writes.
 	opts.PoolTimeout = redisAsyncOpTimeout
 	// go-redis computes min(ctx.Deadline(), now + ReadTimeout/WriteTimeout). Keep socket-level
 	// ReadTimeout/WriteTimeout at redisDialTimeout so cold-start TLS HELLO/AUTH/startup_ping
-	// and 100ms async batch flushes are not prematurely clamped to 5ms, while ContextTimeoutEnabled
-	// strictly enforces every hot-path op's 5ms per-request context deadline.
+	// and 100ms async batch flushes are not prematurely clamped to 10ms, while ContextTimeoutEnabled
+	// strictly enforces every hot-path op's 10ms per-request context deadline.
 	opts.ReadTimeout = redisDialTimeout
 	opts.WriteTimeout = redisDialTimeout
 	opts.ContextTimeoutEnabled = true
-	// In go-redis/v9, MaxRetries: 0 means default (3 retries); -1 explicitly disables retries so hot-path ops stay <= 5ms.
+	// In go-redis/v9, MaxRetries: 0 means default (3 retries); -1 explicitly disables retries so hot-path ops stay <= 10ms.
 	opts.MaxRetries = -1
 	return opts
 }

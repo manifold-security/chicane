@@ -1191,6 +1191,11 @@ func (s *Server) recordCanaryIPTaintMatch(rc *RequestContext, reason string, enf
 	rc.CanaryIPTainted = true
 	rc.CanaryIPTaintReason = reason
 	rc.CanaryIPTaintEnforced = enforced
+	if enforced && rc.SessionHash != "" && !rc.CanaryTripped &&
+		(rc.Actor.Class == ActorUnknown || rc.Actor.Class == ActorHuman) &&
+		s.isShadowedCached(rc.SessionHash) {
+		s.applyShadowedSessionActor(rc)
+	}
 	s.logTelemetry(
 		rc,
 		"canary_ip_taint_matched",
@@ -1293,7 +1298,7 @@ func isMetadataAmbiguousBrowserGET(rc *RequestContext) bool {
 		return false
 	}
 	ua := strings.TrimSpace(rc.Headers["user-agent"])
-	return strings.Contains(ua, "Mozilla/") && classifyUA(ua) == uaKindNone
+	return strings.Contains(ua, "Mozilla/") && classifyUA(ua) == uaKindNone && !isHandmadeMozillaUA(ua)
 }
 
 // isCrossOriginBodyWithScheme reports whether browser fetch metadata (Sec-Fetch-Site / Origin)

@@ -56,6 +56,9 @@ var (
 	evHumanBasic                = []string{"browser_subresources_or_form_render"}
 	evHumanSecFetch             = []string{"browser_subresources_or_form_render", "sec_fetch_metadata_present"}
 	evHumanNavHeaders           = []string{"browser_navigation_headers_present"}
+	evHumanCDNFormMint          = []string{"cdn_form_proof_minted"}
+	evHumanCDNFormProof         = []string{"cdn_form_proof_verified"}
+	evShadowedSession           = []string{"shadowed_session_mirrored"}
 	evCELOverride               = []string{"cel_rule_actor_override"}
 	evDecisionOverride          = []string{"active_decision_actor_override"}
 	evCanaryFallback            = []string{"canary_probe_hit"}
@@ -132,7 +135,7 @@ var (
 	// so package identifiers like Facebook Android's "FBPN/com.facebook.katana" never false-positive.
 	extraScannerProductTokens = [...]string{
 		"caido", "feroxbuster", "katana", "dalfox", "xsstrike", "commix", "metasploit", "wfuzz",
-		"security-assessment",
+		"security-assessment", "env-finder", "mapthenetgitcheck", "n8n",
 	}
 
 	// Fallback monitor token pattern classified as classic_script (100% INFO) when a UA does not
@@ -218,6 +221,7 @@ type SessionTelemetry struct {
 	FormExpiresAt              time.Time
 	FormSyncedAt               time.Time
 	CanaryTripped              bool
+	Shadowed                   bool      // mirrored session shadow state synced across replicas
 	ReconConfirmed             bool      // enforcement-eligible recon (origin-verified decoy/labyrinth hit or enforced token replay)
 	AttackWaveTainted          bool      // cookie-bound 404 attack wave (404-only labyrinth eligibility; never standalone Cedar hold or write shadowing)
 	AttackWaveExpiresAt        time.Time // bounded 10m TTL for AttackWaveTainted even if benign traffic keeps the 30m session alive
@@ -660,7 +664,34 @@ func classifyUACore(trimmed, uaLow string) uaClassInfo {
 	if extraMonitorFallbackRe.MatchString(nonURL) {
 		return uaClassInfo{kind: uaKindCrawlerOrScript}
 	}
+	if uaLow == "amazon cloudfront" || isBotContactURLUA(uaLow) {
+		return uaClassInfo{kind: uaKindCrawlerOrScript}
+	}
 	return uaClassInfo{}
+}
+
+func hasBrowserEngineToken(uaLow string) bool {
+	return strings.Contains(uaLow, "applewebkit") ||
+		strings.Contains(uaLow, "gecko/") ||
+		strings.Contains(uaLow, "khtml/") ||
+		strings.Contains(uaLow, "trident/") ||
+		strings.Contains(uaLow, "msie ") ||
+		strings.Contains(uaLow, "presto/") ||
+		strings.Contains(uaLow, "opera") ||
+		containsProductToken(uaLow, "chrome") ||
+		containsProductToken(uaLow, "firefox") ||
+		containsProductToken(uaLow, "safari") ||
+		containsProductToken(uaLow, "edg") ||
+		containsProductToken(uaLow, "edge")
+}
+
+// isBotContactURLUA detects non-browser bots/tools carrying an inline RFC contact URL
+// such as "Tool/1.0 (+https://example.com)" without any browser rendering engine token.
+func isBotContactURLUA(uaLow string) bool {
+	if !strings.Contains(uaLow, "(+http://") && !strings.Contains(uaLow, "(+https://") {
+		return false
+	}
+	return !hasBrowserEngineToken(uaLow)
 }
 
 func aiProviderFamilyForToken(tok string) string {
@@ -985,7 +1016,7 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 	if total > 0 {
 		staticRatio = float64(st.StaticCount) / float64(total)
 	}
-	if !st.CanaryTripped && (staticRatio >= 0.20 || st.FormRendered) && (st.SecFetchCount > 0 || st.StaticCount > 0) {
+	if !st.CanaryTripped && !st.Shadowed && (staticRatio >= 0.20 || (st.FormRendered && st.SecFetchCount > 0)) {
 		ev := evHumanBasic
 		if st.SecFetchCount > 0 {
 			ev = evHumanSecFetch
@@ -1002,6 +1033,14 @@ func (st *SessionTelemetry) Classify() ActorVerdict {
 			Class:      ActorClassicScript,
 			Confidence: 0.72,
 			Evidence:   evCanaryFallback,
+		}
+	}
+
+	if st.Shadowed {
+		return ActorVerdict{
+			Class:      ActorClassicScript,
+			Confidence: 0.85,
+			Evidence:   evShadowedSession,
 		}
 	}
 
@@ -1123,7 +1162,7 @@ func (st *SessionTelemetry) classifyForRequestWithAnomalies(hasBrowserNav bool, 
 	if reqQuietLog && v.Class == ActorClassicScript && slices.Equal(v.Evidence, evScriptUA) {
 		v.QuietElevatedLog = true
 	}
-	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped && !anomalies.any() {
+	if v.Class == ActorUnknown && hasBrowserNav && !st.CanaryTripped && !st.Shadowed && !anomalies.any() {
 		return ActorVerdict{
 			Class:        ActorHuman,
 			Confidence:   0.72,
