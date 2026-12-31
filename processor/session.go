@@ -540,8 +540,8 @@ func (s *Server) isShadowActorCachedPositive(sessionHash string) bool {
 }
 
 // isShadowedForActor checks local enforcement caches first, then a short-lived classification-only
-// cache (60s TTL) backed by a confirmed Valkey MGet lookup (never caching transport errors and
-// never writing into or extending the enforcement `s.shadowed` cache).
+// cache (60s TTL) backed by a confirmed Valkey MGet lookup (honoring a 5s outage backoff on
+// transport failure without caching errors as session misses or touching enforcement `s.shadowed`).
 func (s *Server) isShadowedForActor(sessionHash string) bool {
 	if sessionHash == "" {
 		return false
@@ -557,9 +557,14 @@ func (s *Server) isShadowedForActor(sessionHash string) bool {
 	if !s.redis.Enabled() {
 		return false
 	}
+	nowMs := time.Now().UnixMilli()
+	if nowMs < s.shadowActorBackoffUntil.Load() {
+		return false
+	}
 	key := s.redisKey("shadow:" + sessionHash)
 	vals := s.redis.MGet([]string{key})
 	if vals == nil {
+		s.shadowActorBackoffUntil.Store(nowMs + int64((5*time.Second)/time.Millisecond))
 		return false
 	}
 	hit := vals[key] == "1"

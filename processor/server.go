@@ -553,6 +553,7 @@ type Server struct {
 	shards                   *[numSessionShards]sessionShard
 	shadowed                 *ttlCache[string, time.Time]
 	shadowActorCache         *ttlCache[string, bool]
+	shadowActorBackoffUntil  atomic.Int64
 	shadowState              *ttlCache[string, map[string]any]
 	shadowIdempotency        *ttlCache[string, shadowIdempotencyEntry]
 	aliasMu                  *sync.Mutex

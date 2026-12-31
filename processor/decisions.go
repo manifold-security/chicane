@@ -632,6 +632,8 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		} else {
 			rc.Actor.Class = dec.ActorType
 		}
+	} else if dec.ActorType == "" {
+		clearCDNProofAdvisoryHuman(rc)
 	}
 	s.srv.logTelemetry(
 		rc,

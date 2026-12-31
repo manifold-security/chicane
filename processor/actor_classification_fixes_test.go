@@ -26,6 +26,7 @@ func TestCompatibleAndBotContactURLUserAgents(t *testing.T) {
 		"Mozilla/5.0 (compatible; ENV-Finder/2.0)",
 		"Mozilla/5.0 (compatible; MapTheNetGitCheck/1.0)",
 		"SiteTools/1.0 (+https://example.com)",
+		"SiteOperator/1.0 (+https://example.com)",
 		"AuditClient/2.1 (+http://opera.example.org/info)",
 		"n8n",
 		"n8n/1.70.0",

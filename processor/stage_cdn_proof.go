@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -287,6 +288,17 @@ func (s *Server) promoteCDNProofAdvisoryHuman(rc *RequestContext, confidence flo
 		Confidence:   confidence,
 		Evidence:     evidence,
 		AdvisoryOnly: true,
+	}
+}
+
+func clearCDNProofAdvisoryHuman(rc *RequestContext) {
+	if rc != nil && rc.Actor.AdvisoryOnly && rc.Actor.Class == ActorHuman &&
+		slices.Equal(rc.Actor.Evidence, evHumanCDNFormProof) {
+		rc.Actor = ActorVerdict{
+			Class:      ActorUnknown,
+			Confidence: 0.50,
+			Evidence:   evInsufficient,
+		}
 	}
 }
 

@@ -676,7 +676,7 @@ func hasBrowserEngineToken(uaLow string) bool {
 		strings.Contains(uaLow, "trident/") ||
 		strings.Contains(uaLow, "msie ") ||
 		strings.Contains(uaLow, "presto/") ||
-		strings.Contains(uaLow, "opera") ||
+		containsProductToken(uaLow, "opera") ||
 		containsProductToken(uaLow, "chrome") ||
 		containsProductToken(uaLow, "firefox") ||
 		containsProductToken(uaLow, "safari") ||

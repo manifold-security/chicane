@@ -1116,6 +1116,8 @@ func (s *CELRuleStage) applyMatch(rc *RequestContext, r compiledCELRule, bodyPha
 		} else {
 			rc.Actor.Class = r.spec.ActorType
 		}
+	} else if r.spec.ActorType == "" && r.spec.Action != CELActionAllow {
+		clearCDNProofAdvisoryHuman(rc)
 	}
 	s.srv.incCELRuleMatch(r.spec.Action)
 	if bodyPhase {
