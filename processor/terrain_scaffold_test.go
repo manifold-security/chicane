@@ -461,3 +461,40 @@ paths:
 	must.Error(oa32Err)
 	must.ErrorContains(oa32Err, "OpenAPI 3.2")
 }
+
+func TestVerifyTerrainRuntimeLabyrinthPaths(t *testing.T) {
+	t.Parallel()
+	terrain, err := MapApplicationTerrain(TerrainMapOptions{Routes: []string{
+		"/backups/archive/file", "/backups/archive-new/file",
+		"/{group}/archive/file", "/backups/a{name}/file",
+		"/api/v2/internal/batch-export",
+	}})
+	require.NoError(t, err)
+	pol := &PolicySubset{Decoys: []DecoySpec{{
+		ID: "archive", Type: "paginated_labyrinth", Paths: []string{"/backups/archive"},
+		Labyrinth: &LabyrinthConfig{Format: "html_autoindex"},
+	}}}
+	report, err := VerifyTerrainDistinguishability(terrain, pol, nil)
+	require.NoError(t, err)
+	assert.False(t, report.ZeroOverlap)
+	routes := make([]string, 0, len(report.Collisions))
+	for _, hit := range report.Collisions {
+		routes = append(routes, hit.RealRoute)
+		if hit.DecoyID == "archive" {
+			assert.Equal(t, "prefix", hit.MatchKind)
+		} else {
+			assert.Equal(t, "implicit-labyrinth", hit.DecoyID)
+		}
+	}
+	assert.ElementsMatch(t, []string{
+		"GET /backups/archive/file", "GET /{group}/archive/file",
+		"GET /backups/a{name}/file", "GET /api/v2/internal/batch-export",
+	}, routes)
+
+	// A JSON labyrinth with explicit hops replaces the implicit paths and
+	// only owns exact paths, not the subtree.
+	pol.Decoys[0].Labyrinth = &LabyrinthConfig{HopPaths: []string{"/backups/archive"}}
+	report, err = VerifyTerrainDistinguishability(terrain, pol, nil)
+	require.NoError(t, err)
+	assert.True(t, report.ZeroOverlap)
+}

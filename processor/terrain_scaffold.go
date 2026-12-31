@@ -80,7 +80,7 @@ type TerrainCollision struct {
 	DecoyID   string `json:"decoy_id"`
 	DecoyPath string `json:"decoy_path"`
 	RealRoute string `json:"real_route"`
-	MatchKind string `json:"match_kind"` // "exact", "template", or "avoid"
+	MatchKind string `json:"match_kind"` // "exact", "template", "prefix", or "avoid"
 }
 
 // TerrainDistinguishabilityReport verifies that generated decoys have zero overlap with real routes.
@@ -746,14 +746,18 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 		return TerrainDistinguishabilityReport{}, err
 	}
 
-	checkPath := func(decoyID, rawPath string) {
+	checkPath := func(decoyID, rawPath string, subtree bool, avoidPaths []string) {
 		norm, _ := normalizePath(rawPath)
 		if norm == "" {
 			return
 		}
 		rep.CheckedDecoyPaths++
 		for _, rr := range terrain.RealRoutes {
-			if kind, hit := terrainRouteCollisionKind(rr, norm); hit {
+			kind, hit := terrainRouteCollisionKind(rr, norm)
+			if !hit && subtree && norm != "/" && terrainRouteUnderRoot(rr, norm) {
+				kind, hit = "prefix", true
+			}
+			if hit {
 				rep.Collisions = append(rep.Collisions, TerrainCollision{
 					DecoyID:   decoyID,
 					DecoyPath: norm,
@@ -763,8 +767,8 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 				rep.ZeroOverlap = false
 			}
 		}
-		for _, avoid := range avoidNorms {
-			if pathMatchesAvoidPrefix(norm, avoid) {
+		for _, avoid := range avoidPaths {
+			if pathMatchesAvoidPrefix(norm, avoid) || (subtree && pathMatchesAvoidPrefix(avoid, norm)) {
 				rep.Collisions = append(rep.Collisions, TerrainCollision{
 					DecoyID:   decoyID,
 					DecoyPath: norm,
@@ -776,17 +780,29 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 		}
 	}
 
+	hasJSONLabyrinth := false
 	for _, d := range pol.Decoys {
 		// stateful_shadow_crud intentionally shadows a real protected write path.
 		if d.Type == "stateful_shadow_crud" {
 			continue
 		}
+		subtree := d.Type == "paginated_labyrinth" && d.Labyrinth != nil && isPrefixLabyrinthFormat(d.Labyrinth.Format)
+		if d.Type == "paginated_labyrinth" && !subtree {
+			hasJSONLabyrinth = true
+		}
 		for _, p := range decoyEffectivePaths(d) {
-			checkPath(d.ID, p)
+			checkPath(d.ID, p, subtree, avoidNorms)
+		}
+	}
+	// NewTokenWasterStage registers fallback hops even in a policy containing
+	// only prefix labyrinths. They are runtime routes, not generated candidates.
+	if !hasJSONLabyrinth {
+		for _, p := range defaultWasterHopPaths {
+			checkPath("implicit-labyrinth", p, false, nil)
 		}
 	}
 	for _, b := range pol.ResponseBreadcrumbs {
-		checkPath("breadcrumb:"+b.ID, b.TargetPath)
+		checkPath("breadcrumb:"+b.ID, b.TargetPath, false, avoidNorms)
 	}
 	return rep, nil
 }
@@ -910,6 +926,21 @@ func terrainPathsCollideAny(terrain *TerrainMap, avoidNorms, decoyPaths []string
 		}
 	}
 	return false
+}
+
+// A prefix labyrinth claims every descendant. Match only the route segments
+// at the depth of the root, preserving full and partial template semantics.
+func terrainRouteUnderRoot(rr TerrainRoute, root string) bool {
+	if !rr.IsParameterized {
+		return strings.HasPrefix(rr.NormalizedPath, root+"/")
+	}
+	depth := strings.Count(root, "/")
+	if len(rr.Segments) <= depth {
+		return false
+	}
+	rr.Segments = rr.Segments[:depth]
+	_, hit := terrainRouteCollisionKind(rr, root)
+	return hit
 }
 
 func terrainRouteCollisionKind(rr TerrainRoute, decoyNorm string) (string, bool) {

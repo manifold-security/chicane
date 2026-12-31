@@ -20,6 +20,30 @@ For step-by-step setup across standalone Docker, systemd, NGINX, Traefik, Caddy,
 
 ---
 
+### Check an existing policy against application routes
+
+A new endpoint can take over a path already reserved for a decoy. For example, a framework that starts publishing `GET /openapi.json` behind the demo policy would serve a synthetic specification with HTTP 200 in shadow mode. Run the check in CI when either the application routes or the policy changes.
+
+```sh
+# Both routes pass, including the intentional shadow write.
+chicane validate-policy --route 'GET /contact' --route 'POST /api/submissions' policies/local_demo.yaml
+
+# Exits nonzero and identifies openapi-internal-spec.
+chicane validate-policy --route 'GET /openapi.json' policies/local_demo.yaml
+
+# Include framework routes that the generated spec omits, such as its own URL.
+chicane validate-policy --openapi api.json --route /openapi.json policies/site.yaml
+
+# Or supply a manifest from the application router.
+chicane validate-policy --openapi api.yaml --routes public-routes.txt policies/site.yaml
+```
+
+Use one policy per check. Include its imports as usual. The inputs use the same mapper as `scaffold-policy`. Supply OpenAPI 3.x or Swagger 2.0 in JSON or YAML, a manifest with one `METHOD /path` or `/path` per line, or repeated `--route` flags. Each file is limited to 4 MiB and the combined map to 2,048 distinct routes. Use public route patterns such as `/reports/{id}.json` and omit user data and query strings. Diagnostics show up to ten matches.
+
+If a real route overlaps, remove or relocate the decoy and update any breadcrumb pointing to it before enabling shadow mode.
+
+The check conservatively compares paths across methods and server hosts in the supplied map. It includes imported decoys, breadcrumb targets, labyrinth hops and prefix subtrees. It skips `stateful_shadow_crud`, which intentionally shares application paths. A clean result only covers the supplied routes and path declarations. Continue to test dynamic rules and real traffic in observe mode.
+
 ## 2. Environment variables
 
 Empty string values (`""`) are treated as unset and fall back to defaults (compatible with secret managers and Docker Compose placeholder keys).

@@ -1,6 +1,7 @@
 package guardapp
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -14,17 +15,54 @@ import (
 	"github.com/manifold-security/chicane/processor"
 )
 
+type routeInputs struct {
+	OpenAPI    *string  `name:"openapi" help:"Path to an OpenAPI 3.x or Swagger 2.0 spec file (JSON or YAML)."`
+	RoutesFile *string  `name:"routes" help:"Path to a newline-delimited route manifest file (METHOD /path or /path)."`
+	Route      []string `name:"route" help:"Explicit application route (e.g. 'POST /api/v1/payouts'; repeatable)."`
+}
+
 type scaffoldPolicyCmd struct {
-	OpenAPI     string   `name:"openapi" help:"Path to an OpenAPI 3.x or Swagger 2.0 spec file (JSON or YAML) for Phase 1 terrain mapping."`
-	RoutesFile  string   `name:"routes" help:"Path to a newline-delimited route manifest file (METHOD /path or /path) for Phase 1 terrain mapping."`
-	Route       []string `name:"route" help:"Explicit application route (e.g. 'POST /api/v1/payouts'; repeatable)."`
-	Avoid       []string `name:"avoid" help:"Additional path or prefix that generated decoys must never collide with (repeatable)."`
-	Hosts       []string `name:"host" help:"Application hostname(s) to bind in the policy (repeatable; defaults to OpenAPI servers host)."`
-	PolicyName  string   `name:"policy-name" help:"Explicit YAML policy name override."`
-	ServiceName string   `name:"service-name" help:"Explicit service name override."`
-	IncludeMCP  bool     `name:"include-mcp" default:"true" negatable:"" help:"Include a chained synthetic_mcp_trap endpoint alongside auth, verification gate, and labyrinth decoys."`
-	Format      string   `name:"format" default:"yaml" help:"Output format: yaml or json (json includes terrain map, distinguishability report, and policy YAML)."`
-	Out         string   `name:"out" help:"Output file path (writes to stdout when omitted)."`
+	Inputs      routeInputs `embed:""`
+	Avoid       []string    `name:"avoid" help:"Additional path or prefix that generated decoys must never collide with (repeatable)."`
+	Hosts       []string    `name:"host" help:"Application hostname(s) to bind in the policy (repeatable; defaults to OpenAPI servers host)."`
+	PolicyName  string      `name:"policy-name" help:"Explicit YAML policy name override."`
+	ServiceName string      `name:"service-name" help:"Explicit service name override."`
+	IncludeMCP  bool        `name:"include-mcp" default:"true" negatable:"" help:"Include a chained synthetic_mcp_trap endpoint alongside auth, verification gate, and labyrinth decoys."`
+	Format      string      `name:"format" default:"yaml" help:"Output format: yaml or json (json includes terrain map, distinguishability report, and policy YAML)."`
+	Out         string      `name:"out" help:"Output file path (writes to stdout when omitted)."`
+}
+
+func (r routeInputs) supplied() bool {
+	return r.OpenAPI != nil || r.RoutesFile != nil || len(r.Route) != 0
+}
+
+func (r routeInputs) load() (processor.TerrainMapOptions, error) {
+	var inputs processor.TerrainMapOptions
+	if !r.supplied() {
+		return inputs, errors.New("specify at least one of --openapi, --routes, or --route")
+	}
+	if r.OpenAPI != nil {
+		raw, err := readBoundedInputFile(*r.OpenAPI, "--openapi", processor.MaxTerrainSpecBytes)
+		if err != nil {
+			return inputs, err
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return inputs, errors.New("--openapi file is empty")
+		}
+		inputs.OpenAPIData = raw
+	}
+	if r.RoutesFile != nil {
+		raw, err := readBoundedInputFile(*r.RoutesFile, "--routes", processor.MaxTerrainSpecBytes)
+		if err != nil {
+			return inputs, err
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			return inputs, errors.New("--routes file is empty")
+		}
+		inputs.RouteManifest = string(raw)
+	}
+	inputs.Routes = r.Route
+	return inputs, nil
 }
 
 func readBoundedInputFile(rawPath, flagName string, maxBytes int64) ([]byte, error) {
@@ -59,39 +97,15 @@ func (c *scaffoldPolicyCmd) Run(opts *Options) error {
 		return fmt.Errorf("--format %q must be yaml or json", c.Format)
 	}
 
-	var openAPIData []byte
-	if p := strings.TrimSpace(c.OpenAPI); p != "" {
-		raw, err := readBoundedInputFile(p, "--openapi", processor.MaxTerrainSpecBytes)
-		if err != nil {
-			return err
-		}
-		openAPIData = raw
+	inputs, err := c.Inputs.load()
+	if err != nil {
+		return err
 	}
-
-	var manifest string
-	if p := strings.TrimSpace(c.RoutesFile); p != "" {
-		raw, err := readBoundedInputFile(p, "--routes", processor.MaxTerrainSpecBytes)
-		if err != nil {
-			return err
-		}
-		manifest = string(raw)
-	}
-
-	if len(openAPIData) == 0 && strings.TrimSpace(manifest) == "" && len(c.Route) == 0 {
-		return errors.New("specify at least one of --openapi, --routes, or --route")
-	}
-
+	inputs.Hosts, inputs.PolicyName, inputs.ServiceName = c.Hosts, c.PolicyName, c.ServiceName
 	yamlBytes, res, err := processor.ScaffoldPolicyYAML(processor.TerrainScaffoldOptions{
-		TerrainMapOptions: processor.TerrainMapOptions{
-			OpenAPIData:   openAPIData,
-			RouteManifest: manifest,
-			Routes:        c.Route,
-			Hosts:         c.Hosts,
-			PolicyName:    c.PolicyName,
-			ServiceName:   c.ServiceName,
-		},
-		AvoidPaths: c.Avoid,
-		IncludeMCP: c.IncludeMCP,
+		TerrainMapOptions: inputs,
+		AvoidPaths:        c.Avoid,
+		IncludeMCP:        c.IncludeMCP,
 	})
 	if err != nil {
 		return err

@@ -98,7 +98,7 @@ docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
   ghcr.io/manifold-security/chicane:latest proxy
 ```
 
-`observe` mode logs what would trigger without changing any response. Switch to `shadow` once the counters look right.
+`observe` mode logs what would trigger without changing any response. Before switching to `shadow`, [check the policy against your application routes](docs/configuration-and-integrations.md#check-an-existing-policy-against-application-routes) and review the counters.
 
 ## How it works
 
