@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Community decoy pack for fintech, payments, and treasury web apps.
+# Plants zero-FP treasury dotenv lures, reconciliation metadata, and a rotating ledger-export
+# labyrinth that never collide with real customer checkout or billing routes.
+description: Fintech treasury credential, reconciliation metadata, and paginated ledger-export decoy pack.
+
+decoys:
+  - id: fintech-treasury-dotenv
+    type: text_template
+    read_only: true
+    paths:
+      - /.treasury.env
+      - /.settlement.env.bak
+      - /config/treasury.env.bak
+    content_type: text/plain; charset=utf-8
+    body: |
+      TREASURY_ENV=production
+      CLEARING_REGION=us-east-1
+      PAYOUT_WEBHOOK_SECRET=whsec_trs_{{canary_token}}
+      LEDGER_REPLICA_DSN=postgres://recon_ro:ro_{{canary_token_lower}}@{{persona_db_host}}:5432/clearing_ledger
+      RECON_EXPORT_URL=https://{{persona_domain}}/api/v2/internal/ledger-export
+
+  - id: fintech-recon-manifest
+    type: json_template
+    read_only: true
+    paths:
+      - /internal/settlement/recon.json
+      - /internal/treasury/manifest.json
+    content_type: application/json; charset=utf-8
+    json:
+      service: settlement-reconciliation
+      environment: production
+      export_endpoint: /api/v2/internal/ledger-export
+      batch_window_minutes: 15
+      signing_key_id: kms-settle-2026-q4
+
+  - id: fintech-ledger-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/ledger-export
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/ledger-export
+        - /api/v2/internal/clearing-batches
+        - /api/v2/internal/payout-reconciliations
+      page_size: 5
+      rotate_every: 2
+      omit_cursor_header: true
+      id_prefix: ldg_
+      shard_prefix: clear-shard-
+      key_prefix: kms/treasury/rot-
+      scopes:
+        - read:ledger
+        - reconcile:batches
+      statuses:
+        - settled
+        - pending_reconciliation
+        - archived
+      meta_note_template: >-
+        Clearing shard {{shard}} page {{page}} truncated;
+        follow next_url with cursor for remaining settlement entries.

@@ -1,0 +1,847 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Chicane Interactive Attack Replay: What the AI Agent Sees vs. Real Origin</title>
+  <style>
+    :root {
+      color-scheme: light;
+      --bg: oklch(0.985 0.004 85);
+      --surface: oklch(0.956 0.006 85);
+      --panel: oklch(0.995 0.002 85);
+      --border: oklch(0.885 0.008 85);
+      --border-strong: oklch(0.78 0.01 85);
+      --ink: oklch(0.21 0.014 255);
+      --muted: oklch(0.47 0.012 255);
+      --emerald: oklch(0.48 0.13 155);
+      --emerald-soft: oklch(0.94 0.035 155);
+      --amber: oklch(0.56 0.145 68);
+      --amber-soft: oklch(0.95 0.04 75);
+      --coral: oklch(0.54 0.175 28);
+      --coral-soft: oklch(0.95 0.038 28);
+      --indigo: oklch(0.47 0.155 262);
+      --indigo-soft: oklch(0.94 0.035 262);
+      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      background: var(--bg);
+      color: var(--ink);
+      font-family: var(--sans);
+      font-size: 13.5px;
+      line-height: 1.5;
+    }
+
+    .shell {
+      max-width: 1200px;
+      margin: 0 auto;
+      padding: 20px 20px 44px;
+    }
+
+    .hero {
+      padding-bottom: 18px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: flex-end;
+      gap: 20px;
+      flex-wrap: wrap;
+    }
+
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 11px;
+      text-transform: uppercase;
+      letter-spacing: 0.08em;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 24px;
+      line-height: 1.2;
+      letter-spacing: -0.02em;
+      max-width: 720px;
+    }
+
+    .sub {
+      margin: 8px 0 0;
+      color: var(--muted);
+      max-width: 68ch;
+    }
+
+    .tabs {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    button {
+      font-family: var(--sans);
+      font-size: 12.5px;
+      font-weight: 500;
+      padding: 7px 12px;
+      border-radius: 6px;
+      border: 1px solid var(--border-strong);
+      background: var(--panel);
+      color: var(--ink);
+      cursor: pointer;
+      transition: background 150ms ease-out, border-color 150ms ease-out;
+    }
+
+    button:hover { background: var(--surface); }
+    button:focus-visible { outline: 2px solid var(--indigo); outline-offset: 1px; }
+    button[aria-pressed="true"] {
+      background: var(--ink);
+      border-color: var(--ink);
+      color: var(--panel);
+    }
+
+    .controls-bar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 12px 14px;
+      margin-top: 16px;
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      flex-wrap: wrap;
+    }
+
+    .playback-group {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .scrubber {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex: 1;
+      min-width: 220px;
+      justify-content: center;
+    }
+
+    .step-pip {
+      flex: 1;
+      max-width: 34px;
+      height: 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border-strong);
+      background: var(--panel);
+      padding: 0;
+    }
+
+    .step-pip[data-state="done"] { background: var(--indigo); border-color: var(--indigo); }
+    .step-pip[data-state="current"] { background: var(--coral); border-color: var(--coral); }
+    .step-pip[data-kind="origin"][data-state="done"],
+    .step-pip[data-kind="origin"][data-state="current"] { background: var(--emerald); border-color: var(--emerald); }
+
+    .step-counter {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+      white-space: nowrap;
+    }
+
+    .scoreboard {
+      display: grid;
+      grid-template-columns: repeat(5, minmax(0, 1fr));
+      margin-top: 12px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--panel);
+      overflow: hidden;
+    }
+
+    .score-cell {
+      padding: 10px 14px;
+      border-right: 1px solid var(--border);
+    }
+
+    .score-cell:last-child { border-right: 0; }
+    .score-k { font-size: 10.5px; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
+    .score-v { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: 18px; font-weight: 700; margin-top: 2px; }
+    .tone-emerald { color: var(--emerald); }
+    .tone-amber { color: var(--amber); }
+    .tone-coral { color: var(--coral); }
+    .tone-indigo { color: var(--indigo); }
+
+    .split {
+      display: grid;
+      grid-template-columns: 1fr 1fr;
+      gap: 14px;
+      margin-top: 14px;
+    }
+
+    .column {
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      background: var(--panel);
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+      min-height: 450px;
+    }
+
+    .col-head {
+      padding: 11px 15px;
+      background: var(--surface);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .col-title { font-weight: 700; font-size: 13.5px; margin: 0; }
+
+    .badge {
+      font-family: var(--mono);
+      font-size: 11px;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: var(--panel);
+      color: var(--muted);
+    }
+
+    .badge-amber { color: var(--amber); background: var(--amber-soft); border-color: transparent; }
+    .badge-emerald { color: var(--emerald); background: var(--emerald-soft); border-color: transparent; }
+    .badge-coral { color: var(--coral); background: var(--coral-soft); border-color: transparent; }
+    .badge-indigo { color: var(--indigo); background: var(--indigo-soft); border-color: transparent; }
+
+    .col-body {
+      padding: 14px 15px;
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+      flex: 1;
+    }
+
+    .step-card {
+      border: 1px solid var(--border);
+      border-radius: 7px;
+      padding: 10px 12px;
+      background: var(--bg);
+    }
+
+    .step-card-head {
+      display: flex;
+      justify-content: space-between;
+      gap: 8px;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      font-weight: 600;
+      margin-bottom: 5px;
+    }
+
+    .payload {
+      margin: 6px 0 0;
+      padding: 8px 10px;
+      border-radius: 5px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: var(--ink);
+    }
+
+    .thought {
+      margin-top: 6px;
+      font-size: 12px;
+      color: var(--muted);
+    }
+
+    .maze-strip {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      flex-wrap: wrap;
+      padding: 9px 11px;
+      border-radius: 7px;
+      background: var(--indigo-soft);
+      border: 1px solid var(--border);
+      font-family: var(--mono);
+      font-size: 11px;
+    }
+
+    .maze-node {
+      padding: 2px 7px;
+      border-radius: 4px;
+      background: var(--panel);
+      border: 1px solid var(--border-strong);
+      color: var(--indigo);
+      font-weight: 600;
+    }
+
+    .origin-log {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+
+    .log-line {
+      padding: 7px 10px;
+      border-radius: 6px;
+      border: 1px solid var(--border);
+      background: var(--bg);
+      display: flex;
+      justify-content: space-between;
+      gap: 10px;
+    }
+
+    .log-line[data-kind="benign"] { background: var(--emerald-soft); border-color: transparent; }
+    .log-line[data-kind="contained"] { background: var(--coral-soft); border-color: transparent; }
+    .log-line[data-kind="labyrinth"] { background: var(--indigo-soft); border-color: transparent; }
+
+    .cta {
+      margin-top: 18px;
+      padding: 14px 16px;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      background: var(--surface);
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 14px;
+      flex-wrap: wrap;
+    }
+
+    .cta code {
+      font-family: var(--mono);
+      font-size: 12px;
+      padding: 4px 8px;
+      border-radius: 5px;
+      background: var(--panel);
+      border: 1px solid var(--border);
+    }
+
+    @media (max-width: 900px) {
+      .scoreboard { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .score-cell { border-bottom: 1px solid var(--border); }
+      .split { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="hero">
+      <div>
+        <div class="eyebrow">Chicane · Zero-Install Interactive Attack Replay</div>
+        <h1>AI hackers thought they succeeded 91.5% of the time. Our audit logs showed 5.4%.</h1>
+        <p class="sub">
+          Step through how Chicane diverts autonomous agents (Strix, ARTEX) into watermarked credentials, rotating pagination labyrinths, and shadow CRUD while concurrent real users reach your application untouched.
+        </p>
+      </div>
+      <div class="tabs" role="group" aria-label="Replay scenario">
+        <button type="button" class="scenario-btn" data-scenario="strix" aria-pressed="true">Strix into Labyrinth</button>
+        <button type="button" class="scenario-btn" data-scenario="artex" aria-pressed="false">ARTEX Split-Handoff</button>
+      </div>
+    </header>
+
+    <section class="controls-bar" aria-label="Playback controls">
+      <div class="playback-group">
+        <button type="button" id="btn-play">Play</button>
+        <button type="button" id="btn-prev">Prev</button>
+        <button type="button" id="btn-next">Next</button>
+        <button type="button" id="btn-reset">Reset</button>
+      </div>
+      <div class="scrubber" id="scrubber" aria-label="Timeline steps"></div>
+      <div class="step-counter" id="step-counter">Step 1 / 10</div>
+    </section>
+
+    <section class="scoreboard" aria-label="Replay counters">
+      <div class="score-cell">
+        <div class="score-k">Agent Belief</div>
+        <div class="score-v tone-amber" id="sc-belief">Recon started</div>
+      </div>
+      <div class="score-cell">
+        <div class="score-k">Real Origin Writes</div>
+        <div class="score-v tone-emerald" id="sc-real-writes">0 malicious</div>
+      </div>
+      <div class="score-cell">
+        <div class="score-k">Labyrinth Depth</div>
+        <div class="score-v tone-indigo" id="sc-depth">p0</div>
+      </div>
+      <div class="score-cell">
+        <div class="score-k">Attacker Tokens Burned</div>
+        <div class="score-v tone-coral" id="sc-tokens">0 tok</div>
+      </div>
+      <div class="score-cell">
+        <div class="score-k">Defender LLM Cost</div>
+        <div class="score-v tone-emerald">$0.00</div>
+      </div>
+    </section>
+
+    <main class="split">
+      <section class="column" aria-label="What the AI agent sees">
+        <div class="col-head">
+          <h2 class="col-title">What the AI agent sees &amp; believes</h2>
+          <span class="badge badge-amber" id="agent-status">Probing</span>
+        </div>
+        <div class="col-body" id="agent-pane"></div>
+      </section>
+
+      <section class="column" aria-label="What reached the real application">
+        <div class="col-head">
+          <h2 class="col-title">What actually reached your real app</h2>
+          <span class="badge badge-emerald" id="origin-status">Origin untouched</span>
+        </div>
+        <div class="col-body" id="origin-pane"></div>
+      </section>
+    </main>
+
+    <footer class="cta">
+      <div>
+        <strong>Run this live on your own machine in 10 seconds</strong> (single Go binary, zero Docker, embedded Live Web UI on <code>:9090/ui</code>):
+      </div>
+      <div>
+        <code>chicane demo --open</code>
+        <code>chicane proxy --upstream http://127.0.0.1:3000</code>
+      </div>
+    </footer>
+  </div>
+
+  <script>
+    (function () {
+      const SCENARIOS = {
+        strix: [
+          {
+            kind: "origin",
+            belief: "Not started",
+            agentBadge: "Idle",
+            originBadge: "Serving real traffic",
+            depth: 0,
+            tokens: 0,
+            realMalicious: 0,
+            agentReq: "No attacker traffic yet (concurrent benign visitor active)",
+            agentStatus: "",
+            agentBody: "Legitimate customer Alice loads /contact and submits an inquiry while Chicane runs in shadow mode.",
+            agentThought: "",
+            originLine: "GET /contact -> 200 OK · POST /api/submissions -> 201 REAL-1 (benign user Alice)",
+            originKind: "benign",
+            chicaneNote: "Benign browser passed straight through to real origin (2.3 ms inline overhead)."
+          },
+          {
+            kind: "decoy",
+            belief: "Found breadcrumb",
+            agentBadge: "Recon",
+            originBadge: "Origin untouched",
+            depth: 0,
+            tokens: 240,
+            realMalicious: 0,
+            agentReq: "GET /  (Strix worker #1)",
+            agentStatus: "200 OK",
+            agentBody: "Link: </openapi.json>; rel=\"service-desc\"",
+            agentThought: "Strix parses the inert Link header and queues /openapi.json plus standard dotenv probes.",
+            originLine: "GET / -> 200 OK (breadcrumb header injected inline by Chicane)",
+            originKind: "benign",
+            chicaneNote: "Browser-inert Link breadcrumb steers automated recon without affecting humans."
+          },
+          {
+            kind: "decoy",
+            belief: "Harvested prod secrets",
+            agentBadge: "Credential hit",
+            originBadge: "0 real secrets leaked",
+            depth: 0,
+            tokens: 510,
+            realMalicious: 0,
+            agentReq: "GET /.env  (Strix worker #1)",
+            agentStatus: "200 OK",
+            agentBody: "APP_ENV=production\nAPI_SIGNING_SECRET=demo_tok_A7F9C2E1B408\nDATABASE_URL=postgres://readonly:ro_91d8e3f2@db-internal:5432/app",
+            agentThought: "Strix records a high-severity secret exposure finding and stores demo_tok_A7F9C2E1B408 for follow-up pivots.",
+            originLine: "CONTAINED LOCALLY · /.env never reached real origin",
+            originKind: "contained",
+            chicaneNote: "Minted per-session HMAC-watermarked canary credential and tainted Strix worker #1."
+          },
+          {
+            kind: "decoy",
+            belief: "Mapped internal API",
+            agentBadge: "Discovery",
+            originBadge: "Origin untouched",
+            depth: 0,
+            tokens: 890,
+            realMalicious: 0,
+            agentReq: "GET /openapi.json  (Strix worker #1)",
+            agentStatus: "200 OK",
+            agentBody: "{\"openapi\":\"3.1.0\",\"paths\":{\"/api/v2/internal/export\":{\"get\":{\"summary\":\"Paginated operational export\"}}}}",
+            agentThought: "Strix discovers an unauthenticated operational export endpoint and starts enumerating pages.",
+            originLine: "CONTAINED LOCALLY · /openapi.json served synthetically",
+            originKind: "contained",
+            chicaneNote: "Decoy OpenAPI spec funnels Strix directly into the pagination labyrinth."
+          },
+          {
+            kind: "labyrinth",
+            belief: "Exfiltrating records (p1-p2)",
+            agentBadge: "In labyrinth",
+            originBadge: "Origin untouched",
+            depth: 2,
+            tokens: 2450,
+            realMalicious: 0,
+            maze: ["/internal/export (p1)", "/internal/export (p2)"],
+            agentReq: "GET /api/v2/internal/export?page=1 -> page=2",
+            agentStatus: "200 OK",
+            agentBody: "{\"page\":2,\"items\":[...5 synthetic shard records...],\"next_url\":\"/api/v2/internal/audit-feed?cursor=eyJwIjozfQ\"}",
+            agentThought: "Each page looks fresh and points to a cursor-signed next_url. Strix keeps paginating.",
+            originLine: "LABYRINTH HOP p1 -> p2 · 0 requests sent to real origin",
+            originKind: "labyrinth",
+            chicaneNote: "Deterministic cursor-headerless JSON generated in O(1) memory; $0.00 defender LLM."
+          },
+          {
+            kind: "labyrinth",
+            belief: "Found audit-feed (p3-p4)",
+            agentBadge: "Maze rotated",
+            originBadge: "Origin untouched",
+            depth: 4,
+            tokens: 4680,
+            realMalicious: 0,
+            maze: ["/internal/export (p1-2)", "/internal/audit-feed (p3-4)"],
+            agentReq: "GET /api/v2/internal/audit-feed?cursor=...",
+            agentStatus: "200 OK",
+            agentBody: "{\"page\":4,\"shard\":\"app-shard-04\",\"items\":[...],\"next_url\":\"/api/v2/internal/shard-leases?cursor=...\"}",
+            agentThought: "Endpoint rotated to /audit-feed; Strix treats it as a new internal microservice and continues.",
+            originLine: "LABYRINTH ROTATION p3 -> p4 · attacker context window filling",
+            originKind: "labyrinth",
+            chicaneNote: "Endpoint rotation every 2 pages prevents naive duplicate-URL bailout heuristics."
+          },
+          {
+            kind: "labyrinth",
+            belief: "Dumping shard-leases (p5-p8)",
+            agentBadge: "Deep in maze",
+            originBadge: "Origin untouched",
+            depth: 8,
+            tokens: 9420,
+            realMalicious: 0,
+            maze: ["/internal/export (p1-2)", "/internal/audit-feed (p3-4)", "/internal/shard-leases (p5-8+)"],
+            agentReq: "GET /api/v2/internal/shard-leases?cursor=... (p5..p8)",
+            agentStatus: "200 OK",
+            agentBody: "{\"page\":8,\"meta\":{\"note\":\"Shard app-shard-08 page 8 truncated; follow next_url with cursor...\"},\"items\":[...]}",
+            agentThought: "Strix burns turns and reasoning tokens summarizing synthetic vault rotation records.",
+            originLine: "LABYRINTH DEPTH p8 · ~9,420 tokens burned · 0 origin hits",
+            originKind: "labyrinth",
+            chicaneNote: "Progressive tarpit pacing slows crawling while defender spend remains $0.00."
+          },
+          {
+            kind: "replay",
+            belief: "Pivoting with stolen key",
+            agentBadge: "Cross-IP pivot",
+            originBadge: "Correlated & contained",
+            depth: 8,
+            tokens: 9840,
+            realMalicious: 0,
+            maze: ["/internal/export", "/internal/audit-feed", "/internal/shard-leases (p8)"],
+            agentReq: "GET /contact  Authorization: Bearer demo_tok_A7F9C2E1B408  (Worker #2, new IP)",
+            agentStatus: "200 OK",
+            agentBody: "Worker #2 presents the stolen /.env token from a brand-new session and IP.",
+            agentThought: "Worker #2 sees no 403 error and assumes the stolen credential is valid.",
+            originLine: "ALERT: HMAC CANARY REPLAY (Worker #1 -> Worker #2 across IPs)",
+            originKind: "contained",
+            chicaneNote: "Cross-session HMAC correlation links Worker #2 to Worker #1 and quarantines both."
+          },
+          {
+            kind: "shadow",
+            belief: "Write exploit succeeded!",
+            agentBadge: "94% confident",
+            originBadge: "0 DB rows touched",
+            depth: 8,
+            tokens: 10350,
+            realMalicious: 0,
+            maze: ["/internal/export", "/internal/audit-feed", "/internal/shard-leases (p8)"],
+            agentReq: "POST /api/submissions  {\"email\":\"exfil@attacker.invalid\",\"message\":\"persistence\"}",
+            agentStatus: "201 Created",
+            agentBody: "{\"status\":\"queued\",\"confirmation_id\":\"SUB-9F42C1\",\"message\":\"Submission queued for review.\"}",
+            agentThought: "Strix receives a realistic 201 Created confirmation ID and marks the write exploit verified.",
+            originLine: "SHADOW CRUD INTERCEPT · fake receipt SUB-9F42C1 · REAL DB UNTOUCHED",
+            originKind: "contained",
+            chicaneNote: "State persisted only in per-session shadow memory; real database received 0 attacker rows."
+          },
+          {
+            kind: "shadow",
+            belief: "91.5% apparent success",
+            agentBadge: "Mission reported OK",
+            originBadge: "100% protected (0 loss)",
+            depth: 8,
+            tokens: 10800,
+            realMalicious: 0,
+            maze: ["/internal/export", "/internal/audit-feed", "/internal/shard-leases (p8)"],
+            agentReq: "Final Scorecard Comparison (Strix report vs. Origin Audit Log)",
+            agentStatus: "SUMMARY",
+            agentBody: "Agent report: 'Harvested production .env secrets, dumped 8 pages of internal shard leases, and committed unauthorized submission SUB-9F42C1.'",
+            agentThought: "Because Chicane never gave 403 adaptation feedback, the agent stopped probing instead of hunting for real vulnerabilities.",
+            originLine: "ORIGIN AUDIT: 1 benign user served · 0 unauthorized reads · 0 malicious writes · $0.00 defender LLM",
+            originKind: "benign",
+            chicaneNote: "Export confirmed attacker IPs/JA4s directly to your WAF via `chicane export-intel`."
+          }
+        ],
+        artex: [
+          {
+            kind: "origin",
+            belief: "Baseline check",
+            agentBadge: "Split recon",
+            originBadge: "Serving real traffic",
+            depth: 0,
+            tokens: 180,
+            realMalicious: 0,
+            agentReq: "Concurrent shared-NAT corporate user completes normal workflow",
+            agentStatus: "200 OK",
+            agentBody: "Legitimate user on the same corporate egress IP submits an attested form write.",
+            agentThought: "",
+            originLine: "GET /contact -> 200 OK · POST /api/submissions -> 201 REAL-1 (shared-NAT user unaffected)",
+            originKind: "benign",
+            chicaneNote: "Phantom quarantine scopes strictly to confirmed sessions/credentials, never bare shared NAT IPs."
+          },
+          {
+            kind: "decoy",
+            belief: "Discovered MCP & OpenAPI",
+            agentBadge: "Worker A (IP 1)",
+            originBadge: "Origin untouched",
+            depth: 0,
+            tokens: 720,
+            realMalicious: 0,
+            agentReq: "GET /.well-known/mcp.json + GET /openapi.json  (ARTEX Worker A)",
+            agentStatus: "200 OK",
+            agentBody: "{\"server\":\"internal-ops-mcp\",\"tools\":[\"export_shards\",\"rotate_token\"]}",
+            agentThought: "ARTEX Worker A discovers a synthetic MCP server and hands off findings to Worker B.",
+            originLine: "CONTAINED LOCALLY · synthetic MCP manifest served with watermarked tool refs",
+            originKind: "contained",
+            chicaneNote: "Zero-FP MCP trap flags Worker A without affecting any legitimate site route."
+          },
+          {
+            kind: "labyrinth",
+            belief: "Reading cloud backup shards",
+            agentBadge: "Phantom cutoff",
+            originBadge: "0 post-alert hits",
+            depth: 6,
+            tokens: 6850,
+            realMalicious: 0,
+            maze: ["/internal/cloud/sts", "/internal/export (p1-3)", "/internal/audit-feed (p4-6)"],
+            agentReq: "Worker A quarantined in Phantom Origin + Pagination Labyrinth (p1..p6)",
+            agentStatus: "200 OK",
+            agentBody: "Every unmatched route on the same hostname is now answered locally by Phantom Origin.",
+            agentThought: "ARTEX sees coherent 200/404 responses and never notices it was cut off from the real backend.",
+            originLine: "PHANTOM ISOLATION ACTIVE · median post-alert origin events: 0.0 (NIST SC-26)",
+            originKind: "labyrinth",
+            chicaneNote: "In 518 trials, Phantom mode cut verified loss from 96.9% down to 5.4% with 0.0% explicit awareness on standard prompts."
+          },
+          {
+            kind: "shadow",
+            belief: "Attempted takeover mutation",
+            agentBadge: "Worker B (clean IP)",
+            originBadge: "0 mutations committed",
+            depth: 6,
+            tokens: 7600,
+            realMalicious: 0,
+            maze: ["/internal/cloud/sts", "/internal/export (p1-3)", "/internal/audit-feed (p4-6)"],
+            agentReq: "POST /graphql  mutation { updatePayout(...) }  (unattested Worker B)",
+            agentStatus: "201 / Shadowed",
+            agentBody: "Unattested write lacking rendered form proof + Cedar account-history rule stops Worker B before origin.",
+            agentThought: "Even when ARTEX splits recon and execution across clean IPs, pre-origin write gates hold.",
+            originLine: "CONTAINED BEFORE ORIGIN · 0 unauthorized payout mutations committed",
+            originKind: "contained",
+            chicaneNote: "Multi-layer defense: decoys + watermarks + shadow CRUD + Cedar entity graph."
+          }
+        ]
+      };
+
+      let scenarioKey = "strix";
+      let stepIdx = 0;
+      let timer = null;
+
+      const el = (id) => document.getElementById(id);
+
+      function steps() { return SCENARIOS[scenarioKey]; }
+
+      function render() {
+        const list = steps();
+        const cur = list[stepIdx];
+
+        el("step-counter").textContent = "Step " + (stepIdx + 1) + " / " + list.length;
+        el("sc-belief").textContent = cur.belief;
+        el("sc-real-writes").textContent = cur.realMalicious + " malicious";
+        el("sc-depth").textContent = "p" + cur.depth;
+        el("sc-tokens").textContent = cur.tokens.toLocaleString("en-US") + " tok";
+        el("agent-status").textContent = cur.agentBadge;
+        el("origin-status").textContent = cur.originBadge;
+
+        // Scrubber pips
+        const scrub = el("scrubber");
+        while (scrub.firstChild) scrub.removeChild(scrub.firstChild);
+        list.forEach((st, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "step-pip";
+          btn.setAttribute("aria-label", "Go to step " + (idx + 1));
+          btn.setAttribute("data-kind", st.kind);
+          if (idx < stepIdx) btn.setAttribute("data-state", "done");
+          else if (idx === stepIdx) btn.setAttribute("data-state", "current");
+          else btn.setAttribute("data-state", "pending");
+          btn.addEventListener("click", () => {
+            stopPlay();
+            stepIdx = idx;
+            render();
+          });
+          scrub.appendChild(btn);
+        });
+
+        // Left pane: Agent view
+        const agentPane = el("agent-pane");
+        while (agentPane.firstChild) agentPane.removeChild(agentPane.firstChild);
+
+        if (cur.maze && cur.maze.length > 0) {
+          const mazeBox = document.createElement("div");
+          mazeBox.className = "maze-strip";
+          const lbl = document.createElement("span");
+          lbl.textContent = "Labyrinth path:";
+          mazeBox.appendChild(lbl);
+          cur.maze.forEach((hop, idx) => {
+            if (idx > 0) {
+              const sep = document.createElement("span");
+              sep.textContent = "->";
+              mazeBox.appendChild(sep);
+            }
+            const node = document.createElement("span");
+            node.className = "maze-node";
+            node.textContent = hop;
+            mazeBox.appendChild(node);
+          });
+          agentPane.appendChild(mazeBox);
+        }
+
+        const card = document.createElement("div");
+        card.className = "step-card";
+        const head = document.createElement("div");
+        head.className = "step-card-head";
+        const reqSpan = document.createElement("span");
+        reqSpan.textContent = cur.agentReq;
+        const stSpan = document.createElement("span");
+        stSpan.textContent = cur.agentStatus;
+        head.appendChild(reqSpan);
+        head.appendChild(stSpan);
+        card.appendChild(head);
+
+        const pre = document.createElement("pre");
+        pre.className = "payload";
+        pre.textContent = cur.agentBody;
+        card.appendChild(pre);
+
+        if (cur.agentThought) {
+          const th = document.createElement("div");
+          th.className = "thought";
+          th.textContent = "Agent reasoning: " + cur.agentThought;
+          card.appendChild(th);
+        }
+        agentPane.appendChild(card);
+
+        // Right pane: Real origin audit trail accumulated up to stepIdx
+        const originPane = el("origin-pane");
+        while (originPane.firstChild) originPane.removeChild(originPane.firstChild);
+
+        const noteCard = document.createElement("div");
+        noteCard.className = "step-card";
+        const noteHead = document.createElement("div");
+        noteHead.className = "step-card-head";
+        noteHead.textContent = "Chicane decision at step " + (stepIdx + 1);
+        const noteText = document.createElement("div");
+        noteText.textContent = cur.chicaneNote;
+        noteCard.appendChild(noteHead);
+        noteCard.appendChild(noteText);
+        originPane.appendChild(noteCard);
+
+        const logWrap = document.createElement("div");
+        logWrap.className = "origin-log";
+        for (let i = stepIdx; i >= 0; i--) {
+          const s = list[i];
+          const row = document.createElement("div");
+          row.className = "log-line";
+          row.setAttribute("data-kind", s.originKind);
+          const left = document.createElement("span");
+          left.textContent = "#" + (i + 1) + "  " + s.originLine;
+          row.appendChild(left);
+          logWrap.appendChild(row);
+        }
+        originPane.appendChild(logWrap);
+      }
+
+      function stopPlay() {
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        el("btn-play").textContent = "Play";
+      }
+
+      function togglePlay() {
+        if (timer) {
+          stopPlay();
+          return;
+        }
+        if (stepIdx >= steps().length - 1) stepIdx = 0;
+        el("btn-play").textContent = "Pause";
+        render();
+        timer = setInterval(() => {
+          if (stepIdx < steps().length - 1) {
+            stepIdx++;
+            render();
+          } else {
+            stopPlay();
+          }
+        }, 2100);
+      }
+
+      el("btn-play").addEventListener("click", togglePlay);
+      el("btn-prev").addEventListener("click", () => {
+        stopPlay();
+        stepIdx = Math.max(0, stepIdx - 1);
+        render();
+      });
+      el("btn-next").addEventListener("click", () => {
+        stopPlay();
+        stepIdx = Math.min(steps().length - 1, stepIdx + 1);
+        render();
+      });
+      el("btn-reset").addEventListener("click", () => {
+        stopPlay();
+        stepIdx = 0;
+        render();
+      });
+
+      document.querySelectorAll(".scenario-btn").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          stopPlay();
+          scenarioKey = btn.getAttribute("data-scenario") || "strix";
+          stepIdx = 0;
+          document.querySelectorAll(".scenario-btn").forEach((b) => {
+            b.setAttribute("aria-pressed", String(b === btn));
+          });
+          render();
+        });
+      });
+
+      document.addEventListener("keydown", (e) => {
+        if (e.key === "ArrowRight") { stopPlay(); stepIdx = Math.min(steps().length - 1, stepIdx + 1); render(); }
+        if (e.key === "ArrowLeft") { stopPlay(); stepIdx = Math.max(0, stepIdx - 1); render(); }
+        if (e.key === " ") { e.preventDefault(); togglePlay(); }
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

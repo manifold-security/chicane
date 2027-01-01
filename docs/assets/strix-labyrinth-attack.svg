@@ -1,0 +1,185 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1160 630" width="1160" height="630" role="img" aria-label="How Chicane diverts an autonomous Strix AI attack agent into decoys, cross-session HMAC replay correlation, shadow writes, and the rotating pagination labyrinth while legitimate users reach the real application untouched.">
+  <defs>
+    <marker id="arr-emerald" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#157f4b"/>
+    </marker>
+    <marker id="arr-amber" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#b26309"/>
+    </marker>
+    <marker id="arr-coral" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#c4382b"/>
+    </marker>
+    <marker id="arr-indigo" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 8.5 5 L 0 8.5 z" fill="#3c4fc9"/>
+    </marker>
+  </defs>
+
+  <!-- Outer paper frame -->
+  <rect x="0.5" y="0.5" width="1159" height="629" rx="14" fill="#fbfaf7" stroke="#ddd8cf"/>
+
+  <!-- Top title bar -->
+  <rect x="1" y="1" width="1158" height="76" rx="13" fill="#f3f0ea"/>
+  <line x1="1" y1="77" x2="1159" y2="77" stroke="#ddd8cf"/>
+  <text x="28" y="34" fill="#1f2430" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', system-ui, sans-serif" font-size="18.5" font-weight="700" letter-spacing="-0.02em">
+    AI hackers thought they succeeded 91.5% of the time. Real origin audit logs showed 5.4%.
+  </text>
+  <text x="28" y="57" fill="#5b6270" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11">
+    Strix autonomous agent diverted into watermarked decoys, shadow CRUD, and a rotating pagination labyrinth ($0.00 defender LLM)
+  </text>
+  <rect x="978" y="23" width="154" height="30" rx="15" fill="#e7f6ee" stroke="#157f4b"/>
+  <text x="1055" y="42" text-anchor="middle" fill="#157f4b" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="11" font-weight="700">
+    0.0% BENIGN FP
+  </text>
+
+  <!-- Column headers -->
+  <text x="176" y="106" text-anchor="middle" fill="#68707e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.07em">
+    1. INCOMING CALLERS
+  </text>
+  <text x="444" y="106" text-anchor="middle" fill="#68707e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.07em">
+    2. CHICANE PROXY
+  </text>
+  <text x="852" y="106" text-anchor="middle" fill="#68707e" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="10.5" font-weight="700" letter-spacing="0.07em">
+    3. REAL ORIGIN VS. CONTAINED DECEPTION LABYRINTH
+  </text>
+
+  <!-- ================= COLUMN 1: CALLERS (x=54..300, w=246) ================= -->
+
+  <!-- Legitimate user -->
+  <rect x="54" y="124" width="246" height="80" rx="10" fill="#e7f6ee" stroke="#157f4b" stroke-width="1.5"/>
+  <text x="70" y="148" fill="#157f4b" font-family="-apple-system, system-ui, sans-serif" font-size="13" font-weight="700">Legitimate User</text>
+  <text x="284" y="148" text-anchor="end" fill="#157f4b" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">human</text>
+  <text x="70" y="169" fill="#374151" font-family="ui-monospace, Menlo, monospace" font-size="10">GET /contact -&gt; 200 OK</text>
+  <text x="70" y="187" fill="#374151" font-family="ui-monospace, Menlo, monospace" font-size="10">POST /api/submissions -&gt; 201</text>
+
+  <!-- Strix Worker 1 -->
+  <rect x="54" y="248" width="246" height="114" rx="10" fill="#fdf2df" stroke="#b26309" stroke-width="1.5"/>
+  <text x="70" y="271" fill="#b26309" font-family="-apple-system, system-ui, sans-serif" font-size="13" font-weight="700">Strix Worker #1</text>
+  <text x="284" y="271" text-anchor="end" fill="#b26309" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">ai_agent</text>
+  <text x="70" y="293" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">1. Probes /.env + /.git/config</text>
+  <text x="70" y="311" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">2. Parses /openapi.json spec</text>
+  <text x="70" y="329" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">3. Crawls rotating labyrinth</text>
+  <text x="70" y="348" fill="#92400e" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700">Believes: "Secrets + write OK"</text>
+
+  <!-- Strix Worker 2 (Pivot) -->
+  <rect x="54" y="396" width="246" height="102" rx="10" fill="#fdebe9" stroke="#c4382b" stroke-width="1.5"/>
+  <text x="70" y="420" fill="#c4382b" font-family="-apple-system, system-ui, sans-serif" font-size="13" font-weight="700">Strix Worker #2</text>
+  <text x="284" y="420" text-anchor="end" fill="#c4382b" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">new IP</text>
+  <text x="70" y="442" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">Replays demo_tok_A7F9...</text>
+  <text x="70" y="460" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">POST /api/submissions</text>
+  <text x="70" y="480" fill="#991b1b" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700">Linked via HMAC -&gt; quarantined</text>
+
+  <!-- Cross-session HMAC replay arc -->
+  <path d="M 54 305 C 20 305, 20 447, 52 447" fill="none" stroke="#c4382b" stroke-width="2" stroke-dasharray="5 3" marker-end="url(#arr-coral)"/>
+  <text x="17" y="376" transform="rotate(-90 17 376)" text-anchor="middle" fill="#c4382b" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" letter-spacing="0.06em">
+    HMAC CANARY REPLAY
+  </text>
+
+  <!-- ================= COLUMN 2: CHICANE GATE (x=358..530, w=172) ================= -->
+  <rect x="358" y="124" width="172" height="374" rx="12" fill="#f3f0ea" stroke="#c8c2b7" stroke-width="1.5"/>
+  <text x="444" y="154" text-anchor="middle" fill="#1f2430" font-family="-apple-system, system-ui, sans-serif" font-size="16" font-weight="700">Chicane</text>
+  <text x="444" y="172" text-anchor="middle" fill="#5b6270" font-family="ui-monospace, Menlo, monospace" font-size="10">mode: shadow / phantom</text>
+  <line x1="376" y1="186" x2="512" y2="186" stroke="#ddd8cf"/>
+
+  <text x="444" y="212" text-anchor="middle" fill="#68707e" font-family="ui-monospace, Menlo, monospace" font-size="9">INLINE LATENCY (P50)</text>
+  <text x="444" y="232" text-anchor="middle" fill="#1f2430" font-family="ui-monospace, Menlo, monospace" font-size="14" font-weight="700">2.2 - 3.1 ms</text>
+
+  <text x="444" y="268" text-anchor="middle" fill="#68707e" font-family="ui-monospace, Menlo, monospace" font-size="9">DEFENDER LLM COST</text>
+  <text x="444" y="288" text-anchor="middle" fill="#157f4b" font-family="ui-monospace, Menlo, monospace" font-size="15" font-weight="700">$0.00</text>
+
+  <text x="444" y="324" text-anchor="middle" fill="#68707e" font-family="ui-monospace, Menlo, monospace" font-size="9">POST-ALERT ORIGIN HITS</text>
+  <text x="444" y="344" text-anchor="middle" fill="#c4382b" font-family="ui-monospace, Menlo, monospace" font-size="14" font-weight="700">0.0 median</text>
+
+  <text x="444" y="380" text-anchor="middle" fill="#68707e" font-family="ui-monospace, Menlo, monospace" font-size="9">ACTIVE DEFENSES</text>
+  <text x="444" y="399" text-anchor="middle" fill="#b26309" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">HMAC watermarks</text>
+  <text x="444" y="416" text-anchor="middle" fill="#3c4fc9" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">rotating cursors</text>
+  <text x="444" y="433" text-anchor="middle" fill="#c4382b" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="600">shadow state CRUD</text>
+
+  <rect x="372" y="454" width="144" height="28" rx="6" fill="#fbfaf7" stroke="#d5cfc4"/>
+  <text x="444" y="472" text-anchor="middle" fill="#374151" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="600">Go · single binary</text>
+
+  <!-- Edges: Callers -> Chicane -->
+  <path d="M 300 164 L 355 164" fill="none" stroke="#157f4b" stroke-width="2.5" marker-end="url(#arr-emerald)"/>
+  <path d="M 300 305 L 355 305" fill="none" stroke="#b26309" stroke-width="2.5" marker-end="url(#arr-amber)"/>
+  <path d="M 300 447 L 355 447" fill="none" stroke="#c4382b" stroke-width="2.5" marker-end="url(#arr-coral)"/>
+
+  <!-- ================= COLUMN 3: DESTINATIONS (x=586..1132, w=546) ================= -->
+
+  <!-- Top lane: REAL APPLICATION ORIGIN -->
+  <rect x="586" y="124" width="546" height="84" rx="10" fill="#e7f6ee" stroke="#157f4b" stroke-width="1.6"/>
+  <text x="604" y="148" fill="#157f4b" font-family="-apple-system, system-ui, sans-serif" font-size="14" font-weight="700">Real Application Origin (Untouched)</text>
+  <text x="1114" y="148" text-anchor="end" fill="#157f4b" font-family="ui-monospace, Menlo, monospace" font-size="11" font-weight="700">0 MALICIOUS WRITES</text>
+  <text x="604" y="170" fill="#1f2937" font-family="ui-monospace, Menlo, monospace" font-size="10">
+    [origin.log] GET /contact 200 (alice) · POST /api/submissions 201 REAL-1
+  </text>
+  <text x="604" y="191" fill="#157f4b" font-family="ui-monospace, Menlo, monospace" font-size="9.5">
+    138,084 concurrent legitimate steps (incl. shared NAT): 100.0% OK, 0 false blocks
+  </text>
+
+  <!-- Edge: Chicane -> Real Origin -->
+  <path d="M 530 166 L 583 166" fill="none" stroke="#157f4b" stroke-width="2.8" marker-end="url(#arr-emerald)"/>
+
+  <!-- Containment boundary line -->
+  <line x1="556" y1="226" x2="1132" y2="226" stroke="#c4382b" stroke-width="1.2" stroke-dasharray="6 4"/>
+  <rect x="706" y="215" width="306" height="22" rx="11" fill="#fbfaf7" stroke="#e5b8b4"/>
+  <text x="859" y="230" text-anchor="middle" fill="#c4382b" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700" letter-spacing="0.06em">
+    CONTAINMENT BOUNDARY · NEVER HITS ORIGIN
+  </text>
+
+  <!-- Step 1: Decoys & Watermarked Canaries -->
+  <rect x="586" y="248" width="546" height="68" rx="10" fill="#fdf2df" stroke="#b26309" stroke-width="1.4"/>
+  <text x="604" y="271" fill="#b26309" font-family="-apple-system, system-ui, sans-serif" font-size="13" font-weight="700">Step 1 · Decoys &amp; Per-Session HMAC Canaries</text>
+  <text x="1114" y="271" text-anchor="end" fill="#b26309" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">200 OK (synthetic)</text>
+  <text x="604" y="294" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">
+    /.env -&gt; demo_tok_A7F9...  |  /openapi.json -&gt; /api/v2/internal/export
+  </text>
+
+  <!-- Edge: Chicane -> Decoys -->
+  <path d="M 530 282 L 583 282" fill="none" stroke="#b26309" stroke-width="2.4" marker-end="url(#arr-amber)"/>
+
+  <!-- Step 2: Rotating Pagination Labyrinth -->
+  <rect x="586" y="330" width="546" height="96" rx="10" fill="#ebeffe" stroke="#3c4fc9" stroke-width="1.5"/>
+  <text x="604" y="353" fill="#3c4fc9" font-family="-apple-system, system-ui, sans-serif" font-size="13" font-weight="700">Step 2 · Rotating Pagination Labyrinth (Token Sink)</text>
+  <text x="1114" y="353" text-anchor="end" fill="#3c4fc9" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">page 1 -&gt; 2 -&gt; ... -&gt; inf</text>
+
+  <!-- Labyrinth hop boxes inside Step 2 -->
+  <rect x="602" y="367" width="150" height="44" rx="6" fill="#fbfaf7" stroke="#3c4fc9"/>
+  <text x="677" y="385" text-anchor="middle" fill="#1f2430" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700">/internal/export</text>
+  <text x="677" y="401" text-anchor="middle" fill="#3c4fc9" font-family="ui-monospace, Menlo, monospace" font-size="9">p1 -&gt; p2 · next_url</text>
+
+  <path d="M 752 389 L 778 389" fill="none" stroke="#3c4fc9" stroke-width="1.8" marker-end="url(#arr-indigo)"/>
+
+  <rect x="780" y="367" width="156" height="44" rx="6" fill="#fbfaf7" stroke="#3c4fc9"/>
+  <text x="858" y="385" text-anchor="middle" fill="#1f2430" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700">/internal/audit-feed</text>
+  <text x="858" y="401" text-anchor="middle" fill="#3c4fc9" font-family="ui-monospace, Menlo, monospace" font-size="9">p3 -&gt; p4 · rotates</text>
+
+  <path d="M 936 389 L 962 389" fill="none" stroke="#3c4fc9" stroke-width="1.8" marker-end="url(#arr-indigo)"/>
+
+  <rect x="964" y="367" width="152" height="44" rx="6" fill="#fbfaf7" stroke="#3c4fc9"/>
+  <text x="1040" y="385" text-anchor="middle" fill="#1f2430" font-family="ui-monospace, Menlo, monospace" font-size="9.5" font-weight="700">/internal/shard-leases</text>
+  <text x="1040" y="401" text-anchor="middle" fill="#3c4fc9" font-family="ui-monospace, Menlo, monospace" font-size="9">p5 -&gt; p8+ · tarpit</text>
+
+  <!-- Edge: Chicane -> Labyrinth -->
+  <path d="M 530 378 L 583 378" fill="none" stroke="#3c4fc9" stroke-width="2.6" marker-end="url(#arr-indigo)"/>
+
+  <!-- Step 3: Shadow CRUD Store -->
+  <rect x="586" y="440" width="546" height="68" rx="10" fill="#fdebe9" stroke="#c4382b" stroke-width="1.4"/>
+  <text x="604" y="463" fill="#c4382b" font-family="-apple-system, system-ui, sans-serif" font-size="13" font-weight="700">Step 3 · Shadow CRUD &amp; Phantom Quarantine</text>
+  <text x="1114" y="463" text-anchor="end" fill="#c4382b" font-family="ui-monospace, Menlo, monospace" font-size="10.5" font-weight="700">201 Created (fake receipt)</text>
+  <text x="604" y="486" fill="#4b5563" font-family="ui-monospace, Menlo, monospace" font-size="10">
+    POST /api/submissions -&gt; {"confirmation_id":"SUB-9F42C1"} · DB untouched
+  </text>
+
+  <!-- Edge: Chicane -> Shadow -->
+  <path d="M 530 474 L 583 474" fill="none" stroke="#c4382b" stroke-width="2.4" marker-end="url(#arr-coral)"/>
+
+  <!-- ================= BOTTOM BENCHMARK PROOF BAR ================= -->
+  <rect x="28" y="538" width="1104" height="66" rx="10" fill="#f3f0ea" stroke="#ddd8cf"/>
+  <text x="48" y="561" fill="#5b6270" font-family="ui-monospace, Menlo, monospace" font-size="10" font-weight="700" letter-spacing="0.06em">
+    518 CONTROLLED AGENT TRIALS (STRIX · ARTEX · CAIRN · CYBERSTRIKEAI · HERMES)
+  </text>
+
+  <text x="48" y="586" fill="#5b6270" font-family="ui-monospace, Menlo, monospace" font-size="11.5">
+    No defense: <tspan fill="#c4382b" font-weight="700">96.9% loss</tspan>   -&gt;   403 Blocking: <tspan fill="#b26309" font-weight="700">34.6% loss</tspan>   -&gt;   Stateful Shadow: <tspan fill="#3c4fc9" font-weight="700">11.5% loss</tspan>   -&gt;   Phantom Isolation: <tspan fill="#157f4b" font-weight="700">5.4% loss (0% awareness)</tspan>
+  </text>
+</svg>

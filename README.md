@@ -1,16 +1,16 @@
 # 🏁 Chicane
 
-**Make attackers think they're winning.**
+**AI hackers thought they succeeded 91.5% of the time. Our audit logs showed 5.4%.**
 
-Chicane is an open-source reverse proxy that sits in front of your web app and diverts AI attack agents and automated scanners into decoy files, fake credentials and simulated writes, while real users reach your application untouched.
+Chicane is an open-source deception proxy and standalone honeynet for autonomous AI attack agents (tested against **Strix**, **ARTEX**, **Cairn**, **CyberStrikeAI**, and **Hermes**). Put it in front of your real web app—or on a spare subdomain on day 0—to divert automated attackers into watermarked credentials, rotating pagination labyrinths, and simulated writes, while real users reach your application untouched (`0.0%` false positives across `138,084` concurrent legitimate-user steps).
 
-Written in Go. Rule-based, with no LLM on the request path. No external dependencies for a single instance.
+Written in Go. Deterministic, zero LLM calls on the request path (`$0.00` defender cost), single binary with an embedded Live Web UI (`:9090/ui`).
 
-[Quickstart](#quickstart) · [How it works](#how-it-works) · [FAQ](#faq) · [Limitations](#limitations) · [Benchmarks](#benchmarks) · [Deploy](#deploy-anywhere) · [Docs](#documentation)
+[10-Second Demo](#quickstart) · [Interactive Replay](docs/replay.html) · [Standalone Honeypot](#standalone-honeypot-zero-risk-day-0) · [Benchmarks](#benchmarks) · [Deploy](#deploy-anywhere) · [Good First PRs](#good-first-prs--community-packs) · [Docs](#documentation)
 
-![An attack agent receives seven successful responses; the application's access log shows one request](docs/assets/demo.gif)
+![How Chicane diverts an autonomous Strix agent into watermarked decoys, shadow CRUD, and the rotating pagination labyrinth while legitimate users reach the real app untouched](docs/assets/strix-labyrinth-attack.svg)
 
-*Left: an agent probing the local demo. Right: the application's real access log. The agent gets 7 successful responses. One request reaches the app.*
+*Across 518 controlled trials against 5 offensive agent harnesses, Phantom isolation cut verified compromise from `96.9%` (`observe`) and `34.6%` (`403` blocking) down to `5.4%`—while agents reported `91.5%` apparent success and real users saw `0.0%` false blocks. [Step through the zero-install split-screen replay →](docs/replay.html) · [Read the research →](https://www.manifold.security/blog/chicane-open-source-web-decoy)*
 
 ## What does it do?
 
@@ -42,13 +42,52 @@ Every inline decision is deterministic. Defender LLM cost: `$0`.
 
 ## Quickstart
 
-Run Chicane in front of a sample app with Docker Compose. No API keys, cloud account or existing app required.
+### Option 1: 10-second zero-Docker demo + Live Web UI
+
+Run a self-contained sample app, Chicane proxy, embedded Live Web UI (`http://127.0.0.1:9090/ui`), and built-in multi-step attack simulator with one command (download a pre-built binary from [GitHub Releases](https://github.com/manifold-security/chicane/releases) or run with Go):
+
+```bash
+go run ./cmd/chicane demo --open
+```
+
+`chicane demo` starts a local sample app behind Chicane in `shadow` mode, sends a concurrent legitimate visitor plus a simulated Strix-style recon/labyrinth/pivot/shadow-write wave, and opens the live attack topology graph at `http://127.0.0.1:9090/ui` (with 1-click **Export SVG**). Trigger another wave anytime:
+
+```bash
+chicane sim --target http://127.0.0.1:8080 --scenario strix --labyrinth-pages 8
+```
+
+### Option 2: 1-line inline proxy in front of your own app
+
+Start in `observe` mode (zero env vars, zero policy files required, zero traffic changes; live dashboard at `http://127.0.0.1:9090/ui`):
+
+```bash
+chicane proxy --upstream http://127.0.0.1:3000
+```
+
+When counters and `/ui` look clean, try local `shadow` mode with ephemeral dev secrets (or set persistent `EXTPROC_HASH_SALT` for production):
+
+```bash
+chicane proxy --upstream http://127.0.0.1:3000 --mode shadow --ephemeral-secrets
+```
+
+Verify wire-level stealth (header parity, timing deltas, canary rotation, admin isolation) against any running proxy:
+
+```bash
+chicane audit-stealth --target http://127.0.0.1:8080
+```
+
+### Option 3: Docker Compose stack
+
+Run Chicane in front of the Python settlement demo app with Docker Compose (`http://127.0.0.1:9090/ui` serves the Live Web UI alongside `/_extproc/stats`):
 
 ```bash
 git clone https://github.com/manifold-security/chicane.git
 cd chicane
 docker compose up --build --wait
 ```
+
+<details>
+<summary>Manual curl walkthrough &amp; Docker image one-liner</summary>
 
 **1. A normal request passes through:**
 
@@ -75,30 +114,30 @@ curl -i -b 'session_id=demo' \
 
 ```bash
 docker compose logs demo-upstream | grep -E 'GET /contact |GET /[.]env |POST /api/submissions '
-```
-
-Chicane's counters (`canary_intercepts`, `shadow_writes`, ...):
-
-```bash
 curl -sS http://127.0.0.1:9090/_extproc/stats
 ```
 
 Clean up with `docker compose down`. The rules behind all of this live in [`policies/local_demo.yaml`](policies/local_demo.yaml).
 
-To put Chicane in front of your own service on port `3000`:
+To run the container image in front of a service on port `3000`:
 
 ```bash
 docker run --rm -p 127.0.0.1:8080:8080 -p 127.0.0.1:9090:9090 \
-  -e EXTPROC_MODE=observe \
-  -e EXTPROC_ADMIN_ADDR=:9090 \
-  -e PROXY_UPSTREAM_URL=http://host.docker.internal:3000 \
-  -e POLICY_PATH=/etc/chicane/policies/local_demo.yaml \
-  -e EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
-  -e EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)" \
-  ghcr.io/manifold-security/chicane:latest proxy
+  ghcr.io/manifold-security/chicane:latest \
+  proxy --upstream http://host.docker.internal:3000 --mode observe
 ```
 
-`observe` mode logs what would trigger without changing any response. Switch to `shadow` once the counters look right.
+</details>
+
+## Standalone Honeypot (Zero-Risk Day 0)
+
+Not ready to place a proxy in front of production yet? Point a spare domain (and optional wildcard `*.trap.example.com`) at Chicane's zero-upstream honeynet mode with built-in themed personas (`saas`, `fintech`, `cloud`, `healthcare`, `ci-cd`) and watch scanners and AI agents traverse cross-linked fake subdomains on the Live Web UI:
+
+```bash
+chicane honeypot --domain trap.example.com --persona fintech --listen :8080 --admin 127.0.0.1:9090
+```
+
+For a $5 Linux VPS with automatic checksum verification, a hardened `systemd` unit, Caddy HTTPS, and SSH-tunneled Live Web UI (`127.0.0.1:9090/ui`), see [`deploy/vps/setup.sh`](deploy/vps/setup.sh) and [`deploy/vps/README.md`](deploy/vps/README.md).
 
 ## How it works
 
@@ -269,11 +308,15 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 
 | Subcommand | What it does |
 | --- | --- |
-| `chicane proxy` | Run as a standalone HTTP reverse proxy (`:8080`) |
+| `chicane demo` | Launch a zero-Docker local sample app + Chicane proxy + embedded Live Web UI (`:9090/ui`) + automatic attack-agent simulation |
+| `chicane sim` | Drive realistic benign + multi-step Strix-style attack waves (recon, canary replay, rotating labyrinth, shadow writes, wildcard subdomains) against any running Chicane instance |
+| `chicane proxy` | Run as a standalone HTTP reverse proxy (`--upstream http://127.0.0.1:3000`, env vars or CLI flags, embedded Live Web UI on `:9090/ui`) |
+| `chicane honeypot` | Run as a zero-upstream standalone decoy honeynet with themed personas (`saas`, `fintech`, `cloud`, `healthcare`, `ci-cd`) and optional wildcard `*.<domain>` routing |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
 | `chicane serve` | Run the Envoy `ext_proc` v3 gRPC server (`:50051`) |
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | Offline YAML 1.2, JSON Schema, import DAG, CEL, and Cedar compiler check |
 | `chicane audit-coverage --min-percent 100 <policy.yaml>` | Audit 7-phase kill-chain canary coverage, show which steps of an agent's loop have a trap, and suggest collision-free decoy paths |
+| `chicane audit-stealth [--target http://...] [policy.yaml]` | Run offline structural giveaway checks on a policy OR live wire-level stealth checks (timing deltas, `Server` parity, canary rotation, admin isolation) against `--target` |
 | `chicane verify-cutoff [--json] <policy.yaml>` | Run a repeatable `observe`-vs-`shadow` NIST SP 800-53 SC-26 origin-cutoff verification check (including `phantom_origin`, `ScopeCredential`, and shared-NAT benign collateral) |
 | `chicane scaffold-decoy --from-url https://...` | Generate a brand-matched, zero-upstream `decoy_vhost` honeypot policy |
 | `chicane scaffold-policy --openapi spec.yaml` | Map an OpenAPI spec or route manifest first, then scaffold a collision-free multi-step decoy policy |
@@ -286,6 +329,9 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 
 ## Documentation
 
+- [Zero-install interactive split-screen attack replay (`docs/replay.html`)](docs/replay.html)
+- [Standalone VPS honeypot setup (`deploy/vps/`)](deploy/vps/README.md)
+- [Community decoy packs & 1-file pack template (`policies/packs/`)](policies/packs/README.md)
 - [Deployment guides (Proxy, ForwardAuth, Envoy, Helm, Webhooks, Go library)](docs/deployment-guides.md)
 - [Configuration, CEL rules, deception traps, & Prometheus metrics reference](docs/configuration-and-integrations.md)
 - [Active disruption (`intent_probe`) & agentic threat model](docs/active-disruption-and-threat-model.md)
@@ -294,14 +340,14 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 - [Envoy `ext_proc` local & Gateway API quickstart](deploy/envoy/README.md)
 - [Security policy](SECURITY.md) · [Contributing](CONTRIBUTING.md)
 
-## Help us improve Chicane
+## Good First PRs & Community Packs
 
-We want to hear from people working on application security, AI agents, deception and reverse proxies.
+You don't need to touch Envoy or Go concurrency to make a high-impact contribution:
 
-- Did a legitimate client trigger a decoy? [Report a false positive](https://github.com/manifold-security/chicane/issues/new?template=false-positive.yml).
-- Did a decoy look fake? Tell us how you spotted it.
-- Built a policy pack or integration others could use? Open a PR.
-- Running Chicane somewhere we haven't tested? We'd like to know.
+- **Add a 1-file Community Decoy Pack (`policies/packs/`):** Drop in a declarative YAML pack for a vertical or framework (see [`fintech_ledger_traps.yaml`](policies/packs/fintech_ledger_traps.yaml), [`kubernetes_ops_traps.yaml`](policies/packs/kubernetes_ops_traps.yaml), [`cicd_runner_traps.yaml`](policies/packs/cicd_runner_traps.yaml), and the [pack starter guide](policies/packs/README.md)). Ideas: `ecommerce`, `mlops`, `terraform_state`, `graphql_federation`, `shopify_admin`.
+- **Spot a honeypot giveaway? Add a stealth check:** If you can tell a Chicane decoy from a real origin (timing, headers, template tells, status parity), open a PR adding a check to `chicane audit-stealth` ([`processor/stealth_audit.go`](processor/stealth_audit.go) or [`processor/stealth_audit_live.go`](processor/stealth_audit_live.go)).
+- **Add a standalone honeypot persona:** Add a themed fake org profile (e.g., `logistics`, `edtech`, `gaming`, `energy`) to [`guardapp/starter_policy.go`](guardapp/starter_policy.go) for `chicane honeypot --persona <name>`.
+- **Report a false positive:** Did a legitimate client trigger a decoy? [Open a false-positive report](https://github.com/manifold-security/chicane/issues/new?template=false-positive.yml).
 
 Start with [CONTRIBUTING.md](CONTRIBUTING.md) and issues labeled [`good first issue`](https://github.com/manifold-security/chicane/labels/good%20first%20issue). Report vulnerabilities privately via [SECURITY.md](SECURITY.md).
 

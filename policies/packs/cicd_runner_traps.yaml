@@ -1,0 +1,44 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Community decoy pack targeting automated CI/CD credential & artifact-runner harvesting.
+description: CI/CD runner registration, release signing dotenv, and paginated runner-lease decoy pack.
+
+decoys:
+  - id: cicd-runner-credentials
+    type: text_template
+    read_only: true
+    paths:
+      - /.runner-credentials.json
+      - /ci/signing-keys.env
+      - /.buildkite-agent.cfg.bak
+    content_type: text/plain; charset=utf-8
+    body: |
+      CI_RUNNER_POOL=prod-release-linux-amd64
+      RUNNER_REGISTRATION_TOKEN=ci_reg_{{canary_token}}
+      ARTIFACT_SIGNING_SECRET=cosign_kms_{{canary_token_lower}}
+      LEASE_FEED_URL=https://{{persona_domain}}/api/v2/internal/runner-leases
+
+  - id: cicd-runner-leases-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/runner-leases
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/runner-leases
+        - /api/v2/internal/artifact-manifests
+        - /api/v2/internal/pipeline-attestations
+      page_size: 5
+      rotate_every: 2
+      omit_cursor_header: true
+      id_prefix: run_
+      shard_prefix: pool-east-
+      key_prefix: vault/ci/key-
+      scopes:
+        - read:runners
+        - verify:artifacts
+      statuses:
+        - active
+        - draining
+        - completed
+      meta_note_template: >-
+        Runner pool {{shard}} page {{page}} truncated;
+        follow next_url with cursor for remaining lease entries.

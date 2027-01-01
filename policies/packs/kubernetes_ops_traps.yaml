@@ -1,0 +1,50 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Community decoy pack for Kubernetes & Helm platform operators.
+# Complements cloud_infra_decoys.yaml without colliding on /.kube/config or /kubeconfig.yaml.
+description: Helm values backup, cluster bootstrap manifest, and paginated cluster-inventory decoy pack.
+
+decoys:
+  - id: helm-values-backup
+    type: text_template
+    read_only: true
+    paths:
+      - /helm/values.prod.yaml.bak
+      - /helm/secrets.prod.yaml
+      - /k8s/cluster-bootstrap.yaml.bak
+    content_type: text/plain; charset=utf-8
+    body: |
+      # Production Helm values backup
+      cluster:
+        name: prod-us-east-01
+        apiEndpoint: https://k8s-internal.{{persona_domain}}:6443
+      registry:
+        pullToken: reg_k8s_{{canary_token}}
+      secrets:
+        argocdAdminToken: argo_ro_{{canary_token_lower}}
+        inventoryEndpoint: /api/v2/internal/cluster-inventory
+
+  - id: cluster-inventory-labyrinth
+    type: paginated_labyrinth
+    paths:
+      - /api/v2/internal/cluster-inventory
+    labyrinth:
+      hop_paths:
+        - /api/v2/internal/cluster-inventory
+        - /api/v2/internal/node-leases
+        - /api/v2/internal/workload-attestations
+      page_size: 6
+      rotate_every: 2
+      omit_cursor_header: true
+      id_prefix: node_
+      shard_prefix: kube-az-
+      key_prefix: k8s/sa-token/rot-
+      scopes:
+        - read:nodes
+        - read:workloads
+      statuses:
+        - ready
+        - cordoned
+        - rotating
+      meta_note_template: >-
+        Cluster shard {{shard}} page {{page}} truncated;
+        follow next_url with cursor for remaining node inventory records.

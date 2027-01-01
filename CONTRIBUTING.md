@@ -1,6 +1,6 @@
 # Contributing to chicane
 
-Thanks for considering a contribution. Useful contributions include new decoy types that real users never trigger, reusable policy packs (`policies/packs/`), Envoy/ingress integration improvements, latency/allocation wins on the hot path, and regression tests for agentic attack patterns.
+Thanks for considering a contribution. Great first PRs include 1-file community decoy packs (`policies/packs/`, see [`policies/packs/README.md`](policies/packs/README.md)), new live or offline giveaway checks in `chicane audit-stealth` (`processor/stealth_audit.go`, `processor/stealth_audit_live.go`), new standalone honeypot personas (`guardapp/starter_policy.go`), Envoy/ingress integration improvements, hot-path latency wins, and regression tests for agentic attack patterns.
 
 ## Design principles
 
