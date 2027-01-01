@@ -277,12 +277,65 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		boilerplateSeen = make(map[string]map[string]struct{})
 	)
 
+	// Real origin routes mirrored by stateful_shadow_crud (declared in routing.tracked_actions or
+	// routing.protected_writes) belong to the host application itself rather than invented decoy paths.
+	realAppExact := make(map[string]struct{}, len(pol.Routing.TrackedActions)+len(pol.Routing.ProtectedWrites))
+	var realAppTemplates [][]string
+	registerOriginRoute := func(raw string) {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			return
+		}
+		norm, _ := normalizePath(trimmed)
+		realAppExact[norm] = struct{}{}
+		if isTemplatePath(norm) {
+			if segs, err := parseTemplateSegments(norm); err == nil {
+				realAppTemplates = append(realAppTemplates, segs)
+			}
+		}
+	}
+	for _, ta := range pol.Routing.TrackedActions {
+		registerOriginRoute(ta.Path)
+	}
+	for _, pw := range pol.Routing.ProtectedWrites {
+		registerOriginRoute(pw.Path)
+	}
+	isDeclaredOriginRoute := func(raw string) bool {
+		norm, suspicious := normalizePath(strings.TrimSpace(raw))
+		if suspicious {
+			return false
+		}
+		if _, ok := realAppExact[norm]; ok {
+			return true
+		}
+		segs := splitPathSegments(norm)
+		for _, tmpl := range realAppTemplates {
+			if !matchTemplateSegments(tmpl, norm) {
+				continue
+			}
+			wildcardTell := false
+			for i, want := range tmpl {
+				if want == "*" && i < len(segs) && stealthBodyPathTellRe.FindString("/"+segs[i]) != "" {
+					wildcardTell = true
+					break
+				}
+			}
+			if !wildcardTell {
+				return true
+			}
+		}
+		return false
+	}
+
 	// Static decoy path tell scan across all configured decoy routes (primary + nested paths).
 	for _, d := range pol.Decoys {
 		if d.Type == "intent_probe" {
 			continue
 		}
 		for _, p := range collectDecoyConfiguredPaths(d) {
+			if d.Type == "stateful_shadow_crud" && isDeclaredOriginRoute(p) {
+				continue
+			}
 			if match := stealthBodyPathTellRe.FindString(p); match != "" {
 				hiddenTells = append(hiddenTells, fmt.Sprintf("%s (path %q: %q)", d.ID, p, strings.TrimSpace(match)))
 			}
