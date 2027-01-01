@@ -98,6 +98,43 @@ func TestAdminUIAndActivityEndpoints(t *testing.T) {
 		assert.GreaterOrEqual(t, snap.Summary.DecoyHits, int64(1))
 		assert.GreaterOrEqual(t, snap.Summary.ContainedLocal, int64(1))
 		assert.NotEmpty(t, snap.Events)
+
+		// DNS rebinding via non-loopback Host header must fail closed.
+		reqRebind, err := http.NewRequest(http.MethodGet, baseURL+"/_extproc/activity", nil)
+		require.NoError(t, err)
+		reqRebind.Host = "evil.example:9090"
+		respRebind, err := http.DefaultClient.Do(reqRebind)
+		require.NoError(t, err)
+		_ = respRebind.Body.Close()
+		assert.Equal(t, http.StatusForbidden, respRebind.StatusCode)
+
+		// Cross-site browser fetch metadata must fail closed.
+		reqCrossSite, err := http.NewRequest(http.MethodGet, baseURL+"/_extproc/activity", nil)
+		require.NoError(t, err)
+		reqCrossSite.Header.Set("Sec-Fetch-Site", "cross-site")
+		respCrossSite, err := http.DefaultClient.Do(reqCrossSite)
+		require.NoError(t, err)
+		_ = respCrossSite.Body.Close()
+		assert.Equal(t, http.StatusForbidden, respCrossSite.StatusCode)
+
+		// Cross-origin Origin header must fail closed.
+		reqCrossOrigin, err := http.NewRequest(http.MethodGet, baseURL+"/_extproc/activity", nil)
+		require.NoError(t, err)
+		reqCrossOrigin.Header.Set("Origin", "https://evil.example")
+		respCrossOrigin, err := http.DefaultClient.Do(reqCrossOrigin)
+		require.NoError(t, err)
+		_ = respCrossOrigin.Body.Close()
+		assert.Equal(t, http.StatusForbidden, respCrossOrigin.StatusCode)
+
+		// Same-origin loopback request succeeds.
+		reqSameOrigin, err := http.NewRequest(http.MethodGet, baseURL+"/_extproc/activity", nil)
+		require.NoError(t, err)
+		reqSameOrigin.Header.Set("Sec-Fetch-Site", "same-origin")
+		reqSameOrigin.Header.Set("Origin", baseURL)
+		respSameOrigin, err := http.DefaultClient.Do(reqSameOrigin)
+		require.NoError(t, err)
+		_ = respSameOrigin.Body.Close()
+		assert.Equal(t, http.StatusOK, respSameOrigin.StatusCode)
 	})
 
 	t.Run("configured EXTPROC_ADMIN_TOKEN protects activity endpoint even with loopback opt-in", func(t *testing.T) {

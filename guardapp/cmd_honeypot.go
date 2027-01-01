@@ -25,7 +25,7 @@ type honeypotCmd struct {
 	Admin        string   `default:"127.0.0.1:9090" help:"Loopback admin, Prometheus metrics, and Live Web UI listen address."`
 	Mode         string   `short:"m" default:"shadow" help:"Defense mode: shadow (default), decoy_alert, or observe."`
 	ServerHeader string   `name:"server-header" default:"nginx" help:"Uniform Server response header value."`
-	TrustedProxy bool     `name:"trusted-proxy" help:"Trust inbound X-Envoy-External-Address / X-Forwarded-For / X-Forwarded-Proto from a fronting TLS proxy (e.g. Caddy or NGINX)."`
+	TrustedProxy bool     `name:"trusted-proxy" help:"Trust fronting proxy metadata (built-in policy requires the proxy to overwrite X-Envoy-External-Address; XFF requires a custom --policy with trusted_xff_hops > 0)."`
 	NoWildcard   bool     `name:"no-wildcard" help:"Disable wildcard *.<domain> subdomain routing and match only explicit hosts."`
 	UINoAuth     bool     `name:"ui-no-auth" help:"Allow unauthenticated /_extproc/activity on loopback-only admin listeners when EXTPROC_ADMIN_TOKEN is unset."`
 }

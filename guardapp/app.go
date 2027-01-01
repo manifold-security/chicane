@@ -224,6 +224,10 @@ func initRouterWithOptions(
 	}
 	var policies []*processor.PolicySubset
 	if len(fallbackPolicy) > 0 && strings.TrimSpace(cfg.PolicyPath) == "" && len(cfg.ExtraPolicyPaths) == 0 {
+		containerCandidate := cmp.Or(strings.TrimSpace(opts.DefaultContainerPolicyPath), defaultContainerPolicyPath)
+		if _, cErr := os.Stat(containerCandidate); cErr != nil && !errors.Is(cErr, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("stat container policy %q: %w", containerCandidate, cErr)
+		}
 		defaultPath := opts.resolveDefaultPolicyPath()
 		_, statErr := os.Stat(defaultPath)
 		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {

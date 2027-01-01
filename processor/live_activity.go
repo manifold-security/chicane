@@ -253,6 +253,25 @@ func (s *Server) canonicalActivityPath(rc *RequestContext) string {
 	return s.canonicalConfiguredPath(rc.Path)
 }
 
+func (s *Server) canonicalActivityHost(rc *RequestContext) string {
+	if rc == nil {
+		return ""
+	}
+	norm := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+	if norm == "" {
+		return ""
+	}
+	for _, h := range s.pol.Hosts {
+		if normalizeHost(h) == norm {
+			return norm
+		}
+	}
+	if ws := normalizeHost(s.pol.DecoyVHost.WildcardSuffix); ws != "" && isValidLiteralHostname(norm) && strings.HasSuffix(norm, "."+ws) {
+		return sanitizeLogValue(norm, 128)
+	}
+	return "unmatched"
+}
+
 func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 	if s == nil || s.liveActivity == nil || rc == nil {
 		return
@@ -261,14 +280,13 @@ func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 	if rc.IsStatic {
 		return
 	}
-	host := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	now := time.Now().UTC()
 	ev := LiveActivityEvent{
 		Timestamp:  now.Format(liveTimestampFormat),
 		Policy:     s.pol.Name,
 		Mode:       string(rc.Mode),
 		Session:    shortSessionHash(rc.SessionHash),
-		Host:       sanitizeLogValue(host, 128),
+		Host:       s.canonicalActivityHost(rc),
 		Method:     canonicalSampleMethod(rc),
 		Path:       s.canonicalActivityPath(rc),
 		Category:   "origin_pass",
@@ -338,14 +356,13 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 		estTokens = baselineDecoyTurnTokens
 		s.liveActivity.extraTokensBurned.Add(estTokens)
 	}
-	host := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	now := time.Now().UTC()
 	ev := LiveActivityEvent{
 		Timestamp:       now.Format(liveTimestampFormat),
 		Policy:          s.pol.Name,
 		Mode:            string(rc.Mode),
 		Session:         shortSessionHash(rc.SessionHash),
-		Host:            sanitizeLogValue(host, 128),
+		Host:            s.canonicalActivityHost(rc),
 		Method:          canonicalSampleMethod(rc),
 		Path:            s.canonicalActivityPath(rc),
 		Category:        category,
@@ -356,7 +373,7 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 		EstTokens:       estTokens,
 		SourceSession:   issuerSession,
 		CrossSession:    crossSession,
-		OriginProtected: rc.ShadowRouted || rc.DeceptionResponse || rc.BlockRouted || rc.PhantomRouted,
+		OriginProtected: rc.ShadowRouted || rc.DeceptionResponse || rc.BlockRouted || rc.PhantomRouted || (rc.Mode != ModeObserve && (category == "decoy" || category == "labyrinth" || category == "shadow" || category == "vhost" || category == "block")),
 	}
 	s.liveActivity.record(ev, now, issuerSession, originPath)
 }
@@ -393,10 +410,12 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		}
 		t.sessions[sessKey] = rec
 	}
-	rec.lastSeen = now
-	rec.summary.LastSeen = ev.Timestamp
-	rec.summary.LastAction = ev.Action
-	rec.summary.LastPath = ev.Path
+	if !now.Before(rec.lastSeen) {
+		rec.lastSeen = now
+		rec.summary.LastSeen = ev.Timestamp
+		rec.summary.LastAction = ev.Action
+		rec.summary.LastPath = ev.Path
+	}
 	rec.summary.ActorClass = preferStrongerActorClass(rec.summary.ActorClass, ev.ActorClass)
 	rec.summary.Requests++
 	if ev.EstTokens > 0 {
@@ -450,7 +469,7 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		rec.summary.Tainted = true
 	}
 
-	if ev.Category == "replay" && issuerSession != "" && ev.Session != "" && issuerSession != "anon" && ev.Session != "anon" && issuerSession != ev.Session {
+	if ev.Category == "replay" && ev.CrossSession && issuerSession != "" && ev.Session != "" && issuerSession != "anon" && ev.Session != "anon" && issuerSession != ev.Session {
 		edgeKey := ev.Policy + "|" + issuerSession + "->" + ev.Session + "|" + ev.RuleID
 		edgeRec, exists := t.replayEdges[edgeKey]
 		if !exists {
@@ -469,8 +488,10 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 			t.replayEdges[edgeKey] = edgeRec
 		}
 		edgeRec.edge.Count++
-		edgeRec.edge.LastSeen = ev.Timestamp
-		edgeRec.lastSeen = now
+		if !now.Before(edgeRec.lastSeen) {
+			edgeRec.edge.LastSeen = ev.Timestamp
+			edgeRec.lastSeen = now
+		}
 	}
 }
 

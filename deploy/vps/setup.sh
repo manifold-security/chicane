@@ -108,13 +108,14 @@ echo "Downloading Chicane ${VERSION} (${ARCHIVE}) and verifying SHA256SUMS..."
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
 curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -)
-if command -v gh >/dev/null 2>&1; then
+if command -v gh >/dev/null 2>&1 && gh auth status >/dev/null 2>&1; then
   echo "Verifying GitHub SLSA build provenance attestation via gh..."
   gh attestation verify "${TMP_DIR}/${ARCHIVE}" \
     --repo "${REPO}" \
     --signer-workflow "${REPO}/.github/workflows/release.yml"
 else
-  echo "Note: install GitHub CLI (gh) to also verify SLSA build provenance attestations automatically."
+  echo "Note: SHA-256 verified. To also verify SLSA build provenance, authenticate GitHub CLI (gh auth login) and run:"
+  echo "  gh attestation verify ${ARCHIVE} --repo ${REPO} --signer-workflow ${REPO}/.github/workflows/release.yml"
 fi
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" chicane
 install -m 0755 "${TMP_DIR}/chicane" "$INSTALL_BIN"
@@ -179,6 +180,47 @@ for arg in "${EXEC_ARGS[@]}"; do
   EXEC_START+="\"${escaped}\" "
 done
 
+CADDY_MANAGED_MARKER="# Managed by chicane deploy/vps/setup.sh"
+CANDIDATE_CADDY="${TMP_DIR}/chicane-${DOMAIN}.caddy"
+CADDY_PENDING_IMPORT="no"
+SNIPPET_PATH="/etc/caddy/conf.d/chicane-${DOMAIN}.caddy"
+
+if [[ "$USE_CADDY" == "yes" ]]; then
+  cat > "$CANDIDATE_CADDY" <<EOF
+${CADDY_MANAGED_MARKER}
+${DOMAIN} {
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Envoy-External-Address {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up -X-JA4
+        header_up -X-TLS-JA4
+        header_up -CloudFront-Viewer-JA4-Fingerprint
+        header_up -CloudFront-Viewer-ASN
+    }
+}
+EOF
+  if [[ -z "$WILDCARD_FLAG" ]]; then
+    cat >> "$CANDIDATE_CADDY" <<EOF
+
+# For wildcard HTTPS (*.${DOMAIN}), configure a Caddy DNS-01 plugin or on-demand TLS with a strict ask endpoint.
+http://*.${DOMAIN} {
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Envoy-External-Address {remote_host}
+        header_up X-Forwarded-For {remote_host}
+        header_up X-Forwarded-Proto http
+        header_up -X-JA4
+        header_up -X-TLS-JA4
+        header_up -CloudFront-Viewer-JA4-Fingerprint
+        header_up -CloudFront-Viewer-ASN
+    }
+}
+EOF
+  fi
+  # Validate candidate Caddy configuration BEFORE modifying or restarting the running service.
+  caddy validate --adapter caddyfile --config "$CANDIDATE_CADDY"
+fi
+
 cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
 Description=Chicane Standalone Deception Honeypot (${DOMAIN})
@@ -227,49 +269,10 @@ if [[ "$READY" -ne 1 ]]; then
 fi
 
 if [[ "$USE_CADDY" == "yes" ]]; then
-  CADDY_MANAGED_MARKER="# Managed by chicane deploy/vps/setup.sh"
-  CANDIDATE_CADDY="${TMP_DIR}/chicane-${DOMAIN}.caddy"
-  cat > "$CANDIDATE_CADDY" <<EOF
-${CADDY_MANAGED_MARKER}
-${DOMAIN} {
-    reverse_proxy 127.0.0.1:8080 {
-        header_up X-Envoy-External-Address {remote_host}
-        header_up X-Forwarded-For {remote_host}
-        header_up X-Forwarded-Proto {scheme}
-        header_up -X-JA4
-        header_up -X-TLS-JA4
-        header_up -CloudFront-Viewer-JA4-Fingerprint
-        header_up -CloudFront-Viewer-ASN
-    }
-}
-EOF
-  if [[ -z "$WILDCARD_FLAG" ]]; then
-    cat >> "$CANDIDATE_CADDY" <<EOF
-
-# For wildcard HTTPS (*.${DOMAIN}), configure a Caddy DNS-01 plugin or on-demand TLS with a strict ask endpoint.
-http://*.${DOMAIN} {
-    reverse_proxy 127.0.0.1:8080 {
-        header_up X-Envoy-External-Address {remote_host}
-        header_up X-Forwarded-For {remote_host}
-        header_up X-Forwarded-Proto http
-        header_up -X-JA4
-        header_up -X-TLS-JA4
-        header_up -CloudFront-Viewer-JA4-Fingerprint
-        header_up -CloudFront-Viewer-ASN
-    }
-}
-EOF
-  fi
-
-  caddy validate --adapter caddyfile --config "$CANDIDATE_CADDY"
-
   if [[ -f /etc/caddy/Caddyfile ]] && ! grep -qF "$CADDY_MANAGED_MARKER" /etc/caddy/Caddyfile; then
-    SNIPPET_PATH="${CONFIG_DIR}/caddy-${DOMAIN}.caddy"
+    install -d -m 0755 -o root -g root /etc/caddy/conf.d
     install -m 0644 -o root -g root "$CANDIDATE_CADDY" "$SNIPPET_PATH"
-    echo ""
-    echo "Preserved existing unmanaged /etc/caddy/Caddyfile."
-    echo "Add the following line to /etc/caddy/Caddyfile, then run 'caddy validate' and 'systemctl reload caddy':"
-    echo "  import ${SNIPPET_PATH}"
+    CADDY_PENDING_IMPORT="yes"
   else
     install -d -m 0755 /etc/caddy
     install -m 0644 -o root -g root "$CANDIDATE_CADDY" /etc/caddy/Caddyfile
@@ -279,10 +282,16 @@ EOF
 fi
 
 echo ""
-echo "=== Chicane Honeypot Installed & Ready ==="
+echo "=== Chicane Honeypot Backend Ready ==="
 echo "  Service:     systemctl status ${SERVICE_NAME}"
 echo "  Logs:        journalctl -u ${SERVICE_NAME} -f"
 echo "  Admin token: sudo cat ${ADMIN_TOKEN_FILE}"
 echo "  Live Web UI: ssh -L 9090:127.0.0.1:9090 user@<your-vps>  ->  http://127.0.0.1:9090/ui"
 echo "  Test probe:  curl -sS -H 'Host: ${DOMAIN}' http://127.0.0.1:8080/.env"
 echo "  Stealth QA:  chicane audit-stealth --target http://127.0.0.1:8080 --host ${DOMAIN} --session-cookie __Host-chicane-sid --allow-catch-all"
+if [[ "$CADDY_PENDING_IMPORT" == "yes" ]]; then
+  echo ""
+  echo "ACTION REQUIRED (HTTPS pending): preserved existing unmanaged /etc/caddy/Caddyfile."
+  echo "Add the following line to /etc/caddy/Caddyfile, then run 'caddy validate --config /etc/caddy/Caddyfile' and 'systemctl reload caddy':"
+  echo "  import ${SNIPPET_PATH}"
+fi

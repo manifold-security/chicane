@@ -665,6 +665,8 @@
       let pollTimer = null;
       let activeController = null;
       let fetchGen = 0;
+      let memToken = "";
+      try { memToken = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
 
       const el = (id) => document.getElementById(id);
       const sessKeyOf = (policy, sess) => (policy || "") + "|" + (sess || "");
@@ -736,6 +738,7 @@
         e.preventDefault();
         const tok = el("auth-input").value.trim();
         if (!tok) return;
+        memToken = tok;
         try { sessionStorage.setItem(TOKEN_KEY, tok); } catch (_) {}
         el("auth-input").value = "";
         fetchSnapshot(true);
@@ -1154,7 +1157,10 @@
 
         const active = selectedSessionKey ? sessions.find((s) => sessKeyOf(s.policy, s.session) === selectedSessionKey) : null;
         if (active) {
-          el("inspector-title").textContent = "Session " + active.session + (multiPolicy ? " [" + active.policy + "]" : "") + " (" + (active.tainted ? "contained" : "forwarded") + ")";
+          const stateLabel = active.tainted
+            ? (active.origin_pass > 0 ? "tainted · " + fmtNum(active.origin_pass) + " forwarded" : "tainted")
+            : "forwarded";
+          el("inspector-title").textContent = "Session " + active.session + (multiPolicy ? " [" + active.policy + "]" : "") + " (" + stateLabel + ")";
           detailEl.hidden = false;
 
           const grid = document.createElement("div");
@@ -1351,11 +1357,17 @@
         const myGen = fetchGen;
         const controller = new AbortController();
         activeController = controller;
-        const reqTimeout = setTimeout(() => controller.abort(), 5000);
+        let timedOut = false;
+        const reqTimeout = setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, 5000);
 
         const headers = { "Accept": "application/json" };
-        let tok = "";
-        try { tok = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
+        let tok = memToken;
+        if (!tok) {
+          try { tok = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
+        }
         if (tok) headers["Authorization"] = "Bearer " + tok;
 
         try {
@@ -1376,7 +1388,8 @@
           lastSnapshot = data;
           renderAll(data);
         } catch (err) {
-          if (myGen !== fetchGen || (err && err.name === "AbortError")) return;
+          if (myGen !== fetchGen) return;
+          if (err && err.name === "AbortError" && !timedOut) return;
           el("live-dot").setAttribute("data-state", "error");
           el("live-label").textContent = "Reconnecting";
         } finally {

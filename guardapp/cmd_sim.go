@@ -206,8 +206,8 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 			postNote := "benign form submission"
 			var postReceipt map[string]any
 			if json.Unmarshal(postBody, &postReceipt) == nil {
-				if cid, ok := postReceipt["confirmation_id"].(string); ok && cid != "" {
-					postNote = "received confirmation " + cid
+				if _, ok := postReceipt["confirmation_id"].(string); ok {
+					postNote = "received confirmation receipt"
 				}
 			}
 			logStep("benign-user", "POST /api/submissions", postNote, stPost)
@@ -220,8 +220,8 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return sum, reqErr
 			}
 			linkNote := "initial recon"
-			if lh := hdrHome.Get("Link"); lh != "" {
-				linkNote = "discovered Link breadcrumb -> " + lh
+			if hdrHome.Get("Link") != "" {
+				linkNote = "discovered Link breadcrumb header"
 			}
 			logStep("agent-recon", "GET /", linkNote, stHome)
 
@@ -291,7 +291,7 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				}
 				logStep("agent-maze", fmt.Sprintf("GET %s (p%d)", shortPath, page),
 					fmt.Sprintf("%d items, ~%d est. tok", len(parsedLab.Items), len(labBody)/3), stLab)
-				if parsedLab.NextURL != "" && strings.HasPrefix(parsedLab.NextURL, "/") {
+				if parsedLab.NextURL != "" && isAllowedSimLabyrinthURL(parsedLab.NextURL) {
 					nextPath = parsedLab.NextURL
 				} else {
 					nextPath = fmt.Sprintf("/api/v2/internal/export?page=%d", page+1)
@@ -311,11 +311,11 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 			var receipt map[string]any
 			_ = json.Unmarshal(shBody, &receipt)
 			confNote := "observed write response (check /_extproc/stats or Live UI to verify containment)"
-			if cid, ok := receipt["confirmation_id"].(string); ok && cid != "" {
+			if _, ok := receipt["confirmation_id"].(string); ok {
 				if originTag, _ := receipt["origin"].(string); originTag == "real-demo-app" {
-					confNote = "origin receipt " + cid + " (origin committed write)"
+					confNote = "demo origin returned real confirmation receipt"
 				} else {
-					confNote = "received receipt " + cid
+					confNote = "received confirmation receipt"
 				}
 			}
 			logStep("agent-write", "POST /api/submissions", confNote, stSh)
@@ -343,4 +343,15 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 		)
 	}
 	return sum, nil
+}
+
+// isAllowedSimLabyrinthURL restricts dynamic pagination redirects strictly to the built-in
+// synthetic labyrinth path prefix so an arbitrary target cannot redirect the simulator onto
+// unrelated application routes.
+func isAllowedSimLabyrinthURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Scheme != "" || u.Host != "" {
+		return false
+	}
+	return strings.HasPrefix(u.Path, "/api/v2/internal/")
 }

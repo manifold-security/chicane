@@ -24,7 +24,7 @@ const (
 )
 
 var (
-	liveSecretAssignRe = regexp.MustCompile(`(?i)\b[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN)[A-Z0-9_]*\s*[:=]\s*["']?([A-Za-z0-9_./:@+=-]{8,160})["']?`)
+	liveSecretAssignRe = regexp.MustCompile(`(?i)["']?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN)[A-Z0-9_]*["']?\s*[:=]\s*["']?([A-Za-z0-9_./:@+=-]{8,160})["']?`)
 	liveURLCredRe      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s:@/"']+:([^\s@/"']{6,128})@`)
 )
 
@@ -173,24 +173,39 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		}, nil
 	}
 
-	// Check 1: verify admin/metrics/UI endpoints are NOT exposed on the public proxy port.
+	// Check 1: verify admin/metrics/UI endpoints are NOT exposed on the public proxy port
+	// (including Chicane's own 401/403 admin challenge/disabled responses).
 	markEvaluated()
 	var exposedAdmin []string
 	for _, ap := range []struct {
-		path   string
-		marker string
+		path          string
+		okMarker      string
+		deniedMarkers []string
 	}{
-		{"/_extproc/stats", "streams_processed"},
-		{"/_extproc/activity", "replay_edges"},
-		{"/_extproc/canaries", "canaries"},
-		{"/metrics", "extproc_"},
-		{"/ui", "Chicane Live Defense Topology"},
+		{"/_extproc/stats", "streams_processed", nil},
+		{"/_extproc/activity", "replay_edges", []string{"activity_disabled", "EXTPROC_ADMIN_TOKEN"}},
+		{"/_extproc/canaries", "canaries", []string{"canary_inventory_disabled", "EXTPROC_ADMIN_TOKEN"}},
+		{"/metrics", "extproc_", nil},
+		{"/ui", "Chicane Live Defense Topology", nil},
 	} {
 		pr, probeErr := doGet(ap.path, "", "curl/8.7.1")
 		if probeErr != nil {
 			return nil, fmt.Errorf("probe %s%s: %w", baseURL, ap.path, probeErr)
 		}
-		if pr.statusCode == http.StatusOK && strings.Contains(pr.body, ap.marker) {
+		exposed := pr.statusCode == http.StatusOK && strings.Contains(pr.body, ap.okMarker)
+		if !exposed && (pr.statusCode == http.StatusUnauthorized || pr.statusCode == http.StatusForbidden) {
+			if strings.Contains(pr.headers.Get("Www-Authenticate"), `realm="extproc-admin"`) {
+				exposed = true
+			} else {
+				for _, dm := range ap.deniedMarkers {
+					if strings.Contains(pr.body, dm) {
+						exposed = true
+						break
+					}
+				}
+			}
+		}
+		if exposed {
 			exposedAdmin = append(exposedAdmin, ap.path)
 		}
 	}
@@ -276,7 +291,13 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		benignDurs = append(benignDurs, benignResp.duration)
 		for i := 1; i < samples; i++ {
 			bResp, bErr := doGet(benignPath, fmt.Sprintf("stealth-time-b-%d", i), "Mozilla/5.0")
-			if bErr == nil && bResp.statusCode == benignResp.statusCode {
+			if bErr != nil {
+				if ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				continue
+			}
+			if bResp.statusCode == benignResp.statusCode {
 				benignDurs = append(benignDurs, bResp.duration)
 			}
 		}
@@ -291,7 +312,13 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 				decoyDurs = append(decoyDurs, d.resp.duration)
 				for i := 1; i < samples; i++ {
 					dResp, dErr := doGet(d.path, fmt.Sprintf("stealth-time-d-%d", i), "python-httpx/0.28")
-					if dErr == nil && dResp.statusCode == d.resp.statusCode {
+					if dErr != nil {
+						if ctx.Err() != nil {
+							return nil, ctx.Err()
+						}
+						continue
+					}
+					if dResp.statusCode == d.resp.statusCode {
 						decoyDurs = append(decoyDurs, dResp.duration)
 					}
 				}

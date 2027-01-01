@@ -137,4 +137,51 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 		assert.Equal(t, 3, rep.PassedChecks)
 		assert.Len(t, rep.SkippedSurfaces, 3)
 	})
+
+	t.Run("detects static quoted JSON secrets and 401/403 Chicane admin endpoints", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Server", "nginx")
+			switch r.URL.Path {
+			case "/_extproc/activity":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"activity_disabled","message":"Set EXTPROC_ADMIN_TOKEN"}`))
+			case "/_extproc/canaries":
+				w.Header().Set("WWW-Authenticate", `Bearer realm="extproc-admin"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+			case "/contact":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("<html>ok</html>"))
+			case "/openapi.json":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"api_key":"static-json-secret-987654"}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		rep, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL:     srv.URL,
+			BenignPath:    "/contact",
+			DecoyPaths:    []string{"/openapi.json"},
+			TimingSamples: 2,
+			Client:        srv.Client(),
+		})
+		require.NoError(t, err)
+
+		var adminSurfaces []string
+		checks := make([]string, 0, len(rep.Findings))
+		for _, f := range rep.Findings {
+			checks = append(checks, f.Check)
+			if f.Check == "public_admin_surface_exposed" {
+				adminSurfaces = append(adminSurfaces, f.Surfaces...)
+			}
+		}
+		assert.Contains(t, checks, "public_admin_surface_exposed")
+		assert.Contains(t, adminSurfaces, "/_extproc/activity")
+		assert.Contains(t, adminSurfaces, "/_extproc/canaries")
+		assert.Contains(t, checks, "static_canary_across_sessions")
+	})
 }

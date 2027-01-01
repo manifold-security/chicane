@@ -69,6 +69,43 @@ func isLoopbackListenerAddr(addr net.Addr) bool {
 	return tcpAddr.IP.IsLoopback()
 }
 
+func isLoopbackRequestHost(rawHost string) bool {
+	h := strings.TrimSpace(rawHost)
+	if h == "" {
+		return false
+	}
+	host := h
+	if strings.ContainsRune(h, ':') {
+		if splitHost, _, err := net.SplitHostPort(h); err == nil {
+			host = splitHost
+		} else {
+			host = strings.TrimPrefix(strings.TrimSuffix(h, "]"), "[")
+		}
+	}
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if host == "localhost" {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	return err == nil && addr.IsLoopback()
+}
+
+func isLoopbackOriginAllowed(r *http.Request) bool {
+	if !isLoopbackRequestHost(r.Host) {
+		return false
+	}
+	if sfs := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); sfs != "" && sfs != "same-origin" && sfs != "none" {
+		return false
+	}
+	if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+		u, err := url.Parse(origin)
+		if err != nil || !isLoopbackRequestHost(u.Host) {
+			return false
+		}
+	}
+	return true
+}
+
 func newAdminAndHealthServers(
 	cfg *config.Config,
 	router *processor.Router,
@@ -157,7 +194,8 @@ func newAdminAndHealthServersWithOptions(
 	mux.Handle("GET /ui", uiHandler)
 	mux.Handle("GET /ui/", uiHandler)
 	mux.HandleFunc("GET /_extproc/activity", func(w http.ResponseWriter, r *http.Request) {
-		if !allowUnauthLoopbackActivity && !authorizeAdmin(w, r, "activity_disabled", "/_extproc/activity") {
+		loopbackBypass := allowUnauthLoopbackActivity && isLoopbackOriginAllowed(r)
+		if !loopbackBypass && !authorizeAdmin(w, r, "activity_disabled", "/_extproc/activity") {
 			return
 		}
 		payload, err := json.Marshal(router.LiveActivitySnapshot())

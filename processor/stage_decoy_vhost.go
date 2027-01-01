@@ -757,7 +757,8 @@ func (s *DecoyVHostStage) renderLandingHTML(rc *RequestContext, cfg DecoyVHostCo
 				}
 			}
 			scheme := "https"
-			if strings.EqualFold(strings.TrimSpace(rc.Headers["x-forwarded-proto"]), "http") {
+			rawScheme := strings.ToLower(strings.TrimSpace(cmp.Or(rc.Headers["x-forwarded-proto"], rc.Headers[":scheme"])))
+			if rawScheme == "http" {
 				scheme = "http"
 			}
 			var peerLinks strings.Builder

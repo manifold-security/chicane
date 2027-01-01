@@ -3,6 +3,7 @@ package guardapp
 import (
 	"fmt"
 	"net/http"
+	"net/netip"
 	"strings"
 
 	"github.com/manifold-security/chicane/processor"
@@ -349,7 +350,8 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 
 	wildcardSuffix := ""
 	exportHost := cleanDomain
-	if enableWildcard && strings.ContainsRune(cleanDomain, '.') && cleanDomain != "127.0.0.1" {
+	_, ipErr := netip.ParseAddr(cleanDomain)
+	if enableWildcard && ipErr != nil && strings.ContainsRune(cleanDomain, '.') {
 		wildcardSuffix = cleanDomain
 		exportHost = "api-01." + cleanDomain
 	}
