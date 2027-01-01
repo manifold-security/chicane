@@ -1,15 +1,20 @@
 # Contributing to chicane
 
-Thanks for considering a contribution. Great first PRs include 1-file community decoy packs (`policies/packs/`, see [`policies/packs/README.md`](policies/packs/README.md)), new live or offline giveaway checks in `chicane audit-stealth` (`processor/stealth_audit.go`, `processor/stealth_audit_live.go`), new standalone honeypot personas (`guardapp/starter_policy.go`), Envoy/ingress integration improvements, hot-path latency wins, and regression tests for agentic attack patterns.
+Good first pull requests:
+
+- A decoy pack in one YAML file ([`policies/packs/README.md`](policies/packs/README.md))
+- A new check in `chicane audit-stealth` for signs that give a decoy away (`processor/stealth_audit.go`, `processor/stealth_audit_live.go`)
+- A new fake company for `chicane honeypot` (`guardapp/starter_policy.go`)
+- Envoy and ingress improvements, faster request handling, or a regression test for an agent attack
 
 ## Design principles
 
-1. **Hot-path safety first.** Every inline stage (`processor/`) must stay deterministic, bounded in memory, and well inside Envoy's `<5 ms` p99 budget. Never make synchronous network/LLM calls on the request path.
-2. **Zero false positives on real browsers and legitimate callers.** Canary traps must live strictly on paths real users and crawlers never visit, and protected-write gates must fail open on parse ambiguity rather than breaking production forms or APIs.
-3. **Zero external dependencies required to boot.** Valkey/Redis (`REDIS_ADDR`) and async scoring webhooks (`EVALUATOR_PROVIDER=webhook`) are strictly optional; single-node `chicane serve` and `chicane proxy` must run self-contained out of the box.
-4. **Policies are declarative data.** New traps and route rules belong in YAML (`policies/`) validated against `policies/schema.json` and `policies/pack.schema.json` whenever possible.
+1. Keep the request path safe. Every inline stage in `processor/` must be deterministic, use bounded memory and fit well inside Envoy's `<5 ms` p99 budget. Never call the network or an LLM while handling a request.
+2. Don't catch real users. Put decoys only on paths that real users and crawlers never visit. When a protected-write check can't parse a request, it must let the request through instead of breaking a production form or API.
+3. Chicane must start without other services. Valkey or Redis (`REDIS_ADDR`) and scoring webhooks (`EVALUATOR_PROVIDER=webhook`) stay optional. A single `chicane serve` or `chicane proxy` has to run on its own.
+4. Write policies as data. New traps and route rules go in YAML (`policies/`) where possible, validated against `policies/schema.json` and `policies/pack.schema.json`.
 
-## Local checks & gates
+## Local checks
 
 Run these before opening a pull request (CI enforces all of them):
 
@@ -22,13 +27,13 @@ task vulncheck          # govulncheck ./...
 task validate-policies  # validate all YAML policies + JSON schemas
 ```
 
-If your change touches Redis/Valkey mirroring or Envoy `ext_proc` wire framing, also run:
+If your change touches Redis/Valkey mirroring or the Envoy `ext_proc` wire format, also run:
 
 ```sh
 task test:integration
 ```
 
-## Commits & DCO
+## Commits and DCO
 
 Use Conventional Commits (`feat:`, `fix:`, `perf:`, `docs:`, `test:`, `chore:`), one logical change per commit.
 
@@ -36,4 +41,4 @@ Use Conventional Commits (`feat:`, `fix:`, `perf:`, `docs:`, `test:`, `chore:`),
 
 ## Code of conduct
 
-Everyone participating in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).
+Everyone who takes part in this project is expected to follow the [Code of Conduct](CODE_OF_CONDUCT.md).

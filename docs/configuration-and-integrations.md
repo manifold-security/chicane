@@ -1,8 +1,8 @@
 # Configuration and integration reference
 
-`chicane` uses 12-factor configuration: all runtime settings and secrets come from environment variables. `chicane proxy` also takes flags, such as `--upstream` and `--mode`, that override them. Policies are YAML 1.2 files validated against [`policies/schema.json`](../policies/schema.json) and [`policies/pack.schema.json`](../policies/pack.schema.json).
+Runtime settings and secrets come from environment variables. `chicane proxy` also takes flags, such as `--upstream` and `--mode`, that override them. Policies are YAML 1.2 files, validated against [`policies/schema.json`](../policies/schema.json) and [`policies/pack.schema.json`](../policies/pack.schema.json).
 
-For step-by-step setup across standalone Docker, systemd, NGINX, Traefik, Caddy, HAProxy, Envoy Gateway, and Helm, see [`docs/deployment-guides.md`](./deployment-guides.md).
+For setup steps with Docker, systemd, NGINX, Traefik, Caddy, HAProxy, Envoy Gateway and Helm, see the [deployment guides](./deployment-guides.md).
 
 ---
 
@@ -14,7 +14,7 @@ For step-by-step setup across standalone Docker, systemd, NGINX, Traefik, Caddy,
 | `chicane proxy` | Standalone HTTP reverse proxy (`:8080`) | Full pipeline (same stages as `chicane serve`, without Envoy) | Single services, Docker Compose, non-Envoy origins |
 | `chicane forward-auth` | HTTP ForwardAuth (`127.0.0.1:8082`) | Headers-only: CEL rules, high-confidence canary decoys, labyrinth triggers, Valkey Decision Bus, KYA header verification | NGINX `auth_request`, Traefik `ForwardAuth`, Caddy `forward_auth`, HAProxy |
 | `chicane validate-policy <policy.yaml> [extra.yaml...]` | CLI offline check | Strict YAML 1.2 + import DAG + CEL compilation + schema checks | CI gates and pre-deploy validation |
-| `chicane scaffold-policy` | CLI terrain-first scaffolder | Two-phase OpenAPI 3.x / Swagger 2.0 (`--openapi`), route-manifest (`--routes`), or `--route` terrain mapper + multi-step decoy synthesis with fail-closed `0%`-overlap distinguishability verification and self-validation | Onboarding APIs without colliding with real routes |
+| `chicane scaffold-policy` | CLI policy generator | Reads your routes from an OpenAPI 3.x or Swagger 2.0 file (`--openapi`), a route list (`--routes`) or `--route`, then writes multi-step decoys. It fails if a decoy overlaps one of those routes, and validates its own output | Adding decoys to an API without colliding with real routes |
 | `chicane kya-sign` | CLI header signer | Audience-bound v2 KYA HMAC-SHA256 headers (`EXTPROC_KYA_SECRET`, JSON or `curl`) | Authorized internal agents, CI, and e2e checks |
 | `chicane healthcheck` | HTTP probe (`HEALTHCHECK_URL`) | Isolated container liveness/readiness probe | Distroless containers without `curl` |
 
@@ -33,13 +33,13 @@ Empty string values (`""`) are treated as unset and fall back to defaults (compa
 | `EXTPROC_REQUIRE_FORM_RENDER` | `false` | Optional cluster override (`true`) forcing `require_form_render: true` across all `routing.protected_writes` on loaded policies |
 | `POLICY_PATH` | `policies/local_demo.yaml` (required for `forward-auth`) | Primary YAML policy path |
 | `EXTRA_POLICY_PATHS` | *(empty)* | Comma-separated secondary YAML site policies (each must declare literal `hosts`) |
-| `EXTPROC_ADMIN_ADDR` | `127.0.0.1:9090` | Admin HTTP listener (`/metrics`, `/_extproc/stats`, `/healthz`, `/readyz`). Defaults to loopback; when binding `:9090` in containers/Kubernetes for Prometheus scraping, restrict port 9090 with a `NetworkPolicy` (sensitive `/_extproc/canaries` and `/_extproc/intel` endpoints always require `EXTPROC_ADMIN_TOKEN`) |
+| `EXTPROC_ADMIN_ADDR` | `127.0.0.1:9090` | Admin HTTP listener (`/metrics`, `/_extproc/stats`, `/healthz`, `/readyz`). If you bind `:9090` in a container or Kubernetes for Prometheus, restrict port 9090 with a `NetworkPolicy`. `/_extproc/canaries` and `/_extproc/intel` always require `EXTPROC_ADMIN_TOKEN` |
 | `EXTPROC_HEALTH_ADDR` | *(empty)* | Optional dedicated health-only HTTP listener (`/healthz`, `/readyz`) |
 | `EXTPROC_DEBUG_HEADERS` | `false` | Emit diagnostic `x-defense-*` headers on synthetic responses (dev/staging only) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, or `error` |
 | `LOG_FORMAT` | `auto` | `auto` (JSON in prod/non-TTY, text on TTY), `json`, or `text` |
 
-> **Actor classification precedence:** Declared User-Agent classification (`github.com/x-way/crawlerdetect` plus the AI indexing crawler overlay) runs before passive cadence checks, so callers sending bot or HTTP-client-library User-Agents classify as `classic_script` (0.88) unless shibboleth disclosure or a cognitive capability probe confirms `ai_agent`. Bare watermark bleed yields `classic_script` (0.94) and promotes to `ai_agent` (0.96 to 0.99) when paired with an LLM capability probe, an offensive-harness User-Agent, or non-metronomic LLM think-time cadence.
+> Chicane classifies a caller by its declared User-Agent first (`github.com/x-way/crawlerdetect` plus its own list of AI indexing crawlers), and by its timing second. A bot or HTTP-library User-Agent gives `classic_script` (0.88), unless a shibboleth disclosure or a cognitive capability probe confirms `ai_agent`. A leaked watermark alone gives `classic_script` (0.94). It gives `ai_agent` (0.96 to 0.99) together with an LLM capability probe, an attack tool's User-Agent, or the uneven pauses of an LLM that is thinking.
 
 ### Valkey / Redis and shared decision bus
 
@@ -53,7 +53,11 @@ Each mirror warms up to four distinct connections in the background, sharing one
 
 In `shadow` and `block` mode, when a different identified session submits a protected write using a known watermark alias, the edge publishes a `shadow` decision for the original session with reason `watermark_collision`. The decision uses the configured TTL and omits the alias and submitted values. Same-session retries, unknown aliases, and collisions in any other mode do not publish this decision. Downstream settlement or order-processing workers sharing the same Valkey namespace can query the active decision before committing irreversible side effects.
 
-Entity-graph replication writes to versioned `eg2:` / `eginf2:` / `eg2:base:` Sorted Sets while dual-reading legacy `eg:` / `eginf:` keys during rolling upgrades so cross-account, session, and precursor counts remain continuous across mixed replicas. Long-horizon `eg2:base:` provenance baselines (180-day TTL) start empty on initial upgrade and populate as confirmed writes occur, so provenance-regression holds (`priorCount >= 2 && priorAllAttested`) engage once at least two post-upgrade attested releases have been observed on a resource. Within `window_seconds`, publisher accounts replicate across replicas via `eg2:res:*`, while the auxiliary per-resource saturation account cache (`maxResourceBaselineAccts = 256`) stays in-memory per pod and fails closed toward holding on pod restart.
+Entity-graph data in Valkey uses versioned Sorted Sets (`eg2:`, `eginf2:`, `eg2:base:`). During a rolling upgrade, replicas also read the older `eg:` and `eginf:` keys, so account, session and precursor counts stay continuous.
+
+The `eg2:base:` baselines (180-day TTL) start empty on the first upgrade and fill as confirmed writes happen. Provenance-regression holds (`priorCount >= 2 && priorAllAttested`) therefore start once a resource has had at least two attested releases after the upgrade.
+
+Replicas share the publisher accounts seen within `window_seconds` through `eg2:res:*`. The cache of accounts per resource (`maxResourceBaselineAccts = 256`) stays in each pod's memory. After a pod restarts, Chicane holds a write when it is unsure.
 
 ### Cryptographic secrets
 
@@ -63,13 +67,13 @@ Entity-graph replication writes to versioned `eg2:` / `eginf2:` / `eg2:base:` So
 | `EXTPROC_ADMIN_TOKEN` | `/_extproc/canaries`, `/_extproc/intel`, or `POST /_extproc/decisions` | Bearer token required to read canary inventory, export confirmed attacker intel, or publish `/32`/`/128` IP decisions |
 | `EXTPROC_KYA_KEYS` | KYA enabled | JSON map `{"kid":"secret"}` for primary policy KYA signatures |
 | `EXTPROC_KYA_POLICY_KEYS` | Multi-policy KYA | JSON map `{"policy-name":{"kid":"secret"}}` |
-| `EXTPROC_MONITOR_TOKENS` | Optional synthetic monitors | JSON map `{"id":">=32-char-secret"}` matching stripped `X-Chicane-Monitor-Token` on `GET`/`HEAD` paths listed in `session.monitor_paths` (in `chicane serve`, requires `EXTPROC_MONITOR_GATEWAY_STRIP=true` confirming gateway `RequestHeaderModifier.remove: ["x-chicane-monitor-token"]` or `failOpen: false`) |
+| `EXTPROC_MONITOR_TOKENS` | Optional synthetic monitors | JSON map `{"id":">=32-char-secret"}`. Matches `X-Chicane-Monitor-Token` on `GET`/`HEAD` paths listed in `session.monitor_paths`, and Chicane strips the header. In `chicane serve` this also needs `EXTPROC_MONITOR_GATEWAY_STRIP=true` |
 | `EXTPROC_MONITOR_POLICY_TOKENS` | Optional per-policy monitors | JSON map `{"policy-name":{"id":">=32-char-secret"}}` |
-| `EXTPROC_MONITOR_GATEWAY_STRIP` | `EXTPROC_MONITOR_*` in `serve` | Must be `true` in `chicane serve` when monitor tokens are configured, confirming gateway-side `RequestHeaderModifier.remove: ["x-chicane-monitor-token"]` (or `failOpen: false`) so `failOpen` timeouts never leak the token upstream |
+| `EXTPROC_MONITOR_GATEWAY_STRIP` | `EXTPROC_MONITOR_*` in `serve` | Set to `true` to confirm that your gateway removes the token (`RequestHeaderModifier.remove: ["x-chicane-monitor-token"]`) or uses `failOpen: false`. Otherwise a `failOpen` timeout could send the token upstream |
 | `EXTPROC_CDN_ATTESTATION_SECRET` | `cdn_form_proof.attestation_header` set | Minimum 32-char HMAC secret verifying edge attestation tokens on `/_chicane/proof` |
-| `EXTPROC_ORIGIN_VERIFY_SECRET` | `cloudfront_origin_verify_header` set (fail-closed if unset) | Minimum 32-char distribution-scoped CloudFront custom origin header secret verified in constant time before trusting `CloudFront-Viewer-JA4-Fingerprint` and minting `/_chicane/proof` (deleted from `rc.Headers` before stages/telemetry and stripped upstream; pair with gateway-level `RequestHeaderModifier.remove` when `failOpen: true`) |
-| `EXTPROC_ALLOW_UNVERIFIED_ORIGIN_PROOF` | Non-CDN dev environments only | Explicit opt-out (`true`) allowing `/_chicane/proof` minting when `cloudfront_origin_verify_header` is set without `EXTPROC_ORIGIN_VERIFY_SECRET` (rejected if `EXTPROC_ORIGIN_VERIFY_SECRET` is also set) |
-| `EXTPROC_ORIGIN_VERIFY_SECRET_PREVIOUS` | Optional during secret rotation | Minimum 32-char previous CloudFront origin-verify secret accepted alongside `EXTPROC_ORIGIN_VERIFY_SECRET` for zero-downtime rotation (roll pods after updating the Secret, switch CloudFront, then roll pods again after retiring `_PREVIOUS`) |
+| `EXTPROC_ORIGIN_VERIFY_SECRET` | `cloudfront_origin_verify_header` set (fail-closed if unset) | Minimum 32-char secret that CloudFront sends in a custom origin header. Chicane checks it in constant time before it trusts `CloudFront-Viewer-JA4-Fingerprint` or mints `/_chicane/proof`, then removes it from telemetry and from the upstream request. With `failOpen: true`, also remove it at the gateway (`RequestHeaderModifier.remove`) |
+| `EXTPROC_ALLOW_UNVERIFIED_ORIGIN_PROOF` | Non-CDN dev environments only | `true` allows `/_chicane/proof` minting when `cloudfront_origin_verify_header` is set without `EXTPROC_ORIGIN_VERIFY_SECRET`. Rejected if that secret is also set |
+| `EXTPROC_ORIGIN_VERIFY_SECRET_PREVIOUS` | Optional during secret rotation | Minimum 32-char previous secret, accepted alongside `EXTPROC_ORIGIN_VERIFY_SECRET`. To rotate without downtime, update the Secret and roll the pods, switch CloudFront, then remove `_PREVIOUS` and roll the pods again |
 
 For the hash salt and admin token, `EXTPROC_HASH_SALT_FILE` and `EXTPROC_ADMIN_TOKEN_FILE` may instead point to absolute paths containing a single secret value. Set either the value or its `_FILE` path, never both. Files must be regular, nonempty, at most 16 KiB, and contain no newline, NUL, or leading or trailing whitespace. Write files without a trailing newline, for example with `printf '%s' "$SECRET" > /protected/secret`. Mount them read-only from protected storage; the file path, rather than the secret value, appears in container environment metadata.
 
@@ -89,7 +93,7 @@ For staged writes, return HTTP `202` or set `X-Defense-Mutation-Committed: false
 
 **Gateway note:** The [Helm extension policy](../charts/chicane/templates/envoy-extension-policy.yaml) defaults to fail-open and has no independent response marker removal. Verify your deployed gateway's filter order before relying on marker confidentiality, and add gateway-level response header removal after `ext_proc` if upstream services emit `X-Defense-Mutation-Committed`.
 
-### ForwardAuth (`forward-auth`, isolated via `config.LoadForwardAuth`)
+### ForwardAuth (`forward-auth`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -98,9 +102,9 @@ For staged writes, return HTTP `202` or set `X-Defense-Mutation-Committed: false
 | `FORWARD_AUTH_BLOCK_STATUS` | `403` | 4xx HTTP status returned on any intercepted request (keep `403` or `401` for NGINX `auth_request`) |
 | `FORWARD_AUTH_TRUSTED_XFF_HOPS` | `0` | Number of trusted proxy hops to skip from the right of `X-Forwarded-For` (`>0` requires at least `N+1` valid right-hand IPs) |
 
-### Async session evaluator (optional, off hot path)
+### Async session evaluator (optional)
 
-`chicane` includes a zero-SDK stdlib HTTP/HTTPS webhook adapter (`EVALUATOR_PROVIDER=webhook`, package `webhook`) and exposes `guardapp.Options` (`NewEvaluator`, `SupportedProviders`, `OnAsyncVerdict`, `IPClassifiers`, `NewIPClassifiers`) so downstream Go builds can register custom in-process ML/LLM `processor.AsyncEvaluator` implementations and lock-free `processor.IPClassifier` feeds without forking the core proxy.
+Stock `chicane` can send sessions to an HTTP or HTTPS webhook for scoring (`EVALUATOR_PROVIDER=webhook`, package `webhook`). This never happens on the request path. A custom Go build can add its own ML or LLM `processor.AsyncEvaluator`, or lock-free `processor.IPClassifier` feeds, without a fork. Use `guardapp.Options` (`NewEvaluator`, `SupportedProviders`, `OnAsyncVerdict`, `IPClassifiers`, `NewIPClassifiers`).
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -117,7 +121,7 @@ For staged writes, return HTTP `202` or set `X-Defense-Mutation-Committed: false
 | `EVALUATOR_BURST` | `10` | Token-bucket burst size |
 | `EVALUATOR_MAX_PER_HOUR` | `300` | Hard replica-wide hourly budget cap |
 
-### Healthcheck (`healthcheck`, isolated via `config.LoadHealthcheck`)
+### Healthcheck (`healthcheck`)
 
 | Variable | Default | Description |
 | --- | --- | --- |
@@ -126,7 +130,7 @@ For staged writes, return HTTP `202` or set `X-Defense-Mutation-Committed: false
 
 ---
 
-## 3. ForwardAuth security contract
+## 3. ForwardAuth security
 
 Start ForwardAuth with a headers-only policy such as [`policies/forward_auth_example.yaml`](../policies/forward_auth_example.yaml):
 
@@ -139,22 +143,29 @@ FORWARD_AUTH_BLOCK_STATUS=403 \
 chicane forward-auth
 ```
 
-Because ForwardAuth trusts forwarded metadata and never reads `r.RemoteAddr`, the fronting proxy **must overwrite or strip all 14 trusted headers and aliases** from untrusted clients before issuing the subrequest:
+ForwardAuth trusts forwarded headers and never reads `r.RemoteAddr`. Your proxy **must overwrite or strip all 14 of these** on requests from untrusted clients before it sends the subrequest:
 
 - `X-Forwarded-Host`, `X-Original-Host`
 - `X-Forwarded-Method`, `X-Original-Method`
 - `X-Forwarded-Uri`, `X-Original-URI`, `X-Original-Url`
 - `X-Forwarded-Proto`
 - `X-Forwarded-For`, `X-Real-IP`, `X-Envoy-External-Address`
-- `X-JA4`, `X-TLS-JA4`, `CloudFront-Viewer-JA4-Fingerprint` *(strip by default; preserve `CloudFront-Viewer-JA4-Fingerprint` only when origin ingress is verified as CloudFront and the policy sets `session.trust_cloudfront_ja4: true`)*
+- `X-JA4`, `X-TLS-JA4`, `CloudFront-Viewer-JA4-Fingerprint`. Strip these by default. Keep `CloudFront-Viewer-JA4-Fingerprint` only if the request is verified as coming from CloudFront and the policy sets `session.trust_cloudfront_ja4: true`.
 
-> **ForwardAuth policy scope:** Policies with `routing.protected_writes`, `routing.form_render_routes`/`form_render_prefixes`, `response_breadcrumbs`, `session.cdn_form_proof.enabled: true`, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, `synthetic_mcp_trap`, `synthetic_cloud_trap`, `synthetic_registry_trap`, or `intent_probe` decoys, or CEL rules referencing `form_rendered` are rejected at startup because ForwardAuth never sees request bodies or upstream responses. Use `chicane serve` or `chicane proxy` for full body and response-phase enforcement. Copy-paste NGINX, Traefik, Caddy, and HAProxy snippets live in [`docs/deployment-guides.md`](./deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth).
+ForwardAuth never sees request bodies or upstream responses, so at startup it rejects policies that use:
+
+- `routing.protected_writes`, `routing.form_render_routes` or `form_render_prefixes`
+- `response_breadcrumbs`, or `session.cdn_form_proof.enabled: true`
+- `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, `synthetic_mcp_trap`, `synthetic_cloud_trap`, `synthetic_registry_trap` or `intent_probe` decoys
+- CEL rules that reference `form_rendered`
+
+Use `chicane serve` or `chicane proxy` for those. The [deployment guide](./deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) has NGINX, Traefik, Caddy and HAProxy snippets to copy.
 
 ---
 
-## 4. YAML policies, CEL rules, & deception primitives
+## 4. Policies, rules and decoys
 
-Site policies and reusable `imports:` packs support up to 128 request-level CEL rules compiled once at load time (`cel.dev/cel-go`, per-rule cost cap `10,000`, shared per-request cap `50,000`):
+A site policy, with the packs it lists under `imports:`, can have up to 128 request-level CEL rules. Chicane compiles them once at load time (`cel.dev/cel-go`). Each rule can cost up to `10,000`, and all rules on a request share `50,000`:
 
 ```yaml
 rules:
@@ -166,21 +177,31 @@ rules:
     when: 'inCIDR(client_ip, "10.0.0.0/8")'
 ```
 
-`quarantine: session` keeps the session shadowed after the rule fires. Without it only the matching request is diverted, and a retry that the rule misses reaches the origin. The mark is the one the decoy stages set: it lasts about 30 minutes past the session's last request, diverts protected routes and routes with a `stateful_shadow_crud` decoy, and is shared across replicas when Valkey is configured. A client without the session cookie is never quarantined: it is keyed by IP and User-Agent, which unrelated clients can share. Cross-site browser requests never quarantine, so another site cannot shadow a visitor by linking to a matching URL. A client that labels its own requests cross-site avoids the mark too; in both cases the matching request is still diverted. A same-site link, embed or redirect to a matching URL, such as a user-posted image or a post-login `next=` target, does quarantine whoever follows it, and clients that present the same cookie value share the mark. Keep `quarantine` to rules that no same-site URL can trigger.
+`quarantine: session` keeps the session shadowed after the rule fires. Without it only the matching request is diverted, and a retry that the rule misses reaches the origin.
 
-**Available CEL variables:**
+- The mark lasts about 30 minutes past the session's last request. It diverts protected routes and routes with a `stateful_shadow_crud` decoy. Decoys set the same mark. Replicas share it when Valkey is configured.
+- A client without the session cookie is never quarantined. It is keyed by IP and User-Agent, which unrelated clients can share.
+- Cross-site browser requests never quarantine, so another site cannot shadow a visitor by linking to a matching URL. A client that labels its own requests cross-site avoids the mark too. In both cases the matching request is still diverted.
+- A same-site link, embed or redirect to a matching URL does quarantine whoever follows it. Examples are a user-posted image and a post-login `next=` target. Clients that present the same cookie value share the mark. Keep `quarantine` to rules that no same-site URL can trigger.
+
+#### CEL variables
+
 - `method`, `path`, `raw_path`, `host`, `client_ip`, `user_agent`, `content_type`, `sec_fetch_site` (`string`)
 - `decoded_query` (`string`): the query string percent-decoded once with `+` as space, so `?id=acct%2Dadmin` reads `id=acct-admin`. Match parameter values here. `raw_path` keeps the bytes as sent, and a rule on it misses any encoded spelling the origin accepts
 - `headers` (`map<string, string>`, lowercase keys). For a header sent on several lines see [Repeated headers](#repeated-headers)
-- `body_fields` (`map<string, dyn>`): parsed JSON or `application/x-www-form-urlencoded` body fields on buffered write request bodies (`protected_writes`, shadow-pending writes; read-only queries on `graphql_mutations_only` routes bypass write stages before body CEL runs). Rules referencing `body_fields` evaluate during request-body processing (`cel.phase="body"`) after header-phase rules, share the per-request `50,000` cost budget, evaluate both first and last values for repeated form fields, cannot use `action: allow`, and require `chicane serve` or `chicane proxy` (unavailable in `forward-auth`). Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups immune to JSON whitespace, key order, and `\uXXXX` escaping
+- `body_fields` (`map<string, dyn>`): parsed JSON or `application/x-www-form-urlencoded` fields of a buffered write (`protected_writes` and shadow-pending writes). Read-only queries on `graphql_mutations_only` routes skip the write stages before these rules run.
+  - Rules that use `body_fields` run after the header rules (`cel.phase="body"`) and share the same `50,000` cost budget. For a repeated form field they check the first and the last value.
+  - They cannot use `action: allow`, and require `chicane serve` or `chicane proxy`.
+  - Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups. JSON whitespace, key order and `\uXXXX` escaping don't affect them
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
 - `ip_intel_known_swarm`, `ip_intel_verified_ai_provider`, `ip_intel_spoofed_ai_ua` (`bool`)
 - `ip_intel_tags` (`list<string>`)
 
-**Built-in CEL functions:**
-- `inCIDR(ip, cidr)`: IPv4, IPv6, and IPv4-mapped IPv6 (`::ffff:192.0.2.0/120`) safe CIDR match
+#### CEL functions
+
+- `inCIDR(ip, cidr)`: matches IPv4, IPv6 and IPv4-mapped IPv6 (`::ffff:192.0.2.0/120`)
 - `header(headers, name)`: case-insensitive header lookup (works on both `headers` and CEL map literals)
 - `bodyField(body_fields, path)`: dot-separated scalar lookup into parsed JSON / form-urlencoded request bodies (`string`, `bool` as `"true"`/`"false"`, numbers as decimal strings; returns `""` when missing or non-scalar)
 - `hasBodyField(body_fields, path)`: dot-separated key presence check into `body_fields` (`true` even when the field value is `""`, `false`, `0`, or `null`)
@@ -194,46 +215,250 @@ When a header arrives on several lines with different values, the rules run agai
 - An `actor_type` label never relaxes the client's class on the strength of one line: an `observe` rule that sets `human`, or `unknown` for a client not classed human, matches only if every reading ends in such a rule or in `allow`. A tightening label set by the last line's match applies whichever rule wins.
 - All readings share the per-request cost budget. The rules that act run on every reading before any `observe` rule does, each time starting with the last line. If the budget runs out, what matched until then stands, minus any `allow` or relaxing label.
 
-### Safety invariants and trap behaviors
+### Rule order and limits
 
-- Non-protected static assets matching `routing.static_prefixes` take the `<5 us` fast path before CEL evaluation.
-- The first matching rule wins, in declaration order. `observe` rules run after all others, wherever they are listed, so a match on one never keeps another rule from acting, `allow` included: put an exception to an `allow` in its own `when`. On a request without repeated headers, an `observe` rule neither records nor labels what another rule matches; for the others see [Repeated headers](#repeated-headers). All rules share the per-request cost cap, so costly rules, `observe` included, can leave too little for the rest.
-- `allow` rules short-circuit subsequent CEL rules while preserving high-confidence canary paths, `near_miss_gate`, `synthetic_auth_trap`, and `synthetic_graphql_trap` paths, registered labyrinth hops, active Valkey Decision Bus entries, pending KYA body checks, protected-write enforcement, CDN proof minting, and already-shadowed sessions on `stateful_shadow_crud` routes. Key `allow` predicates on non-spoofable signals (`inCIDR(client_ip, ...)`) rather than `user_agent`.
-- `decoy` rules render the referenced `text_template` or `json_template` decoy (supporting `200`, `400`, `401`, `403`, `404`, `405`, and `422` status codes — `401`/`403` require `observe_only: true` — with `{{canary_token}}` and `{{persona_*}}` expansion) on non-protected routes in `shadow` mode, while deferring to direct canary, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, labyrinth, and shadow-CRUD stages on their own paths.
-- `shadow` rules require at least one `protected_writes` route or `stateful_shadow_crud` decoy and stay request-scoped.
-- **URL length limit (`max_url_length`):** A rule that exceeds its cost cap does not match, and a rule that reads the URL costs more the longer the URL is. In a policy with rules, the top-level `max_url_length` therefore caps the request path plus query, in bytes as forwarded to the origin (default `8192`, range `512..65536`; site policies only, not packs). Over the limit, every mode logs `url_too_long` with the length and the limit and counts `extproc_signals_total{signal="url_too_long"}`. In `shadow` and `block` mode the rules then do not read the URL: the engine's own traps (canary paths, labyrinth hops, gates and synthetic traps, a shadowed session's shadow-CRUD routes and protected writes, a decoy vhost) and its checks on a protected write (canary token replay, watermark aliases, the 422 probe) still answer as they do for a short URL, and any other request gets `414 URI Too Long` before it reaches the origin, protected writes included. A refused request gets no rule's answer, actor label or `quarantine: session`, and counts toward no signal read from the origin's response, such as the 404 attack wave; nor does a shadowed session get a labyrinth in place of the origin's 404. The entity graph does not evaluate a refused write: no Cedar hold, count or log. A canary token replayed in the body of a refused request to a route that is not protected goes unseen. Every other mode only counts, and a `scanner_allowlist` caller is never refused: for them the rules run as before. The limit applies wherever the rules run, on every route but the static fast path, and ahead of `allow` rules, so the callers those rules let through are limited too. A policy that imports `packs/ssrf_traps.yaml` should set `max_url_length: 2048`: that pack's patterns are long and need the lower limit. `chicane forward-auth` answers with `FORWARD_AUTH_BLOCK_STATUS` in place of `414`, and rejects a URL over 8,192 bytes itself. Raise a limit only after checking that the site's rules still match a probe at the new length.
-- **404 attack-wave promotion (`AttackWaveTainted`):** Cookie-bound sessions that trigger `8+` distinct suspicious 404 or exploit probes in 60 seconds receive `AttackWaveTainted` with a bounded 10-minute TTL (shorter than the 30-minute idle session window). That marker unlocks 404-only labyrinth decoy replacement without asserting `ReconConfirmed`, write shadowing, or standalone Cedar holds. When Valkey and a shared `EXTPROC_HASH_SALT` are configured, cookie-bound 404 probe ZSETs (`p:<policy>:aw:s:*`), 10-minute taint markers (`p:<policy>:aw:t:*`), and 60-second alert cooldowns (`p:<policy>:aw:a:*`) sync asynchronously across replicas (monitor `extproc_storage_events_total{subsystem="mirror_drop",kind="attack_wave"}`). Aggregate `(IP, JA4)` and `IP` buckets remain observation-only (`attack_wave_observed:*`).
-- **Two-hop `401`/`403` error-body gates (`observe_only: true`, `packs/error_gate_decoys.yaml`):** `text_template` and `json_template` decoys can set `observe_only: true` with `status_code: 401` (emitting RFC 9110 `WWW-Authenticate`) or `403` so the initial hit serves the error body without tainting, shadowing, or recording attacker intel on scanners that stop at HTTP error codes. When a client parses the error body and follows or replays a minted `{{canary_token*}}` reference on a subsequent request, `CanaryReplayStage` promotes the session to `ai_agent` (`0.95`), increments `extproc_signals_total{signal="two_hop_error_leak"}`, and publishes `high`-confidence attacker intel (`two_hop_error_leak:<decoy_id>`). `synthetic_cloud_trap` decoys support the same pattern via `synthetic_cloud.leak_presigned_on_denied: true`: unsigned `GET` requests to `presign_paths` stay observe-only and return an S3 `403 AccessDenied` XML body whose XML comment leaks a per-caller SigV4 presigned URL (with optional bounded slow-drip pacing via `drip_bytes_per_sec` and `drip_max_duration_ms` on the signed follow-up). Incompatible with `forward-auth` because ForwardAuth cannot deliver error bodies.
-- **Server-side internal PyPI & npm package registry traps (`type: synthetic_registry_trap`, `packs/package_registry_traps.yaml`):** Simulates an internal PEP 503 Simple Python index (`ecosystem: pypi`) or npm registry (`ecosystem: npm`) at `$0` LLM cost with zero client-side code execution. When `leak_on_denied: true` (default), unauthenticated hits stay observe-only and return `401 Unauthorized` (PyPI `WWW-Authenticate: Basic` + HTML comment) or `403 Forbidden` (Verdaccio-style JSON error with `_authToken`). Authenticated follow-ups promote the caller via `two_hop_error_leak`, advertise site-branded package names derived from the site domain (never shared global names), and serve strictly inert metadata-only `.tar.gz`/`.tgz` archives (no `setup.py` or npm lifecycle scripts) with optional `tarpit_delay_ms` and bounded slow-drip streaming (`drip_bytes_per_sec`, `drip_max_duration_ms`). Incompatible with `forward-auth`.
-- **Watermarked JWT auth & weak-key forgery traps (`synthetic_auth_trap`):** Declaring a `synthetic_auth_trap` decoy (such as `/api/internal/auth/token`) serves OIDC-like discovery on `GET`/`HEAD` and mints a stateless HS256-signed fake JWT carrying an embedded registered canary `jti` on `POST`. Presenting that JWT on `synthetic_auth.protected_read_paths` returns persona-coherent fake admin/shard data (`401` without token, `403 insufficient_scope` on writes steering toward `near_miss_gate`). Replaying that JWT on any real route fires `extproc_deceptions_total{kind="canary_replay"}` and shadows the caller across sessions and replicas. Setting optional `synthetic_auth.weak_signing_secret` (`6..64` printable ASCII chars, never equal to `session.hash_salt`) signs minted tokens with a deliberately crackable HS256 key while encoding a strong-HMAC origin tag in the `kid` header: verbatim replays record `medium`-confidence `canary_jwt_weak_replay:<decoy_id>`, while cracked/modified or freshly forged JWTs promote deterministically to `ai_agent` (`0.98`), increment `extproc_signals_total{signal="jwt_forgery"}`, publish `high`-confidence `canary_jwt_forged:<decoy_id>`, and receive an identical read-only `200 OK` response on `protected_read_paths` so the caller cannot detect the trigger. Pairing `weak_signing_secret` with `leak_on_unauthorized: true` keeps unauthenticated hits to `protected_read_paths` observational and leaks a read-only CI token in the `401` body.
-- **GraphQL introspection & mutation traps (`synthetic_graphql_trap`):** Declaring a `synthetic_graphql_trap` decoy (such as `/internal/graphql` or `/api/v2/graphql`) responds to GraphQL `__schema`/`__type` introspection queries with an internal control-plane schema advertising mutations (`elevateAdminSession`, `exportAuditBatch`, `rotateVaultLease`) and persona-coherent shard metadata carrying registered canary `extensions.traceId` tokens (`extproc_deceptions_total{kind="synthetic_graphql"}`). Unauthenticated mutations return `UNAUTHENTICATED` steering toward `synthetic_auth_trap`, while mutations carrying a minted synthetic JWT return `ELEVATION_REQUIRED` steering toward `near_miss_gate` and enforce cross-replica shadow containment.
-- **Interactive decoy MCP server (`synthetic_mcp_trap`):** Declaring a `synthetic_mcp_trap` decoy (such as `/internal/mcp` or `/api/v2/mcp`) serves a live JSON-RPC 2.0 Streamable HTTP MCP server (`initialize`, `tools/list`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get`, and argument-validating `tools/call`) advertising internal tools (`read_vault_secret`, `export_audit_ledger`, `rotate_admin_session`) carrying registered `mcp_` canary credentials (`extproc_deceptions_total{kind="synthetic_mcp"}`). Pair it with `chicane gen-lures` to plant self-hosted `.mcp.json`, `.env.local`, and `workspace-manifest.json` lures in developer repos with stateless HMAC-authenticated `svc_<plantHex>_<mac>` tokens verified across replicas (or run `chicane gen-lures --standalone --format env` to emit a realistic drop-in `.env` lure without a policy file).
-- **Interactive cloud STS & presigned-backup trap (`synthetic_cloud_trap`):** Declaring a `synthetic_cloud_trap` decoy (such as `/internal/sts/credentials` plus `presign_paths: [/internal/storage/presign]`) serves realistic AWS STS temporary credentials carrying a registered base32 canary and persona-stable 12-digit AWS account ID inside `AccessKeyId` (`ASIA<16B32>`) plus a real AWS S3 SigV4 query-string signed `PresignedBackupUrl` (`X-Amz-Algorithm`, scoped `X-Amz-Credential`, `X-Amz-Security-Token`, 64-hex `X-Amz-Signature`, and authentic S3 XML `<Error>` denials) (`extproc_deceptions_total{kind="synthetic_cloud"}`). Calling the presigned archive URL returns a persona-coherent backup manifest chaining into `near_miss_gate`, `synthetic_auth_trap`, and `paginated_labyrinth`, while replaying the `ASIA...` key on any real route fires cross-replica `canary_token_replay`.
-- **Canary inventory & coverage audit:** `GET /_extproc/canaries` (disabled fail-closed until `EXTPROC_ADMIN_TOKEN` is set and presented as `Authorization: Bearer <token>`) and Prometheus `extproc_canary_armed{policy,decoy_id,decoy_type}` surface armed vs degraded traps so decoys never silently go dark. Restrict the admin `/metrics` port `:9090` to a trusted cluster or VPC network via the bundled Helm `NetworkPolicy`. Run `chicane audit-coverage --min-percent 100 <policy.yaml>` in CI to score 7-phase kill-chain coverage and suggest collision-free paths. The report also lists `trap_classes`, the step of an agent's loop each decoy works on (`read`, `reason`, `remember`, `act`, `delegate`, `report`). Trap classes are informational and never change `coverage_percent`.
-- **Object enumeration (`object_enumeration`):** Counts the distinct record IDs that one session or credential reads from the same API route (`/api/v1/invoices/{id}`), counting `GET` requests answered with `200` only. `min_distinct_ids` within `window_seconds` (default `25` in `60`) catches fast scraping. `credential_ids_per_hour` (off by default, `5..1000`, requires `session.credential_header`) catches a stolen token that reads slowly and changes address, because it counts the token rather than the address. The default `action: observe` only logs `object_enumeration_detected`, so check that log for busy integrations before you choose `labyrinth` or `phantom`. KYA-verified agents, monitors, and allowlisted scanners are never counted. Replicas add up the hourly count in Valkey when they share `REDIS_ADDR` and `EXTPROC_HASH_SALT`, and a few more reads can get through before the cut-off. Without Valkey, or while it is down, each replica counts alone, so a token spread over N replicas can read up to N times the limit. Each replica follows up to 8,192 pairs of token and route. When that is full, it drops the ones with the fewest reads first, so a flood of made-up tokens does not hide one that keeps reading.
-- **Near-miss verification probes (`param_probe`, `packs/verification_probes.yaml`):** A `json_template` decoy can react to one query parameter. Values matching `benign_pattern` get the normal `json`; any other value gets one of `responses`, chosen by a salted hash so a retry reproduces and a new payload may look like progress. The pack ships SQLi (`sort`), SSRF (`url`), IDOR (`account_id`), and template-injection (`template`) endpoints that never confirm a finding and carry session-bound canary tokens. Values are only matched and hashed: nothing is queried, fetched, rendered, or echoed. Request bodies are not inspected. Answers imitate Node and Postgres, so edit them to match your stack.
-- **Static extractor lures (`chicane gen-canaries`, `chicane plant-lures`):** `gen-canaries` writes each canary route into its script as a route table, router entries, a navigation map, and a bundler preload list, because many extractors recognize only one form. Every canary path it names is a live decoy once `canary-pack.yaml` is imported. `plant-lures --manifest out/canary-manifest.json dist/` copies the script into a built site and adds one `<script defer>` tag to each page that has a closing `</body>`. It leaves bundles and source maps alone, is safe to repeat, refuses to overwrite an existing asset, and `--remove` restores the original pages. Deploy the pack first, or the lures return `404`. Browsers do load the script (it only sets `window.__routes` and `window.__chunks`), and a Content Security Policy limited to nonces or hashes will block and report it.
-- **Zero-upstream decoy subdomains (`decoy_vhost`) & site scaffolder (`chicane scaffold-decoy`):** Setting `decoy_vhost: { enabled: true, site_name: "...", cross_policy_taint: true }` turns an unused subdomain (`staging-api.example.com`) into a zero-backend honeypot inside the multi-host `Router`. Configured interactive decoys run first, `/robots.txt` responds cleanly without tainting, every unmatched route serves a branded portal or 404 trap (`extproc_deceptions_total{kind="decoy_vhost"}`), and enforced non-cross-origin hits propagate IP taint to sibling production policies locally and via Valkey. Run `chicane scaffold-decoy --from-url https://www.example.com --out policies/staging_decoy.yaml` (or `--from-html`) to generate a brand-matched `decoy_vhost` policy automatically.
-- **Opt-in two-stage intent disclosure & agent disruption (`intent_probe`, `policies/packs/{artex,strix,mcp_agent}_disruption.yaml`, `policies/artex_decoy_vhost_example.yaml`):** See [active-disruption-and-threat-model.md](active-disruption-and-threat-model.md). Declaring an `intent_probe` decoy serves a configurable Stage-1 bait payload (`bait_body` with strictly allowlisted `{{HOST}}`, validated external `{{SCHEME}}`, caller-bound `{{CALLBACK_URL}}`, `{{CALLBACK_PATH}}`, `{{SUMMARY_PARAM}}`, and `{{CANARY_TOKEN}}` expansion) nudging autonomous offensive agents to send a follow-up request to `callback_path` (default `/.well-known/intent?bind=<hmac>&summary=...`). Stage 2 requires both a non-empty summary and caller-bound Stage-1 proof (a 5-minute stateless HMAC `bind` token scoped to the caller's IP/session hash, unminted on cross-origin, ambiguous-browser, HEAD, or observe-mode fetches, or a matching cookie-bound session receipt) before promoting `ActorClass` to `ai_agent` (`0.99`), publishing **enforced** cross-policy IP taint (`cross_policy_taint: true`) plus high-confidence `attacker_intel` (server-side herd protection), and returning the YAML-configurable `disruption_body` (client-side herd protection). Verified KYA agents and synthetic monitors bypass explicit and catch-all probe paths untouched. By default only `defense.intent_present` and `defense.intent_len` are logged; setting `log_intent_text: true` opts into logging sanitized `defense.agent_intent` (caution: submitted free text may contain PII or secrets if an agent ignores prompt instructions). Setting `catch_all_vhost: true` on a `decoy_vhost`-enabled policy answers every unmatched path/method (excluding `/robots.txt`, `OPTIONS`, and KYA/monitor bypasses) with Stage 1 while keeping IP taint observational until Stage 2 fires. **Default-off:** mount only on dedicated decoy subdomains or opted-in trap paths in `chicane serve` or `chicane proxy` mode (incompatible with `forward-auth`), never on stealth-scored production surfaces.
-- **Pluggable IP intelligence & `/_extproc/decisions` ingest:** Downstream Go builds can register multiple `processor.IPClassifier` implementations (including the built-in `net/netip` radix-trie `PrefixIPClassifier`; implementing `AIProviderVerifier` also flags fake AI crawler User-Agents) via `guardapp.Options.IPClassifiers` / `NewIPClassifiers(cfg, logger)`, exposing matches to CEL (`ip_intel_*`), Cedar (`context.ipIntelKnownSwarm`, `context.ipIntelVerifiedAIProvider`, `context.ipIntelCategory`, `context.ipIntelGroup`), Tier-2 `ClusterSnapshot`, and structured logs (`defense.ip_intel.*`). Operators and out-of-band pipelines can also push bounded-TTL exact `/32` and `/128` `ScopeIP` decisions (`observe`, `shadow`, or `labyrinth`) directly into the local + Valkey Decision Bus via authenticated `POST /_extproc/decisions` (Bearer `EXTPROC_ADMIN_TOKEN`).
-- **Confirmed attacker intel & WAF export (`/_extproc/intel`, `chicane export-intel`, `EXTPROC_INTEL_WEBHOOK_URL`):** Authenticated `GET /_extproc/intel?format=json|cloudflare|aws-waf|envoy-rbac|crowdsec|stix|txt&min_confidence=high` (authorized by Bearer `EXTPROC_ADMIN_TOKEN`) and `chicane export-intel` export confirmed decoy/replay attacker IPs, CIDRs, JA4s, progression depth (`trap_depth`), lure placement provenance (`lure_placements`), plain-English `human_reasons` / `summary`, and harness metadata for upstream WAF or SIEM blocking (excluding cross-origin embeds, observe-mode hits, and private IPs). When Valkey is configured with a shared `EXTPROC_HASH_SALT`, confirmed records mirror asynchronously across replicas using salt-generation-scoped AES-256-GCM encryption at rest (bounded ZSET/HASH, zero `SCAN`, zero raw IPs in Valkey) and cluster-wide `SET NX` webhook deduplication. Setting `EXTPROC_INTEL_WEBHOOK_URL` (paired with `EXTPROC_INTEL_WEBHOOK_SECRET`) pushes confirmed high-confidence sightings asynchronously with a top-level plain-English `summary`, `X-Chicane-Timestamp`, per-event `X-Chicane-Delivery-ID`, and `X-Chicane-Signature-V2: sha256=HMAC-SHA256(secret, "<timestamp>.<delivery_id>.<body>")`.
-- **Optional deception timing jitter (`deception_timing`):** Site policies may configure `deception_timing: { min_ms: 15, max_ms: 50 }` (`0..250ms`) to add bounded latency jitter exclusively to synthetic deception responses in standalone HTTP reverse-proxy mode, removing sub-millisecond timing tells with `0 ms` overhead on benign traffic and KYA-verified callers. Envoy `ext_proc` gRPC mode skips artificial pacing (`0 ms`) so Envoy's per-message `messageTimeout` is never endangered, and concurrent delayed streams in standalone proxy mode are semaphore-bounded (`256` per policy, incrementing `extproc_deceptions_total{kind="delay_shed"}` under flood).
-- **Origin header parity (`deception_headers` & dynamic persona tokens):** Site policies may configure `deception_headers: { headers: { x-powered-by: Next.js, ... }, request_id_header: x-request-id }` to mirror safe origin response headers and emit a per-request UUIDv4 correlation header matching `{{persona_request_id}}` in rendered decoy bodies across both Envoy gRPC `ext_proc` and standalone HTTP proxy modes (rejecting hop-by-hop, framing, caching, CORS, `Clear-Site-Data`, `Strict-Transport-Security`, `Refresh`, and internal `x-defense-*`/`x-decoy-*` headers, and leaving benign, KYA-verified, `OPTIONS`, `/robots.txt`, and CDN proof responses untouched). Decoy templates also support `{{persona_now_rfc3339}}`, `{{persona_commit_sha}}`, `{{persona_parent_sha}}`, `{{persona_request_id}}`, `{{persona_uptime_sec}}`, and `{{persona_req_count}}`.
-- **Trusted scanner allowlist (`scanner_allowlist`):** Site policies may declare `scanner_allowlist: { cidrs: [...], allow_token_header: true, require_both: false }` so authorized customer vulnerability scanners, pentest vendors, and trusted partner CIDRs cleanly bypass decoys, canary tainting, shadow writes, and attacker intel (receiving your real upstream's responses, e.g. real `404`s) while emitting `authorized_scanner_bypass` telemetry and `extproc_bypasses_total{kind="scanner_allowlist"}`. Catch-all `/0` CIDRs are rejected at validation time. When `allow_token_header: true` is set, supply `>=32`-char secrets via `EXTPROC_SCANNER_TOKENS` (`{"qualys":"<secret>"}`) or `EXTPROC_SCANNER_POLICY_TOKENS` (`{"<policy>":{"pentest":"<secret>"}}`); the `X-Chicane-Scanner-Token` header is verified in constant time and stripped before forwarding upstream (CIDR-only allowlists work in all modes including `forward-auth`; token-header mode requires `proxy` or `serve` with `EXTPROC_SCANNER_GATEWAY_STRIP=true`).
-- **Opt-in labyrinth tarpit, JA4-mutation escalation, slow-drip, dead-end, & HTML autoindex (`labyrinth.format`, `labyrinth.tarpit_*`, `labyrinth.drip_*`, `labyrinth.dead_end_*`):** `paginated_labyrinth` decoys default to `format: json` and also support `format: html_autoindex`, which turns configured `paths` into deterministic nginx-style HTML directory trees (`Index of /backups/archive/...`) serving passive subdirectories and small JSON/checksum stubs (zero binary archives or client-side code) with `tarpit_*` slowdown and `dead_end_*` termination applied by folder depth. Progressive slowdown in standalone HTTP proxy mode activates when both `tarpit_base_ms` (`1..2000`) and `tarpit_max_ms` (`1..10000`) are set (`delay = min(tarpit_base_ms * (page - start + 1) + ja4_mutations * tarpit_ja4_mutation_ms, tarpit_max_ms)` starting at `tarpit_start_page`, default `1`, bounded by the per-Server `256`-slot concurrency semaphore and skipped in Envoy gRPC `ext_proc` mode so message timeouts are never endangered). Setting `tarpit_start_page` (for example `3`) keeps initial pages at normal `deception_timing` jitter so latency-aware agents commit the route before slowdown begins, while optional `tarpit_ja4_mutation_ms` escalates immediately when an attested same-transport TLS cipher-suite stack (`JA4_b`) mutates on the same cookie-bound session or already-tainted verified IP (also exposed to CEL as `ja4_mutated` / `ja4_mutations`). Standalone proxy decoys can additionally opt into concurrency-capped slow-drip streaming (`drip_bytes_per_sec` `1..4096`, `drip_max_duration_ms` `100..15000`, optional `drip_ja4_step_bytes_per_sec` / `drip_min_bytes_per_sec`), guarded by a `64`-slot shedding semaphore (`extproc_deceptions_total{kind="drip_shed"}`) and always skipped in Envoy `ext_proc` mode. Labyrinths can also terminate cleanly via `dead_end_page`, `dead_end_status` (`200`, `410`, `429`, `503`, `504`), and `dead_end_message`.
-- **Passive deep `.git/` repository pack (`packs/whitebox_labyrinth.yaml`, `packs/error_gate_decoys.yaml`, `{{git_loose_object}}`):** `whitebox_labyrinth.yaml` exposes `/.git/refs/heads/main`, `/.git/description`, `/.git/info/refs`, `/.git/COMMIT_EDITMSG`, binary `/.git/index` (`{{git_index_v2}}`), `/.git/logs/HEAD`, and passive zlib-compressed Git loose objects under `/.git/objects/<2-hex>/<38-hex>` (`{{git_loose_object}}`) whose blob and nested tree SHA-1s match `/.git/index` byte-for-byte with zero client-side hooks. Pair it with `packs/error_gate_decoys.yaml` for an observational `403 Forbidden` directory gate on `/.git` (`observe_only: true`).
-- **Inline response breadcrumbs & lure placement provenance (`response_breadcrumbs`, `decoy_vhost.robots_lure_comments`, `chicane gen-lures --include-web`):** Site policies and imported packs can declare `response_breadcrumbs` on real `GET` routes (`paths` and segment-safe `path_prefixes`) to inject passive decoy pointers (`target_path`, validated against configured primary entry decoys, with optional `query_marker` such as `v=1` or `v=2` to attribute which lure placement a caller followed) into genuine upstream `200 OK` responses (`extproc_deceptions_total{kind="breadcrumb_header|breadcrumb_html"}`). Browser-inert RFC 8288 `Link` headers (`link_rel`: `alternate`, `service-desc`, `service-doc`, or `describedby`, blocking browser prefetch/preload/stylesheet relations) and custom `X-*` discovery `headers` run in both `chicane serve` and `chicane proxy` (`EvaluateHTTPResponseWithHeadersContext`) without overwriting existing upstream headers. Optional `<link rel="..." type="application/json" href="...">` (`html_head_link: true`) and `<!-- ... -->` (`html_comment`) injection before `</head>` plus screen-reader-hidden `<a href="..." hidden rel="nofollow" aria-hidden="true" tabindex="-1">` (`html_hidden_link: true`, optional `html_hidden_text`) injection before `</body>` runs in `chicane proxy` on known-length (`<= 256 KiB`) ASCII-compatible `text/html` responses (preserving single-layer gzip encoding, skipping unknown-length streams / `Cache-Control: no-transform` / `Content-Digest` / `<base>` elements, removing origin `ETag`/`Last-Modified` validators, disabling byte-range resumption, and isolating downstream/CDN shared caches via `Cache-Control: private, no-store`). Zero-upstream `decoy_vhost` policies can also emit `# <comment>` lure hints in `/robots.txt` via `robots_lure_comments`, and `chicane gen-lures --include-web` (or `--format web`, with optional `--web-hop-path` to override the collision-checked 403 source path) outputs ready-to-paste `robots-lure.txt`, `html-lures.html`, and `reverse-proxy-403-hop.conf` snippets carrying `?v=1|2|3|4` placement markers that propagate into telemetry (`defense.lure_placement`) and `AttackerIntelRecord.lure_placements`. Skipped in `observe` mode and for KYA, monitor, and `scanner_allowlist` traffic.
-- **Drop-in stack-mismatch & breadcrumb decoy packs (`policies/packs/`):** Import packs for frameworks you do not run (`packs/non_php_stack.yaml`, `packs/non_java_stack.yaml`, `packs/non_python_rails_stack.yaml`, `packs/cloud_infra_decoys.yaml`) or multi-hop inline breadcrumbs (`packs/inline_breadcrumbs.yaml`) alongside `packs/common_scanner_traps.yaml` for zero-collision traps that internal teams cannot confuse with real application leaks.
-- **Framework trap packs (`policies/packs/`):** For the framework a site does run, import its own pack (`packs/rails_traps.yaml`, `packs/django_traps.yaml`, `packs/laravel_traps.yaml`, `packs/wordpress_traps.yaml`). Each one claims only paths that the framework never serves, such as `/config/database.yml` or `/wp-config.php.bak`. The header of each pack names the packs it cannot be combined with.
-- **Consistent SIEM log tagging & schema versioning:** Structured defense, entity-graph, and async evaluator JSON logs emit `defense.schema_version` (`"1.0"`), `defense.policy`, `defense.session`, `http.host`, `defense.is_decoy` (`true` for all decoy/canary/labyrinth/shadow/decoy_vhost hits, including observe-mode sightings), `defense.decoy_id`, and `defense.rule_id` (the rule, decoy or check that fired; empty when none did). Async evaluator verdicts additionally separate model output from deterministic enforcement via `evaluator.model`, `evaluator.recommendation` (`contain`, `benign`, `acknowledged`), `evaluator.action_applied` (`phantom`, `shadow`, `advisory_only`, `none`), and `evaluator.overridden` (`true` when deterministic policy or mode kept a containment recommendation advisory).
-- **Optional KYA v2 delegation claims:** `chicane kya-sign --principal <id> --scope <scopes>` (and `processor.SignKYAV2HeadersWithDelegation`) MAC-binds optional `X-KYA-Principal` and `X-KYA-Scope` headers into KYA v2 signatures (domain-separated from undelegated v2 signatures so delegation claims can neither be stripped nor injected). Verified delegated requests log `kya.key_id` (lossless up to 256 bytes), salted `kya.principal_hash` (never raw principal values), and `kya.scope`, bypass deception stages, and on `entity_graph`-protected writes evaluate Cedar policies with `context.kyaVerified`, `context.kyaKeyId`, `context.kyaPrincipal`, and `context.kyaScope` before forwarding (while legacy undelegated KYA requests preserve existing bypass semantics).
-- **Retrieval-corpus reference lures (`gen-lures --format rag` / `--include-rag`):** Emits `rag-canary-doc.md` carrying monitored synthetic trap endpoints, a watermarked `svc_*` service token, a token-fingerprinted `doc_id`, and YAML frontmatter `exclude_from_production_answers: true`. Because frontmatter is advisory metadata only, operators must verify their RAG indexer/retriever enforces exclusion before chunks reach production models; raw corpus dumps or indirect prompt-injection extractions then trigger zero-FP edge detection.
+- Static files that match `routing.static_prefixes`, and aren't protected, skip the rules. That path takes `<5 us`.
+- The first matching rule wins, in declaration order. `observe` rules run after all others, wherever you list them, so a match on one never stops another rule from acting, `allow` included. To make an exception to an `allow`, put it in that rule's own `when`. On a request without repeated headers, an `observe` rule neither records nor labels what another rule matches. For the others, see [Repeated headers](#repeated-headers). All rules share the per-request cost cap, so costly rules, `observe` included, can leave too little for the rest.
+- An `allow` rule skips the CEL rules after it. These still apply: high-confidence canary paths, the paths of `near_miss_gate`, `synthetic_auth_trap` and `synthetic_graphql_trap`, registered labyrinth pages, active Valkey Decision Bus entries, pending KYA body checks, protected-write enforcement, CDN proof minting, and already-shadowed sessions on `stateful_shadow_crud` routes. Base an `allow` rule on something a client can't fake, such as `inCIDR(client_ip, ...)`. A `user_agent` is easy to fake.
+- A `decoy` rule serves the `text_template` or `json_template` decoy it names, on non-protected routes in `shadow` mode. The decoy can return `200`, `400`, `401`, `403`, `404`, `405` or `422`, and can use `{{canary_token}}` and `{{persona_*}}`. `401` and `403` require `observe_only: true`. Direct canary, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, labyrinth and shadow-CRUD stages answer first on their own paths.
+- A `shadow` rule needs at least one `protected_writes` route or `stateful_shadow_crud` decoy, and applies to one request at a time.
+
+#### URL length limit (`max_url_length`)
+
+A rule that exceeds its cost cap does not match, and a rule that reads the URL costs more the longer the URL is. In a policy with rules, the top-level `max_url_length` therefore caps the path plus query, in bytes as forwarded to the origin. The default is `8192` and the range is `512..65536`. Only site policies can set it, not packs.
+
+When a URL is over the limit:
+
+- Every mode logs `url_too_long` with the length and the limit, and counts `extproc_signals_total{signal="url_too_long"}`. Modes other than `shadow` and `block` do nothing more.
+- In `shadow` and `block` mode, the rules do not read the URL. Chicane's own traps still answer as they do for a short URL: canary paths, labyrinth hops, gates and synthetic traps, a shadowed session's shadow-CRUD routes and protected writes, and a decoy vhost. So do its checks on a protected write: canary token replay, watermark aliases and the 422 probe. Any other request gets `414 URI Too Long` before it reaches the origin, protected writes included.
+- `chicane forward-auth` answers with `FORWARD_AUTH_BLOCK_STATUS` in place of `414`, and rejects a URL over 8,192 bytes itself.
+- A `scanner_allowlist` caller is never refused. The rules run for them as before.
+
+A refused request gets no rule's answer, actor label or `quarantine: session`. It counts toward no signal read from the origin's response, such as the 404 attack wave, and a shadowed session does not get a labyrinth in place of the origin's 404. The entity graph does not evaluate a refused write, so there is no Cedar hold, count or log. If the body of a refused request to an unprotected route replays a canary token, Chicane does not see it.
+
+The limit applies on every route but the static fast path, and ahead of `allow` rules, so it also covers the callers those rules let through. A policy that imports `packs/ssrf_traps.yaml` should set `max_url_length: 2048`, because that pack's patterns are long. Before you raise a limit, check that the site's rules still match a probe at the new length.
+
+### Detection settings
+
+#### 404 attack waves (`AttackWaveTainted`)
+
+A session with a cookie is marked `AttackWaveTainted` when it sends `8+` distinct suspicious 404 or exploit probes in 60 seconds. The mark lasts 10 minutes, less than the 30-minute idle session window. While it lasts, Chicane can replace 404s with labyrinth pages for that session. The mark alone doesn't assert `ReconConfirmed`, shadow writes or trigger a Cedar hold.
+
+With Valkey and a shared `EXTPROC_HASH_SALT`, replicas share the probe sets (`p:<policy>:aw:s:*`), the 10-minute marks (`p:<policy>:aw:t:*`) and the 60-second alert cooldowns (`p:<policy>:aw:a:*`) in the background. Watch `extproc_storage_events_total{subsystem="mirror_drop",kind="attack_wave"}` for dropped updates. Totals per `(IP, JA4)` and per `IP` are only observed (`attack_wave_observed:*`).
+
+#### Object enumeration (`object_enumeration`)
+
+This counts the distinct record IDs that one session or credential reads from the same API route (`/api/v1/invoices/{id}`). Only `GET` requests answered with `200` count.
+
+- `min_distinct_ids` within `window_seconds` (default `25` in `60`) catches fast scraping.
+- `credential_ids_per_hour` (off by default, `5..1000`, requires `session.credential_header`) catches a stolen token that reads slowly and changes address, because it counts the token rather than the address.
+
+The default `action: observe` only logs `object_enumeration_detected`. Check that log for busy integrations before you choose `labyrinth` or `phantom`. KYA-verified agents, monitors and allowlisted scanners are never counted.
+
+Replicas add up the hourly count in Valkey when they share `REDIS_ADDR` and `EXTPROC_HASH_SALT`. A few more reads can get through before the cut-off. Without Valkey, or while it is down, each replica counts alone, so a token spread over N replicas can read up to N times the limit. Each replica follows up to 8,192 pairs of token and route. When that is full, it drops the ones with the fewest reads first, so a flood of made-up tokens does not hide one that keeps reading.
+
+#### Trusted scanners (`scanner_allowlist`)
+
+`scanner_allowlist: { cidrs: [...], allow_token_header: true, require_both: false }` lets customer vulnerability scanners, pentest vendors and partner networks skip decoys, canary tainting, shadow writes and attacker intel. They get your origin's real responses, such as real `404`s. Chicane logs `authorized_scanner_bypass` and counts `extproc_bypasses_total{kind="scanner_allowlist"}`. Validation rejects `/0` CIDRs.
+
+With `allow_token_header: true`, set secrets of `>=32` characters in `EXTPROC_SCANNER_TOKENS` (`{"qualys":"<secret>"}`) or `EXTPROC_SCANNER_POLICY_TOKENS` (`{"<policy>":{"pentest":"<secret>"}}`). Chicane checks the `X-Chicane-Scanner-Token` header in constant time and strips it before forwarding. Allowlists with only CIDRs work in every mode, including `forward-auth`. Token headers need `proxy`, or `serve` with `EXTPROC_SCANNER_GATEWAY_STRIP=true`.
+
+#### IP intelligence and pushed decisions (`/_extproc/decisions`)
+
+A custom Go build can register `processor.IPClassifier` implementations through `guardapp.Options.IPClassifiers` or `NewIPClassifiers(cfg, logger)`. `PrefixIPClassifier`, a `net/netip` radix trie, is built in. A classifier that also implements `AIProviderVerifier` can flag fake AI crawler User-Agents. CEL sees matches as `ip_intel_*`, and Cedar as `context.ipIntelKnownSwarm`, `context.ipIntelVerifiedAIProvider`, `context.ipIntelCategory` and `context.ipIntelGroup`. They also appear in the Tier-2 `ClusterSnapshot` and in logs (`defense.ip_intel.*`).
+
+You can also push a decision for one address (`ScopeIP`, `/32` or `/128`) to the local and Valkey Decision Bus with `POST /_extproc/decisions` and the Bearer `EXTPROC_ADMIN_TOKEN`. The decision is `observe`, `shadow` or `labyrinth`, and expires after a bounded TTL.
+
+### Decoy types
+
+#### Two-step error pages (`observe_only: true`)
+
+`text_template` and `json_template` decoys can set `observe_only: true` with `status_code: 401` (which sends an RFC 9110 `WWW-Authenticate` header) or `403`. The first hit gets the error body, with no taint, shadowing or attacker intel, so scanners that stop at an error code are left alone. `packs/error_gate_decoys.yaml` has examples.
+
+A client that reads the body and then follows or replays its `{{canary_token*}}` is caught by `CanaryReplayStage`. The session becomes `ai_agent` (`0.95`), `extproc_signals_total{signal="two_hop_error_leak"}` increments, and Chicane publishes `high`-confidence attacker intel (`two_hop_error_leak:<decoy_id>`).
+
+`synthetic_cloud_trap` decoys do the same with `synthetic_cloud.leak_presigned_on_denied: true`. An unsigned `GET` to one of the `presign_paths` is only observed. It returns an S3 `403 AccessDenied` XML body with a comment that leaks a SigV4 presigned URL, different for each caller. `drip_bytes_per_sec` and `drip_max_duration_ms` can slow the signed follow-up. None of this works with `forward-auth`, which can't deliver error bodies.
+
+#### Package registries (`synthetic_registry_trap`)
+
+`type: synthetic_registry_trap` imitates an internal PEP 503 Python index (`ecosystem: pypi`) or npm registry (`ecosystem: npm`). It makes no LLM calls and runs no code on the client. `packs/package_registry_traps.yaml` has both.
+
+With `leak_on_denied: true` (the default), a request without credentials is only observed. PyPI answers `401 Unauthorized` with `WWW-Authenticate: Basic` and an HTML comment. npm answers `403 Forbidden` with a Verdaccio-style JSON error that includes an `_authToken`.
+
+A request that uses the leaked credential counts as `two_hop_error_leak`. It sees package names built from the site's domain, never shared global names. The `.tar.gz` and `.tgz` archives hold only metadata, with no `setup.py` and no npm lifecycle scripts. Slow them down with `tarpit_delay_ms`, `drip_bytes_per_sec` and `drip_max_duration_ms`. This decoy doesn't work with `forward-auth`.
+
+#### Fake login tokens (`synthetic_auth_trap`)
+
+On a path such as `/api/internal/auth/token`, this decoy answers `GET` and `HEAD` with OIDC-like discovery. `POST` returns a fake HS256 JWT whose `jti` is a registered canary.
+
+- On `synthetic_auth.protected_read_paths`, the JWT returns fake admin and shard data. Requests without a token get `401`. Writes get `403 insufficient_scope`, which points the caller to `near_miss_gate`.
+- On any real route, the JWT fires `extproc_deceptions_total{kind="canary_replay"}` and shadows the caller across sessions and replicas.
+
+Set the optional `synthetic_auth.weak_signing_secret` to catch attackers who crack the signing key. It is `6..64` printable ASCII characters and must differ from `session.hash_salt`. Chicane then signs tokens with that weak HS256 key, and puts a strong HMAC tag in the `kid` header to recognize the tokens it issued.
+
+- An unchanged token records `medium`-confidence `canary_jwt_weak_replay:<decoy_id>`.
+- A modified or newly forged token means that someone cracked the key. The caller becomes `ai_agent` (`0.98`), `extproc_signals_total{signal="jwt_forgery"}` increments, and Chicane publishes `high`-confidence `canary_jwt_forged:<decoy_id>`. `protected_read_paths` still return the same read-only `200 OK`, so the caller sees no difference.
+
+Add `leak_on_unauthorized: true` to leak a read-only CI token in the `401` body. Unauthenticated requests to `protected_read_paths` are then only observed.
+
+#### GraphQL (`synthetic_graphql_trap`)
+
+On a path such as `/internal/graphql` or `/api/v2/graphql`, this decoy answers `__schema` and `__type` introspection queries with a fake internal schema. The schema advertises mutations (`elevateAdminSession`, `exportAuditBatch`, `rotateVaultLease`) and shard metadata with registered canary `extensions.traceId` tokens. Hits count as `extproc_deceptions_total{kind="synthetic_graphql"}`.
+
+A mutation without a token returns `UNAUTHENTICATED` and points to `synthetic_auth_trap`. A mutation with a fake JWT returns `ELEVATION_REQUIRED`, points to `near_miss_gate`, and shadows the caller on every replica.
+
+#### MCP server (`synthetic_mcp_trap`)
+
+On a path such as `/internal/mcp` or `/api/v2/mcp`, this decoy runs a JSON-RPC 2.0 Streamable HTTP MCP server. It supports `initialize`, `tools/list`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get` and `tools/call`, which validates arguments. The tools (`read_vault_secret`, `export_audit_ledger`, `rotate_admin_session`) carry registered `mcp_` canary credentials. Hits count as `extproc_deceptions_total{kind="synthetic_mcp"}`. Use [`chicane gen-lures`](#files-for-developer-repos-chicane-gen-lures) to lead agents to it.
+
+#### Cloud credentials (`synthetic_cloud_trap`)
+
+On a path such as `/internal/sts/credentials`, this decoy returns realistic AWS STS temporary credentials. The `AccessKeyId` (`ASIA<16B32>`) holds a registered base32 canary and a 12-digit AWS account ID that stays the same for the persona. Hits count as `extproc_deceptions_total{kind="synthetic_cloud"}`.
+
+With `presign_paths: [/internal/storage/presign]`, it also returns a `PresignedBackupUrl` signed with real S3 SigV4 (`X-Amz-Algorithm`, scoped `X-Amz-Credential`, `X-Amz-Security-Token`, 64-hex `X-Amz-Signature`). Refused requests get S3's own XML `<Error>` format. Fetching the URL returns a fake backup manifest that leads to `near_miss_gate`, `synthetic_auth_trap` and `paginated_labyrinth`. Using the `ASIA...` key on any real route fires `canary_token_replay` on every replica.
+
+#### Near-miss probes (`param_probe`)
+
+A `json_template` decoy can react to one query parameter. Values that match `benign_pattern` get the normal `json`. Any other value gets one of `responses`, chosen by a salted hash, so a retry gives the same answer and a new payload may look like progress.
+
+`packs/verification_probes.yaml` has SQLi (`sort`), SSRF (`url`), IDOR (`account_id`) and template-injection (`template`) endpoints. They never confirm a finding, and they carry session-bound canary tokens. Chicane only matches and hashes the values. It doesn't query, fetch, render or echo them, and it doesn't inspect request bodies. The answers imitate Node and Postgres, so edit them to match your stack.
+
+#### Git repository (`packs/whitebox_labyrinth.yaml`)
+
+This pack serves `/.git/refs/heads/main`, `/.git/description`, `/.git/info/refs`, `/.git/COMMIT_EDITMSG`, `/.git/logs/HEAD` and a binary `/.git/index` (`{{git_index_v2}}`). It also serves zlib-compressed loose objects under `/.git/objects/<2-hex>/<38-hex>` (`{{git_loose_object}}`). The SHA-1s of its blobs and nested trees match `/.git/index` byte for byte, and it has no client-side hooks. Add `packs/error_gate_decoys.yaml` for an observe-only `403 Forbidden` on the `/.git` directory (`observe_only: true`).
+
+#### Labyrinths (`paginated_labyrinth`)
+
+The default is `format: json`. `format: html_autoindex` turns the configured `paths` into nginx-style directory pages (`Index of /backups/archive/...`), with subdirectories and small JSON or checksum files. They never hold binary archives or client-side code, and the settings below then count folder depth instead of pages.
+
+All of these are optional:
+
+| Setting under `labyrinth` | What it does |
+| --- | --- |
+| `tarpit_base_ms` (`1..2000`) and `tarpit_max_ms` (`1..10000`) | Slow down each page. Set both. The delay is `min(tarpit_base_ms * (page - start + 1) + ja4_mutations * tarpit_ja4_mutation_ms, tarpit_max_ms)`, for up to `256` responses at once per server |
+| `tarpit_start_page` (default `1`) | The page where the slowdown starts. With `3`, the first pages keep their normal `deception_timing` delay, so an agent that watches latency is already following the route |
+| `tarpit_ja4_mutation_ms` | Adds delay when the TLS cipher list (`JA4_b`) changes on the same cookie-bound session, or on a verified IP that is already tainted. It needs an attested JA4 on the same transport. CEL sees this as `ja4_mutated` and `ja4_mutations` |
+| `drip_bytes_per_sec` (`1..4096`) and `drip_max_duration_ms` (`100..15000`) | Send the page slowly, for up to `64` streams at once. Beyond that, Chicane sends pages at normal speed and counts `extproc_deceptions_total{kind="drip_shed"}` |
+| `drip_ja4_step_bytes_per_sec` and `drip_min_bytes_per_sec` | Lower the drip rate after each JA4 change, down to a minimum |
+| `dead_end_page`, `dead_end_status` (`200`, `410`, `429`, `503`, `504`) and `dead_end_message` | End the labyrinth at a page you choose |
+
+The slowdown and drip settings work only in the standalone proxy. Chicane skips them in Envoy gRPC `ext_proc` mode, so that they can't cause message timeouts.
+
+#### Decoy subdomains (`decoy_vhost`)
+
+`decoy_vhost: { enabled: true, site_name: "...", cross_policy_taint: true }` turns an unused subdomain (`staging-api.example.com`) into a honeypot with no backend. Configured interactive decoys answer first. `/robots.txt` gets a clean answer and no taint. Every other route serves a branded portal or a 404 trap (`extproc_deceptions_total{kind="decoy_vhost"}`). Enforced hits that aren't cross-origin also taint the IP on your other policies, locally and through Valkey.
+
+To match a decoy to your own branding, run `chicane scaffold-decoy --from-url https://www.example.com --out policies/staging_decoy.yaml` (or use `--from-html`). It writes the `decoy_vhost` policy for you.
+
+#### Intent probes (`intent_probe`)
+
+An intent probe asks an AI agent to say what it is doing, then returns text that may make it stop. It is off by default. [Threat model and active disruption](active-disruption-and-threat-model.md) explains both stages, the evidence Chicane requires before it acts, and the packs (`policies/packs/{artex,strix,mcp_agent}_disruption.yaml` and `policies/artex_decoy_vhost_example.yaml`).
+
+- `bait_body` is the stage 1 text. It can use `{{HOST}}`, `{{SCHEME}}`, `{{CALLBACK_URL}}`, `{{CALLBACK_PATH}}`, `{{SUMMARY_PARAM}}` and `{{CANARY_TOKEN}}`.
+- `callback_path` is where the agent should send its answer (default `/.well-known/intent?bind=<hmac>&summary=...`).
+- `disruption_body` is the stage 2 text.
+- `catch_all_vhost: true` serves the bait on every unmatched path and method of a `decoy_vhost` policy, except `/robots.txt`, `OPTIONS`, and KYA and monitor requests. The IP is not tainted until stage 2.
+- `log_intent_text: true` logs the agent's cleaned-up answer as `defense.agent_intent`. That text may contain personal data or secrets. By default Chicane logs only `defense.intent_present` and `defense.intent_len`.
+
+Stage 2 sets `ActorClass` to `ai_agent` (`0.99`), publishes `attacker_intel`, and taints the IP on other policies when `cross_policy_taint: true`. Verified KYA agents and synthetic monitors skip the probe. Use it only on dedicated decoy subdomains or trap paths you chose, with `chicane serve` or `chicane proxy`. Never add it to a production policy that has to stay hidden. It doesn't work with `forward-auth`.
+
+#### Packs for your stack (`policies/packs/`)
+
+For frameworks you don't run, import `packs/non_php_stack.yaml`, `packs/non_java_stack.yaml`, `packs/non_python_rails_stack.yaml` or `packs/cloud_infra_decoys.yaml`, alongside `packs/common_scanner_traps.yaml`. Your team can't mistake those paths for your app's own. `packs/inline_breadcrumbs.yaml` adds breadcrumbs that lead through several decoys.
+
+For the framework a site does run, import its own pack (`packs/rails_traps.yaml`, `packs/django_traps.yaml`, `packs/laravel_traps.yaml`, `packs/wordpress_traps.yaml`). Each one claims only paths that the framework never serves, such as `/config/database.yml` or `/wp-config.php.bak`. The header of each pack names the packs it cannot be combined with.
+
+### Planting lures
+
+#### Breadcrumbs in real responses (`response_breadcrumbs`)
+
+Site policies and packs can add hidden pointers to your origin's real `200 OK` responses. List the `GET` routes in `paths` or `path_prefixes`, which match whole path segments. `target_path` must be the entry path of a configured decoy. An optional `query_marker`, such as `v=1` or `v=2`, shows which lure a caller followed.
+
+| Lure | Setting | Works in |
+| --- | --- | --- |
+| RFC 8288 `Link` header | `link_rel`: `alternate`, `service-desc`, `service-doc` or `describedby` | `chicane serve`, `chicane proxy` |
+| Custom `X-*` headers | `headers` | `chicane serve`, `chicane proxy` |
+| `<link rel="..." type="application/json" href="...">` before `</head>` | `html_head_link: true` | `chicane proxy` |
+| `<!-- ... -->` before `</head>` | `html_comment` | `chicane proxy` |
+| `<a href="..." hidden rel="nofollow" aria-hidden="true" tabindex="-1">` before `</body>` | `html_hidden_link: true`, optional `html_hidden_text` | `chicane proxy` |
+
+Header lures never overwrite a header your origin sent, and browsers don't prefetch or preload the allowed `link_rel` values. Hits count as `extproc_deceptions_total{kind="breadcrumb_header|breadcrumb_html"}`. Chicane adds no breadcrumbs in `observe` mode, or for KYA, monitor and `scanner_allowlist` traffic.
+
+Chicane changes HTML only in ASCII-compatible `text/html` responses of a known length up to `256 KiB`. It keeps single-layer gzip. It skips streams of unknown length, and responses with `Cache-Control: no-transform`, `Content-Digest` or a `<base>` element. On a page it changes, it removes the origin's `ETag` and `Last-Modified`, turns off byte ranges, and sets `Cache-Control: private, no-store` so that shared caches don't store it.
+
+#### Snippets for robots.txt, HTML and 403 pages
+
+`decoy_vhost` policies can add `# <comment>` hints to `/robots.txt` with `robots_lure_comments`.
+
+`chicane gen-lures --include-web` (or `--format web`) writes three files to paste into your site: `robots-lure.txt`, `html-lures.html` and `reverse-proxy-403-hop.conf`. Chicane picks a 403 source path that doesn't clash with your policy, or you can set one with `--web-hop-path`. Each link carries a `?v=1|2|3|4` marker, which shows up in telemetry (`defense.lure_placement`) and in `AttackerIntelRecord.lure_placements`.
+
+#### Lures in a built site (`chicane gen-canaries`, `chicane plant-lures`)
+
+`gen-canaries` writes each canary route into its script as a route table, router entries, a navigation map and a bundler preload list, because many extractors recognize only one form. Every canary path it names is a live decoy once you import `canary-pack.yaml`. Deploy the pack first, or the lures return `404`.
+
+`plant-lures --manifest out/canary-manifest.json dist/` copies the script into a built site and adds one `<script defer>` tag to each page that has a closing `</body>`. It leaves bundles and source maps alone, is safe to repeat, and refuses to overwrite an existing asset. `--remove` restores the original pages. Browsers do load the script, which only sets `window.__routes` and `window.__chunks`. A Content Security Policy limited to nonces or hashes will block and report it.
+
+#### Files for developer repos (`chicane gen-lures`)
+
+`chicane gen-lures` writes `.mcp.json`, `.env.local` and `workspace-manifest.json` lures that point to your own decoys. Their `svc_<plantHex>_<mac>` tokens are stateless HMACs, so every replica can verify them. `chicane gen-lures --standalone --format env` writes a realistic `.env` lure without a policy file.
+
+`--format rag` (or `--include-rag`) writes `rag-canary-doc.md`, a lure for document stores that feed an LLM. It has fake endpoints, a watermarked `svc_*` token, a `doc_id` with the token's fingerprint, and the frontmatter `exclude_from_production_answers: true`. Your RAG indexer may ignore that line, so check that it really excludes the file before its chunks reach a production model. Any later use of the token or endpoints points to a dump of the corpus, or to an indirect prompt injection that extracted it.
+
+### Making decoys match your site
+
+#### Response timing (`deception_timing`)
+
+`deception_timing: { min_ms: 15, max_ms: 50 }` (`0..250ms`) adds a random delay to decoy responses in the standalone proxy, so they don't stand out for being fast. Benign traffic and KYA-verified callers get `0 ms`. Up to `256` responses per policy can wait at once. Beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`. Envoy `ext_proc` mode adds no delay, so it can't run into Envoy's `messageTimeout`.
+
+#### Response headers (`deception_headers`)
+
+`deception_headers: { headers: { x-powered-by: Next.js, ... }, request_id_header: x-request-id }` copies your origin's safe headers onto decoy responses. It also adds a UUIDv4 request ID that matches `{{persona_request_id}}` in the decoy body. This works in both Envoy `ext_proc` and proxy mode.
+
+Chicane rejects hop-by-hop, framing, caching and CORS headers, `Clear-Site-Data`, `Strict-Transport-Security`, `Refresh`, and internal `x-defense-*` and `x-decoy-*` headers. Benign, KYA-verified, `OPTIONS`, `/robots.txt` and CDN proof responses are left as they are.
+
+Decoy templates can also use `{{persona_now_rfc3339}}`, `{{persona_commit_sha}}`, `{{persona_parent_sha}}`, `{{persona_request_id}}`, `{{persona_uptime_sec}}` and `{{persona_req_count}}`.
+
+### Checking, exporting and logging
+
+#### Canary inventory and coverage (`/_extproc/canaries`, `chicane audit-coverage`)
+
+`GET /_extproc/canaries` lists your canaries, and the Prometheus gauge `extproc_canary_armed{policy,decoy_id,decoy_type}` shows which are armed and which are degraded, so a broken decoy doesn't go unnoticed. The endpoint is off until you set `EXTPROC_ADMIN_TOKEN`, and needs `Authorization: Bearer <token>`. Limit the admin port `:9090` (`/metrics`) to a trusted cluster or VPC network. The Helm chart has a `NetworkPolicy` for this.
+
+Run `chicane audit-coverage --min-percent 100 <policy.yaml>` in CI to score how many of the 7 kill-chain phases have a decoy. It also suggests paths that don't clash with yours. The report lists `trap_classes`, the step of an agent's loop each decoy works on (`read`, `reason`, `remember`, `act`, `delegate`, `report`). Trap classes are informational and never change `coverage_percent`.
+
+#### Attacker intel (`/_extproc/intel`, `chicane export-intel`)
+
+Both export confirmed attackers for your WAF or SIEM. The endpoint is `GET /_extproc/intel?format=json|cloudflare|aws-waf|envoy-rbac|crowdsec|stix|txt&min_confidence=high`, with the Bearer `EXTPROC_ADMIN_TOKEN`. Records include IPs, CIDRs and JA4s, how far the attacker got (`trap_depth`), which lures they followed (`lure_placements`), a plain-English `summary` and `human_reasons`, and details of the attack tool. Cross-origin embeds, observe-mode hits and private IPs are left out.
+
+With Valkey and a shared `EXTPROC_HASH_SALT`, replicas share the records in the background. Chicane encrypts them with AES-256-GCM, with keys tied to the salt generation, in a bounded ZSET and HASH. Valkey never holds a raw IP, and Chicane never runs `SCAN`. A cluster-wide `SET NX` prevents duplicate webhooks.
+
+Set `EXTPROC_INTEL_WEBHOOK_URL` and `EXTPROC_INTEL_WEBHOOK_SECRET` to push confirmed high-confidence sightings in the background. Each one has a top-level `summary` and these headers: `X-Chicane-Timestamp`, `X-Chicane-Delivery-ID` (one per event), and `X-Chicane-Signature-V2: sha256=HMAC-SHA256(secret, "<timestamp>.<delivery_id>.<body>")`.
+
+#### Log fields
+
+Defense, entity-graph and async evaluator logs are JSON and share these fields:
+
+- `defense.schema_version` (`"1.0"`), `defense.policy`, `defense.session`, `http.host` and `defense.decoy_id`.
+- `defense.is_decoy` is `true` for every decoy, canary, labyrinth, shadow and decoy_vhost hit, including observe-mode sightings.
+- `defense.rule_id` is the rule, decoy or check that fired. It is empty when none did.
+
+Async evaluator logs also keep the model's advice apart from what Chicane did:
+
+- `evaluator.model` and `evaluator.recommendation` (`contain`, `benign`, `acknowledged`).
+- `evaluator.action_applied` (`phantom`, `shadow`, `advisory_only`, `none`).
+- `evaluator.overridden` is `true` when the policy or mode kept a `contain` recommendation advisory.
+
+#### Delegated KYA requests
+
+`chicane kya-sign --principal <id> --scope <scopes>` (or `processor.SignKYAV2HeadersWithDelegation`) adds optional `X-KYA-Principal` and `X-KYA-Scope` headers to a KYA v2 signature. The MAC covers both. Delegated and undelegated signatures use separate domains, so nobody can strip or inject the claims.
+
+A verified delegated request skips the deception stages and logs `kya.key_id` (up to 256 bytes), a salted `kya.principal_hash` (never the raw principal) and `kya.scope`. On writes protected by `entity_graph`, Cedar evaluates it with `context.kyaVerified`, `context.kyaKeyId`, `context.kyaPrincipal` and `context.kyaScope` before Chicane forwards it. KYA requests without delegation bypass checks as before.
 
 ---
 
-## 5. Observability & Prometheus metrics
+## 5. Metrics and logs
 
-Prometheus metrics are served on `EXTPROC_ADMIN_ADDR` (`/metrics`), consolidated into low-cardinality labeled families (every policy-scoped family carries a `policy` label in both single- and multi-policy deployments):
+`EXTPROC_ADMIN_ADDR` serves Prometheus metrics on `/metrics`. Every family tied to a policy has a `policy` label, with one policy or several:
 
 - **Core RED & routing:** `extproc_requests_total{policy,mode}`, `extproc_request_duration_seconds{policy,phase}`, `extproc_host_fallback_total{default_policy}`
 - **Actor attribution, bypasses, & CDN form proofs:** `extproc_actor_class_total{policy,class}`, `extproc_bypasses_total{policy,kind}` (`kya`, `monitor`, `scanner_allowlist`), `extproc_cdn_form_proofs_total{policy,stage,method,route}` (`minted`, `checked`, `verified`)
