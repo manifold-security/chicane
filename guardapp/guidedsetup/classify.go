@@ -359,6 +359,11 @@ func gitConfigFor(p, low string) string {
 	return ""
 }
 
+// isHiddenPath reports paths with a dot-prefixed segment, such as /.env or /app/.git/HEAD.
+func isHiddenPath(low string) bool {
+	return strings.Contains(low, "/.")
+}
+
 // softTargets are scanner targets that real visitors also type by hand. They are
 // proposed unchecked.
 var softTargets = wordSet("/admin", "/admin/login", "/user/login", "/console", "/env",

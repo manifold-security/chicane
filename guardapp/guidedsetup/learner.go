@@ -290,9 +290,10 @@ func (l *Learner) Observe(o Observation) {
 			}
 		}
 		switch {
-		case kind != "":
-			probe = true
-		case o.Status == http.StatusNotFound && !isOrdinaryMiss(low):
+		case o.Status == http.StatusForbidden:
+			// A 403 usually guards a real route. Only hidden files are commonly refused outright.
+			probe = kind != "" && isHiddenPath(low)
+		case kind != "" || !isOrdinaryMiss(low):
 			probe = true
 		}
 		if probe && !haveClient {

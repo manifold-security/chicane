@@ -658,7 +658,8 @@ func (pl *Planner) decoyProposals(v *view, home []string) []Proposal {
 			continue
 		}
 		low := strings.ToLower(pr.path)
-		if pr.kind != "" && !isSoftTarget(low) && !sameStack(stack, low) {
+		linked := pr.linked*2 >= pr.requests
+		if pr.kind != "" && !linked && !isSoftTarget(low) && !sameStack(stack, low) {
 			if pr.requests < minScannerHits {
 				continue
 			}
@@ -684,9 +685,13 @@ func (pl *Planner) decoyProposals(v *view, home []string) []Proposal {
 			if pr.requests < minScannerHits {
 				continue
 			}
-			reason = "Left off: real visitors sometimes open this path. " + strings.TrimPrefix(probeReason(pr.requests, pr.forbidden, true), "Common scanner target. ")
+			why := "real visitors sometimes open this path. "
+			if linked {
+				why = "visitors reached this path from your own pages. "
+			}
+			reason = "Left off: " + why + strings.TrimPrefix(probeReason(pr.requests, pr.forbidden, true), "Common scanner target. ")
 		} else {
-			if pr.requests < minGenericHits || pr.clients.len() < minGenericClients || pr.linked*2 >= pr.requests {
+			if pr.requests < minGenericHits || pr.clients.len() < minGenericClients || linked {
 				continue
 			}
 			kind, reason = genericKind(low), probeReason(pr.requests, pr.forbidden, false)
@@ -887,6 +892,12 @@ func (p *Plan) Build(sel Selection) ([]byte, error) {
 		return nil, fmt.Errorf("generated policy is invalid: %w", err)
 	}
 	now := pl.l.view()
+	// Keeping a starter decoy on a served route must be the operator's informed choice.
+	for _, d := range kept {
+		if p.proposals["drop-"+d.ID] == nil && now.anyCollision(d.allPaths()) != "" {
+			return nil, ErrStale
+		}
+	}
 	if err := checkOverlap(now, pol, b); err != nil {
 		return nil, err
 	}

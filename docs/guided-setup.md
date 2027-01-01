@@ -43,7 +43,7 @@ Chicane leaves out routes that received a request body larger than 64 KiB. Chica
 
 ### Decoys
 
-Chicane proposes decoys on paths that your app answered with 404, or with 403 for known scanner targets. Known targets include `/.env` variants, `/.git/`, `/wp-login.php`, `/phpmyadmin`, `/actuator/`, `/config.json`, backup files, `/openapi.json`, `/swagger.json` and `/server-status`. A known target needs at least two requests. Targets of the same kind share one decoy.
+Chicane proposes decoys on paths that your app answered with 404. A 403 counts only for hidden files such as `/.env` and `/.git/config`, because on other paths it usually means the route exists and needs permission. Known targets include `/.env` variants, `/.git/`, `/wp-login.php`, `/phpmyadmin`, `/actuator/`, `/config.json`, backup files, `/openapi.json`, `/swagger.json` and `/server-status`. A known target needs at least two requests. Targets of the same kind share one decoy. If visitors mostly reach a known target through links on your own site, it starts unchecked.
 
 Other missing paths appear only after five requests from at least two clients, and they start unchecked. Chicane skips paths that visitors mostly reach through links on your own site. It also skips common missing files such as favicons, images, fonts, source maps and `/.well-known/`.
 
@@ -51,7 +51,7 @@ Each decoy gets content that fits its path, for example a secrets file, a git co
 
 Chicane also proposes one hidden link. It adds a `response_breadcrumbs` entry that puts a `Link` header on the responses of a busy page. The header points to a decoy, which in turn points to the labyrinth. The page content and its caching stay as they are. The built-in `/.env` decoy also gets a link to the labyrinth.
 
-Chicane never proposes a decoy on a path your app has served or answered with another error such as 401 or 405, or on a path that fits a learned route template. If a built-in decoy sits on such a path, Chicane proposes removing it. In that case it moves the built-in labyrinth to a free path.
+Chicane never proposes a decoy on a path your app has served or answered with another error such as 401 or 405, or on a path that fits a learned route template. If a built-in decoy sits on such a path, Chicane proposes removing it. If your app first serves that path while you review, approval asks you to check the list again. In that case it moves the built-in labyrinth to a free path.
 
 Some apps, often single-page apps, answer 200 for every path. Chicane warns you when it sees this, because it can't tell probes from real pages.
 

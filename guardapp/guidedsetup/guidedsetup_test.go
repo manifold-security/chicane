@@ -324,7 +324,7 @@ func TestDecoyProposals(t *testing.T) {
 		"/actuator/env", "/config.json", "/backup.zip", "/db.sql", "/openapi.json", "/server-status", "/docker-compose.yml"}
 	for _, p := range targets {
 		f.hit("GET", p, 404, 1)
-		f.hit("GET", p, 403, 2)
+		f.hit("GET", p, 404, 2)
 	}
 	f.hit("GET", "/.env.once", 404, 1)
 	f.hit("GET", "/app/.git/HEAD", 404, 1)
@@ -366,6 +366,31 @@ func TestDecoyProposals(t *testing.T) {
 	for _, bad := range []string{"coreplatform", "github.com", "persona_domain", "persona_db_host", "amazonaws"} {
 		assert.NotContains(t, out, bad)
 	}
+}
+
+func TestForbiddenAndLinkedProbes(t *testing.T) {
+	f := newFixture(t)
+	f.login(1, "sessionid")
+	for i := range 2 {
+		f.hit("GET", "/actuator/health", 403, i)
+		f.hit("GET", "/api/backups", 403, i)
+		f.hit("GET", "/app/.env", 403, i)
+		f.hit("GET", "/app/.git/HEAD", 403, i)
+		f.l.Observe(Observation{Method: "GET", Path: "/docs/swagger-ui", Status: 404, FromOwnPage: true,
+			ClientIP: fmt.Sprintf("192.0.2.%d", i)})
+	}
+	f.hit("GET", "/api/backups", 404, 1)
+	f.hit("GET", "/api/backups", 404, 2)
+	assert.False(t, f.hasDecoyPath("/actuator/health"))
+	assert.False(t, f.hasDecoyPath("/api/backups"))
+	assert.True(t, f.hasDecoyPath("/app/.env"))
+	assert.True(t, f.hasDecoyPath("/app/.git/config"))
+
+	p, ok := f.byID(shortID("decoy", "/docs/swagger-ui"))
+	require.True(t, ok)
+	assert.False(t, p.Checked)
+	assert.Contains(t, p.Reason, "your own pages")
+	f.build(true)
 }
 
 func TestEveryDecoyKindBuilds(t *testing.T) {
@@ -418,6 +443,10 @@ func TestCollisions(t *testing.T) {
 	assert.NotContains(t, out, "/api/v2/internal")
 	assert.Contains(t, out, "/_internal/ops/export")
 	assert.Len(t, pol.Decoys, 3)
+
+	// A collision on a starter decoy that the reviewed plan didn't show is stale too.
+	_, err = stale.Build(Selection{Proposals: []string{discoveryID}})
+	require.ErrorIs(t, err, ErrStale)
 
 	// Keeping a colliding starter decoy is the operator's choice.
 	_, err = f.pl.Plan().Build(Selection{Proposals: []string{discoveryID}})
