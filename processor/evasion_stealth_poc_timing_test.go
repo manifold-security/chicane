@@ -162,7 +162,7 @@ session:
 routing:
   protected_writes:
     - { method: POST, path: /api/forms/chicane, action: form_chicane }
-    - { method: POST, path: /api/forms/chicane/{id}, action: form_chicane_item }
+    - { method: POST, path: "/api/forms/chicane/{id}", action: form_chicane_item }
 decoys:
   - id: forms-shadow-crud
     type: stateful_shadow_crud
@@ -201,7 +201,7 @@ session:
   hash_salt: "0123456789abcdef0123456789abcdef"
 routing:
   protected_writes:
-    - { method: POST, path: /api/forms/{id}, action: form_item }
+    - { method: POST, path: "/api/forms/{id}", action: form_item }
 decoys:
   - id: forms-shadow-crud
     type: stateful_shadow_crud
