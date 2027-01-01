@@ -124,6 +124,8 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 		SyntheticFormEmailCount:    4,
 		HeaderOrderFingerprint:     "hf1_abc123<tag>",
 		WireUAMismatch:             "host_not_first,no_accept\n",
+		BypassRewriteHeader:        "x-original-url<x>",
+		PoCVerifierType:            "ssti_arithmetic\n",
 		PayloadClusterID:           "cl_p_deadbeef0123",
 		PayloadClusterRule:         "payload_blob",
 	})
@@ -149,6 +151,8 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 	assert.Equal(t, 2, got.ErrorExplorationRoutes)
 	assert.Equal(t, "hf1_abc123tag", got.HeaderOrderFingerprint)
 	assert.Equal(t, "host_not_first,no_accept", got.WireUAMismatch)
+	assert.Equal(t, "x-original-urlx", got.BypassRewriteHeader)
+	assert.Equal(t, "ssti_arithmetic", got.PoCVerifierType)
 	assert.Equal(t, "cl_p_deadbeef0123", got.PayloadClusterID)
 	assert.Equal(t, "payload_blob", got.PayloadClusterRule)
 }

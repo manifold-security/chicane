@@ -196,6 +196,7 @@ type DecoySpec struct {
 	ObserveOnly          *bool                     `json:"observe_only,omitempty"`
 	ReadOnly             *bool                     `json:"read_only,omitempty"`
 	CaseInsensitive      *bool                     `json:"case_insensitive,omitempty"`
+	TimingClass          string                    `json:"timing_class,omitempty"`
 	Body                 string                    `json:"body"`
 	JSON                 map[string]any            `json:"json"`
 	ConfirmationPrefix   string                    `json:"confirmation_prefix"`

@@ -170,6 +170,10 @@
             "type": "boolean",
             "default": false
           },
+          "timing_class": {
+            "type": "string",
+            "enum": ["static_file", "api_query", "auth_hash", "llm_inference"]
+          },
           "body": { "type": "string" },
           "json": { "type": "object" },
           "confirmation_prefix": { "type": "string" },
@@ -312,6 +316,10 @@
                 "minLength": 1,
                 "maxLength": 256,
                 "description": "RE2 pattern matched against the whole decoded value. Omit to treat every non-empty value as a probe."
+              },
+              "poc_arithmetic_echo": {
+                "type": "boolean",
+                "default": false
               },
               "responses": {
                 "type": "array",

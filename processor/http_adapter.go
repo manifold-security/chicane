@@ -480,6 +480,8 @@ func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.Pro
 		capMs := maxDeceptionDelayMs
 		if s.pol != nil && s.pol.DeceptionTiming.Progressive {
 			capMs = maxProgressiveDelayMs
+		} else if s.pol != nil && s.pol.DeceptionTiming.EndpointAware {
+			capMs = maxEndpointAwareDelayMs
 		}
 		delay := s.sampleDeceptionDelay(rc, capMs)
 		wireMethod := cmp.Or(rc.RawMethod, rc.Method)

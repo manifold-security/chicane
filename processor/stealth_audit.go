@@ -2,6 +2,7 @@ package processor
 
 import (
 	"cmp"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"log/slog"
@@ -79,6 +80,9 @@ var (
 	stealthDigitNormRe     = regexp.MustCompile(`\d+`)
 	stealthURLNormRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	stealthCredSuffixRe    = regexp.MustCompile(`(?i)(?:^|/)credentials(?:\.json)?(?:$|[?#])`)
+	stealthJWTRe           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*`)
+	stealthJWTTellRe       = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
+	stealthBodyPathTellRe  = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
 	stealthNonScannerTypes = map[string]bool{
 		"synthetic_cloud_trap":    true,
 		"synthetic_registry_trap": true,
@@ -141,11 +145,11 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		}
 	}
 
-	totalChecks := 10
+	totalChecks := 11
 	if len(bundle.Exchanges) == 0 {
-		// Only static checks (nonsense-path probe, /credentials suffix, static date staleness) apply
-		// when no decoy exchanges were captured.
-		totalChecks = 3
+		// Only static checks (nonsense-path probe, /credentials suffix, static date staleness,
+		// and configured decoy path tells) apply when no decoy exchanges were captured.
+		totalChecks = 4
 	}
 	if hasCatchAll {
 		// Nonsense-path check is not applicable on catch-all decoy vhosts.
@@ -292,15 +296,35 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		malformedJSON   []string
 		cursorHeaders   []string
 		uniformTS       []string
+		hiddenTells     []string
 		prefixSurfaces  = make(map[string]map[string]struct{})
 		totalHints      = make(map[string]map[string]struct{})
 		boilerplateSeen = make(map[string]map[string]struct{})
 	)
 
+	// Static decoy path tell scan (catches overt /honey/, tripwire, or honeypot path names).
+	for _, d := range pol.Decoys {
+		if d.Type == "intent_probe" {
+			continue
+		}
+		for _, p := range d.Paths {
+			if match := stealthBodyPathTellRe.FindString(p); match != "" {
+				hiddenTells = append(hiddenTells, fmt.Sprintf("%s (path %q: %q)", d.ID, p, strings.TrimSpace(match)))
+			}
+		}
+	}
+
 	for _, ex := range bundle.Exchanges {
 		decoyRoot := ex.DecoyID
 		if decoyRoot == "" {
 			decoyRoot, _, _ = strings.Cut(ex.Surface, ":")
+		}
+
+		// Check 11: Base64URL-decoded JWT claim tells and overt deception giveaway strings.
+		if ex.DecoyType != "intent_probe" {
+			for _, tell := range findHiddenDeceptionTells(ex.ResponseBody, ex.ResponseHeaders) {
+				hiddenTells = append(hiddenTells, fmt.Sprintf("%s (%s)", ex.Surface, tell))
+			}
 		}
 
 		// Check 3: unexpected 5xx on captured decoy responses (ignoring configured page-1 labyrinth dead-end status).
@@ -364,6 +388,11 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		}
 	}
 
+	if len(hiddenTells) > 0 {
+		addFinding("hidden_deception_tell", StealthSeverityHigh,
+			fmt.Sprintf("%d decoy surface(s) expose overt deception tells in decoded JWT claims, response bodies, or paths", len(hiddenTells)),
+			hiddenTells)
+	}
 	if len(unexpected5xx) > 0 {
 		addFinding("unexpected_5xx", StealthSeverityHigh,
 			fmt.Sprintf("%d decoy surface(s) returned 5xx", len(unexpected5xx)),
@@ -589,4 +618,68 @@ func mapKeysSorted(m map[string]struct{}) []string {
 	}
 	slices.Sort(out)
 	return out
+}
+
+// findHiddenDeceptionTells inspects response bodies and headers for overt deception tells,
+// including Base64URL-decoded JWT header/payload claims and raw JWT signature segments.
+func findHiddenDeceptionTells(body string, headers map[string]string) []string {
+	var found []string
+	seen := make(map[string]struct{})
+	add := func(label string) {
+		if _, ok := seen[label]; !ok {
+			seen[label] = struct{}{}
+			found = append(found, label)
+		}
+	}
+	scanText := func(src, origin string) {
+		if src == "" {
+			return
+		}
+		for _, tok := range stealthJWTRe.FindAllString(src, 16) {
+			parts := strings.Split(tok, ".")
+			if len(parts) < 2 {
+				continue
+			}
+			for segIdx, seg := range parts[:2] {
+				decoded, err := base64.RawURLEncoding.DecodeString(seg)
+				if err != nil {
+					decoded, err = base64.URLEncoding.DecodeString(seg)
+				}
+				if err != nil || len(decoded) == 0 {
+					continue
+				}
+				if m := stealthJWTTellRe.FindStringSubmatch(string(decoded)); len(m) >= 2 {
+					segName := "jwt_header"
+					if segIdx == 1 {
+						segName = "jwt_payload"
+					}
+					add(fmt.Sprintf("%s:%s=%s", origin, segName, strings.ToLower(m[1])))
+				}
+			}
+			if len(parts) >= 3 && parts[2] != "" {
+				if m := stealthJWTTellRe.FindStringSubmatch(parts[2]); len(m) >= 2 {
+					add(fmt.Sprintf("%s:jwt_sig=%s", origin, strings.ToLower(m[1])))
+				}
+			}
+		}
+		if m := stealthBodyPathTellRe.FindString(src); m != "" {
+			add(fmt.Sprintf("%s:body=%s", origin, strings.ToLower(strings.TrimSpace(m))))
+		}
+	}
+	scanText(body, "resp")
+	if len(headers) > 0 {
+		keys := make([]string, 0, len(headers))
+		for k := range headers {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			lowK := strings.ToLower(k)
+			if strings.HasPrefix(lowK, "x-defense-") || strings.HasPrefix(lowK, "x-decoy-") {
+				continue
+			}
+			scanText(headers[k], "hdr:"+lowK)
+		}
+	}
+	return found
 }

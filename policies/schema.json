@@ -598,6 +598,11 @@
             "default": false,
             "description": "When true on text_template/json_template decoys, also match case variants and IIS/Spring trailing path-parameter/whitespace tricks (e.g. /WEB.CONFIG, /web.config;, /appsettings.production.json)."
           },
+          "timing_class": {
+            "type": "string",
+            "enum": ["static_file", "api_query", "auth_hash", "llm_inference"],
+            "description": "Optional explicit latency profile class used when deception_timing.endpoint_aware is enabled (defaults to automatic inference by decoy type and path)."
+          },
           "body": { "type": "string" },
           "json": { "type": "object" },
           "confirmation_prefix": { "type": "string" },
@@ -830,6 +835,11 @@
                 "minLength": 1,
                 "maxLength": 256,
                 "description": "RE2 pattern matched against the whole decoded value. Omit to treat every non-empty value as a probe."
+              },
+              "poc_arithmetic_echo": {
+                "type": "boolean",
+                "default": false,
+                "description": "Opt-in pure-memory bounded integer arithmetic verifier (SSTI {{a*b}}, SQLi SELECT a+b) and synthetic /etc/passwd line echo substituting {{poc_echo}} / {{poc_type}} placeholders with zero eval or disk I/O."
               },
               "responses": {
                 "type": "array",
@@ -1642,6 +1652,11 @@
           "minimum": 0,
           "maximum": 250,
           "default": 0
+        },
+        "endpoint_aware": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable endpoint-class latency profiles (static_file 18..65ms, api_query 95..240ms, auth_hash 220..460ms, llm_inference 450..950ms) in standalone HTTP proxy mode."
         },
         "progressive": {
           "type": "boolean",

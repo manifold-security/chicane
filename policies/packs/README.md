@@ -20,6 +20,8 @@ Adding a new domain or framework decoy pack is one of the best **good first PRs*
 | `vite_dev_traps.yaml` | Vite dev server `/@vite/client`, `vite.config.js`, `.env.development` with checksum-valid `{{canary_ghp}}` / `{{canary_npm}}` / `{{canary_stripe}}` |
 | `exposed_backups_traps.yaml` | Zero-storage deterministic `bulk_export` CSV/SQL/JSONL dumps + realistic `403` `web.config`/`trace.axd` |
 | `jsonapi_rules_traps.yaml` | JSON:API directory, rules-runner manifest (`{{canary_slack}}` / `{{canary_sendgrid}}`), session-pinned `pin_uncommon_guess` login trap |
+| `model_server_decoys.yaml` | Exposed Ollama `/api/tags`, OpenAI `/v1/models` & `/v1/chat/completions`, A2A Agent Cards (`/.well-known/agent.json`), and MCP manifests (`/.well-known/mcp.json`, `/mcp`) |
+| `poc_validation_sink.yaml` | Opt-in pure-memory SSTI/SQLi/LFI arithmetic PoC verifier traps (`poc_arithmetic_echo: true`) with canary steering |
 
 ## Pack Design Rules (Zero False Positives)
 

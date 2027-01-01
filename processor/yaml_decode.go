@@ -212,6 +212,7 @@ var (
 	allowedDeceptionTimingKeys = map[string]struct{}{
 		"min_ms":                     {},
 		"max_ms":                     {},
+		"endpoint_aware":             {},
 		"progressive":                {},
 		"base_ms":                    {},
 		"growth_ms":                  {},
@@ -381,6 +382,7 @@ var (
 		"observe_only":           {},
 		"read_only":              {},
 		"case_insensitive":       {},
+		"timing_class":           {},
 		"body":                   {},
 		"json":                   {},
 		"confirmation_prefix":    {},

@@ -604,6 +604,18 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if enforceRecon {
 		s.srv.recordActorClass(rc.Actor.Class)
 	}
+	var (
+		probeAnswer paramProbeAnswer
+		probeHit    bool
+	)
+	if answer, probed := s.srv.answerParamProbe(idx, rc.RawPath); probed {
+		probeAnswer = answer
+		probeHit = true
+		if answer.pocType != "" {
+			rc.PoCVerifierType = answer.pocType
+		}
+	}
+	rc.DeceptionTimingClass = resolveDecoyTimingClass(d, rc.Path)
 	hitAttrs := []slog.Attr{
 		slog.String("defense.decoy_id", d.ID),
 		slog.Bool("defense.cross_origin", crossOrigin),
@@ -624,13 +636,18 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 	s.srv.incShadowResponse()
 	return Decision{
 		Kind:              DecisionImmediate,
-		ImmediateResponse: s.buildCanaryResponse(idx, rc),
+		ImmediateResponse: s.buildCanaryResponseWithProbe(idx, rc, probeAnswer, probeHit),
 	}
 }
 
 var staticCanaryMethodNotAllowedJSON = []byte(`{"error":"method_not_allowed","message":"Method not allowed."}`)
 
 func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestContext) *extprocv3.ProcessingResponse {
+	answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath)
+	return s.buildCanaryResponseWithProbe(decoyIdx, rc, answer, probed)
+}
+
+func (s *CanaryShibbolethStage) buildCanaryResponseWithProbe(decoyIdx int, rc *RequestContext, probeAnswer paramProbeAnswer, probeHit bool) *extprocv3.ProcessingResponse {
 	d := s.srv.pol.Decoys[decoyIdx]
 	var dbgHdrs map[string]string
 	if s.srv.debugHeaders {
@@ -673,8 +690,8 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 	headOnly := wireMethod == http.MethodHead
 
 	tmpl := s.srv.canaryTemplates[decoyIdx]
-	if answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath); probed {
-		tmpl, d.StatusCode = answer.body, &answer.statusCode
+	if probeHit {
+		tmpl, d.StatusCode = probeAnswer.body, &probeAnswer.statusCode
 	}
 	// Record error-gate provenance whenever a token is minted inside an observe_only 4xx error
 	// body; origin and session enforcement remain gated by canaryCandidateEnforceable on replay.

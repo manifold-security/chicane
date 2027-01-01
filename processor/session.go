@@ -119,6 +119,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if isOpenHackEngagementUUID(rc.Headers["x-openhack-engagement"]) {
 		declaredOffensiveHarness = "openhack"
 	}
+	rc.BypassRewriteHeader = detectBypassRewriteHeader(rc.Headers)
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
 	if rc.WireUAMismatch != "" {
 		anomalies.wireUAMismatch = true
@@ -194,7 +195,7 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	rc.HeaderIdentityConflict = anomalies.identityConflict
 	rc.FetchMetadataConflict = anomalies.fetchConflict
 	rc.HeadlessClientHints = anomalies.headlessCH
-	hasHeaderAnomaly := anomalies.identityConflict || anomalies.fetchConflict || anomalies.headlessCH
+	hasHeaderAnomaly := anomalies.identityConflict || anomalies.fetchConflict || anomalies.headlessCH || anomalies.bypassRewriteHeader
 	hasSecFetch := rc.Headers["sec-fetch-site"] != ""
 	hasBrowserNav := !rc.IsStatic && !anomalies.any() && !rc.HandmadeMozillaUA && (rc.Method == http.MethodGet || rc.Method == http.MethodHead) && isBrowserNavigationHeaders(rc.Headers)
 	var sampleEntry string

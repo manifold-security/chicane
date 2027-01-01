@@ -332,6 +332,8 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.CorrectedRetryFlagged ||
 		rc.CredentialNewIPFlagged ||
 		rc.WireUAMismatch != "" ||
+		rc.BypassRewriteHeader != "" ||
+		rc.PoCVerifierType != "" ||
 		(rc.PayloadClusterID != "" && rc.PayloadClusterDistinctSources >= 2) ||
 		(rc.SessionCookieBound && (rc.MultiClassWebAttackFlagged || rc.SyntheticFormEmailFlagged)) ||
 		rc.DeclaredAssessment
@@ -541,6 +543,8 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				SyntheticFormEmailCount:    snapSynthEmailCount,
 				HeaderOrderFingerprint:     sanitizeLogValue(rc.HeaderOrderFingerprint, 64),
 				WireUAMismatch:             sanitizeLogValue(rc.WireUAMismatch, 128),
+				BypassRewriteHeader:        sanitizeLogValue(rc.BypassRewriteHeader, 64),
+				PoCVerifierType:            sanitizeLogValue(rc.PoCVerifierType, 32),
 				PayloadClusterID:           sanitizeLogValue(rc.PayloadClusterID, 64),
 				PayloadClusterRule:         sanitizeLogValue(rc.PayloadClusterRule, 32),
 			},
