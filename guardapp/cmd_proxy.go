@@ -102,7 +102,7 @@ func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, 
 	}()
 
 	var setupSrv *setupServer
-	var observe func(*processor.RequestContext, *http.Response)
+	var observe func(*processor.RequestContext, *http.Response, int64)
 	if setup != nil {
 		setupSrv, err = newSetupServer(setup, cfg, upstream, opts.withDefaults().BinaryName, uiNoAuth, relayAddr, logger)
 		if err != nil {

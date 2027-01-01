@@ -60,6 +60,27 @@ type evalState struct {
 	removeHeaders   []string
 	headerMutations map[string]string
 	dripFlush       *dripFlushState
+	bodyLen         int64
+	bodyCount       *countingBody
+}
+
+// requestBodyLen is the declared length, or the bytes forwarded so far when none was declared.
+func (st evalState) requestBodyLen() int64 {
+	if st.bodyCount != nil {
+		return st.bodyCount.n.Load()
+	}
+	return st.bodyLen
+}
+
+type countingBody struct {
+	io.ReadCloser
+	n atomic.Int64
+}
+
+func (b *countingBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.n.Add(int64(n))
+	return n, err
 }
 
 type dripFlushState struct {
@@ -170,8 +191,9 @@ type Options struct {
 	// proxy-generated responses by Server banner presence or value.
 	ServerHeader string
 	// ObserveResponse, when set, sees each upstream response before the processor changes
-	// it. It must not retain rc or resp, modify them, or read the body.
-	ObserveResponse func(rc *processor.RequestContext, resp *http.Response)
+	// it. It must not retain rc or resp, modify them, or read the body. reqLen is the
+	// declared request body length or, without one, the number of bytes forwarded so far.
+	ObserveResponse func(rc *processor.RequestContext, resp *http.Response, reqLen int64)
 }
 
 // Handler is a standalone HTTP reverse proxy that runs the full processor.Router security pipeline
@@ -184,6 +206,7 @@ type Handler struct {
 	trustedProxy    bool
 	upstreamTimeout time.Duration
 	serverHeader    string
+	observed        bool
 }
 
 // NewHandler constructs a standalone HTTP reverse-proxy Handler forwarding permitted traffic to an
@@ -312,7 +335,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 			if resp.Request != nil {
 				if st, ok := resp.Request.Context().Value(evalContextKey{}).(evalState); ok && st.srv != nil && st.rc != nil {
 					if cfg.ObserveResponse != nil {
-						cfg.ObserveResponse(st.rc, resp)
+						cfg.ObserveResponse(st.rc, resp, st.requestBodyLen())
 					}
 					if vals := resp.Header.Values(processor.MutationCommittedHeader); len(vals) > 0 {
 						if slices.ContainsFunc(vals, processor.IsMutationStagedHeaderValue) {
@@ -449,6 +472,7 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 		trustedProxy:    cfg.TrustedProxy,
 		upstreamTimeout: upstreamTimeout,
 		serverHeader:    serverHeader,
+		observed:        cfg.ObserveResponse != nil,
 	}, nil
 }
 
@@ -631,13 +655,19 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	upCtx, cancel := context.WithTimeout(r.Context(), h.upstreamTimeout)
 	defer cancel()
 	dripState := &dripFlushState{}
-	reqWithEval := r.WithContext(context.WithValue(upCtx, evalContextKey{}, evalState{
+	st := evalState{
 		srv:             srv,
 		rc:              rc,
 		removeHeaders:   removeHdrs,
 		headerMutations: headerMuts,
 		dripFlush:       dripState,
-	}))
+		bodyLen:         r.ContentLength,
+	}
+	if h.observed && r.ContentLength < 0 && r.Body != nil && r.Body != http.NoBody {
+		st.bodyCount = &countingBody{ReadCloser: r.Body}
+		r.Body = st.bodyCount
+	}
+	reqWithEval := r.WithContext(context.WithValue(upCtx, evalContextKey{}, st))
 	outW := &serverHeaderResponseWriter{
 		ResponseWriter: w,
 		serverHeader:   h.serverHeader,

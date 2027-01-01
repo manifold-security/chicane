@@ -58,7 +58,7 @@ func TestObserveResponse(t *testing.T) {
 	var mu sync.Mutex
 	var seen []string
 	u, _ := url.Parse(upstream.URL)
-	h, err := NewHandler(router, u, nil, Options{ObserveResponse: func(rc *processor.RequestContext, resp *http.Response) {
+	h, err := NewHandler(router, u, nil, Options{ObserveResponse: func(rc *processor.RequestContext, resp *http.Response, _ int64) {
 		mu.Lock()
 		defer mu.Unlock()
 		seen = append(seen, fmt.Sprintf("%s %s %d %s", rc.Headers["host"], rc.Path, resp.StatusCode, resp.Header.Get("Set-Cookie")))
@@ -112,4 +112,37 @@ func TestObserveResponse(t *testing.T) {
 	assert.Equal(t, "app.example.com /thing 418 sid=abc; HttpOnly", seen[0])
 	assert.Contains(t, seen[1], "/stream 200")
 	assert.Contains(t, seen[2], "/ws 101")
+}
+
+func TestObserveResponseBodyLength(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer upstream.Close()
+	pol := &processor.PolicySubset{Name: "observe-test", Hosts: []string{"127.0.0.1"}}
+	pol.Session.CookieName = "session_id"
+	pol.Session.HashSalt = "observe-test-salt-0123456789abcdef"
+	pol.Decoys = []processor.DecoySpec{{ID: "d", Type: "text_template", Paths: []string{"/.env"}, Body: "x"}}
+	require.NoError(t, pol.Validate())
+	router, err := processor.NewRouter([]*processor.PolicySubset{pol}, nil, processor.Options{Mode: processor.ModeObserve})
+	require.NoError(t, err)
+	defer func() { _ = router.Close() }()
+
+	got := make(chan int64, 1)
+	u, _ := url.Parse(upstream.URL)
+	h, err := NewHandler(router, u, nil, Options{ObserveResponse: func(_ *processor.RequestContext, _ *http.Response, n int64) { got <- n }})
+	require.NoError(t, err)
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	for _, size := range []int{100, 200 << 10} {
+		body := strings.Repeat("a", size)
+		for _, r := range []io.Reader{strings.NewReader(body), io.MultiReader(strings.NewReader(body))} {
+			resp, err := http.Post(srv.URL+"/api/things", "application/json", r)
+			require.NoError(t, err)
+			_ = resp.Body.Close()
+			assert.Equal(t, int64(size), <-got)
+		}
+	}
 }

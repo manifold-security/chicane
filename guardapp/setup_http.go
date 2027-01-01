@@ -160,10 +160,9 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-func (s *setupServer) observe(rc *processor.RequestContext, resp *http.Response) {
+func (s *setupServer) observe(rc *processor.RequestContext, resp *http.Response, reqLen int64) {
 	h := rc.Headers
 	ip := cmp.Or(rc.VerifiedClientIP, h["x-envoy-external-address"])
-	length, _ := strconv.ParseInt(h["content-length"], 10, 64)
 	respLen := resp.ContentLength
 	if respLen <= 0 {
 		respLen, _ = strconv.ParseInt(resp.Header.Get("Content-Length"), 10, 64)
@@ -179,7 +178,7 @@ func (s *setupServer) observe(rc *processor.RequestContext, resp *http.Response)
 		Authorization:  h["authorization"] != "",
 		APIKey:         h["x-api-key"] != "",
 		ReqContentType: h["content-type"],
-		ReqLength:      length,
+		ReqLength:      reqLen,
 		FromOwnPage:    fromOwnPage(h),
 		Status:         resp.StatusCode,
 		SetCookies:     resp.Header.Values("Set-Cookie"),
