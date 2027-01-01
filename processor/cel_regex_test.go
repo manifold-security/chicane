@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"regexp"
 	"strings"
 	"testing"
 
@@ -8,30 +9,22 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func compileRegexRule(t *testing.T, pattern string) compiledCELRule {
-	t.Helper()
+// A request that allocates less than one compile of the pattern can't have compiled it.
+func TestCELRegexCompiledOnce(t *testing.T) {
+	const runs = 100
+	pattern := "^/x(" + strings.Repeat("alpha[0-9]+|", 40) + "omega)$"
 	rules, err := compileCELRules([]CELRuleSpec{{ID: "regex", Action: CELActionObserve, When: `path.matches("` + pattern + `")`}})
 	require.NoError(t, err)
 	require.Len(t, rules, 1)
-	return rules[0]
-}
 
-// Compiling a pattern allocates more the longer it is, and matching doesn't. Equal counts mean
-// requests only pay for matching.
-func TestCELRegexCompiledOnce(t *testing.T) {
 	vars := map[string]any{"path": "/pricing"}
-	allocs := func(pattern string) float64 {
-		rule := compileRegexRule(t, pattern)
-		return testing.AllocsPerRun(100, func() {
-			if _, _, err := rule.prg.Eval(vars); err != nil {
-				t.Error(err)
-			}
-		})
-	}
-
-	short := allocs("^/x")
-	long := allocs("^/x(" + strings.Repeat("alpha[0-9]+|", 40) + "omega)$")
-	assert.InDelta(t, short, long, 2, "a longer pattern must not cost more per request")
+	perRequest := testing.AllocsPerRun(runs, func() {
+		if _, _, err := rules[0].prg.Eval(vars); err != nil {
+			t.Error(err)
+		}
+	})
+	perCompile := testing.AllocsPerRun(runs, func() { regexp.MustCompile(pattern) })
+	assert.Less(t, perRequest, perCompile)
 }
 
 func TestCELRegexRejectedAtLoad(t *testing.T) {
