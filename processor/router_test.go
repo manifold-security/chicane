@@ -1227,3 +1227,28 @@ func TestPhase2PrdObserveEntityGraph(t *testing.T) {
 	is.Nil(bodyBig.GetRequestBody().GetResponse().GetBodyMutation())
 	_ = stBig.CloseSend()
 }
+
+// Startup errors tell the operator which command to run, so they must name the shipped binary.
+func TestModeErrorsNameChicane(t *testing.T) {
+	pol := PolicySubset{
+		Name:  "hint-site",
+		Hosts: []string{"hint.example.com"},
+		Decoys: []DecoySpec{{
+			ID:          "env-trap",
+			Type:        "text_template",
+			Paths:       []string{"/.env"},
+			ContentType: "text/plain",
+			Body:        "SECRET={{canary_token}}\n",
+			ObserveOnly: new(true),
+			StatusCode:  new(http.StatusForbidden),
+		}},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "unit-test-hash-salt-32-chars-minimum-0123"
+
+	router, err := NewRouter([]*PolicySubset{&pol}, slog.New(slog.DiscardHandler), Options{Mode: ModeObserve})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = router.Close() })
+
+	require.ErrorContains(t, router.ValidateForwardAuthCompatibility(), "use chicane serve or chicane proxy")
+}

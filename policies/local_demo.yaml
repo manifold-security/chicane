@@ -1,5 +1,5 @@
 # yaml-language-server: $schema=./schema.json
-# Local Docker Compose demo policy for `task up` / `extproc proxy`.
+# Local Docker Compose demo policy for `task up` / `chicane proxy`.
 # Exercises JSON + form-urlencoded writes, fail-closed GraphQL mutation filtering,
 # edge-attested CDN form-proof minting, canary decoys, and the token-waster labyrinth.
 name: local-demo-app
