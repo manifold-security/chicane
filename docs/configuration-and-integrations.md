@@ -2,7 +2,7 @@
 
 Runtime settings and secrets come from environment variables. `chicane proxy` also takes flags, such as `--upstream` and `--mode`, that override them. Policies are YAML 1.2 files, validated against [`policies/schema.json`](../policies/schema.json) and [`policies/pack.schema.json`](../policies/pack.schema.json).
 
-For setup steps with Docker, systemd, NGINX, Traefik, Caddy, HAProxy, Envoy Gateway and Helm, see the [deployment guides](./deployment-guides.md).
+If you're new to Chicane, [Getting started](getting-started.md) explains a complete policy. For setup steps with Docker, systemd, NGINX, Traefik, Caddy, HAProxy, Envoy Gateway and Helm, see the [deployment guides](./deployment-guides.md).
 
 ---
 
@@ -173,7 +173,7 @@ rules:
     action: allow          # allow | observe | shadow | labyrinth | decoy
     decoy_id: sqli-bait    # required when action: decoy (text_template or json_template ID)
     actor_type: human      # optional: human | classic_script | ai_agent | unknown
-    quarantine: session    # optional, action: shadow only
+    quarantine: session    # optional: session | credential | phantom
     when: 'inCIDR(client_ip, "10.0.0.0/8")'
 ```
 
@@ -343,6 +343,21 @@ All of these are optional:
 | `dead_end_page`, `dead_end_status` (`200`, `410`, `429`, `503`, `504`) and `dead_end_message` | End the labyrinth at a page you choose |
 
 The slowdown and drip settings work only in the standalone proxy. Chicane skips them in Envoy gRPC `ext_proc` mode, so that they can't cause message timeouts.
+
+#### Fake site for flagged sessions (`phantom_origin`)
+
+`phantom_origin: { enabled: true, auto_on_taint: true }` keeps flagged sessions and credentials away from every real route on the same hostname. It works in `shadow` mode on a policy with a real upstream. [Getting started](getting-started.md#8-turn-on-phantom-mode-optional) walks through it.
+
+| Setting | What it does |
+| --- | --- |
+| `enabled` | Turns the feature on. Can't be combined with `decoy_vhost` |
+| `auto_on_taint` | Cuts off a caller after a confirmed decoy hit, canary replay or `intent_probe` disclosure. Rules with `quarantine: session` or `credential` then cut off too |
+| `auto_on_async_enforce` | Cuts off a cookie session that the async evaluator confirmed in enforce mode |
+| `ttl_seconds` (`60..86400`, default `1800`) | How long the cutoff lasts |
+| `site_name`, `landing_html` | The name and HTML of the page served on `/`, `/login`, `/signin`, `/portal` and `/dashboard` |
+| `rate_limit_status` (`429` or `503`), `retry_after_seconds`, `rate_limit_after_requests` | Answer with that status and a `Retry-After` header after the given number of responses |
+
+Without `auto_on_taint`, only rules with `quarantine: phantom`, `object_enumeration` with `action: phantom`, and the other opt-in triggers cut callers off. The cutoff is tied to `session.cookie_name` or `session.credential_header` and never to a bare IP address.
 
 #### Decoy subdomains (`decoy_vhost`)
 
