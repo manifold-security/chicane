@@ -18,5 +18,5 @@ Inspect live metrics and telemetry counters locally:
   curl -sS http://127.0.0.1:9090/_extproc/stats | jq .
 
 {{- if ne .Values.extproc.mode "observe" }}
-IMPORTANT: Modes "challenge" and "shadow" require a >=32-byte EXTPROC_HASH_SALT via `secret.existingSecret`, `secret.create=true`, or `externalSecret.enabled=true`.
+IMPORTANT: Every mode except "observe" requires a >=32-character EXTPROC_HASH_SALT via `secret.existingSecret`, `secret.create=true`, or `externalSecret.enabled=true`.
 {{- end }}

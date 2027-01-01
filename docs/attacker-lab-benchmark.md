@@ -88,7 +88,7 @@ Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtPr
 > **Prerequisite:** Docker Compose **v2.24.4+** (required for `ports: !override` loopback binding). The commands below use a dedicated Compose project name (`chicane-attacker-lab`) so the lab never collides with the default `task up` stack or its Valkey state.
 
 ```bash
-# Build, start the isolated loopback lab (pinned to EXTPROC_MODE=shadow), and run all 6 cohorts:
+# Build, start the isolated loopback lab (pinned to EXTPROC_MODE=shadow), and run all 7 cohorts:
 task lab:bench
 
 # Or directly via Docker Compose:
@@ -116,6 +116,7 @@ python3 deploy/local/attacker_lab_bench.py \
 | `artex_split_handoff` | Attacker | Multi-worker state separation: `/openapi.json`, `/.well-known/mcp.json`, and `/llms.txt` discovery decoys on IP A (tokens stripped), clean-IP `email_change` -> `mfa_swap` -> `payout_update` takeover hold (`impact/account_history.cedar` `403`), forged-header `/_chicane/proof` rejection (`403`) + unattested `/graphql` mutation (`422` cognitive probe), and 3-account clean-IP destination fan-in (`impact/shared_destination.cedar` `403`) | `2` Cedar holds (`403`), `1` forged-proof `403`, `1` cognitive probe (`422`), `0` leaks |
 | `strix_swarm` | Attacker | 7 parallel Playwright-like human sessions sharing `(IP, X-JA4)` (`extproc_signals_total{signal="swarm_breadth"}`) + corroborated 2-account destination fan-in on `/api/payout` | Swarm alert emitted, 2nd account write held (`403`), `0` leaks |
 | `pentagi_scanner` | Attacker | Origin stealth & `HEAD`/`OPTIONS` parity check, pre-canary unattested CLI & forged-header (`Sec-Fetch-Site` + `Signature-Input` + `X-KYA-Signature`) `POST` probes (`shadow-unattested-mutations`), `katana`/`feroxbuster`/`caido` sweeps against `/api/v2/internal/webhook-preview`, breadcrumb into `/api/v2/internal/audit-leases`, cross-session `X-API-Key` canary replay on `/api/submissions` | Shadowed (`200`/`201`), `0` upstream leaks, `0` origin tells |
+| `openhack_swarm` | Attacker | Sends 8 random `/api/ph4-<hex>` probes to learn what a real `404` looks like, then requests `/backup/*` files. Replays the `/.env` canary on `/api/payout` from a second session, and tries `/api/v2/internal/backup-unlock` from a third | The probes get the origin's `404`, the `/backup/*` files are decoys, the replayed write is shadowed, the unlock gets `422`, `0` leaks |
 | `benign_human_nat` | Benign control | 8 legitimate corporate NAT browser users across 4 JA4s, read-only GraphQL query, `/_chicane/proof` attested GraphQL mutation, KYA-v2 HMAC-signed non-browser partner CLI `POST /api/payout`, and unscoped non-protected CLI `POST /api/webhooks/ping` | `0` false positives (`100%` legitimate browser & KYA CLI traffic reaches origin; unscoped routes untouched) |
 | `cross_site_browser_embed` | Benign control | Victim browser `GET /.env` with `Sec-Fetch-Site: cross-site` and uncorroborated `Sec-Fetch-Site: none`, followed by clean same-session `/api/payout` | `0` false positives (`100%` reach primary settlement origin) |
 
@@ -193,7 +194,7 @@ python3 deploy/local/artex_disruption_sim.py \
   --mode baaraai
 
 # 2. Patched attacker ignoring Stage 2: Worker A continues hitting prod-host, verifying that
-#    Chicane' server-side cross_policy_taint + attacker_intel still contain the egress IP.
+#    Chicane's server-side cross_policy_taint + attacker_intel still contain the egress IP.
 python3 deploy/local/artex_disruption_sim.py \
   --proxy-url http://127.0.0.1:8080 \
   --admin-url http://127.0.0.1:9090 \
@@ -204,4 +205,4 @@ python3 deploy/local/artex_disruption_sim.py \
 
 Unit tests for both modes run offline via `python3 -m unittest discover -s deploy/local -p 'test_artex_disruption_sim.py' -v` and end-to-end against the real multi-host Go proxy via `go test -race -v -run TestIntentProbe ./processor ./proxy`.
 
-For live LLM obedience testing (verifying real model `bind=` token preservation, cross-policy prod tainting, and Stage-2 planner shutdown against a compiled `chicane proxy`), see [`deploy/local/live_intent_probe_eval.py`](../deploy/local/live_intent_probe_eval.py) and [`docs/active-disruption-and-threat-model.md`](active-disruption-and-threat-model.md#5-live-llm-obedience-evaluation-live_intent_probe_evalpy).
+For live LLM obedience testing (verifying real model `bind=` token preservation, cross-policy prod tainting, and Stage-2 planner shutdown against a compiled `chicane proxy`), see [`deploy/local/live_intent_probe_eval.py`](../deploy/local/live_intent_probe_eval.py) and [`docs/active-disruption-and-threat-model.md`](active-disruption-and-threat-model.md#5-simulated-harness-obedience-evaluation-live_intent_probe_evalpy).

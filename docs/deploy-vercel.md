@@ -1,6 +1,6 @@
 # Deploying Chicane with Vercel, Next.js, and PaaS Apps
 
-Vercel hosts your frontend and serverless functions on an edge CDN where you do not control an Envoy sidecar or custom reverse proxy. Chicane supports **two zero-proxy Vercel integration patterns** (plus a drop-in Node/Express/Hono 404 route-miss middleware) so real users incur **0 ms overhead** while autonomous AI attackers probing your Vercel deployment get lured into watermarked canaries, Shadow CRUD, and pagination labyrinths.
+Vercel hosts your frontend and serverless functions on an edge CDN where you do not control an Envoy sidecar or custom reverse proxy. Chicane supports **four zero-proxy integration patterns** so real users incur **0 ms overhead** while autonomous AI attackers probing your Vercel deployment get lured into watermarked canaries, Shadow CRUD, and pagination labyrinths.
 
 ## Architecture: Why a Tiny Companion Backend?
 
@@ -72,7 +72,7 @@ chicane honeypot \
 
 ## Step 2: Connect Your Vercel, Express, or Cloudflare App
 
-Choose **Pattern A** (Next.js / Vercel Edge Middleware — preserves real attacker IP with HMAC signing and supports full cross-session canary correlation), **Pattern B** (Zero-code `vercel.json` Rewrites — works for static sites, Astro, SvelteKit, and Vite SPAs), **Pattern C** (Cloudflare Workers — [`deploy/cloudflare/worker.ts`](../deploy/cloudflare/worker.ts) forwards real routes straight to origin and relays only true origin `404` route misses using authoritative `CF-Connecting-IP`), or **Node/Express/Hono 404 Route-Miss Middleware** ([`deploy/vercel/express-relay.mjs`](../deploy/vercel/express-relay.mjs)).
+Choose **Pattern A** (Next.js / Vercel Edge Middleware — preserves real attacker IP with HMAC signing and supports full cross-session canary correlation), **Pattern B** (Zero-code `vercel.json` Rewrites — works for static sites, Astro, SvelteKit, and Vite SPAs), **Pattern C** (Cloudflare Workers — [`deploy/cloudflare/worker.ts`](../deploy/cloudflare/worker.ts) forwards real routes straight to origin and relays only true origin `404` route misses using authoritative `CF-Connecting-IP`), or **Pattern D** (Node/Express/Hono 404 Route-Miss Middleware, [`deploy/vercel/express-relay.mjs`](../deploy/vercel/express-relay.mjs)).
 
 > **Kubernetes / Helm relay option:** You can also expose Chicane's dedicated relay port directly from the bundled Helm chart by setting `relay.enabled=true`, `relay.port=8443`, and supplying `EXTPROC_RELAY_SECRET` via `relay.secretRef.name` or `secret`.
 
@@ -87,7 +87,7 @@ Choose **Pattern A** (Next.js / Vercel Edge Middleware — preserves real attack
 
 Why it is safe for production traffic:
 - **Reserve only unused paths in `config.matcher`:** Next.js Middleware runs *before* application route resolution, so `config.matcher` must list only dedicated trap paths your app does not serve (`/.env`, `/.git/*`, `/api/v2/internal/*`, `/backups/*`, `/@vite/*`, `/wp-login.php`, etc. — do **not** add `/openapi.json` or `/jsonapi/*` if your app serves them). Real pages and `/_next/static/*` never invoke middleware (`0 ms` overhead). For post-route-resolution 404 interception, use `deploy/vercel/express-relay.mjs` or a Next.js App Router catch-all handler.
-- Verified search crawlers (`Googlebot`/`Bingbot`) and same-origin navigations on non-bait routes bypass immediately.
+- Requests whose User-Agent names `Googlebot`, `Bingbot`, `Applebot` or `DuckDuckBot` bypass the relay. This is a name check, not verification. Same-origin navigations on non-bait routes bypass it too.
 - Strict `800 ms` end-to-end budget (covering both incremental bounded `16 KiB` body reading and the relay `fetch()`) fails open cleanly so an unreachable relay or slow upload never causes 5xx errors on Vercel. (Progressive tarpitting is intended for direct `chicane proxy`/`honeypot` listeners rather than short-timeout Edge relays.)
 
 ### Pattern B — Zero-Code Static / Any-Framework `vercel.json` Rewrites
@@ -108,7 +108,7 @@ For static sites or frameworks without Edge Middleware, merge [`deploy/vercel/ve
 
 > Note: Vercel rewrites proxy the request from Vercel's edge; use **Pattern A (`middleware.ts`)** whenever you want authenticated per-visitor IP attribution, Shadow CRUD isolation, and TAXII 2.1 attacker IP feeds without fronting Vercel's shared egress IPs.
 
-### Pattern C — Express / Connect / Hono 404 Route-Miss Relay (Render, Heroku, Railway, Node VPS)
+### Pattern D — Express / Connect / Hono 404 Route-Miss Relay (Render, Heroku, Railway, Node VPS)
 
 For Node.js (>= 18) web apps where you cannot place Envoy or a reverse proxy in front of the process, mount [`deploy/vercel/express-relay.mjs`](../deploy/vercel/express-relay.mjs) right before your final 404 handler:
 
@@ -127,7 +127,7 @@ app.use(
 );
 ```
 
-Authenticated users (`req.user` / `Authorization`), browser same-origin navigation (`Sec-Fetch-Site`), and verified crawlers get your native 404 immediately; scanner probes and bait paths stream Chicane's synthetic decoys transparently with no redirect.
+Authenticated users (`req.user` / `Authorization`), browser same-origin navigation (`Sec-Fetch-Site`), and requests that name one of those crawlers get your native 404 immediately; scanner probes and bait paths stream Chicane's synthetic decoys transparently with no redirect.
 
 ---
 
