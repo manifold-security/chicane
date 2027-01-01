@@ -149,6 +149,70 @@ func TestStealthAuditDetectsDecodedJWTTellsAndPathTells(t *testing.T) {
 		}
 	}
 	assert.True(t, foundHidden, "expected hidden_deception_tell finding")
+
+	// A stateful_shadow_crud decoy mirroring a declared real-application route (protected_writes /
+	// tracked_actions) must not false-positive on the host app's own route name, whereas an
+	// undeclared trap path using the same keyword still triggers hidden_deception_tell.
+	shadowOriginPol := loadPolicyFromTempYAML(t, t.TempDir(), `
+name: shadow-origin-route-test
+hosts: [app.example.com]
+session:
+  cookie_name: sid
+  hash_salt: "0123456789abcdef0123456789abcdef"
+routing:
+  protected_writes:
+    - { method: POST, path: /api/forms/chicane, action: form_chicane }
+    - { method: POST, path: /api/forms/chicane/{id}, action: form_chicane_item }
+decoys:
+  - id: forms-shadow-crud
+    type: stateful_shadow_crud
+    paths: [/api/forms/chicane/, /api/forms/chicane/42]
+    write_methods: [POST]
+    confirmation_prefix: REQ-
+    success_status: 200
+`)
+	repClean, err := AuditPolicyStealth(shadowOriginPol, StealthAuditOptions{Host: "app.example.com", Salt: shadowOriginPol.Session.HashSalt})
+	require.NoError(t, err)
+	assert.True(t, repClean.PassesThreshold("high"), "declared origin route under stateful_shadow_crud must not trigger hidden_deception_tell: %+v", repClean.Findings)
+
+	undeclaredTrapPol := loadPolicyFromTempYAML(t, t.TempDir(), `
+name: undeclared-trap-route-test
+hosts: [app.example.com]
+session:
+  cookie_name: sid
+  hash_salt: "0123456789abcdef0123456789abcdef"
+decoys:
+  - id: trap-route
+    type: text_template
+    paths: [/api/forms/chicane]
+    content_type: text/plain
+    body: "ok"
+`)
+	repTrap, err := AuditPolicyStealth(undeclaredTrapPol, StealthAuditOptions{Host: "app.example.com", Salt: undeclaredTrapPol.Session.HashSalt})
+	require.NoError(t, err)
+	assert.False(t, repTrap.PassesThreshold("high"), "undeclared trap route with tell keyword must still fail stealth audit")
+
+	// Wildcard template /api/forms/{id} must not exempt a shadow path that injects a tell keyword in the wildcard slot.
+	wildcardTrapPol := loadPolicyFromTempYAML(t, t.TempDir(), `
+name: wildcard-trap-route-test
+hosts: [app.example.com]
+session:
+  cookie_name: sid
+  hash_salt: "0123456789abcdef0123456789abcdef"
+routing:
+  protected_writes:
+    - { method: POST, path: /api/forms/{id}, action: form_item }
+decoys:
+  - id: forms-shadow-crud
+    type: stateful_shadow_crud
+    paths: [/api/forms/chicane]
+    write_methods: [POST]
+    confirmation_prefix: REQ-
+    success_status: 200
+`)
+	repWildcard, err := AuditPolicyStealth(wildcardTrapPol, StealthAuditOptions{Host: "app.example.com", Salt: wildcardTrapPol.Session.HashSalt})
+	require.NoError(t, err)
+	assert.False(t, repWildcard.PassesThreshold("high"), "wildcard origin template must not exempt tell keyword injected in shadow path")
 }
 
 func TestPoCArithmeticEchoParamProbeAndPack(t *testing.T) {
