@@ -97,6 +97,9 @@ type RequestContext struct {
 	UploadSuspicious            bool
 	UploadObserveOnly           bool
 	UploadReason                string
+	UploadFlaggedBytes          []byte // extracted bytes of the flagged uploaded file part (never the MIME envelope)
+	UploadFlaggedFilename       string // sanitized filename of the flagged uploaded file part
+	UploadFlaggedIsFilePart     bool   // true when UploadFlaggedBytes came from a multipart file part
 	SSRFSuspicious              bool
 	SSRFObserveOnly             bool
 	SSRFScanTruncated           bool

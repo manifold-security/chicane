@@ -183,7 +183,7 @@ func (t *payloadCampaignTracker) recordSignal(sigKey, rule, clusterID, sourceKey
 			delete(ent.sources, k)
 		}
 	}
-	if len(ent.sources) < 64 {
+	if _, exists := ent.sources[sourceKey]; exists || len(ent.sources) < 64 {
 		ent.sources[sourceKey] = now
 	}
 	return PayloadClusterResult{
@@ -290,9 +290,10 @@ func (s *Server) observePayloadCluster(rc *RequestContext) {
 	ip := s.clientIPForContext(rc)
 	netScope := rc.ClientASN
 	if ip != "" {
+		exactIPHash := s.HashExactIPForDecision(ip)
 		ipHash := s.HashIPForDecision(ip)
 		if ipHash != "" {
-			if !s.payloadCampaign.IsSharedNATIP(ipHash, time.Now()) {
+			if exactIPHash == "" || !s.payloadCampaign.IsSharedNATIP(exactIPHash, time.Now()) {
 				sourceKey = ipHash
 			}
 			if netScope == "" {
@@ -300,7 +301,20 @@ func (s *Server) observePayloadCluster(rc *RequestContext) {
 			}
 		}
 	}
-	res, ok := s.payloadCampaign.ObserveRequest(rc.Method, rc.RawPath, rc.RawBody, sourceKey, netScope, time.Now())
+	// Only correlate normalized exploit templates on requests that already carry an independent
+	// probe/deception/anomaly signal so benign API traffic with numeric IDs or UUIDs never clusters.
+	suspiciousForTemplate := rc.CanaryTripped ||
+		rc.ReconConfirmed ||
+		rc.DeceptionResponse ||
+		rc.UploadSuspicious ||
+		rc.SSRFSuspicious ||
+		rc.WireUAMismatch != "" ||
+		rc.HasEnforcedCanaryIPTaint()
+	tplScope := ""
+	if suspiciousForTemplate {
+		tplScope = netScope
+	}
+	res, ok := s.payloadCampaign.ObserveRequest(rc.Method, rc.RawPath, rc.RawBody, sourceKey, tplScope, time.Now())
 	if !ok {
 		return
 	}

@@ -989,10 +989,18 @@
               "not": {
                 "anyOf": [
                   { "required": ["status_code"] },
-                  { "required": ["observe_only"] },
-                  { "required": ["read_only"] }
+                  { "required": ["observe_only"] }
                 ]
               }
+            }
+          },
+          {
+            "if": {
+              "properties": { "type": { "not": { "enum": ["text_template", "json_template", "bulk_export"] } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["read_only"] }
             }
           },
           {

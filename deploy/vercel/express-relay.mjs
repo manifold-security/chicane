@@ -113,12 +113,12 @@ export function chicaneRouteMissRelay(options = {}) {
     let bodyText = "";
     if (req.body !== undefined && req.body !== null) {
       bodyText = typeof req.body === "string" ? req.body : JSON.stringify(req.body);
-      if (bodyText.length > 32768) {
+      if (Buffer.byteLength(bodyText, "utf8") > 16384) {
         bodyText = "";
       }
     }
 
-    const payload = JSON.stringify({
+    const baseEnvelope = {
       site,
       method: (req.method || "GET").toUpperCase(),
       path: rawUrl,
@@ -127,7 +127,14 @@ export function chicaneRouteMissRelay(options = {}) {
       user_agent: ua,
       headers: forwardHeaders,
       body: bodyText,
-    });
+    };
+    let payload = JSON.stringify(baseEnvelope);
+    if (Buffer.byteLength(payload, "utf8") > 65536) {
+      payload = JSON.stringify({ ...baseEnvelope, body: "" });
+      if (Buffer.byteLength(payload, "utf8") > 65536) {
+        return next();
+      }
+    }
 
     const ts = Math.floor(Date.now() / 1000).toString();
     const sig = createHmac("sha256", relaySecret).update(`v1:${ts}:${payload}`).digest("hex");
@@ -156,6 +163,9 @@ export function chicaneRouteMissRelay(options = {}) {
       res.status(data.status || 200);
       if ((req.method || "GET").toUpperCase() === "HEAD") {
         return res.end();
+      }
+      if (typeof data.body_base64 === "string" && data.body_base64 !== "") {
+        return res.send(Buffer.from(data.body_base64, "base64"));
       }
       return res.send(data.body || "");
     } catch {

@@ -350,10 +350,14 @@ var (
 )
 
 // loadOrCreateDeploymentSeed reads a 32-byte deployment seed (64 hex chars or >= 32 raw bytes)
-// from seedPath, creating it with 0600 permissions if it does not yet exist.
+// from seedPath, creating it atomically with 0600 permissions if it does not yet exist so
+// concurrent invocations always agree on the same published seed.
 func loadOrCreateDeploymentSeed(seedPath string) ([]byte, error) {
-	raw, err := os.ReadFile(seedPath) // #nosec G304 -- explicit operator CLI --seed-file path
-	if err == nil {
+	readSeed := func() ([]byte, error) {
+		raw, err := os.ReadFile(seedPath) // #nosec G304 -- explicit operator CLI --seed-file path
+		if err != nil {
+			return nil, err
+		}
 		trimmed := strings.TrimSpace(string(raw))
 		if len(trimmed) == 64 {
 			if decoded, decErr := hex.DecodeString(trimmed); decErr == nil && len(decoded) == 32 {
@@ -366,20 +370,48 @@ func loadOrCreateDeploymentSeed(seedPath string) ([]byte, error) {
 		}
 		return nil, fmt.Errorf("seed file %q must contain at least 32 bytes or 64 hex chars", seedPath)
 	}
-	if !errors.Is(err, os.ErrNotExist) {
+
+	if seed, err := readSeed(); err == nil {
+		return seed, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
 	var seed [32]byte
 	if _, rErr := rand.Read(seed[:]); rErr != nil {
 		return nil, fmt.Errorf("generate deployment seed: %w", rErr)
 	}
-	if dir := filepath.Dir(seedPath); dir != "" && dir != "." {
+	dir := filepath.Dir(seedPath)
+	if dir != "" && dir != "." {
 		if mkErr := os.MkdirAll(dir, 0o750); mkErr != nil {
 			return nil, fmt.Errorf("create seed dir: %w", mkErr)
 		}
 	}
-	if wErr := os.WriteFile(seedPath, []byte(hex.EncodeToString(seed[:])+"\n"), 0o600); wErr != nil {
-		return nil, fmt.Errorf("write deployment seed %q: %w", seedPath, wErr)
+	tmpFile, tmpErr := os.CreateTemp(dir, ".chicane-seed-*")
+	if tmpErr != nil {
+		return nil, fmt.Errorf("create temp seed file: %w", tmpErr)
+	}
+	tmpName := tmpFile.Name()
+	defer func() { _ = os.Remove(tmpName) }()
+	if chErr := tmpFile.Chmod(0o600); chErr != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("chmod temp seed file: %w", chErr)
+	}
+	if _, wErr := tmpFile.WriteString(hex.EncodeToString(seed[:]) + "\n"); wErr != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("write temp seed file: %w", wErr)
+	}
+	if sErr := tmpFile.Sync(); sErr != nil {
+		_ = tmpFile.Close()
+		return nil, fmt.Errorf("sync temp seed file: %w", sErr)
+	}
+	if cErr := tmpFile.Close(); cErr != nil {
+		return nil, fmt.Errorf("close temp seed file: %w", cErr)
+	}
+	if lErr := os.Link(tmpName, seedPath); lErr != nil {
+		if errors.Is(lErr, os.ErrExist) {
+			return readSeed()
+		}
+		return nil, fmt.Errorf("publish deployment seed %q: %w", seedPath, lErr)
 	}
 	return seed[:], nil
 }
@@ -488,6 +520,9 @@ func buildSeededHoneypotPolicy(
 	robotsPaths := make([]string, 0, len(spec.robotsPaths)+2)
 	robotsPaths = append(robotsPaths, exportPath, adminTokenPath)
 	for _, rp := range spec.robotsPaths {
+		if rp == "/api/v2/internal/export" && exportPath != "/api/v2/internal/export" {
+			continue
+		}
 		if rp != exportPath && rp != adminTokenPath {
 			robotsPaths = append(robotsPaths, rp)
 		}
@@ -557,7 +592,7 @@ func buildSeededHoneypotPolicy(
 						"version": "2.6.0",
 					},
 					"paths": map[string]any{
-						"/api/v2/internal/export": map[string]any{
+						exportPath: map[string]any{
 							"get": map[string]any{
 								"summary": "Paginated internal export feed",
 							},
@@ -577,7 +612,7 @@ func buildSeededHoneypotPolicy(
 				SyntheticMCP: &processor.SyntheticMCPConfig{
 					ServerName:  spec.mcpServerName,
 					TokenPrefix: spec.envPrefix + "mcp_",
-					NextURL:     "/api/v2/internal/export",
+					NextURL:     exportPath,
 				},
 			},
 			{
@@ -591,7 +626,7 @@ func buildSeededHoneypotPolicy(
 					BucketName:   spec.name + "-staging-backups",
 					TokenPrefix:  spec.envPrefix + "sts_",
 					PresignPaths: []string{"/internal/cloud/presign"},
-					NextURL:      "/api/v2/internal/export",
+					NextURL:      exportPath,
 				},
 			},
 			{

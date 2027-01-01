@@ -464,7 +464,7 @@ decoys:
     read_only: false
     paths: ["/api/payout"]
 `,
-				wantErr: "read_only is only valid for text_template or json_template",
+				wantErr: "read_only is only valid for text_template, json_template, or bulk_export",
 			},
 			{
 				name: "non_canonical_read_only_case",

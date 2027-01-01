@@ -58,11 +58,22 @@ func (c *honeypotCmd) Run(opts *Options) error {
 		if !pol.DecoyVHost.Enabled {
 			return fmt.Errorf("policy %q must enable decoy_vhost.enabled: true for standalone honeypot mode", pol.Name)
 		}
+		derivedExport := "not configured"
+		derivedAdmin := "not configured"
+		for _, d := range pol.Decoys {
+			if derivedExport == "not configured" && d.Type == "paginated_labyrinth" && len(d.Paths) > 0 {
+				derivedExport = d.Paths[0]
+			}
+			if derivedAdmin == "not configured" && d.Type == "synthetic_auth_trap" && len(d.Paths) > 0 {
+				derivedAdmin = d.Paths[0]
+			}
+		}
 		ident = honeypotIdentity{
 			Brand:      cmp.Or(pol.DecoyVHost.SiteName, pol.Name),
 			Domain:     firstPolicyHost(pol),
 			Persona:    "custom",
-			ExportPath: "/api/v2/internal/export",
+			ExportPath: derivedExport,
+			AdminPath:  derivedAdmin,
 		}
 	} else {
 		var seedBytes []byte

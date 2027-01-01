@@ -1415,7 +1415,7 @@ func FormatAttackerIntelWithIOCs(snap AttackerIntelSnapshot, payloadIOCs []Paylo
 					continue
 				}
 				seenIOC["url:"+u] = struct{}{}
-				escaped := strings.ReplaceAll(u, "'", `\'`)
+				escaped := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(u)
 				objects = append(objects, map[string]any{
 					"type":            "indicator",
 					"spec_version":    "2.1",

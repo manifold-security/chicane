@@ -62,7 +62,6 @@ chicane honeypot \
   --domain myapp.vercel.app \
   --persona saas \
   --seed-file /etc/chicane/deploy.seed \
-  --progressive-tarpit \
   --listen 127.0.0.1:8080 \
   --admin 127.0.0.1:9090 \
   --relay-addr 127.0.0.1:8443 \
@@ -85,9 +84,9 @@ Choose **Pattern A** (Next.js / Vercel Edge Middleware — preserves real attack
 3. Deploy to Vercel (`vercel --prod` or push to Git).
 
 Why it is safe for production traffic:
-- `export const config = { matcher: [...] }` restricts Edge execution strictly to known deception/lure paths (`/.env`, `/.git/*`, `/openapi.json`, `/api/v2/internal/*`, `/backups/*`, `/@vite/*`, etc.). Real pages and `/_next/static/*` never invoke middleware (`0 ms` overhead).
+- **Reserve only unused paths in `config.matcher`:** Next.js Middleware runs *before* application route resolution, so `config.matcher` must list only dedicated trap paths your app does not serve (`/.env`, `/.git/*`, `/api/v2/internal/*`, `/backups/*`, `/@vite/*`, `/wp-login.php`, etc. — do **not** add `/openapi.json` or `/jsonapi/*` if your app serves them). Real pages and `/_next/static/*` never invoke middleware (`0 ms` overhead). For post-route-resolution 404 interception, use `deploy/vercel/express-relay.mjs` or a Next.js App Router catch-all handler.
 - Verified search crawlers (`Googlebot`/`Bingbot`) and same-origin navigations on non-bait routes bypass immediately.
-- Strict `800 ms` timeout fails open cleanly so an unreachable relay never causes 5xx errors on Vercel.
+- Strict `800 ms` end-to-end budget (covering both incremental bounded `16 KiB` body reading and the relay `fetch()`) fails open cleanly so an unreachable relay or slow upload never causes 5xx errors on Vercel. (Progressive tarpitting is intended for direct `chicane proxy`/`honeypot` listeners rather than short-timeout Edge relays.)
 
 ### Pattern B — Zero-Code Static / Any-Framework `vercel.json` Rewrites
 

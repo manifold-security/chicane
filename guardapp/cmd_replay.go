@@ -1,6 +1,7 @@
 package guardapp
 
 import (
+	"bytes"
 	"cmp"
 	"encoding/json"
 	"errors"
@@ -85,7 +86,9 @@ func (c *replayCmd) Run(opts *Options) error {
 		return fmt.Errorf("read replay scenario %q: %w", c.Scenario, err)
 	}
 	var sc replayScenario
-	if err := yaml.Unmarshal(rawScenario, &sc); err != nil {
+	dec := yaml.NewDecoder(bytes.NewReader(rawScenario))
+	dec.KnownFields(true)
+	if err := dec.Decode(&sc); err != nil {
 		return fmt.Errorf("parse replay scenario %q: %w", c.Scenario, err)
 	}
 	if len(sc.Steps) == 0 {
@@ -104,16 +107,7 @@ func (c *replayCmd) Run(opts *Options) error {
 		return err
 	}
 	if err := processor.ApplyEnvSecretsWithOptions(pol, mode, slog.New(slog.DiscardHandler), processor.SecretOptions{AllowEphemeralSecrets: true}); err != nil {
-		// Offline in-memory replay never handles production traffic; disable edge-attestation
-		// header enforcement if EXTPROC_CDN_ATTESTATION_SECRET is unset in the CI runner.
-		if strings.Contains(err.Error(), "EXTPROC_CDN_ATTESTATION_SECRET") && pol.Session.CDNFormProof.AttestationHeader != "" {
-			pol.Session.CDNFormProof.AttestationHeader = ""
-			if retryErr := processor.ApplyEnvSecretsWithOptions(pol, mode, slog.New(slog.DiscardHandler), processor.SecretOptions{AllowEphemeralSecrets: true}); retryErr != nil {
-				return fmt.Errorf("init replay secrets: %w", retryErr)
-			}
-		} else {
-			return fmt.Errorf("init replay secrets: %w", err)
-		}
+		return fmt.Errorf("init replay secrets: %w", err)
 	}
 
 	rep, err := runInMemoryReplay(pol, mode, sc)
@@ -214,6 +208,7 @@ func runInMemoryReplay(pol *processor.PolicySubset, mode processor.Mode, sc repl
 			respBody = string(dec.Immediate.Body)
 		}
 
+		var errs []string
 		for capKey, pattern := range step.Capture {
 			re, reErr := regexp.Compile(pattern)
 			if reErr != nil {
@@ -223,6 +218,9 @@ func runInMemoryReplay(pol *processor.PolicySubset, mode processor.Mode, sc repl
 				captures[capKey] = m[1]
 			} else if len(m) == 1 {
 				captures[capKey] = m[0]
+			} else {
+				delete(captures, capKey)
+				errs = append(errs, fmt.Sprintf("capture %q did not match response body", capKey))
 			}
 		}
 
@@ -238,7 +236,6 @@ func runInMemoryReplay(pol *processor.PolicySubset, mode processor.Mode, sc repl
 			}
 		}
 
-		var errs []string
 		if wantAct := strings.ToLower(strings.TrimSpace(step.Expect.Action)); wantAct != "" && actStr != wantAct {
 			errs = append(errs, fmt.Sprintf("want action %q got %q", wantAct, actStr))
 		}

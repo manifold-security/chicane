@@ -650,8 +650,9 @@ func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, req
 		srv.WaitTimeoutProbeDelay(ctx, imm.TimeoutProbeDelay)
 	} else if srv != nil && imm.DeceptionDelay > 0 {
 		totalWait := imm.DeceptionDelay + imm.DripMaxDuration
-		if totalWait > time.Second {
-			const delayWriteHeadroom = 5 * time.Second
+		const defaultWriteBudget = 60 * time.Second
+		const delayWriteHeadroom = 5 * time.Second
+		if totalWait+delayWriteHeadroom > defaultWriteBudget {
 			rc := http.NewResponseController(w)
 			if err := rc.SetWriteDeadline(time.Now().Add(totalWait + delayWriteHeadroom)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 				h.logger.Debug("standalone proxy set deception delay write deadline failed", "err", err)

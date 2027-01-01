@@ -126,8 +126,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	attestedJA4 := s.attestedSwarmJA4(rc)
 	if attestedJA4 != "" && s.payloadCampaign != nil {
 		if cIP := s.clientIPForContext(rc); cIP != "" {
-			if ipH := s.HashIPForDecision(cIP); ipH != "" {
-				s.payloadCampaign.RecordIPJA4(ipH, s.HashJA4ForDecision(attestedJA4), time.Now())
+			if exactIPHash := s.HashExactIPForDecision(cIP); exactIPHash != "" {
+				s.payloadCampaign.RecordIPJA4(exactIPHash, s.HashJA4ForDecision(attestedJA4), time.Now())
 			}
 		}
 	}
@@ -849,7 +849,10 @@ func (s *Server) sessionHashFromCookieOrIP(hdrs map[string]string, resolvedIP st
 
 func (s *Server) sessionHashForContext(rc *RequestContext) (string, bool) {
 	if rc != nil && rc.RelaySessionKey != "" {
-		return s.hmacTag("sess:relay", rc.RelaySessionKey), true
+		// Isolate relayed sessions in their own HMAC domain ("sess:relay"), but leave
+		// SessionCookieBound false because site+IP relay keys are not per-visitor cookies
+		// and must not qualify for cookie-only NAT-sensitive enforcement.
+		return s.hmacTag("sess:relay", rc.RelaySessionKey), false
 	}
 	return s.sessionHashFromCookieOrIP(rc.Headers, rc.ClientIP, rc.ClientIPResolved)
 }

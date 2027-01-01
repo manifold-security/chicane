@@ -424,6 +424,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.UploadSuspicious = false
 	rc.UploadObserveOnly = false
 	rc.UploadReason = ""
+	rc.UploadFlaggedBytes = nil
+	rc.UploadFlaggedFilename = ""
+	rc.UploadFlaggedIsFilePart = false
 	priorHeaderSSRF := rc.ssrfHeaderRecorded && rc.SSRFSuspicious
 	rc.ssrfBodyDetected = false
 	rc.SSRFScanTruncated = false
@@ -449,6 +452,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 			rc.UploadFilenames = up.filenames
 			rc.UploadSuspicious = up.suspicious
 			rc.UploadReason = up.reason
+			rc.UploadFlaggedBytes = up.flaggedBytes
+			rc.UploadFlaggedFilename = up.flaggedFilename
+			rc.UploadFlaggedIsFilePart = up.isFilePart
 		}
 		if !rc.UploadSuspicious && rc.BodyParsed && len(rc.BodyMap) > 0 && isStructuredUploadContentType(rc.Headers["content-type"], rc.BodyFormat) {
 			if up := inspectStructuredUpload(rc.BodyMap); len(up.filenames) > 0 || up.suspicious {

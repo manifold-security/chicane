@@ -384,6 +384,9 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 
 func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuerSession, originPath string) {
 	ev.Seq = t.seq.Add(1)
+	evStage := killChainStageForLiveEvent(ev)
+	ev.Stage = evStage
+	ev.StageLabel = killChainStageLabel(evStage)
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -416,9 +419,6 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		}
 		t.sessions[sessKey] = rec
 	}
-	evStage := killChainStageForLiveEvent(ev)
-	ev.Stage = evStage
-	ev.StageLabel = killChainStageLabel(evStage)
 	if evStage > rec.summary.Stage {
 		rec.summary.Stage = evStage
 		rec.summary.StageLabel = killChainStageLabel(evStage)

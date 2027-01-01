@@ -1214,15 +1214,15 @@ func (p *PolicySubset) Validate() error {
 			}
 		}
 		if d.ReadOnly != nil {
-			if d.Type != "text_template" && d.Type != "json_template" {
-				return fmt.Errorf("decoys[%d] (%q) read_only is only valid for text_template or json_template decoys", i, d.ID)
+			if d.Type != "text_template" && d.Type != "json_template" && d.Type != "bulk_export" {
+				return fmt.Errorf("decoys[%d] (%q) read_only is only valid for text_template, json_template, or bulk_export decoys", i, d.ID)
 			}
 			if *d.ReadOnly && d.StatusCode != nil && (*d.StatusCode == http.StatusNotFound || *d.StatusCode == http.StatusMethodNotAllowed) {
 				return fmt.Errorf("decoys[%d] (%q) read_only cannot be combined with status_code %d", i, d.ID, *d.StatusCode)
 			}
 		}
-		if d.CaseInsensitive != nil && d.Type != "text_template" && d.Type != "json_template" {
-			return fmt.Errorf("decoys[%d] (%q) case_insensitive is only valid for text_template or json_template decoys", i, d.ID)
+		if d.CaseInsensitive != nil && d.Type != "text_template" && d.Type != "json_template" && d.Type != "bulk_export" {
+			return fmt.Errorf("decoys[%d] (%q) case_insensitive is only valid for text_template, json_template, or bulk_export decoys", i, d.ID)
 		}
 		if err := d.validateParamProbe(); err != nil {
 			return fmt.Errorf("decoys[%d] (%q) %w", i, d.ID, err)

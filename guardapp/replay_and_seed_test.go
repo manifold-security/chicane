@@ -14,6 +14,7 @@ import (
 )
 
 func TestReplayCLIExecutesDeclarativeScenarioInMemory(t *testing.T) {
+	t.Setenv("EXTPROC_CDN_ATTESTATION_SECRET", "test-replay-cdn-attestation-secret-0123456789")
 	var out bytes.Buffer
 	err := Run(
 		[]string{"replay", "--policy", "../policies/local_demo.yaml", "--json", "../testdata/replay/local_demo_chain.yaml"},

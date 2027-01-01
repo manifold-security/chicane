@@ -472,21 +472,41 @@ func sanitizeExtractedCallbackURL(rawU, personaDomain string) (string, bool) {
 	if addr, ipErr := netip.ParseAddr(host); ipErr == nil && !isPublicRoutableAddr(addr) {
 		return "", false
 	}
-	// Strip userinfo, query, and fragment so attacker-read secrets never leak into threat feeds.
-	clean := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
-	if u.Path != "" && u.Path != "/" {
-		clean += u.Path
+	// Strip userinfo, query, and fragment while preserving percent-encoding in the URL path
+	// so encoded delimiters (%3F, %23, %5C) never become raw delimiters in telemetry or STIX.
+	u.Scheme = strings.ToLower(u.Scheme)
+	u.Host = strings.ToLower(u.Host)
+	u.User = nil
+	u.RawQuery = ""
+	u.ForceQuery = false
+	u.Fragment = ""
+	u.RawFragment = ""
+	if u.Path == "/" && u.RawPath == "" {
+		u.Path = ""
 	}
-	return clean, true
+	return u.String(), true
 }
 
 func isPublicRoutableAddr(addr netip.Addr) bool {
-	if !addr.IsValid() || addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
+	if !addr.IsValid() {
+		return false
+	}
+	addr = addr.WithZone("").Unmap()
+	if addr.IsLoopback() || addr.IsPrivate() || addr.IsLinkLocalUnicast() ||
 		addr.IsLinkLocalMulticast() || addr.IsMulticast() || addr.IsUnspecified() {
 		return false
 	}
-	// Exclude CGNAT 100.64.0.0/10 and IETF documentation prefixes (RFC 5737 / RFC 3849).
-	for _, pfx := range []string{"100.64.0.0/10", "192.0.2.0/24", "198.51.100.0/24", "203.0.113.0/24", "2001:db8::/32"} {
+	// Exclude CGNAT, "this network", benchmarking, IETF documentation, and reserved IPv4/IPv6 ranges.
+	for _, pfx := range []string{
+		"0.0.0.0/8",
+		"100.64.0.0/10",
+		"192.0.2.0/24",
+		"198.18.0.0/15",
+		"198.51.100.0/24",
+		"203.0.113.0/24",
+		"240.0.0.0/4",
+		"2001:db8::/32",
+	} {
 		if p, err := netip.ParsePrefix(pfx); err == nil && p.Contains(addr) {
 			return false
 		}

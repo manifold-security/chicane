@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"crypto/hmac"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -19,6 +20,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/manifold-security/chicane/internal/secretfile"
 	"github.com/manifold-security/chicane/processor"
@@ -48,10 +50,11 @@ type relayRequest struct {
 }
 
 type relayResponse struct {
-	Result  string            `json:"result"`
-	Status  int               `json:"status,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
-	Body    string            `json:"body,omitempty"`
+	Result     string            `json:"result"`
+	Status     int               `json:"status,omitempty"`
+	Headers    map[string]string `json:"headers,omitempty"`
+	Body       string            `json:"body,omitempty"`
+	BodyBase64 string            `json:"body_base64,omitempty"`
 }
 
 type relayConfig struct {
@@ -229,12 +232,17 @@ func newRelayHandler(router *processor.Router, cfg relayConfig, logger *slog.Log
 			}
 			w.Header().Set(relayResultHeader, "hit")
 			w.WriteHeader(http.StatusOK)
-			if err := json.NewEncoder(w).Encode(relayResponse{
+			outResp := relayResponse{
 				Result:  "hit",
 				Status:  cmp.Or(decRes.Immediate.StatusCode, http.StatusOK),
 				Headers: outHdrs,
-				Body:    string(decRes.Immediate.Body),
-			}); err != nil {
+			}
+			if utf8.Valid(decRes.Immediate.Body) {
+				outResp.Body = string(decRes.Immediate.Body)
+			} else {
+				outResp.BodyBase64 = base64.StdEncoding.EncodeToString(decRes.Immediate.Body)
+			}
+			if err := json.NewEncoder(w).Encode(outResp); err != nil {
 				logger.Warn("write relay hit response failed", "err", err)
 			}
 			return
