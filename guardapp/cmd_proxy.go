@@ -26,6 +26,8 @@ type proxyCmd struct {
 	ServerHeader     string `name:"server-header" help:"Uniform Server header applied to proxied and decoy responses (overrides PROXY_SERVER_HEADER)."`
 	EphemeralSecrets bool   `name:"ephemeral-secrets" help:"Generate an ephemeral single-node EXTPROC_HASH_SALT when unset (for local evaluation only)."`
 	UINoAuth         bool   `name:"ui-no-auth" help:"Allow unauthenticated /_extproc/activity on loopback-only admin listeners when EXTPROC_ADMIN_TOKEN is unset."`
+	Setup            bool   `name:"setup" help:"Learn the app from observed traffic and propose a policy at /ui/setup. Observe mode with the built-in starter policy only. Keeps route paths in memory."`
+	SetupOut         string `name:"setup-out" help:"File that approving the proposed policy writes (.yaml or .yml). Without it, approval offers a download."`
 }
 
 func (c *proxyCmd) Run(opts *Options) error {
@@ -59,16 +61,20 @@ func (c *proxyCmd) Run(opts *Options) error {
 	}
 
 	logger := observability.SetupLogging(cfg.LogLevel, cfg.LogFormat)
+	setup, err := newSetupConfig(c.Setup, c.SetupOut, &cfg, &eff)
+	if err != nil {
+		return err
+	}
 	err = runProxyWithSecrets(&cfg, logger, eff, processor.SecretOptions{
 		AllowEphemeralSecrets: c.EphemeralSecrets,
-	}, c.UINoAuth, c.RelayAddr)
+	}, c.UINoAuth, c.RelayAddr, setup)
 	if err != nil {
 		logger.Error("extproc proxy exited with error", "err", err)
 	}
 	return err
 }
 
-func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, secretOpts processor.SecretOptions, uiNoAuth bool, relayAddr string) error {
+func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, secretOpts processor.SecretOptions, uiNoAuth bool, relayAddr string, setup *setupConfig) error {
 	rawUpstream := strings.TrimSpace(cfg.ProxyUpstreamURL)
 	if rawUpstream == "" {
 		return errors.New("PROXY_UPSTREAM_URL (or --upstream) is required in proxy mode")
@@ -95,10 +101,21 @@ func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, 
 		}
 	}()
 
+	var setupSrv *setupServer
+	var observe func(*processor.RequestContext, *http.Response)
+	if setup != nil {
+		setupSrv, err = newSetupServer(setup, cfg, upstream, opts.withDefaults().BinaryName, uiNoAuth, relayAddr, logger)
+		if err != nil {
+			return err
+		}
+		observe = setupSrv.observe
+	}
+
 	handler, err := proxy.NewHandler(router, upstream, logger, proxy.Options{
-		PreserveHost: cfg.ProxyPreserveHost,
-		TrustedProxy: cfg.ProxyTrustedProxy,
-		ServerHeader: cfg.ProxyServerHeader,
+		PreserveHost:    cfg.ProxyPreserveHost,
+		TrustedProxy:    cfg.ProxyTrustedProxy,
+		ServerHeader:    cfg.ProxyServerHeader,
+		ObserveResponse: observe,
 	})
 	if err != nil {
 		return fmt.Errorf("init standalone proxy handler: %w", err)
@@ -130,6 +147,7 @@ func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, 
 		adminServerOptions{
 			AllowUnauthLoopbackActivity: uiNoAuth,
 			RelayAddr:                   relayAddr,
+			Setup:                       setupSrv,
 			OnAdminBound: func(addr string) {
 				boundAdminAddr = addr
 			},
@@ -151,6 +169,9 @@ func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, 
 				"evaluator_provider", cfg.EvaluatorProvider,
 				"evaluator_mode", cfg.EvaluatorMode,
 			)
+			if setupSrv != nil {
+				logger.Info("guided setup is learning from traffic", "setup_ui", formatLoopbackURL(boundAdminAddr)+"/ui/setup")
+			}
 			if err := proxySrv.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				return fmt.Errorf("serve proxy http: %w", err)
 			}

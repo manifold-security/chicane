@@ -169,6 +169,9 @@ type Options struct {
 	// responses and synthetic deception responses so scanners cannot partition real origin vs.
 	// proxy-generated responses by Server banner presence or value.
 	ServerHeader string
+	// ObserveResponse, when set, sees each upstream response before the processor changes
+	// it. It must not retain rc or resp, modify them, or read the body.
+	ObserveResponse func(rc *processor.RequestContext, resp *http.Response)
 }
 
 // Handler is a standalone HTTP reverse proxy that runs the full processor.Router security pipeline
@@ -308,6 +311,9 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 		ModifyResponse: func(resp *http.Response) error {
 			if resp.Request != nil {
 				if st, ok := resp.Request.Context().Value(evalContextKey{}).(evalState); ok && st.srv != nil && st.rc != nil {
+					if cfg.ObserveResponse != nil {
+						cfg.ObserveResponse(st.rc, resp)
+					}
 					if vals := resp.Header.Values(processor.MutationCommittedHeader); len(vals) > 0 {
 						if slices.ContainsFunc(vals, processor.IsMutationStagedHeaderValue) {
 							st.rc.UpstreamMutationStaged = true

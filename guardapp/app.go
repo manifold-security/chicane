@@ -48,6 +48,10 @@ type Options struct {
 	OnAsyncVerdict             func(ctx context.Context, snap processor.ClusterSnapshot, v processor.EvaluatorVerdict, enf bool)
 	IPClassifiers              []processor.IPClassifier
 	NewIPClassifiers           func(cfg *config.Config, logger *slog.Logger) ([]processor.IPClassifier, error)
+
+	// preferFallbackPolicy makes guided setup use the starter policy even when the
+	// bundled demo policy exists on disk.
+	preferFallbackPolicy bool
 }
 
 func (o Options) withDefaults() Options {
@@ -234,7 +238,7 @@ func initRouterWithOptions(
 		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
 			return nil, "", fmt.Errorf("stat default policy %q: %w", defaultPath, statErr)
 		}
-		if errors.Is(statErr, os.ErrNotExist) {
+		if errors.Is(statErr, os.ErrNotExist) || opts.preferFallbackPolicy {
 			if mode != processor.ModeObserve && !secretOpts.AllowEphemeralSecrets {
 				return nil, "", fmt.Errorf("default policy %q not found; pass --policy / POLICY_PATH explicitly in %s mode (or use observe mode for the built-in starter policy)", defaultPath, mode)
 			}

@@ -59,6 +59,8 @@ type adminServerOptions struct {
 	// RelayAddr optionally binds a dedicated HTTP listener that serves ONLY POST /_extproc/relay
 	// and GET /healthz (never /metrics, /ui, /_extproc/intel, or /taxii2/) for Vercel/PaaS relays.
 	RelayAddr string
+	// Setup, when non-nil, serves the guided setup page and its endpoints.
+	Setup *setupServer
 }
 
 func isLoopbackListenerAddr(addr net.Addr) bool {
@@ -194,6 +196,10 @@ func newAdminAndHealthServersWithOptions(
 	}
 	allowUnauthLoopbackActivity := adminOpts.AllowUnauthLoopbackActivity && adminToken == "" && isLoopbackListenerAddr(adminLis.Addr())
 	uiHandler := ui.Handler()
+	if adminOpts.Setup != nil {
+		uiHandler = ui.HandlerWithSetupLink()
+		adminOpts.Setup.register(mux, authorizeAdmin, allowUnauthLoopbackActivity)
+	}
 	mux.Handle("GET /ui", uiHandler)
 	mux.Handle("GET /ui/", uiHandler)
 	mux.HandleFunc("GET /_extproc/activity", func(w http.ResponseWriter, r *http.Request) {
