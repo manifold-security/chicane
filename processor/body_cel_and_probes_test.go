@@ -752,6 +752,10 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			wantSuspicious: false,
 		},
 		{
+			rawURL:         "http://internal-api:8080/openstack/2026-02-30",
+			wantSuspicious: false,
+		},
+		{
 			rawURL:         "http://internal-api:8080/openstack/latest/password/reset",
 			wantSuspicious: false,
 		},
@@ -877,12 +881,26 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 			wantSuspicious: false,
 		},
 		{
-			label:          "polyglot ASP directive in PDF",
-			filename:       "invoice.pdf",
-			contentType:    "application/pdf",
-			content:        []byte("%PDF-1.4\n<%@ Page Language=\"C#\" %>"),
+			label:          "polyglot ASP directive in GIF image",
+			filename:       "banner.gif",
+			contentType:    "image/gif",
+			content:        []byte("GIF89a; <%@ Page Language=\"C#\" %>"),
 			wantSuspicious: true,
 			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "benign PDF containing PHP code example stays benign",
+			filename:       "php-guide.pdf",
+			contentType:    "application/pdf",
+			content:        []byte("%PDF-1.4\n1 0 obj\n(Example: <?php echo 1; ?>)\nendobj\n"),
+			wantSuspicious: false,
+		},
+		{
+			label:          "extensionless AMR audio blob stays benign",
+			filename:       "blob",
+			contentType:    "audio/amr",
+			content:        []byte("#!AMR\n\x00\x01\x02\x03"),
+			wantSuspicious: false,
 		},
 		{
 			label:          "leading shebang in txt is flagged as magic_mismatch",

@@ -9,6 +9,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -650,24 +651,14 @@ func isCloudMetadataPath(escapedPath string) bool {
 }
 
 func isISODateSegment(seg string) bool {
-	if len(seg) != 10 || seg[4] != '-' || seg[7] != '-' {
+	if len(seg) != len(time.DateOnly) {
 		return false
 	}
-	for i := range len(seg) {
-		if i == 4 || i == 7 {
-			continue
-		}
-		if seg[i] < '0' || seg[i] > '9' {
-			return false
-		}
+	parsed, err := time.Parse(time.DateOnly, seg)
+	if err != nil {
+		return false
 	}
-	year, errY := strconv.Atoi(seg[0:4])
-	month, errM := strconv.Atoi(seg[5:7])
-	day, errD := strconv.Atoi(seg[8:10])
-	return errY == nil && errM == nil && errD == nil &&
-		year >= 1990 && year <= 2100 &&
-		month >= 1 && month <= 12 &&
-		day >= 1 && day <= 31
+	return parsed.Year() >= 1990 && parsed.Year() <= 2100
 }
 
 // isVersionedCloudMetadataPath matches documented DigitalOcean IMDS v1 leaves

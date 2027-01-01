@@ -382,7 +382,7 @@ func shouldInspectUploadMagic(rawName string) bool {
 	return isDoc
 }
 
-func hasPolyglotBinaryHeader(head []byte) bool {
+func hasPolyglotImageHeader(head []byte) bool {
 	if len(head) >= 6 && (bytes.HasPrefix(head, []byte("GIF87a")) || bytes.HasPrefix(head, []byte("GIF89a"))) {
 		return true
 	}
@@ -392,25 +392,19 @@ func hasPolyglotBinaryHeader(head []byte) bool {
 	if len(head) >= 3 && head[0] == 0xff && head[1] == 0xd8 && head[2] == 0xff {
 		return true
 	}
-	if len(head) >= 5 && bytes.HasPrefix(head, []byte("%PDF-")) {
-		return true
-	}
 	if len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")) {
-		return true
-	}
-	if len(head) >= 4 && bytes.Equal(head[:4], []byte{'P', 'K', 0x03, 0x04}) {
 		return true
 	}
 	return false
 }
 
 // hasEmbeddedServerScriptMarker detects server-side script tags embedded after a recognized
-// binary/document magic header (polyglot uploads such as `GIF89a; <?php ...` or
-// `%PDF-1.4\n<%@ Page ... %>`). Requiring a recognized polyglot binary/document header avoids
-// false positives on plain-text tutorials/docs containing PHP or ASP code snippets (leading
-// offset-0 script markers on plain text remain caught by hasExecutableOrScriptMagic).
+// raster-image magic header (polyglot uploads such as `GIF89a; <?php ...`). Restricting embedded
+// mid-file detection to raster image formats avoids false positives on plain-text or PDF
+// tutorials containing literal PHP/ASP examples (leading offset-0 script markers remain caught
+// on all inspected formats by hasExecutableOrScriptMagic).
 func hasEmbeddedServerScriptMarker(head []byte) bool {
-	if len(head) < 8 || !hasPolyglotBinaryHeader(head) {
+	if len(head) < 8 || !hasPolyglotImageHeader(head) {
 		return false
 	}
 	low := bytes.ToLower(head)
@@ -475,7 +469,15 @@ func hasExecutableOrScriptMagic(head []byte) bool {
 	if len(trimmed) < 2 {
 		return false
 	}
-	if bytes.HasPrefix(trimmed, []byte("#!")) || bytes.HasPrefix(trimmed, []byte("<%@")) || bytes.HasPrefix(trimmed, []byte("<?=")) {
+	// Match Unix interpreter shebangs (`#!/...` or `#! /...`) without flagging binary audio
+	// formats such as AMR (`#!AMR\n`) or AMR-WB (`#!AMR-WB\n`).
+	if bytes.HasPrefix(trimmed, []byte("#!")) {
+		rest := bytes.TrimLeft(trimmed[2:], " \t")
+		if len(rest) > 0 && rest[0] == '/' {
+			return true
+		}
+	}
+	if bytes.HasPrefix(trimmed, []byte("<%@")) || bytes.HasPrefix(trimmed, []byte("<?=")) {
 		return true
 	}
 	low := bytes.ToLower(trimmed)
