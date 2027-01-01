@@ -708,7 +708,20 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			wantReason:     "cloud_metadata_path",
 		},
 		{
+			rawURL:         "http://imds.internal/metadata/v1/interfaces/public/0/ipv4/address",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
 			rawURL:         "http://catalog.internal/metadata/v1/schemas",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "http://catalog.internal/metadata/v1/hostname/history",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "http://catalog.internal/metadata/v1.json/schema",
 			wantSuspicious: false,
 		},
 		{
@@ -723,6 +736,10 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 		},
 		{
 			rawURL:         "http://internal-api:8080/openstack/2026-01-15/invoices",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "http://internal-api:8080/openstack/latest/password/reset",
 			wantSuspicious: false,
 		},
 		{
@@ -825,12 +842,19 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 			wantReason:     "magic_mismatch",
 		},
 		{
-			label:          "extensionless file with PHP payload",
+			label:          "extensionless file with leading PHP payload",
 			filename:       "f_txt",
 			contentType:    "application/octet-stream",
-			content:        []byte("hello <?= 1+1 ?>"),
+			content:        []byte("<?= 1+1 ?>"),
 			wantSuspicious: true,
 			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "plain-text tutorial containing mid-file PHP example stays benign",
+			filename:       "tutorial.txt",
+			contentType:    "text/plain",
+			content:        []byte("PHP tutorial example:\n<?php echo 'hello'; ?>\n"),
+			wantSuspicious: false,
 		},
 		{
 			label:          "extensionless benign text",
@@ -876,6 +900,28 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 			contentType:    "image/svg+xml",
 			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><!-- <script>alert(1)</script> --><circle cx="5" cy="5" r="4"/></svg>`),
 			wantSuspicious: false,
+		},
+		{
+			label:          "SVG with > and literal script text inside CDATA stays benign",
+			filename:       "logo.svg",
+			contentType:    "image/svg+xml",
+			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><desc><![CDATA[a > b and <script>alert(1)</script>]]></desc></svg>`),
+			wantSuspicious: false,
+		},
+		{
+			label:          "HTML export with JSON-LD script data block stays benign",
+			filename:       "export.html",
+			contentType:    "text/html",
+			content:        []byte(`<!doctype html><html><head><script type="application/ld+json">{"@type":"Article"}</script></head><body>ok</body></html>`),
+			wantSuspicious: false,
+		},
+		{
+			label:          "HTML export with executable script tag is flagged",
+			filename:       "export.html",
+			contentType:    "text/html",
+			content:        []byte(`<!doctype html><html><head><script type="text/javascript">alert(1)</script></head></html>`),
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
 		},
 		{
 			label:          "benign SVG icon without script tag",

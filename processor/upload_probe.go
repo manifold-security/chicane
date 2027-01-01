@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"encoding/xml"
 	"io"
 	"log/slog"
 	"mime"
@@ -49,13 +50,6 @@ var (
 	benignDocumentExtensions = map[string]struct{}{
 		"jpg": {}, "jpeg": {}, "png": {}, "gif": {}, "webp": {}, "bmp": {},
 		"pdf": {}, "txt": {}, "csv": {}, "doc": {}, "docx": {}, "xls": {}, "xlsx": {},
-	}
-
-	// webDocumentExtensions lists markup/vector extensions that legitimate users may upload
-	// (e.g. SVG icons or HTML exports) but that are inspected for executable/script magic and
-	// embedded <script> tags.
-	webDocumentExtensions = map[string]struct{}{
-		"svg": {}, "xml": {}, "html": {}, "htm": {},
 	}
 
 	webshellOSProbeRaw    = []byte("OSPROBE_")
@@ -376,38 +370,55 @@ func isSuspiciousUploadFilename(rawName string) (reason string, suspicious bool)
 	return checkUploadFilenameBase(base)
 }
 
-func shouldInspectUploadMagic(rawName string) (inspectMagic bool, inspectHTMLScript bool) {
+type uploadMarkupKind uint8
+
+const (
+	uploadMarkupNone uploadMarkupKind = iota
+	uploadMarkupHTML
+	uploadMarkupXML
+)
+
+func shouldInspectUploadMagic(rawName string) (inspectMagic bool, markup uploadMarkupKind) {
 	low := strings.ToLower(strings.TrimSpace(rawName))
 	if low == "" {
-		return false, false
+		return false, uploadMarkupNone
 	}
 	dot := strings.LastIndexByte(low, '.')
 	if dot < 0 || dot+1 >= len(low) {
 		// Extensionless uploads (e.g. f_txt, payload) and trailing-dot filenames still undergo
 		// executable/polyglot script magic inspection.
-		return true, false
+		return true, uploadMarkupNone
 	}
 	ext := low[dot+1:]
 	if _, isDoc := benignDocumentExtensions[ext]; isDoc {
-		return true, false
+		return true, uploadMarkupNone
 	}
-	if _, isWeb := webDocumentExtensions[ext]; isWeb {
-		return true, true
+	switch ext {
+	case "svg", "xml":
+		return true, uploadMarkupXML
+	case "html", "htm":
+		return true, uploadMarkupHTML
 	}
-	return false, false
+	return false, uploadMarkupNone
 }
 
-func isHTMLOrSVGContentType(contentType string) bool {
+func markupKindForContentType(contentType string) uploadMarkupKind {
 	if strings.TrimSpace(contentType) == "" {
-		return false
+		return uploadMarkupNone
 	}
 	mediaType, _, err := mime.ParseMediaType(contentType)
 	if err != nil {
 		mediaType, _, _ = strings.Cut(contentType, ";")
 		mediaType = strings.TrimSpace(mediaType)
 	}
-	low := strings.ToLower(mediaType)
-	return low == "image/svg+xml" || low == "text/html" || low == "application/xhtml+xml" || low == "application/xml" || low == "text/xml"
+	switch strings.ToLower(mediaType) {
+	case "image/svg+xml", "application/xml", "text/xml", "application/xhtml+xml":
+		return uploadMarkupXML
+	case "text/html":
+		return uploadMarkupHTML
+	default:
+		return uploadMarkupNone
+	}
 }
 
 func hasPolyglotBinaryHeader(head []byte) bool {
@@ -432,17 +443,15 @@ func hasPolyglotBinaryHeader(head []byte) bool {
 	return false
 }
 
-// hasEmbeddedServerScriptMarker detects server-side script tags embedded after a leading file
-// header (polyglot uploads such as `GIF89a; <?php ...` or `%PDF-1.4\n<%@ Page ... %>`).
-// To avoid false positives on plain-text documentation containing code snippets, open `<?php`
-// without a closing tag requires a recognized binary/document magic header, while non-binary
-// files require an explicit paired closing delimiter (`?>` or `%>`) and mid-file shebangs are
-// not matched.
+// hasEmbeddedServerScriptMarker detects server-side script tags embedded after a recognized
+// binary/document magic header (polyglot uploads such as `GIF89a; <?php ...` or
+// `%PDF-1.4\n<%@ Page ... %>`). Requiring a recognized polyglot binary/document header avoids
+// false positives on plain-text tutorials/docs containing PHP or ASP code snippets (leading
+// offset-0 script markers on plain text remain caught by hasExecutableOrScriptMagic).
 func hasEmbeddedServerScriptMarker(head []byte) bool {
-	if len(head) < 5 {
+	if len(head) < 8 || !hasPolyglotBinaryHeader(head) {
 		return false
 	}
-	isBinaryPolyglot := hasPolyglotBinaryHeader(head)
 	low := bytes.ToLower(head)
 	// Polyglot PHP tag (`<?php` followed by whitespace, `/`, or `(`).
 	off := 0
@@ -455,9 +464,7 @@ func hasEmbeddedServerScriptMarker(head []byte) bool {
 		if after < len(low) {
 			c := low[after]
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '(' {
-				if isBinaryPolyglot || bytes.Contains(low[after:], []byte("?>")) {
-					return true
-				}
+				return true
 			}
 		}
 		off = after
@@ -477,12 +484,61 @@ func hasEmbeddedServerScriptMarker(head []byte) bool {
 	return false
 }
 
-// hasEmbeddedHTMLScriptTag tokenizes the bounded prefix with golang.org/x/net/html so actual
-// <script> start elements in SVG/HTML/XML uploads are detected while comments (<!-- <script> -->)
-// and text nodes are ignored.
-func hasEmbeddedHTMLScriptTag(head []byte) bool {
-	if len(head) < 8 {
+func isExecutableScriptTypeAttr(rawType string) bool {
+	mt := strings.TrimSpace(rawType)
+	if mt == "" {
+		return true
+	}
+	if parsed, _, err := mime.ParseMediaType(mt); err == nil {
+		mt = parsed
+	} else {
+		mt, _, _ = strings.Cut(mt, ";")
+		mt = strings.TrimSpace(mt)
+	}
+	switch strings.ToLower(mt) {
+	case "module",
+		"text/javascript", "application/javascript",
+		"text/ecmascript", "application/ecmascript",
+		"text/jscript", "text/livescript",
+		"text/javascript1.0", "text/javascript1.1", "text/javascript1.2",
+		"text/javascript1.3", "text/javascript1.4", "text/javascript1.5",
+		"text/x-javascript", "application/x-javascript",
+		"text/x-ecmascript", "application/x-ecmascript":
+		return true
+	default:
+		// Inert data blocks (application/ld+json, application/json, importmap, text/template, etc.)
 		return false
+	}
+}
+
+// hasExecutableMarkupScriptTag inspects bounded HTML or XML/SVG prefixes for executable <script>
+// start elements while ignoring comments, XML CDATA sections, and inert HTML data blocks
+// (such as <script type="application/ld+json">).
+func hasExecutableMarkupScriptTag(head []byte, kind uploadMarkupKind) bool {
+	if len(head) < 8 || kind == uploadMarkupNone {
+		return false
+	}
+	if kind == uploadMarkupXML {
+		dec := xml.NewDecoder(bytes.NewReader(head))
+		dec.Strict = false
+		for {
+			tok, err := dec.Token()
+			if err != nil {
+				return false
+			}
+			if se, ok := tok.(xml.StartElement); ok && strings.EqualFold(se.Name.Local, "script") {
+				scriptType := ""
+				for _, attr := range se.Attr {
+					if strings.EqualFold(attr.Name.Local, "type") {
+						scriptType = attr.Value
+						break
+					}
+				}
+				if isExecutableScriptTypeAttr(scriptType) {
+					return true
+				}
+			}
+		}
 	}
 	tok := html.NewTokenizer(bytes.NewReader(head))
 	for {
@@ -491,8 +547,19 @@ func hasEmbeddedHTMLScriptTag(head []byte) bool {
 		case html.ErrorToken:
 			return false
 		case html.StartTagToken, html.SelfClosingTagToken:
-			name, _ := tok.TagName()
-			if bytes.EqualFold(name, []byte("script")) {
+			name, hasAttr := tok.TagName()
+			if !bytes.EqualFold(name, []byte("script")) {
+				continue
+			}
+			scriptType := ""
+			for hasAttr {
+				var k, v []byte
+				k, v, hasAttr = tok.TagAttr()
+				if bytes.EqualFold(k, []byte("type")) {
+					scriptType = string(v)
+				}
+			}
+			if isExecutableScriptTypeAttr(scriptType) {
 				return true
 			}
 		}
@@ -604,8 +671,9 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	hasPayload := hasStructuredUploadPayloadField(bodyMap)
 	var out multipartUploadInfo
 	inspectMagic := false
-	allMarkupFilenames := len(rawFilenames) > 0
-	for _, rawFilename := range rawFilenames {
+	uniformMarkup := uploadMarkupNone
+	markupUniform := len(rawFilenames) > 0
+	for i, rawFilename := range rawFilenames {
 		if len(out.filenames) < maxMultipartInspectParts {
 			out.filenames = append(out.filenames, sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen))
 		}
@@ -616,18 +684,25 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 				out.reason = reason
 			}
 		}
-		m, h := shouldInspectUploadMagic(rawFilename)
+		m, mk := shouldInspectUploadMagic(rawFilename)
 		if m {
 			inspectMagic = true
 		}
-		if !h {
-			allMarkupFilenames = false
+		if mk == uploadMarkupNone {
+			markupUniform = false
+		} else if i == 0 {
+			uniformMarkup = mk
+		} else if mk != uniformMarkup {
+			markupUniform = false
 		}
 	}
-	// Only apply HTML/SVG <script> inspection to structured body content when every filename in
-	// the request is a markup extension (avoiding ambiguous association across mixed repeated
-	// form fields such as icon.svg + notes.txt).
-	inspectHTMLScript := allMarkupFilenames
+	// Only apply HTML/XML <script> inspection to structured body content when every filename in
+	// the request maps to the same markup kind (avoiding ambiguous association across mixed
+	// repeated form fields such as icon.svg + notes.txt).
+	markupKind := uploadMarkupNone
+	if markupUniform {
+		markupKind = uniformMarkup
+	}
 	if out.suspicious || !inspectMagic || !hasPayload {
 		return out
 	}
@@ -641,7 +716,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 			head = head[:maxMultipartMagicPeekBytes]
 		}
 		headBytes := []byte(head)
-		if hasExecutableOrScriptMagic(headBytes) || (inspectHTMLScript && hasEmbeddedHTMLScriptTag(headBytes)) {
+		if hasExecutableOrScriptMagic(headBytes) || hasExecutableMarkupScriptTag(headBytes, markupKind) {
 			out.suspicious = true
 			out.reason = "magic_mismatch"
 			return out
@@ -653,7 +728,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	}
 	for _, v := range b64Contents {
 		if decoded := decodeLeadingBase64(v); len(decoded) > 0 &&
-			(hasExecutableOrScriptMagic(decoded) || (inspectHTMLScript && hasEmbeddedHTMLScriptTag(decoded))) {
+			(hasExecutableOrScriptMagic(decoded) || hasExecutableMarkupScriptTag(decoded, markupKind)) {
 			out.suspicious = true
 			out.reason = "magic_mismatch"
 			return out
@@ -743,14 +818,16 @@ func inspectMultipartUpload(contentType string, raw []byte) multipartUploadInfo 
 			}
 		}
 		if !out.suspicious {
-			inspectMagic, inspectHTMLScript := shouldInspectUploadMagic(rawFilename)
-			if isHTMLOrSVGContentType(part.Header.Get("Content-Type")) {
+			inspectMagic, markupKind := shouldInspectUploadMagic(rawFilename)
+			if ctMarkup := markupKindForContentType(part.Header.Get("Content-Type")); ctMarkup != uploadMarkupNone {
 				inspectMagic = true
-				inspectHTMLScript = true
+				if markupKind == uploadMarkupNone {
+					markupKind = ctMarkup
+				}
 			}
 			if inspectMagic {
 				n, _ := io.ReadFull(part, headBuf[:])
-				if n > 0 && (hasExecutableOrScriptMagic(headBuf[:n]) || (inspectHTMLScript && hasEmbeddedHTMLScriptTag(headBuf[:n]))) {
+				if n > 0 && (hasExecutableOrScriptMagic(headBuf[:n]) || hasExecutableMarkupScriptTag(headBuf[:n], markupKind)) {
 					out.suspicious = true
 					out.reason = "magic_mismatch"
 				}

@@ -35,9 +35,9 @@ var (
 		"metadata.azure.internal":  {},
 	}
 
-	// cloudMetadataPathPrefixes matches cloud IMDS endpoint paths (AWS/EC2, GCP, Azure, OCI,
-	// DigitalOcean, OpenStack) when paired with an internal or non-public target host (single-label
-	// DNS alias, internal domain suffix, or loopback/private/link-local IP).
+	// cloudMetadataPathPrefixes matches cloud IMDS endpoint paths (AWS/EC2, GCP, Azure, OCI)
+	// when paired with an internal or non-public target host (single-label DNS alias, internal
+	// domain suffix, or loopback/private/link-local IP).
 	cloudMetadataPathPrefixes = []string{
 		"/latest/meta-data",
 		"/latest/user-data",
@@ -47,20 +47,25 @@ var (
 		"/computemetadata/v1",
 		"/metadata/instance",
 		"/metadata/identity/oauth2/token",
-		"/metadata/v1.json",
 		"/opc/v1/instance",
 		"/opc/v2/instance",
 	}
 
-	// digitalOceanMetadataLeaves lists documented DigitalOcean IMDS v1 leaves so unrelated
-	// internal services serving e.g. /metadata/v1/schemas are not falsely flagged.
-	digitalOceanMetadataLeaves = []string{
+	// digitalOceanMetadataScalarLeaves lists documented DigitalOcean IMDS v1 scalar endpoints
+	// matched strictly without arbitrary descendants (so e.g. /metadata/v1/hostname/history is not
+	// falsely flagged on an unrelated internal service).
+	digitalOceanMetadataScalarLeaves = []string{
 		"id",
 		"hostname",
 		"user-data",
 		"vendor-data",
-		"public-keys",
 		"region",
+	}
+
+	// digitalOceanMetadataTreeLeaves lists documented DigitalOcean IMDS v1 subtree endpoints that
+	// legitimately expose nested paths (e.g. /metadata/v1/interfaces/public/0/ipv4/address).
+	digitalOceanMetadataTreeLeaves = []string{
+		"public-keys",
 		"interfaces",
 		"dns",
 		"floating_ip",
@@ -673,12 +678,15 @@ func isISODateSegment(seg string) bool {
 // internal hosts without matching unrelated internal routes such as /metadata/v1/schemas or
 // /openstack/2026-01-15/invoices.
 func isVersionedCloudMetadataPath(clean string) bool {
-	if clean == "/metadata/v1" {
+	if clean == "/metadata/v1" || clean == "/metadata/v1.json" {
 		return true
 	}
 	if rest, ok := strings.CutPrefix(clean, "/metadata/v1/"); ok {
+		if slices.Contains(digitalOceanMetadataScalarLeaves, rest) {
+			return true
+		}
 		leaf, _, _ := strings.Cut(rest, "/")
-		return slices.Contains(digitalOceanMetadataLeaves, leaf)
+		return slices.Contains(digitalOceanMetadataTreeLeaves, leaf)
 	}
 	trimmed := strings.TrimPrefix(clean, "/")
 	seg, rest, hasRest := strings.Cut(trimmed, "/")
@@ -693,8 +701,7 @@ func isVersionedCloudMetadataPath(clean string) bool {
 		if !hasSub || subRest == "" {
 			return true
 		}
-		leaf, _, _ := strings.Cut(subRest, "/")
-		return slices.Contains(openStackMetadataLeaves, leaf)
+		return slices.Contains(openStackMetadataLeaves, subRest)
 	}
 	if seg != "1.0" && !isISODateSegment(seg) {
 		return false
