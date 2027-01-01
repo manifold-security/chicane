@@ -693,9 +693,17 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			wantReason:     "cloud_metadata_path",
 		},
 		{
-			rawURL:         "http://internal-meta:8090/meta-data/instance-id",
+			rawURL:         "http://internal-meta:8090/2021-03-23/user-data",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-api:8080/2021-03-23/user-data/export",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "http://catalog.internal/meta-data/schema",
+			wantSuspicious: false,
 		},
 		{
 			rawURL:         "http://imds.internal/metadata/v1.json",
@@ -726,6 +734,11 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 		},
 		{
 			rawURL:         "http://imds.internal/openstack/latest/meta_data.json",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://imds.internal/openstack/latest/content/0000",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_path",
 		},
@@ -887,50 +900,6 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 			wantSuspicious: false,
 		},
 		{
-			label:          "SVG with embedded script tag",
-			filename:       "logo.svg",
-			contentType:    "image/svg+xml",
-			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
-			wantSuspicious: true,
-			wantReason:     "magic_mismatch",
-		},
-		{
-			label:          "SVG with script tag inside XML comment stays benign",
-			filename:       "logo.svg",
-			contentType:    "image/svg+xml",
-			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><!-- <script>alert(1)</script> --><circle cx="5" cy="5" r="4"/></svg>`),
-			wantSuspicious: false,
-		},
-		{
-			label:          "SVG with > and literal script text inside CDATA stays benign",
-			filename:       "logo.svg",
-			contentType:    "image/svg+xml",
-			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><desc><![CDATA[a > b and <script>alert(1)</script>]]></desc></svg>`),
-			wantSuspicious: false,
-		},
-		{
-			label:          "HTML export with JSON-LD script data block stays benign",
-			filename:       "export.html",
-			contentType:    "text/html",
-			content:        []byte(`<!doctype html><html><head><script type="application/ld+json">{"@type":"Article"}</script></head><body>ok</body></html>`),
-			wantSuspicious: false,
-		},
-		{
-			label:          "HTML export with executable script tag is flagged",
-			filename:       "export.html",
-			contentType:    "text/html",
-			content:        []byte(`<!doctype html><html><head><script type="text/javascript">alert(1)</script></head></html>`),
-			wantSuspicious: true,
-			wantReason:     "magic_mismatch",
-		},
-		{
-			label:          "benign SVG icon without script tag",
-			filename:       "logo.svg",
-			contentType:    "image/svg+xml",
-			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="10" r="8"/></svg>`),
-			wantSuspicious: false,
-		},
-		{
 			label:          "txt file mentioning script tag in documentation stays benign",
 			filename:       "notes.txt",
 			contentType:    "text/plain",
@@ -955,23 +924,4 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 	is.True(info.suspicious)
 	is.False(info.observeOnly)
 	is.Equal("magic_mismatch", info.reason)
-
-	// Structured JSON upload with benign SVG stays clean, while SVG with <script> flags magic_mismatch.
-	is.False(inspectStructuredUpload(map[string]any{
-		"filename": "badge.svg",
-		"content":  `<svg><rect width="10" height="10"/></svg>`,
-	}).suspicious)
-	svgHit := inspectStructuredUpload(map[string]any{
-		"filename": "badge.svg",
-		"content":  `<svg><script type="text/javascript">alert(1)</script></svg>`,
-	})
-	is.True(svgHit.suspicious)
-	is.Equal("magic_mismatch", svgHit.reason)
-
-	// Mixed repeated form filenames (icon.svg + notes.txt) do not apply markup-only <script>
-	// inspection ambiguously across plain-text fields.
-	is.False(inspectStructuredUpload(map[string]any{
-		"filename": []string{"icon.svg", "notes.txt"},
-		"content":  []string{`<svg><circle r="4"/></svg>`, `Always escape <script> tags.`},
-	}).suspicious)
 }

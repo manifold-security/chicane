@@ -43,7 +43,6 @@ var (
 		"/latest/user-data",
 		"/latest/api/token",
 		"/latest/dynamic/instance-identity",
-		"/meta-data",
 		"/computemetadata/v1",
 		"/metadata/instance",
 		"/metadata/identity/oauth2/token",
@@ -701,12 +700,18 @@ func isVersionedCloudMetadataPath(clean string) bool {
 		if !hasSub || subRest == "" {
 			return true
 		}
+		if subRest == "content" || strings.HasPrefix(subRest, "content/") {
+			return true
+		}
 		return slices.Contains(openStackMetadataLeaves, subRest)
 	}
 	if seg != "1.0" && !isISODateSegment(seg) {
 		return false
 	}
-	for _, suffix := range [...]string{"meta-data", "user-data", "dynamic/instance-identity"} {
+	if rest == "user-data" {
+		return true
+	}
+	for _, suffix := range [...]string{"meta-data", "dynamic/instance-identity"} {
 		if rest == suffix || strings.HasPrefix(rest, suffix+"/") {
 			return true
 		}
