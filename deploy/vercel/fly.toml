@@ -1,0 +1,37 @@
+# Companion Chicane Relay & Honeypot backend for Vercel / PaaS deployments on Fly.io.
+#
+# Quick deploy (under 2 minutes):
+#   1. fly launch --no-deploy --config deploy/vercel/fly.toml
+#   2. fly secrets set \
+#        EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
+#        EXTPROC_ADMIN_TOKEN="$(openssl rand -hex 24)" \
+#        EXTPROC_RELAY_SECRET="$(openssl rand -hex 32)"
+#   3. fly deploy --config deploy/vercel/fly.toml
+#   4. Set CHICANE_RELAY_URL=https://<your-fly-app>.fly.dev/_extproc/relay and
+#      CHICANE_RELAY_SECRET=<same secret> in your Vercel project Environment Variables.
+
+app = "chicane-vercel-relay"
+primary_region = "iad"
+
+[build]
+  dockerfile = "../../Dockerfile"
+
+[processes]
+  app = "honeypot --domain trap.example.com --persona saas --listen 127.0.0.1:8080 --admin 127.0.0.1:9090 --relay-addr 0.0.0.0:8443 --progressive-tarpit --mode shadow"
+
+[http_service]
+  internal_port = 8443
+  force_https = true
+  auto_stop_machines = "off"
+  auto_start_machines = true
+  min_machines_running = 1
+
+  [[http_service.checks]]
+    interval = "15s"
+    timeout = "3s"
+    method = "GET"
+    path = "/healthz"
+
+[[vm]]
+  size = "shared-cpu-1x"
+  memory = "256mb"

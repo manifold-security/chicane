@@ -167,9 +167,11 @@ func (c *demoCmd) Run(opts *Options) error {
 	if err != nil {
 		return fmt.Errorf("listen demo proxy %q: %w", c.Listen, err)
 	}
+	proxyLis = proxy.WrapListenerForWireHeaderFP(proxyLis)
 	proxySrv := &http.Server{
 		Addr:              c.Listen,
 		Handler:           handler,
+		ConnContext:       proxy.ConnContextWithWireHeaderFP,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,

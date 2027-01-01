@@ -19,7 +19,8 @@ import (
 type proxyCmd struct {
 	Upstream         string `short:"u" help:"Upstream origin URL (overrides PROXY_UPSTREAM_URL, e.g. http://127.0.0.1:3000)."`
 	Listen           string `short:"l" help:"Proxy listen address (overrides PROXY_LISTEN_ADDR, default :8080)."`
-	Admin            string `help:"Admin, metrics, and Live Web UI listen address (overrides EXTPROC_ADMIN_ADDR, default 127.0.0.1:9090)."`
+	Admin            string `help:"Admin, metrics, TAXII 2.1, and Live Web UI listen address (overrides EXTPROC_ADMIN_ADDR, default 127.0.0.1:9090)."`
+	RelayAddr        string `name:"relay-addr" help:"Optional dedicated listen address serving ONLY POST /_extproc/relay and GET /healthz for Vercel/PaaS signed 404 relays (requires EXTPROC_RELAY_SECRET)."`
 	Policy           string `short:"p" help:"YAML policy file path (overrides POLICY_PATH; observe mode falls back to embedded starter policy when omitted)."`
 	Mode             string `short:"m" help:"Defense mode: observe, decoy_alert, challenge, block, or shadow (overrides EXTPROC_MODE)."`
 	ServerHeader     string `name:"server-header" help:"Uniform Server header applied to proxied and decoy responses (overrides PROXY_SERVER_HEADER)."`
@@ -60,14 +61,14 @@ func (c *proxyCmd) Run(opts *Options) error {
 	logger := observability.SetupLogging(cfg.LogLevel, cfg.LogFormat)
 	err = runProxyWithSecrets(&cfg, logger, eff, processor.SecretOptions{
 		AllowEphemeralSecrets: c.EphemeralSecrets,
-	}, c.UINoAuth)
+	}, c.UINoAuth, c.RelayAddr)
 	if err != nil {
 		logger.Error("extproc proxy exited with error", "err", err)
 	}
 	return err
 }
 
-func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, secretOpts processor.SecretOptions, uiNoAuth bool) error {
+func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, secretOpts processor.SecretOptions, uiNoAuth bool, relayAddr string) error {
 	rawUpstream := strings.TrimSpace(cfg.ProxyUpstreamURL)
 	if rawUpstream == "" {
 		return errors.New("PROXY_UPSTREAM_URL (or --upstream) is required in proxy mode")
@@ -107,10 +108,12 @@ func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, 
 	if err != nil {
 		return fmt.Errorf("listen proxy %q: %w", cfg.ProxyListenAddr, err)
 	}
+	lis = proxy.WrapListenerForWireHeaderFP(lis)
 
 	proxySrv := &http.Server{
 		Addr:              cfg.ProxyListenAddr,
 		Handler:           handler,
+		ConnContext:       proxy.ConnContextWithWireHeaderFP,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
 		WriteTimeout:      60 * time.Second,
@@ -126,6 +129,7 @@ func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, 
 		logger,
 		adminServerOptions{
 			AllowUnauthLoopbackActivity: uiNoAuth,
+			RelayAddr:                   relayAddr,
 			OnAdminBound: func(addr string) {
 				boundAdminAddr = addr
 			},

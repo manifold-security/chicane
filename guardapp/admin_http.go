@@ -56,6 +56,9 @@ type adminServerOptions struct {
 	// OnAdminBound, when non-nil, is called with the actual bound admin TCP address after
 	// all listeners succeed and before primary serving starts.
 	OnAdminBound func(boundAdminAddr string)
+	// RelayAddr optionally binds a dedicated HTTP listener that serves ONLY POST /_extproc/relay
+	// and GET /healthz (never /metrics, /ui, /_extproc/intel, or /taxii2/) for Vercel/PaaS relays.
+	RelayAddr string
 }
 
 func isLoopbackListenerAddr(addr net.Addr) bool {
@@ -309,6 +312,17 @@ func newAdminAndHealthServersWithOptions(
 			_, _ = w.Write([]byte(`{"error":"invalid_include_raw_ip","message":"include_raw_ip=false is only supported with format=json."}`))
 			return
 		}
+		luredOnly := false
+		if rawLured := strings.TrimSpace(q.Get("lured_only")); rawLured != "" {
+			parsed, parseErr := strconv.ParseBool(rawLured)
+			if parseErr != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusBadRequest)
+				_, _ = w.Write([]byte(`{"error":"invalid_lured_only","message":"lured_only must be true or false."}`))
+				return
+			}
+			luredOnly = parsed
+		}
 		snapCtx, snapCancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer snapCancel()
 		snap := router.AttackerIntelSnapshotContext(snapCtx, processor.AttackerIntelQuery{
@@ -316,8 +330,13 @@ func newAdminAndHealthServersWithOptions(
 			MinConfidence: minConf,
 			MinHits:       minHits,
 			IncludeRawIP:  includeRawIP,
+			LuredOnly:     luredOnly,
 		})
-		ct, payload, err := processor.FormatAttackerIntel(snap, format)
+		var payloadIOCs []processor.PayloadIOCReport
+		if format == "stix" {
+			payloadIOCs = router.PayloadIOCSnapshot()
+		}
+		ct, payload, err := processor.FormatAttackerIntelWithIOCs(snap, payloadIOCs, format)
 		if err != nil {
 			if errors.Is(err, processor.ErrIntelSnapshotIncomplete) {
 				w.Header().Set("Content-Type", "application/json")
@@ -347,6 +366,94 @@ func newAdminAndHealthServersWithOptions(
 			logger.Warn("write extproc intel response failed", "err", err)
 		}
 	})
+	writeTAXIIJSON := func(w http.ResponseWriter, body any, firstAdded, lastAdded string) {
+		w.Header().Set("Content-Type", processor.TAXIIMediaType())
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		if firstAdded != "" {
+			w.Header().Set("X-TAXII-Date-Added-First", firstAdded)
+		}
+		if lastAdded != "" {
+			w.Header().Set("X-TAXII-Date-Added-Last", lastAdded)
+		}
+		w.WriteHeader(http.StatusOK)
+		if err := json.NewEncoder(w).Encode(body); err != nil {
+			logger.Warn("write taxii response failed", "err", err)
+		}
+	}
+	mux.HandleFunc("GET /taxii2/", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "taxii_disabled", "/taxii2/") {
+			return
+		}
+		writeTAXIIJSON(w, processor.TAXIIDiscoveryPayload(), "", "")
+	})
+	mux.HandleFunc("GET /taxii2/api/", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "taxii_disabled", "/taxii2/api/") {
+			return
+		}
+		writeTAXIIJSON(w, processor.TAXIIAPIRootPayload(), "", "")
+	})
+	mux.HandleFunc("GET /taxii2/api/collections/", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "taxii_disabled", "/taxii2/api/collections/") {
+			return
+		}
+		writeTAXIIJSON(w, map[string]any{"collections": processor.TAXIICollections()}, "", "")
+	})
+	mux.HandleFunc("GET /taxii2/api/collections/{id}/", func(w http.ResponseWriter, r *http.Request) {
+		if !authorizeAdmin(w, r, "taxii_disabled", "/taxii2/api/collections/") {
+			return
+		}
+		col, ok := processor.TAXIICollectionByID(r.PathValue("id"))
+		if !ok {
+			processor.WriteTAXIIError(w, http.StatusNotFound, "Not Found", "Unknown TAXII collection.")
+			return
+		}
+		writeTAXIIJSON(w, col, "", "")
+	})
+	serveTAXIIObjects := func(manifest bool) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if !authorizeAdmin(w, r, "taxii_disabled", "/taxii2/api/collections/") {
+				return
+			}
+			colID := r.PathValue("id")
+			if _, ok := processor.TAXIICollectionByID(colID); !ok {
+				processor.WriteTAXIIError(w, http.StatusNotFound, "Not Found", "Unknown TAXII collection.")
+				return
+			}
+			luredOnly := colID == "attackers-lured"
+			if rawLured := strings.TrimSpace(r.URL.Query().Get("lured_only")); rawLured != "" {
+				parsed, err := strconv.ParseBool(rawLured)
+				if err != nil {
+					processor.WriteTAXIIError(w, http.StatusBadRequest, "Bad Request", "lured_only must be true or false.")
+					return
+				}
+				luredOnly = luredOnly || parsed
+			}
+			snapCtx, snapCancel := context.WithTimeout(r.Context(), 5*time.Second)
+			defer snapCancel()
+			snap := router.AttackerIntelSnapshotContext(snapCtx, processor.AttackerIntelQuery{
+				IncludeRawIP: true,
+				LuredOnly:    luredOnly,
+			})
+			var payloadIOCs []processor.PayloadIOCReport
+			if !luredOnly {
+				payloadIOCs = router.PayloadIOCSnapshot()
+			}
+			env, firstAdded, lastAdded, statusCode, errMsg := processor.BuildTAXIIObjectsEnvelope(snap, payloadIOCs, r, manifest)
+			if statusCode != http.StatusOK {
+				processor.WriteTAXIIError(w, statusCode, http.StatusText(statusCode), errMsg)
+				return
+			}
+			writeTAXIIJSON(w, env, firstAdded, lastAdded)
+		}
+	}
+	mux.HandleFunc("GET /taxii2/api/collections/{id}/objects/", serveTAXIIObjects(false))
+	mux.HandleFunc("GET /taxii2/api/collections/{id}/manifest/", serveTAXIIObjects(true))
+	relayCfg, relayCfgErr := loadRelayConfig()
+	if relayCfgErr != nil {
+		return nil, nil, nil, nil, errors.Join(relayCfgErr, adminLis.Close(), closeIfNonNil(healthLis))
+	}
+	mux.HandleFunc("POST /_extproc/relay", newRelayHandler(router, relayCfg, logger))
 	mux.HandleFunc("POST /_extproc/decisions", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeAdmin(w, r, "decision_ingest_disabled", "/_extproc/decisions") {
 			return
@@ -700,6 +807,19 @@ func runWithAdminOptions(
 	if err != nil {
 		return errors.Join(err, primaryLis.Close())
 	}
+	effRelayAddr := cmp.Or(strings.TrimSpace(adminOpts.RelayAddr), strings.TrimSpace(os.Getenv("EXTPROC_RELAY_ADDR")))
+	var relayLis net.Listener
+	var relaySrv *http.Server
+	if effRelayAddr != "" {
+		rCfg, rCfgErr := loadRelayConfig()
+		if rCfgErr != nil {
+			return errors.Join(rCfgErr, adminLis.Close(), closeIfNonNil(healthLis), primaryLis.Close())
+		}
+		relayLis, relaySrv, err = newDedicatedRelayServer(effRelayAddr, router, rCfg, logger)
+		if err != nil {
+			return errors.Join(err, adminLis.Close(), closeIfNonNil(healthLis), primaryLis.Close())
+		}
+	}
 	if adminOpts.OnAdminBound != nil {
 		adminOpts.OnAdminBound(adminLis.Addr().String())
 	}
@@ -730,6 +850,13 @@ func runWithAdminOptions(
 			}
 		})
 	}
+	if relaySrv != nil {
+		httpWG.Go(func() {
+			if err := relaySrv.Serve(relayLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				recordHTTPErr(fmt.Errorf("serve relay http: %w", err))
+			}
+		})
+	}
 	go func() {
 		defer close(shutdownDone)
 		<-ctx.Done()
@@ -738,6 +865,7 @@ func runWithAdminOptions(
 		shutdown()
 		shutdownHTTPServer(adminSrv, "admin", 3*time.Second, logger)
 		shutdownHTTPServer(healthSrvHTTP, "health", 3*time.Second, logger)
+		shutdownHTTPServer(relaySrv, "relay", 3*time.Second, logger)
 	}()
 
 	serveErr := serve()
@@ -748,4 +876,11 @@ func runWithAdminOptions(
 	httpErrMu.Lock()
 	defer httpErrMu.Unlock()
 	return errors.Join(serveErr, httpErr)
+}
+
+func closeIfNonNil(c io.Closer) error {
+	if c == nil {
+		return nil
+	}
+	return c.Close()
 }

@@ -1,0 +1,15 @@
+{
+  "$schema": "https://openapi.vercel.sh/vercel.json",
+  "rewrites": [
+    { "source": "/.env", "destination": "https://trap.yourdomain.com/.env" },
+    { "source": "/.env.:suffix*", "destination": "https://trap.yourdomain.com/.env.:suffix*" },
+    { "source": "/.git/:path*", "destination": "https://trap.yourdomain.com/.git/:path*" },
+    { "source": "/openapi.json", "destination": "https://trap.yourdomain.com/openapi.json" },
+    { "source": "/.well-known/mcp.json", "destination": "https://trap.yourdomain.com/.well-known/mcp.json" },
+    { "source": "/api/v2/internal/:path*", "destination": "https://trap.yourdomain.com/api/v2/internal/:path*" },
+    { "source": "/backoffice/api/:path*", "destination": "https://trap.yourdomain.com/backoffice/api/:path*" },
+    { "source": "/backups/:path*", "destination": "https://trap.yourdomain.com/backups/:path*" },
+    { "source": "/@vite/:path*", "destination": "https://trap.yourdomain.com/@vite/:path*" },
+    { "source": "/vite.config.js", "destination": "https://trap.yourdomain.com/vite.config.js" }
+  ]
+}

@@ -82,7 +82,8 @@ Start every site in `observe` mode. Check `/_extproc/stats` for rules that match
 | **NGINX, Traefik, Caddy, & HAProxy** (`auth_request` / `ForwardAuth`, headers only: blocks, no decoy bodies or shadow writes) | `chicane forward-auth` (`127.0.0.1:8082`) | [ForwardAuth guide & proxy configs](docs/deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) |
 | **Envoy Proxy & Envoy Gateway** (v3 `ext_proc` gRPC, headers-only default) | `chicane serve` (`:50051`) | [Envoy & Gateway guide](docs/deployment-guides.md#3-envoy-proxy-and-envoy-gateway-chicane-serve) · [`deploy/envoy/`](deploy/envoy/README.md) |
 | **Kubernetes OCI Helm chart** (`proxy`, `forward-auth`, or `extproc` mode) | `oci://ghcr.io/manifold-security/charts/chicane` | [Helm chart guide](docs/deployment-guides.md#4-kubernetes-oci-helm-chart-chartschicane) · [`charts/chicane/`](charts/chicane/README.md) |
-| **Webhooks, SIEM/WAF intel export, KYA signing & Go library** | `EXTPROC_INTEL_WEBHOOK_URL` · `chicane export-intel` · `EVALUATOR_PROVIDER=webhook` · `guardapp.Options` | [Integrations & Go embedding guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
+| **Vercel, Next.js, & PaaS apps** (zero-proxy signed 404/bait Edge Middleware or `vercel.json` rewrites; `0 ms` on real routes) | `deploy/vercel/` · `--relay-addr` (`POST /_extproc/relay`) | [Vercel & PaaS guide](docs/deploy-vercel.md) · [`deploy/vercel/`](deploy/vercel/README.md) |
+| **Webhooks, TAXII 2.1 / STIX / WAF intel export, KYA signing & Go library** | `GET /taxii2/` · `EXTPROC_INTEL_WEBHOOK_URL` · `chicane export-intel` · `chicane replay` | [Integrations & Go embedding guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
 
 <details>
 <summary>Install on Kubernetes with Helm</summary>
