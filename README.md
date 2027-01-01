@@ -4,7 +4,7 @@
 
 Chicane is an open-source proxy for your web app. Real users go straight through. When an AI attacker tries something suspicious, Chicane answers with believable fake data or a fake confirmation and logs what the attacker tried.
 
-[Real attack](#the-same-attack-twice) · [Try it](#try-it) · [Results](#results) · [How it works](#how-it-works) · [Set it up](#protect-your-app) · [Docs](#docs)
+[Real attack](#the-same-attack-twice) · [Try it](#try-it) · [Set it up](#3-put-it-in-front-of-your-app) · [Results](#results) · [How it works](#how-it-works) · [Docs](#docs)
 
 <img src="docs/assets/banner.svg" width="100%" alt="Animation: real users drive straight to your app. Chicane steers AI hackers into a maze, where every password, receipt and page they grab is fake.">
 
@@ -21,13 +21,45 @@ Chicane is an open-source proxy for your web app. Real users go straight through
 
 ## Try it
 
+Everything here runs on your machine. You need [Go](https://go.dev/dl/) 1.27 or newer.
+
+### 1. See who is probing your site
+
+Your access log already knows. Point Chicane at it, with nothing to install on your server:
+
+```bash
+go run github.com/manifold-security/chicane/cmd/chicane@main check-log --open access.log
+```
+
+<img src="docs/assets/check-log.svg" width="100%" alt="Terminal animation on a sample log. Out of 102 visitors, 4 asked for a decoy. One of them asked for /.env and /.git/config, got a login to work on the third try, then changed a user.">
+
+You get every visitor who went for a decoy like `/.env`, and what they did next. It reads NGINX, Apache and Cloudflare logs, and your log never leaves your machine. You can also start with our [sample log](https://raw.githubusercontent.com/manifold-security/chicane/main/docs/samples/access.log). [How to read the report](docs/deployment-guides.md#check-your-logs-first-chicane-check-log)
+
+### 2. Watch Chicane trap an attack
+
 ```bash
 go run github.com/manifold-security/chicane/cmd/chicane@main demo --open --loop
 ```
 
-This starts a sample app, keeps attacking it, and opens the live dashboard. Everything runs on your machine. You need [Go](https://go.dev/dl/) 1.27 or newer.
+This starts a sample app, keeps attacking it, and opens the live dashboard.
 
 <img src="docs/assets/live-ui.png" width="100%" alt="The Chicane dashboard. It says 18 of 24 requests were trapped. Two visitors go straight to the app. Four flagged scripts go around a bend into decoys, endless pages and fake receipts.">
+
+### 3. Put it in front of your app
+
+Install Chicane and start it in front of your app. It begins in `observe` mode, which changes nothing for your users:
+
+```bash
+go install github.com/manifold-security/chicane/cmd/chicane@main
+chicane proxy --upstream http://127.0.0.1:3000 --setup --setup-out chicane-policy.yaml --ui-no-auth
+```
+
+1. Send traffic to port `8080` and use your app normally.
+2. Open `http://127.0.0.1:9090/ui/setup`. Chicane proposes a policy with your session cookie, the routes worth protecting and decoys for paths scanners probe. Approve what you want.
+3. Add a few rules for requests your own frontend never sends.
+4. Restart with that policy in `shadow` mode.
+
+The [getting started guide](docs/getting-started.md) walks through each step, including a complete example policy, phantom mode and running behind an HTTPS proxy.
 
 ## Results
 
@@ -60,22 +92,6 @@ A `403` tells an AI attacker that the defense noticed and that it should try som
 - When a flagged visitor tries to change something on a protected route, they get a fake confirmation. Nothing reaches your database.
 - Chicane can invent data that always has one more page, which keeps scanners busy.
 - Chicane checks requests against fixed rules, so an attack costs you no AI tokens. You can plug in your own AI scorer if you want one.
-
-## Protect your app
-
-Install Chicane and start it in front of your app. It begins in `observe` mode, which changes nothing for your users:
-
-```bash
-go install github.com/manifold-security/chicane/cmd/chicane@main
-chicane proxy --upstream http://127.0.0.1:3000 --setup --setup-out chicane-policy.yaml --ui-no-auth
-```
-
-1. Send traffic to port `8080` and use your app normally.
-2. Open `http://127.0.0.1:9090/ui/setup`. Chicane proposes a policy with your session cookie, the routes worth protecting and decoys for paths scanners probe. Approve what you want.
-3. Add a few rules for requests your own frontend never sends.
-4. Restart with that policy in `shadow` mode.
-
-The [getting started guide](docs/getting-started.md) walks through each step, including a complete example policy, phantom mode and running behind an HTTPS proxy.
 
 ## Deploy
 
@@ -132,6 +148,7 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 | `chicane demo` | Start a sample app, the proxy and the dashboard (`:9090/ui`), then attack the app. Does not need Docker |
 | `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance |
 | `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui`. `--setup` drafts a policy from your traffic |
+| `chicane check-log access.log` | Show who asked for a decoy in an NGINX, Apache or Cloudflare log, and what they did next. Runs offline |
 | `chicane honeypot` | Run as a fake company with no app behind it. Can also answer for every `*.<domain>` |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
 | `chicane serve` | Run the Envoy `ext_proc` v3 gRPC server (`:50051`) |

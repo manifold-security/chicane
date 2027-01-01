@@ -16,6 +16,8 @@ chicane --version
 
 To look around first, run `chicane demo --open`. It starts a sample app and attacks it.
 
+If you have an NGINX, Apache or Cloudflare access log, run `chicane check-log access.log`. It [shows who asked for decoy paths](deployment-guides.md#check-your-logs-first-chicane-check-log) and what they did next.
+
 ## 2. Let Chicane draft a policy
 
 Start Chicane in front of your app with `--setup`. In this mode it only watches and changes nothing:
