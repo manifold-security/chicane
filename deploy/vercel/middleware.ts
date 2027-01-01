@@ -67,7 +67,7 @@ async function readBoundedBodyText(request: Request, maxBytes: number, deadlineM
     while (true) {
       const remaining = deadlineMs - Date.now();
       if (remaining <= 0) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         return "";
       }
       let timer: ReturnType<typeof setTimeout> | undefined;
@@ -79,21 +79,21 @@ async function readBoundedBodyText(request: Request, maxBytes: number, deadlineM
       ]);
       if (timer !== undefined) clearTimeout(timer);
       if ("timedOut" in readRes && readRes.timedOut) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         return "";
       }
       if (readRes.done) break;
       const chunk = readRes.value;
       if (!chunk || chunk.byteLength === 0) continue;
       if (total + chunk.byteLength > maxBytes) {
-        await reader.cancel().catch(() => {});
+        void reader.cancel().catch(() => {});
         return "";
       }
       chunks.push(chunk);
       total += chunk.byteLength;
     }
   } catch {
-    await reader.cancel().catch(() => {});
+    void reader.cancel().catch(() => {});
     return "";
   }
   if (total === 0) return "";
