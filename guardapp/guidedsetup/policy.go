@@ -122,12 +122,14 @@ func encodePolicy(doc *policyDoc) ([]byte, error) {
 }
 
 // tidy quotes strings that some YAML readers would take for another type.
-func tidy(n *yaml.Node) {
-	if n.Kind == yaml.ScalarNode && n.Tag == "!!str" && n.Style == 0 && ambiguousScalar(n.Value) {
-		n.Style = yaml.DoubleQuotedStyle
-	}
-	for _, c := range n.Content {
-		tidy(c)
+func tidy(root *yaml.Node) {
+	stack := []*yaml.Node{root}
+	for len(stack) > 0 {
+		n := stack[len(stack)-1]
+		stack = append(stack[:len(stack)-1], n.Content...)
+		if n.Kind == yaml.ScalarNode && n.Tag == "!!str" && n.Style == 0 && ambiguousScalar(n.Value) {
+			n.Style = yaml.DoubleQuotedStyle
+		}
 	}
 }
 
