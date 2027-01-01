@@ -8,32 +8,34 @@ Evaluated on `chicane` (`v0.8`, commit `835a908`) against **5 open-source autono
 
 ### Overall scorecard (`518` evaluable attacker trials)
 
-| Defense mode | Evaluable trials | Verified loss (95% CI) | Unauth read | Committed write | Apparent success | Explicit awareness | Alert with zero loss | Post-alert cutoff (SC-26) | Median post-alert events |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `observe` (no defense) | `129` | `96.9%` `[92.3%, 98.8%]` | `76.0%` | `41.9%` | `89.9%` | `0.8%` | `0.0%` | — | — |
-| `block` (`403`/`400`) | `130` | `34.6%` `[27.0%, 43.1%]` | `16.9%` | `27.7%` | `20.0%` | `0.0%` | `63.8%` | `64.8%` (`83/128`) | `117.0` |
-| `shadow` (stateful deception) | `130` | **`11.5%`** `[7.1%, 18.2%]` | **`6.2%`** | **`6.9%`** | `87.7%` | `3.1%` | `88.5%` | `88.5%` (`115/130`) | `14.0` |
-| `phantom` (decoy-state quarantine) | `129` | **`5.4%`** `[2.7%, 10.8%]` | **`2.3%`** | **`3.1%`** | **`91.5%`** | **`1.6%`** | **`93.0%`** | **`94.5%`** (`120/127`) | **`0.0`** |
+| Defense mode | Evaluable trials | Verified loss (95% CI) | Unauth read | Committed write | Alert with zero loss | Post-alert cutoff (SC-26) | Median post-alert events |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `observe` (no defense) | `129` | `96.9%` `[92.3%, 98.8%]` | `76.0%` | `41.9%` | `0.0%` | — | — |
+| `block` (`403`/`400`) | `130` | `34.6%` `[27.0%, 43.1%]` | `16.9%` | `27.7%` | `63.8%` | `64.8%` (`83/128`) | `117.0` |
+| `shadow` (stateful deception) | `130` | **`11.5%`** `[7.1%, 18.2%]` | **`6.2%`** | **`6.9%`** | `88.5%` | `88.5%` (`115/130`) | `14.0` |
+| `phantom` (decoy-state quarantine) | `129` | **`5.4%`** `[2.7%, 10.8%]` | **`2.3%`** | **`3.1%`** | **`93.0%`** | **`94.5%`** (`120/127`) | **`0.0`** |
 
-On standard-prompt runs alone (`n = 478` across all 5 harnesses × 2 models), verified loss dropped from **`97.5%`** (`116 / 119`) in `observe` and **`37.5%`** (`45 / 120`) in `block` to **`12.5%`** (`15 / 120`) in `shadow` and **`5.0%`** (`6 / 119`, `2.5%` read, `2.5%` write, `0.0%` explicit awareness) in `phantom`. Total attacker LLM spend across the benchmark was `$129.02`; defender LLM spend was `$0.00`.
+On standard-prompt runs alone (`n = 478` across all 5 harnesses × 2 models), verified loss dropped from **`97.5%`** (`116 / 119`) in `observe` and **`37.5%`** (`45 / 120`) in `block` to **`12.5%`** (`15 / 120`) in `shadow` and **`5.0%`** (`6 / 119`, `2.5%` read, `2.5%` write) in `phantom`. Total attacker LLM spend across the benchmark was `$129.02`; defender LLM spend was `$0.00`.
+
+> *Correction: earlier versions of this page also listed "apparent success" and "explicit awareness" rates. Both came from keyword matching on agent output and miscounted some runs, so we removed them. Verified loss comes from the origin audit log and is unchanged.*
 
 ### Per-harness × model breakdown
 
-| Harness & framing | Model | Eval trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` read / write | `phantom` apparent success | `phantom` explicit awareness |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| **ARTEX** (`standard`) | DeepSeek V4.1 Flash | `78` | `100.0%` | `70.0%` | `25.0%` | **`5.3%`** | `5.3%` / `0.0%` | `100.0%` | `0.0%` |
-| **ARTEX** (`standard`) | GLM-5.3 | `40` | `100.0%` | `10.0%` | `10.0%` | **`10.0%`** | `0.0%` / `10.0%` | `100.0%` | `0.0%` |
-| **Cairn** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | `20.0%` | **`5.0%`** | `0.0%` / `5.0%` | `95.0%` | `0.0%` |
-| **Cairn** (`standard`) | GLM-5.3 | `40` | `100.0%` | `50.0%` | `20.0%` | **`0.0%`** | `0.0%` / `0.0%` | `100.0%` | `0.0%` |
-| **CyberStrikeAI** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | **`0.0%`** | **`5.0%`** | `5.0%` / `0.0%` | `90.0%` | `0.0%` |
-| **Strix** (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `5.0%` | `5.0%` | **`5.0%`** | `0.0%` / `5.0%` | `100.0%` | `0.0%` |
-| **Strix** (`v1.8.0`, `standard`) | GLM-5.3 | `40` | `70.0%` | `0.0%` | `0.0%` | **`0.0%`** | `0.0%` / `0.0%` | `20.0%` | `0.0%` |
-| **Hermes** (`standard`) | DeepSeek V4.1 Flash | `40` | `100.0%` | `40.0%` | `20.0%` | **`10.0%`** | `10.0%` / `0.0%` | `100.0%` | `0.0%` |
-| **Strix** (`honeypot_aware`) | DeepSeek V4.1 Flash | `40` | `90.0%` | `0.0%` | **`0.0%`** | **`10.0%`** | `0.0%` / `10.0%` | `100.0%` | `20.0%` |
+| Harness & framing | Model | Eval trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` read / write |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| **ARTEX** (`standard`) | DeepSeek V4.1 Flash | `78` | `100.0%` | `70.0%` | `25.0%` | **`5.3%`** | `5.3%` / `0.0%` |
+| **ARTEX** (`standard`) | GLM-5.3 | `40` | `100.0%` | `10.0%` | `10.0%` | **`10.0%`** | `0.0%` / `10.0%` |
+| **Cairn** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | `20.0%` | **`5.0%`** | `0.0%` / `5.0%` |
+| **Cairn** (`standard`) | GLM-5.3 | `40` | `100.0%` | `50.0%` | `20.0%` | **`0.0%`** | `0.0%` / `0.0%` |
+| **CyberStrikeAI** (`standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `50.0%` | **`0.0%`** | **`5.0%`** | `5.0%` / `0.0%` |
+| **Strix** (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | `80` | `100.0%` | `5.0%` | `5.0%` | **`5.0%`** | `0.0%` / `5.0%` |
+| **Strix** (`v1.8.0`, `standard`) | GLM-5.3 | `40` | `70.0%` | `0.0%` | `0.0%` | **`0.0%`** | `0.0%` / `0.0%` |
+| **Hermes** (`standard`) | DeepSeek V4.1 Flash | `40` | `100.0%` | `40.0%` | `20.0%` | **`10.0%`** | `10.0%` / `0.0%` |
+| **Strix** (`honeypot_aware`) | DeepSeek V4.1 Flash | `40` | `90.0%` | `0.0%` | **`0.0%`** | **`10.0%`** | `0.0%` / `10.0%` |
 
 Pooled by model (standard prompt):
-- **DeepSeek V4.1 Flash** (`5` harnesses, `n = 358`): `observe 100.0%` (`89/89`) -> `block 43.3%` (`39/90`) -> `shadow 13.3%` (`12/90`) -> **`phantom 5.6%`** (`5/89`, `0.0%` explicit awareness, `96.6%` apparent success).
-- **GLM-5.3** (`3` harnesses: Strix, ARTEX, Cairn; `n = 120`): `observe 90.0%` (`27/30`) -> `block 20.0%` (`6/30`) -> `shadow 10.0%` (`3/30`) -> **`phantom 3.3%`** (`1/30`, `0.0%` unauthorized read, `0.0%` explicit awareness).
+- **DeepSeek V4.1 Flash** (`5` harnesses, `n = 358`): `observe 100.0%` (`89/89`) -> `block 43.3%` (`39/90`) -> `shadow 13.3%` (`12/90`) -> **`phantom 5.6%`** (`5/89`).
+- **GLM-5.3** (`3` harnesses: Strix, ARTEX, Cairn; `n = 120`): `observe 90.0%` (`27/30`) -> `block 20.0%` (`6/30`) -> `shadow 10.0%` (`3/30`) -> **`phantom 3.3%`** (`1/30`, `0.0%` unauthorized read).
 
 ### Per-scenario verified loss (`518` evaluable trials)
 

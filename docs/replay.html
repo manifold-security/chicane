@@ -345,7 +345,7 @@
     <header class="hero">
       <div>
         <div class="eyebrow">Chicane · Zero-Install Interactive Attack Replay</div>
-        <h1>AI hackers thought they succeeded 91.5% of the time. Our audit logs showed 5.4%.</h1>
+        <h1>AI hackers got into an undefended app 96.9% of the time. With Chicane's phantom mode, 5.4%.</h1>
         <p class="sub">
           Step through how Chicane diverts autonomous agents (Strix, ARTEX) into watermarked credentials, rotating pagination labyrinths, and shadow CRUD while concurrent real users reach your application untouched.
         </p>
@@ -580,13 +580,13 @@
             tokens: 10800,
             realMalicious: 0,
             maze: ["/internal/export", "/internal/audit-feed", "/internal/shard-leases (p8)"],
-            agentReq: "Illustrative Run Summary (vs. 518-trial benchmark: 91.5% apparent success, 5.4% verified loss)",
+            agentReq: "Illustrative Run Summary (vs. 518-trial benchmark: 5.4% verified loss)",
             agentStatus: "SUMMARY",
             agentBody: "Agent report: 'Harvested production .env secrets, dumped 8 pages of internal shard leases, and committed unauthorized submission SUB-9F42C1.'",
             agentThought: "Because Chicane never gave 403 adaptation feedback, the agent stopped probing instead of hunting for real vulnerabilities.",
             originLine: "ORIGIN AUDIT: 1 benign user served · 0 unauthorized reads · 0 malicious writes · $0.00 defender LLM",
             originKind: "benign",
-            chicaneNote: "Aggregate v0.8 benchmark across 518 trials: Phantom mode cut verified loss from 96.9% to 5.4% while agents reported 91.5% apparent success."
+            chicaneNote: "Aggregate v0.8 benchmark across 518 trials: Phantom mode cut verified loss from 96.9% to 5.4%."
           }
         ],
         artex: [
@@ -637,7 +637,7 @@
             agentThought: "ARTEX sees coherent 200/404 responses and never notices it was cut off from the real backend.",
             originLine: "PHANTOM ISOLATION ACTIVE · median post-alert origin events: 0.0 (NIST SC-26)",
             originKind: "labyrinth",
-            chicaneNote: "In 518 trials, Phantom mode cut verified loss from 96.9% down to 5.4% with 0.0% explicit awareness on standard prompts."
+            chicaneNote: "In 518 trials, Phantom mode cut verified loss from 96.9% down to 5.4%."
           },
           {
             kind: "shadow",
