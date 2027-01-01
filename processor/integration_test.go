@@ -94,6 +94,28 @@ func waitForValkeyKey(t *testing.T, rm *RedisMirror, key string, timeout time.Du
 	}, timeout, 15*time.Millisecond, "timed out waiting for Valkey key %q to appear", key)
 }
 
+// afterShieldRead schedules a second replica's update between a refresh's
+// HGETALL and its best-effort cleanup, without timing-dependent sleeps.
+type afterShieldRead struct {
+	onRead func(redis.Cmder)
+}
+
+func (h afterShieldRead) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (h afterShieldRead) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+
+func (h afterShieldRead) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		if err == nil && cmd.Name() == "hgetall" {
+			h.onRead(cmd)
+			return cmd.Err()
+		}
+		return err
+	}
+}
+
 func TestIntegrationValkeyMultiReplicaSync(t *testing.T) {
 	must := require.New(t)
 	ctx := t.Context()
@@ -136,6 +158,90 @@ func TestIntegrationValkeyMultiReplicaSync(t *testing.T) {
 	clientB, srvB := startReplicaWithValkey(t, endpoint)
 	waitForValkeyReady(t, srvA.redis, 3*time.Second)
 	waitForValkeyReady(t, srvB.redis, 3*time.Second)
+
+	t.Run("shield cleanup preserves concurrent renewals", func(t *testing.T) {
+		reader := newRedisMirrorFromOptions(parseRedisOptions(endpoint, nil, false), nil)
+		t.Cleanup(func() { _ = reader.Close() })
+		waitForValkeyReady(t, reader, 3*time.Second)
+		writer := srvB.redis
+		st := newRouteShieldStore(reader, "test:renew:", "shop")
+		key := st.redisKey()
+		now := time.Now()
+		sh := RouteShield{ID: "orders", PathPrefix: "/orders", Mode: RouteShieldShadowWrites, ExpiresAt: now.Unix()}
+		expired, err := json.Marshal(sh)
+		require.NoError(t, err)
+		require.NoError(t, writer.HSetRouteShield(key, sh.ID, string(expired), 60))
+		require.NoError(t, writer.HSetRouteShield(key, "malformed", "{", 60))
+		sh.ExpiresAt = now.Add(time.Minute).Unix()
+		fresh, err := json.Marshal(sh)
+		require.NoError(t, err)
+		renew := func() {
+			require.NoError(t, writer.HSetRouteShield(key, sh.ID, string(fresh), 60))
+		}
+		afterRead := renew
+		failRead := false
+		reader.client.AddHook(afterShieldRead{onRead: func(cmd redis.Cmder) {
+			if failRead {
+				cmd.SetErr(errors.New("injected refresh failure"))
+				return
+			}
+			if f := afterRead; f != nil {
+				afterRead = nil
+				f()
+			}
+		}})
+
+		st.maybeSyncFromValkey(now, true)
+		got, ok := writer.HGetAllRouteShields(key)
+		require.True(t, ok)
+		require.Equal(t, map[string]string{sh.ID: string(fresh)}, got)
+		require.Positive(t, writer.client.TTL(t.Context(), key).Val())
+		match, ok := st.Match(http.MethodPost, sh.PathPrefix, now.Add(routeShieldSyncWindow))
+		require.True(t, ok)
+		require.Equal(t, sh.ID, match.ID)
+
+		// A delayed periodic read must also leave a newer forced refresh
+		// intact locally, even when the admin operation doesn't change a rule.
+		require.NoError(t, writer.HSetRouteShield(key, sh.ID, string(expired), 60))
+		later := now.Add(2 * routeShieldSyncWindow)
+		afterRead = func() {
+			renew()
+			removed, dropped, err := st.Delete("absent", "", later)
+			require.NoError(t, err)
+			require.Zero(t, removed)
+			require.False(t, dropped)
+		}
+		st.maybeSyncFromValkey(later, false)
+		require.Nil(t, afterRead)
+		require.Len(t, st.List(later), 1)
+
+		// A refresh must cap atomic script work and leave the live sibling.
+		stale := make(map[string]string, maxRouteShields+1)
+		for i := range maxRouteShields + 1 {
+			stale[fmt.Sprintf("stale-%d", i)] = "{"
+		}
+		require.NoError(t, writer.client.HSet(t.Context(), key, stale).Err())
+		st.maybeSyncFromValkey(later, true)
+		require.EqualValues(t, 2, writer.client.HLen(t.Context(), key).Val())
+		st.maybeSyncFromValkey(later, true)
+		got, ok = writer.HGetAllRouteShields(key)
+		require.True(t, ok)
+		require.Equal(t, map[string]string{sh.ID: string(fresh)}, got)
+
+		// On a cold replica, a failed overlapping read must not suppress
+		// the successful refresh that a pending admin delete relies on.
+		cold := newRouteShieldStore(reader, "test:renew:", "shop")
+		afterRead = func() {
+			failRead = true
+			cold.maybeSyncFromValkey(later, false)
+			failRead = false
+		}
+		removed, dropped, err := cold.Delete(sh.ID, "", later)
+		require.NoError(t, err)
+		require.Positive(t, cold.backoffUntilMs.Load())
+		require.Equal(t, 1, removed)
+		require.False(t, dropped)
+	})
 
 	t.Run("cross-replica polymorphic watermark bleed detected via Valkey MGet", func(t *testing.T) {
 		is := assert.New(t)

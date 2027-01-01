@@ -92,6 +92,10 @@ type RouteShieldStore struct {
 	nextSyncMs     atomic.Int64
 	backoffUntilMs atomic.Int64
 	droppedWrites  atomic.Int64
+
+	// Protected by mu. Forced admin reads can overlap periodic refreshes.
+	refreshStarted uint64
+	refreshApplied uint64
 }
 
 // routeShieldMatchSnapshot and the Methods slices it references are immutable after publication.
@@ -230,6 +234,8 @@ func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time, force bool) {
 		}
 	}
 	st.mu.Lock()
+	st.refreshStarted++
+	refresh := st.refreshStarted
 	startGen := st.syncGen
 	st.mu.Unlock()
 
@@ -241,10 +247,13 @@ func (st *RouteShieldStore) maybeSyncFromValkey(now time.Time, force bool) {
 	nowUnix := now.Unix()
 	next, expiredFields := st.parseRemoteHash(vals, nowUnix)
 	if len(expiredFields) > 0 {
-		_ = st.redis.HDelRouteShields(st.redisKey(), expiredFields)
+		st.redis.pruneRouteShields(st.redisKey(), expiredFields, vals)
 	}
 	st.mu.Lock()
-	if st.syncGen == startGen {
+	// An older response cannot replace a newer published snapshot. A
+	// failed read, however, must not suppress an earlier successful one.
+	if st.syncGen == startGen && refresh > st.refreshApplied {
+		st.refreshApplied = refresh
 		for id, sh := range st.localDirty {
 			if sh.ExpiresAt <= nowUnix {
 				delete(st.localDirty, id)

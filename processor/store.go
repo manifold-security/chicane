@@ -775,6 +775,35 @@ func (r *RedisMirror) HSetRouteShield(key, field, value string, ttlSeconds int) 
 	return nil
 }
 
+// A different replica can renew a shield after our HGETALL. Only discard
+// fields whose exact values are still the ones we classified as stale.
+var pruneRouteShieldsScript = redis.NewScript(`
+for i = 1, #ARGV, 2 do
+  if redis.call('HGET', KEYS[1], ARGV[i]) == ARGV[i+1] then
+    redis.call('HDEL', KEYS[1], ARGV[i])
+  end
+end
+return 0
+`)
+
+func (r *RedisMirror) pruneRouteShields(key string, fields []string, observed map[string]string) {
+	// Bound work per refresh even if several replicas populated the hash.
+	// Later refreshes will pick up any remaining stale fields.
+	fields = fields[:min(len(fields), maxRouteShields)]
+	args := make([]any, 0, 2*len(fields))
+	for _, field := range fields {
+		args = append(args, field, observed[field])
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), r.opTimeout())
+	defer cancel()
+	start := time.Now()
+	err := pruneRouteShieldsScript.Eval(ctx, r.client, []string{key}, args...).Err()
+	r.metrics.observe("hdel_route_shield", start, err)
+	if err != nil {
+		r.recordErr("hdel_route_shield", err)
+	}
+}
+
 // HDelRouteShields atomically deletes one or more shield IDs from a policy's Valkey route_shields hash.
 func (r *RedisMirror) HDelRouteShields(key string, fields []string) error {
 	if !r.Enabled() || len(fields) == 0 {
