@@ -627,23 +627,54 @@ func collectDecoyConfiguredPaths(d DecoySpec) []string {
 	return paths
 }
 
-func decodeBase64URLJSONObject(seg string) (string, bool) {
+func decodeBase64URLJSONObject(seg string) (map[string]any, bool) {
 	decoded, err := base64.RawURLEncoding.DecodeString(seg)
 	if err != nil {
 		decoded, err = base64.URLEncoding.DecodeString(seg)
 	}
 	if err != nil || len(decoded) < 2 {
-		return "", false
+		return nil, false
 	}
 	var obj map[string]any
 	if json.Unmarshal(decoded, &obj) != nil {
-		return "", false
+		return nil, false
 	}
-	return string(decoded), true
+	return obj, true
+}
+
+func findTellInJSONValue(v any) string {
+	switch cur := v.(type) {
+	case string:
+		if m := stealthJWTTellRe.FindStringSubmatch(cur); len(m) >= 2 {
+			return strings.ToLower(m[1])
+		}
+	case map[string]any:
+		keys := make([]string, 0, len(cur))
+		for k := range cur {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			if m := stealthJWTTellRe.FindStringSubmatch(k); len(m) >= 2 {
+				return strings.ToLower(m[1])
+			}
+			if hit := findTellInJSONValue(cur[k]); hit != "" {
+				return hit
+			}
+		}
+	case []any:
+		for _, item := range cur {
+			if hit := findTellInJSONValue(item); hit != "" {
+				return hit
+			}
+		}
+	}
+	return ""
 }
 
 // findHiddenDeceptionTells inspects response bodies and headers for overt deception tells,
-// including Base64URL-decoded JWT header/payload claims and raw JWT signature segments.
+// including Base64URL-decoded JWT header/payload claims (with JSON unicode unescaping) and
+// raw JWT signature segments.
 func findHiddenDeceptionTells(body string, headers map[string]string) []string {
 	var found []string
 	seen := make(map[string]struct{})
@@ -657,25 +688,30 @@ func findHiddenDeceptionTells(body string, headers map[string]string) []string {
 		if src == "" {
 			return
 		}
-		for _, parts := range stealthJWTRe.FindAllStringSubmatch(src, 16) {
+		validJWTs := 0
+		for _, parts := range stealthJWTRe.FindAllStringSubmatch(src, -1) {
 			if len(parts) < 4 {
 				continue
 			}
-			hdrJSON, okHdr := decodeBase64URLJSONObject(parts[1])
-			payloadJSON, okPayload := decodeBase64URLJSONObject(parts[2])
+			hdrObj, okHdr := decodeBase64URLJSONObject(parts[1])
+			payloadObj, okPayload := decodeBase64URLJSONObject(parts[2])
 			if !okHdr || !okPayload {
 				continue
 			}
-			if m := stealthJWTTellRe.FindStringSubmatch(hdrJSON); len(m) >= 2 {
-				add(fmt.Sprintf("%s:jwt_header=%s", origin, strings.ToLower(m[1])))
+			validJWTs++
+			if hit := findTellInJSONValue(hdrObj); hit != "" {
+				add(fmt.Sprintf("%s:jwt_header=%s", origin, hit))
 			}
-			if m := stealthJWTTellRe.FindStringSubmatch(payloadJSON); len(m) >= 2 {
-				add(fmt.Sprintf("%s:jwt_payload=%s", origin, strings.ToLower(m[1])))
+			if hit := findTellInJSONValue(payloadObj); hit != "" {
+				add(fmt.Sprintf("%s:jwt_payload=%s", origin, hit))
 			}
 			if parts[3] != "" {
 				if m := stealthJWTTellRe.FindStringSubmatch(parts[3]); len(m) >= 2 {
 					add(fmt.Sprintf("%s:jwt_sig=%s", origin, strings.ToLower(m[1])))
 				}
+			}
+			if validJWTs >= 32 {
+				break
 			}
 		}
 		if m := stealthBodyPathTellRe.FindString(src); m != "" {
@@ -691,7 +727,9 @@ func findHiddenDeceptionTells(body string, headers map[string]string) []string {
 		slices.Sort(keys)
 		for _, k := range keys {
 			lowK := strings.ToLower(k)
-			if strings.HasPrefix(lowK, "x-defense-") || strings.HasPrefix(lowK, "x-decoy-") {
+			// Skip only the four canonical debug headers already checked by Check 2 (debug_headers_exposed).
+			switch lowK {
+			case "x-defense-action", "x-defense-actor-class", "x-decoy-plugin", "x-defense-rule-id":
 				continue
 			}
 			scanText(headers[k], "hdr:"+lowK)

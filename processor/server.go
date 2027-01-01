@@ -1405,6 +1405,7 @@ func (s *Server) indexPolicy() {
 			for _, hp := range d.labyrinthHopPaths() {
 				norm, _ := normalizePath(hp)
 				s.allDecoyPaths[norm] = struct{}{}
+				s.decoyTimingClassByPath[norm] = resolveDecoyTimingClass(d, norm)
 			}
 		}
 		switch d.Type {

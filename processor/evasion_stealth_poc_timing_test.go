@@ -215,13 +215,16 @@ session:
 	rcBadSSTI, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/render-check?template=%7B%7B7*7%7D", hdrs, true)
 	assert.Empty(t, rcBadSSTI.PoCVerifierType)
 
-	// 3. LFI /etc/passwd probe -> synthetic root entry (zero disk I/O)
+	// 3. LFI /etc/passwd probe -> synthetic root entry (zero disk I/O), while /etc/passwd.bak is not classified.
 	rcLFI, decLFI := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/file-preview?path=../../../../etc/passwd", hdrs, true)
 	require.NotNil(t, decLFI.Immediate)
 	assert.Equal(t, pocVerifierLFIPasswd, rcLFI.PoCVerifierType)
 	var lfiBody map[string]any
 	require.NoError(t, json.Unmarshal(decLFI.Immediate.Body, &lfiBody))
 	assert.Equal(t, syntheticPasswdLine, lfiBody["preview_line"])
+
+	rcLFIBak, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/file-preview?path=/etc/passwd.bak", hdrs, true)
+	assert.Empty(t, rcLFIBak.PoCVerifierType)
 
 	// 4. Benign input does not trigger PoC echo.
 	rcBenign, decBenign := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/render-check?template=welcome_banner", hdrs, true)

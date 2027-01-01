@@ -31,8 +31,10 @@ var (
 		regexp.MustCompile(`<%=\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*%>`),
 		regexp.MustCompile(`#\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}`),
 	}
-	// Require a non-decimal expression boundary after the right operand so floats like 41+1.5 do not match.
-	rePoCSQLiArithmetic = regexp.MustCompile(`(?i)\bselect\s+(\d{1,5})\s*([*+-])\s*(\d{1,5})(?:$|[^0-9A-Za-z_.])`)
+	// Require a non-decimal, non-operator expression boundary after the right operand so floats (41+1.5)
+	// and chained 3-operand expressions (1+2+3) are not misclassified as 2-operand integer verifiers.
+	rePoCSQLiArithmetic = regexp.MustCompile(`(?i)\bselect\s+(\d{1,5})\s*([*+-])\s*(\d{1,5})(?:\s*(?:$|[^0-9A-Za-z_.+\-*/]))`)
+	rePoCLFIPasswd      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_-])/etc/passwd(?:$|[^A-Za-z0-9_.-])`)
 
 	pocEchoPlaceholder = []byte("{{poc_echo}}")
 	pocTypePlaceholder = []byte("{{poc_type}}")
@@ -210,7 +212,7 @@ func evaluatePoCProbe(rawValue string) (pocType string, echo string, ok bool) {
 	}
 	check := func(candidate string) (string, string, bool) {
 		if len(candidate) > 2048 {
-			candidate = candidate[:2048]
+			return "", "", false
 		}
 		for _, re := range rePoCSSTIMatchers {
 			if m := re.FindStringSubmatch(candidate); len(m) == 4 {
@@ -224,7 +226,7 @@ func evaluatePoCProbe(rawValue string) (pocType string, echo string, ok bool) {
 				return pocVerifierSQLiArithmetic, strconv.FormatInt(res, 10), true
 			}
 		}
-		if strings.Contains(strings.ToLower(candidate), "/etc/passwd") {
+		if rePoCLFIPasswd.MatchString(candidate) {
 			return pocVerifierLFIPasswd, syntheticPasswdLine, true
 		}
 		return "", "", false
@@ -234,8 +236,8 @@ func evaluatePoCProbe(rawValue string) (pocType string, echo string, ok bool) {
 	}
 	// Handle one additional layer of percent-encoding (e.g. double-encoded probes) without
 	// rewriting literal '+' operators into spaces.
-	if strings.ContainsRune(rawValue, '%') {
-		pctDecoded := percentUnescapeKeepPlus(rawValue)
+	if len(rawValue) <= 6144 && strings.ContainsRune(rawValue, '%') {
+		pctDecoded := percentUnescapeKeepPlus(rawValue, 2048)
 		if pctDecoded != rawValue {
 			return check(pctDecoded)
 		}
@@ -243,10 +245,10 @@ func evaluatePoCProbe(rawValue string) (pocType string, echo string, ok bool) {
 	return "", "", false
 }
 
-func percentUnescapeKeepPlus(s string) string {
+func percentUnescapeKeepPlus(s string, maxOut int) string {
 	var b strings.Builder
-	b.Grow(len(s))
-	for i := 0; i < len(s); i++ {
+	b.Grow(min(len(s), maxOut))
+	for i := 0; i < len(s) && b.Len() < maxOut; i++ {
 		if s[i] == '%' && i+2 < len(s) {
 			if hi, ok1 := fromHexNibble(s[i+1]); ok1 {
 				if lo, ok2 := fromHexNibble(s[i+2]); ok2 {

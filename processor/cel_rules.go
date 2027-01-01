@@ -628,8 +628,8 @@ func (s *CELRuleStage) buildVarsWithBody(rc *RequestContext, bodyFields map[stri
 		"synthetic_form_email":          rc.SyntheticFormEmailFlagged,
 		"synthetic_form_email_count":    int64(rc.SyntheticFormEmailCount),
 		"ua_family_count":               int64(rc.UAFamilyCount),
-		"bypass_rewrite_header":         rc.BypassRewriteHeader != "",
-		"bypass_rewrite_header_name":    rc.BypassRewriteHeader,
+		"bypass_rewrite_header":         detectBypassRewriteHeaderWithOptions(rc.Headers, nil, rc.TrustedOriginalURLMetadata) != "",
+		"bypass_rewrite_header_name":    detectBypassRewriteHeaderWithOptions(rc.Headers, nil, rc.TrustedOriginalURLMetadata),
 	}
 }
 

@@ -604,15 +604,22 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if enforceRecon {
 		s.srv.recordActorClass(rc.Actor.Class)
 	}
+	isNotFound := d.StatusCode != nil && *d.StatusCode == http.StatusNotFound
+	isReadOnly := d.ReadOnly != nil && *d.ReadOnly
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	methodServesBody := !isReadOnly || isNotFound || wireMethod == http.MethodGet || wireMethod == http.MethodHead
+
 	var (
 		probeAnswer paramProbeAnswer
 		probeHit    bool
 	)
-	if answer, probed := s.srv.answerParamProbe(idx, rc.RawPath); probed {
-		probeAnswer = answer
-		probeHit = true
-		if answer.pocType != "" {
-			rc.PoCVerifierType = answer.pocType
+	if methodServesBody {
+		if answer, probed := s.srv.answerParamProbe(idx, rc.RawPath); probed {
+			probeAnswer = answer
+			probeHit = true
+			if answer.pocType != "" {
+				rc.PoCVerifierType = answer.pocType
+			}
 		}
 	}
 	rc.DeceptionTimingClass = resolveDecoyTimingClass(d, rc.Path)
@@ -628,7 +635,7 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		hitAttrs = append(hitAttrs, slog.String("defense.lure_placement", rc.LurePlacement))
 	}
 	s.srv.logTelemetry(rc, "canary_hit", hitAttrs...)
-	if rc.PoCVerifierType != "" && s.srv.asyncStage != nil {
+	if rc.PoCVerifierType != "" && rc.KYABodySHA256 == "" && s.srv.asyncStage != nil {
 		s.srv.asyncStage.enqueueIfEligible(rc)
 	}
 
@@ -648,11 +655,20 @@ var staticCanaryMethodNotAllowedJSON = []byte(`{"error":"method_not_allowed","me
 func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestContext) *extprocv3.ProcessingResponse {
 	d := s.srv.pol.Decoys[decoyIdx]
 	rc.DeceptionTimingClass = resolveDecoyTimingClass(d, rc.Path)
-	answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath)
-	if probed && answer.pocType != "" {
-		rc.PoCVerifierType = answer.pocType
-		if s.srv.asyncStage != nil {
-			s.srv.asyncStage.enqueueIfEligible(rc)
+	isNotFound := d.StatusCode != nil && *d.StatusCode == http.StatusNotFound
+	isReadOnly := d.ReadOnly != nil && *d.ReadOnly
+	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	var (
+		answer paramProbeAnswer
+		probed bool
+	)
+	if !isReadOnly || isNotFound || wireMethod == http.MethodGet || wireMethod == http.MethodHead {
+		answer, probed = s.srv.answerParamProbe(decoyIdx, rc.RawPath)
+		if probed && answer.pocType != "" {
+			rc.PoCVerifierType = answer.pocType
+			if rc.KYABodySHA256 == "" && s.srv.asyncStage != nil {
+				s.srv.asyncStage.enqueueIfEligible(rc)
+			}
 		}
 	}
 	return s.buildCanaryResponseWithProbe(decoyIdx, rc, answer, probed)
