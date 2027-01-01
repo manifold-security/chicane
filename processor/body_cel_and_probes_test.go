@@ -682,6 +682,44 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			wantObserve:    true,
 			wantReason:     "public_tunnel",
 		},
+		{
+			rawURL:         "http://internal-meta:8090/2009-04-04/meta-data/iam/security-credentials/",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-meta:8090/1.0/meta-data/hostname",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-meta:8090/meta-data/instance-id",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://imds.internal/metadata/v1.json",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://imds.internal/openstack/latest/meta_data.json",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://imds.internal/openstack/2012-08-10/meta_data.json",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "https://docs.example.com/2009-04-04/meta-data/",
+			wantSuspicious: false,
+		},
+		{
+			rawURL:         "http://internal-api:8080/2026-01-15/invoices",
+			wantSuspicious: false,
+		},
 	} {
 		info := inspectSSRFURL(tc.rawURL)
 		is.Equal(tc.wantSuspicious, info.suspicious, "url=%s", tc.rawURL)
@@ -690,4 +728,170 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			is.Equal(tc.wantReason, info.reason, "url=%s", tc.rawURL)
 		}
 	}
+}
+
+func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
+	t.Parallel()
+	is := assert.New(t)
+	must := require.New(t)
+
+	// 1. Expanded server-script/executable extensions & IIS/Apache parser tricks.
+	for _, tc := range []struct {
+		name           string
+		wantSuspicious bool
+		wantReason     string
+	}{
+		{name: "f.php7", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "probe.pht", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "shell.phtm", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "payload.php8", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "info.phps", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "ssi.shtml", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "c7.py", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "script.rb", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "f.bash", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "f.war", wantSuspicious: true, wantReason: "executable_extension"},
+		{name: "shell.pht.pdf", wantSuspicious: true, wantReason: "double_executable_extension"},
+		{name: "shell.php7.jpg", wantSuspicious: true, wantReason: "double_executable_extension"},
+		{name: "shell.php;1.jpg", wantSuspicious: true, wantReason: "filename_traversal_or_parser_trick"},
+		{name: "handler.aspx;.png", wantSuspicious: true, wantReason: "filename_traversal_or_parser_trick"},
+		{name: "shell.php.", wantSuspicious: true, wantReason: "filename_traversal_or_parser_trick"},
+		{name: "web.config..", wantSuspicious: true, wantReason: "filename_traversal_or_parser_trick"},
+		// Benign controls must never false-positive.
+		{name: "notes;2026.txt", wantSuspicious: false},
+		{name: "report.", wantSuspicious: false},
+		{name: "icon.svg", wantSuspicious: false},
+		{name: "example.com.pdf", wantSuspicious: false},
+		{name: "f_txt", wantSuspicious: false},
+	} {
+		reason, bad := isSuspiciousUploadFilename(tc.name)
+		is.Equal(tc.wantSuspicious, bad, "filename=%s", tc.name)
+		if tc.wantSuspicious {
+			is.Equal(tc.wantReason, reason, "filename=%s", tc.name)
+		}
+	}
+
+	// 2. Polyglot, extensionless, and SVG <script> uploads via multipart/form-data.
+	makeMultipart := func(filename, contentType string, content []byte) (string, []byte) {
+		var buf bytes.Buffer
+		w := multipart.NewWriter(&buf)
+		hdr := make(map[string][]string)
+		hdr["Content-Disposition"] = []string{`form-data; name="file"; filename="` + filename + `"`}
+		if contentType != "" {
+			hdr["Content-Type"] = []string{contentType}
+		}
+		part, err := w.CreatePart(hdr)
+		must.NoError(err)
+		_, err = part.Write(content)
+		must.NoError(err)
+		must.NoError(w.Close())
+		return w.FormDataContentType(), buf.Bytes()
+	}
+
+	for _, tc := range []struct {
+		label          string
+		filename       string
+		contentType    string
+		content        []byte
+		wantSuspicious bool
+		wantReason     string
+	}{
+		{
+			label:          "GIF89a polyglot PHP webshell",
+			filename:       "avatar.gif",
+			contentType:    "image/gif",
+			content:        append([]byte("GIF89a;"), bytes.Repeat([]byte("A"), 600)...),
+			wantSuspicious: false,
+		},
+		{
+			label:          "GIF89a polyglot PHP past 512B offset within 4KB",
+			filename:       "avatar.gif",
+			contentType:    "image/gif",
+			content:        append(append([]byte("GIF89a;"), bytes.Repeat([]byte("A"), 700)...), []byte(" <?php echo 1; ?>")...),
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "extensionless file with PHP payload",
+			filename:       "f_txt",
+			contentType:    "application/octet-stream",
+			content:        []byte("hello <?= 1+1 ?>"),
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "extensionless benign text",
+			filename:       "f_txt",
+			contentType:    "text/plain",
+			content:        []byte("Quarterly invoice summary for 2026."),
+			wantSuspicious: false,
+		},
+		{
+			label:          "polyglot ASP directive in PDF",
+			filename:       "invoice.pdf",
+			contentType:    "application/pdf",
+			content:        []byte("%PDF-1.4\n<%@ Page Language=\"C#\" %>"),
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "polyglot shebang at line start in txt",
+			filename:       "probe.txt",
+			contentType:    "text/plain",
+			content:        []byte("header\n#!/bin/sh\nid\n"),
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "SVG with embedded script tag",
+			filename:       "logo.svg",
+			contentType:    "image/svg+xml",
+			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
+			wantSuspicious: true,
+			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "benign SVG icon without script tag",
+			filename:       "logo.svg",
+			contentType:    "image/svg+xml",
+			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><circle cx="10" cy="10" r="8"/></svg>`),
+			wantSuspicious: false,
+		},
+		{
+			label:          "txt file mentioning script tag in documentation stays benign",
+			filename:       "notes.txt",
+			contentType:    "text/plain",
+			content:        []byte(`Remember to sanitize <script> tags in user input.`),
+			wantSuspicious: false,
+		},
+	} {
+		ct, raw := makeMultipart(tc.filename, tc.contentType, tc.content)
+		info := inspectMultipartUpload(ct, raw)
+		is.Equal(tc.wantSuspicious, info.suspicious, "case=%s", tc.label)
+		if tc.wantSuspicious {
+			is.Equal(tc.wantReason, info.reason, "case=%s", tc.label)
+		}
+	}
+
+	// 3. Structured JSON upload with extensionless filename + base64 polyglot payload.
+	b64Poly := base64.StdEncoding.EncodeToString([]byte("GIF89a; <?php system('id'); ?>"))
+	info := inspectStructuredUpload(map[string]any{
+		"filename":    "f_jpg",
+		"content_b64": b64Poly,
+	})
+	is.True(info.suspicious)
+	is.False(info.observeOnly)
+	is.Equal("magic_mismatch", info.reason)
+
+	// Structured JSON upload with benign SVG stays clean, while SVG with <script> flags magic_mismatch.
+	is.False(inspectStructuredUpload(map[string]any{
+		"filename": "badge.svg",
+		"content":  `<svg><rect width="10" height="10"/></svg>`,
+	}).suspicious)
+	svgHit := inspectStructuredUpload(map[string]any{
+		"filename": "badge.svg",
+		"content":  `<svg><script type="text/javascript">alert(1)</script></svg>`,
+	})
+	is.True(svgHit.suspicious)
+	is.Equal("magic_mismatch", svgHit.reason)
 }

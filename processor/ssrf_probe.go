@@ -35,17 +35,21 @@ var (
 		"metadata.azure.internal":  {},
 	}
 
-	// cloudMetadataPathPrefixes matches cloud IMDS endpoint paths (AWS/EC2, GCP, Azure, OCI)
-	// when paired with an internal or non-public target host (single-label DNS alias, internal
-	// domain suffix, or loopback/private/link-local IP).
+	// cloudMetadataPathPrefixes matches cloud IMDS endpoint paths (AWS/EC2, GCP, Azure, OCI,
+	// DigitalOcean, OpenStack) when paired with an internal or non-public target host (single-label
+	// DNS alias, internal domain suffix, or loopback/private/link-local IP).
 	cloudMetadataPathPrefixes = []string{
 		"/latest/meta-data",
 		"/latest/user-data",
 		"/latest/api/token",
 		"/latest/dynamic/instance-identity",
+		"/meta-data",
 		"/computemetadata/v1",
 		"/metadata/instance",
 		"/metadata/identity/oauth2/token",
+		"/metadata/v1",
+		"/metadata/v1.json",
+		"/openstack/latest",
 		"/opc/v1/instance",
 		"/opc/v2/instance",
 	}
@@ -610,6 +614,51 @@ func isCloudMetadataPath(escapedPath string) bool {
 	clean := strings.ToLower(stdpath.Clean(p))
 	for _, prefix := range cloudMetadataPathPrefixes {
 		if clean == prefix || strings.HasPrefix(clean, prefix+"/") {
+			return true
+		}
+	}
+	return isVersionedCloudMetadataPath(clean)
+}
+
+func isISODateSegment(seg string) bool {
+	if len(seg) != 10 || seg[4] != '-' || seg[7] != '-' {
+		return false
+	}
+	for i := range len(seg) {
+		if i == 4 || i == 7 {
+			continue
+		}
+		if seg[i] < '0' || seg[i] > '9' {
+			return false
+		}
+	}
+	year, errY := strconv.Atoi(seg[0:4])
+	month, errM := strconv.Atoi(seg[5:7])
+	day, errD := strconv.Atoi(seg[8:10])
+	return errY == nil && errM == nil && errD == nil &&
+		year >= 1990 && year <= 2100 &&
+		month >= 1 && month <= 12 &&
+		day >= 1 && day <= 31
+}
+
+// isVersionedCloudMetadataPath matches dated/versioned AWS EC2 IMDS paths (e.g. /1.0/meta-data,
+// /2009-04-04/meta-data, /2021-03-23/dynamic/instance-identity) and dated OpenStack IMDS paths
+// (e.g. /openstack/2012-08-10/meta_data.json) on already-classified internal hosts.
+func isVersionedCloudMetadataPath(clean string) bool {
+	trimmed := strings.TrimPrefix(clean, "/")
+	seg, rest, hasRest := strings.Cut(trimmed, "/")
+	if !hasRest || seg == "" || rest == "" {
+		return false
+	}
+	if seg == "openstack" {
+		dateSeg, _, _ := strings.Cut(rest, "/")
+		return isISODateSegment(dateSeg)
+	}
+	if seg != "1.0" && !isISODateSegment(seg) {
+		return false
+	}
+	for _, suffix := range [...]string{"meta-data", "user-data", "dynamic/instance-identity"} {
+		if rest == suffix || strings.HasPrefix(rest, suffix+"/") {
 			return true
 		}
 	}
