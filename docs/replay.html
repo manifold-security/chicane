@@ -2,7 +2,7 @@
 <html lang="en" data-replay="chicane">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DO8upE6uwfxNZFNe2GGL5QoO1eTG3tK9ifIHMafeR0w='; style-src 'sha256-E6YqrEklHQv1Q8fXoHpfQmQq803MRhcc8faCxrOlZp8='; img-src data:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-WW0cC9SyGjKq4b6BRmyXrYFIQETcZkdRgn2LvY4vW+A='; style-src 'sha256-E6YqrEklHQv1Q8fXoHpfQmQq803MRhcc8faCxrOlZp8='; img-src data:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Blocked attackers find another way in | Chicane attack replay</title>
 <meta name="description" content="Replay real AI attacks from our lab. The same attack agent ran twice: once blocked with 403 errors, once given fake answers by Chicane.">
@@ -748,7 +748,7 @@ footer p:first-child{display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:6px;
     else if (e.key === 'ArrowLeft') { e.preventDefault(); step(-1); }
   });
   window.addEventListener('hashchange', function () {
-    var pr = fromHash();
+    var pr = fromHash() || (location.hash ? null : D.pairs[0]);
     if (!pr || pr === S.pair) return;
     var go = S.playing || S.p >= S.end;
     load(pr);
