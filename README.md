@@ -13,15 +13,33 @@ Chicane is an open-source proxy for your web app. Real users go straight through
 
 ## Try it
 
+Everything here runs on your machine. You need [Go](https://go.dev/dl/) 1.27 or newer.
+
+### 1. See who is probing your site
+
+Your access log already knows. Point Chicane at it, with nothing to install on your server:
+
+```bash
+go run github.com/manifold-security/chicane/cmd/chicane@main check-log --open access.log
+```
+
+<img src="docs/assets/check-log.svg" width="100%" alt="Terminal animation on a sample log. Out of 102 visitors, 4 asked for a decoy. One of them asked for /.env and /.git/config, got a login to work on the third try, then changed a user.">
+
+You get every visitor who went for a decoy like `/.env`, and what they did next. It reads NGINX, Apache and Cloudflare logs, and your log never leaves your machine. You can also start with our [sample log](https://raw.githubusercontent.com/manifold-security/chicane/main/docs/samples/access.log). [How to read the report](docs/deployment-guides.md#check-your-logs-first-chicane-check-log)
+
+### 2. Watch Chicane trap an attack
+
 ```bash
 go run github.com/manifold-security/chicane/cmd/chicane@main demo --open --loop
 ```
 
-This starts a sample app, keeps attacking it, and opens the live dashboard. Everything runs on your machine. You need [Go](https://go.dev/dl/) 1.27 or newer.
+This starts a sample app, keeps attacking it, and opens the live dashboard.
 
 <img src="docs/assets/live-ui.png" width="100%" alt="The Chicane dashboard. It says 18 of 24 requests were trapped. Two visitors go straight to the app. Four flagged scripts go around a bend into decoys, endless pages and fake receipts.">
 
-**Now put it in front of your own app.** It starts by only watching, so nothing changes for your users:
+### 3. Put it in front of your app
+
+It starts by only watching, so nothing changes for your users:
 
 ```bash
 go install github.com/manifold-security/chicane/cmd/chicane@main
@@ -127,6 +145,7 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 | `chicane demo` | Start a sample app, the proxy and the dashboard (`:9090/ui`), then attack the app. Does not need Docker |
 | `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance |
 | `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui` |
+| `chicane check-log access.log` | Show who asked for a decoy in an NGINX, Apache or Cloudflare log, and what they did next. Runs offline |
 | `chicane honeypot` | Run as a fake company with no app behind it. Can also answer for every `*.<domain>` |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
 | `chicane serve` | Run the Envoy `ext_proc` v3 gRPC server (`:50051`) |

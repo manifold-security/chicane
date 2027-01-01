@@ -23,6 +23,30 @@ Chicane is one Go binary (`chicane`) with three network modes, and a Go package 
 
 `block` treats a planted token as evidence only: it logs the replay and refuses nothing for it. A `decoy_vhost` host has no backend, so in `block` it answers `403`.
 
+### Check your logs first (`chicane check-log`)
+
+`check-log` runs the requests in an access log through Chicane's rules on your machine. It prints the visitors who asked for a decoy and what they did next, then opens the same report in the dashboard on `127.0.0.1:9090/ui`.
+
+```bash
+chicane check-log access.log access.log.1.gz
+chicane check-log --policy policy.yaml --proxies 1 access.log
+```
+
+It reads the NGINX and Apache `combined` and `common` formats and Cloudflare Logpush JSON, plain or gzipped. Cloudflare logs need `ClientIP`, `ClientRequestMethod`, `ClientRequestURI`, `ClientRequestUserAgent`, `EdgeResponseStatus` and `EdgeStartTimestamp`.
+
+| Flag | Use it when |
+| --- | --- |
+| `--policy` | You have your own decoys. The default is the starter policy that `chicane proxy` uses |
+| `--proxies N` | Your server sits behind `N` proxies, so the log shows their address. `X-Forwarded-For` must be the last field on each line |
+| `--no-ui`, `--json` | You only want the report, as text or JSON |
+
+How to read the report:
+
+- A visitor is one address and one user agent.
+- A decoy path that your server answers with a `2xx` or `304` isn't counted, because real users may open it. Dot files such as `/.env` always count. If your server answered one with a `2xx`, check what it returned.
+- Only decoy requests count. Rules that depend on timing, headers or request bodies don't run, because an access log doesn't hold what they need. A live Chicane can catch more.
+- "What they did next" happened on your real site. With Chicane in front, they would have got fake data and might have acted differently.
+
 ### Rollout order
 
 Start every new site in `EXTPROC_MODE=observe`. In this mode Chicane never changes status codes, headers or bodies, and needs no secrets. It still writes JSON logs, and Prometheus counters on `:9090/metrics`.

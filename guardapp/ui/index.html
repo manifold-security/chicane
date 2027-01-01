@@ -207,6 +207,9 @@
       .wide { order: 1; }
     }
 
+    /* A finished log has nothing to pause and no fake replies, endless pages or reused passwords. */
+    [data-source="log"] :is(#btn-pause, .filter-tab:nth-child(n+4), th:nth-child(n+5), td:nth-child(n+5)) { display: none; }
+
     @media (prefers-reduced-motion: reduce) {
       .moving { display: none; }
       .event.fresh { animation: none; }
@@ -321,6 +324,8 @@
       try { memToken = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
 
       const el = (id) => document.getElementById(id);
+      // True when `chicane check-log` serves the page: the data is a finished log, not live traffic.
+      const isLog = () => Boolean(lastSnapshot && lastSnapshot.log);
       const sessKeyOf = (policy, sess) => (policy || "") + "|" + (sess || "");
 
       function clearPollTimer() {
@@ -340,7 +345,7 @@
 
       function scheduleNextPoll() {
         clearPollTimer();
-        if (!paused) {
+        if (!paused && !isLog()) {
           pollTimer = setTimeout(() => fetchSnapshot(false), 1200);
         }
       }
@@ -432,6 +437,7 @@
         if (!iso) return "--:--:--";
         const d = new Date(iso);
         if (Number.isNaN(d.getTime())) return "--:--:--";
+        if (isLog()) return d.toISOString().slice(0, 19).replace("T", " ");
         return d.toTimeString().slice(0, 8);
       }
 
@@ -465,7 +471,7 @@
         signal: { label: "Suspicious", tone: "threat" }
       };
       const outcomeOf = (category) => OUTCOME[category] || OUTCOME.signal;
-      const shortId = (id) => (id || "anon").slice(0, 6);
+      const shortId = (id) => isLog() ? id : (id || "anon").slice(0, 6);
       const plural = (n, one, many) => fmtNum(n) + " " + (Number(n) === 1 ? one : many);
 
       // Exported images can't read CSS variables, so the graph uses resolved colours.
@@ -476,6 +482,10 @@
       }
 
       function headlineFor(snap) {
+        if (snap.log) {
+          return [snap.log.headline, snap.log.subline];
+        }
+
         const s = snap.summary || {};
         const total = Number(s.streams_processed || 0);
         const trapped = Number(s.contained_local || 0);
@@ -511,6 +521,16 @@
         el("m-cost").textContent = fmtUSD(s.estimated_attacker_usd);
         el("m-cost-sub").textContent = "Yours: " + fmtUSD(s.defender_llm_usd);
         el("empty-hint").hidden = Number(s.streams_processed || 0) > 0;
+        if (snap.log) renderLogStats(snap.log);
+      }
+
+      function renderLogStats(log) {
+        document.documentElement.setAttribute("data-source", "log");
+        el("mode-label").textContent = log.scope;
+        document.querySelectorAll(".stats > div").forEach((tile, i) => {
+          const stat = log.stats[i];
+          [stat.label, stat.value, stat.sub].forEach((text, j) => { tile.children[j].textContent = text; });
+        });
       }
 
       // Rows inside the decoy box. The last two only appear when they have something to show.
@@ -529,6 +549,9 @@
         }
         if (s.blocked_responses > 0) {
           rows.push({ key: "", title: "Blocked", sub: "Got an error page", count: s.blocked_responses });
+        }
+        if (snap.log) {
+          return rows.slice(0, 1);
         }
         return rows;
       }
@@ -578,7 +601,8 @@
         const s = snap.summary || {};
         const rows = trapRows(snap);
         const rowH = 60, boxX = 492, boxW = GRAPH_W - boxX, appY = 8, appH = 76, trapY = 108, headH = 46;
-        const height = trapY + headH + rows.length * rowH + 8;
+        // Room for six visitors on the left, even with a single row in the decoy box.
+        const height = trapY + headH + Math.max(rows.length, 3) * rowH + 8;
         svg.setAttribute("viewBox", "0 0 " + GRAPH_W + " " + height);
         svg.appendChild(svgEl("rect", { width: GRAPH_W, height, fill: p.panel }));
 
@@ -592,7 +616,7 @@
         const fromFlagged = (snap.sessions || []).filter((x) => x.tainted).reduce((n, x) => n + Number(x.origin_pass || 0), 0);
         svg.appendChild(svgEl("rect", { x: boxX, y: appY, width: boxW, height: appH, rx: 12, fill: p.raised }));
         write(svg, boxX + 20, appMid - 4, "Your app", { size: 17, weight: 500 });
-        write(svg, boxX + 20, appMid + 17, fromFlagged > 0 ? "Includes " + fmtNum(fromFlagged) + " from flagged visitors" : "Real pages", { size: 13, fill: p.muted });
+        write(svg, boxX + 20, appMid + 17, fromFlagged > 0 ? "Includes " + fmtNum(fromFlagged) + (isLog() ? " from these visitors" : " from flagged visitors") : "Real pages", { size: 13, fill: p.muted });
         write(svg, GRAPH_W - 20, appMid + 8, fmtNum(s.origin_pass), { size: 24, weight: 500, anchor: "end" });
 
         const trapped = Number(s.contained_local || 0);
@@ -708,9 +732,9 @@
         facts.hidden = !active;
         if (active) {
           facts.textContent = [
-            active.tainted ? "Flagged" : "Not flagged",
+            active.user_agent || (active.tainted ? "Flagged" : "Not flagged"),
             "last request " + fmtTime(active.last_seen) + " " + (active.last_path || ""),
-            "rule result " + (active.last_action || "none"),
+            active.last_action ? "rule result " + active.last_action : "",
             (active.decoys_hit || []).length > 0 ? "decoys " + active.decoys_hit.join(", ") : "",
             (active.hosts || []).length > 0 ? "host " + active.hosts.join(", ") : "",
             multiPolicy ? "policy " + active.policy : ""
@@ -728,7 +752,7 @@
           return;
         }
 
-        sessions.slice(0, 20).forEach((x) => {
+        sessions.slice(0, isLog() ? sessions.length : 20).forEach((x) => {
           const key = sessKeyOf(x.policy, x.session);
           const chosen = selectedSessionKey === key;
           const toggle = () => {
@@ -751,7 +775,7 @@
           tr.addEventListener("click", toggle);
           [
             btn,
-            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted ? ", flagged" : "") + (x.stage > 0 ? " (S" + x.stage + " " + (x.stage_label || "") + ")" : ""),
+            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted && !isLog() ? ", flagged" : "") + (x.stage > 0 ? " (S" + x.stage + " " + (x.stage_label || "") + ")" : ""),
             fmtNum(x.origin_pass),
             fmtNum(x.decoy_hits),
             fmtNum(x.canary_replays),
@@ -821,7 +845,9 @@
           const what = document.createElement("div");
           what.appendChild(line("mono", (ev.method || "GET") + " " + (ev.path || "/")));
           const facts = [outcome.label + (ev.depth > 0 ? " " + ev.depth : "")];
-          if (ev.mode === "observe" && outcome.tone === "trap") {
+          if (ev.status) {
+            facts.push("your server answered " + ev.status);
+          } else if (ev.mode === "observe" && outcome.tone === "trap") {
             facts.push("recorded only");
           }
           if (ev.cross_session && ev.source_session) {
@@ -899,7 +925,7 @@
           if (myGen !== fetchGen || (paused && !forceOnce)) return;
           el("auth-banner").setAttribute("data-visible", "false");
           el("live-dot").setAttribute("data-state", paused ? "paused" : "live");
-          el("live-label").textContent = paused ? "Paused" : "Live";
+          el("live-label").textContent = data.log ? "From your log" : paused ? "Paused" : "Live";
           lastSnapshot = data;
           renderAll(data);
           markSeen(data);
