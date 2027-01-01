@@ -29,6 +29,9 @@ const MAX_RELAY_BODY_BYTES = 16 * 1024;
 const MAX_RELAY_ENVELOPE_BYTES = 64 * 1024;
 const NULL_BODY_STATUSES = new Set([204, 205, 304]);
 
+// Matches the crawler check in ../vercel/middleware.ts.
+const SEARCH_BOT_RE = /\b(?:Googlebot|Bingbot|Applebot|DuckDuckBot)\//i;
+
 function isAllowedRelayURL(raw: string): boolean {
   try {
     const u = new URL(raw);
@@ -229,6 +232,11 @@ async function relayToChicane(
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    // Search crawlers always get the origin's own response, so decoys never end up in search results.
+    if (SEARCH_BOT_RE.test(request.headers.get("user-agent") || "")) {
+      return fetch(request);
+    }
+
     const url = new URL(request.url);
     const reservedPrefixes = parseReservedPrefixes(env.CHICANE_RESERVED_PREFIXES);
     const isReserved = matchesReservedPrefix(url.pathname, reservedPrefixes);
