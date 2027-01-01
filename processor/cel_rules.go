@@ -18,6 +18,7 @@ import (
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
 	"cel.dev/cel-go/ext"
+	"cel.dev/cel-go/interpreter"
 )
 
 const (
@@ -427,7 +428,9 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 			return nil, fmt.Errorf("rules[%d] (%q) CEL expression must return bool, got %s", i, id, ast.OutputType())
 		}
 		celCompileMu.Lock()
-		prg, err := env.Program(ast, cel.CostTracking(nil), cel.CostLimit(maxCELCostLimit))
+		// Compile constant patterns now: matches() would otherwise compile them again for every
+		// request, and a broken one would only show up as a rule that never fires.
+		prg, err := env.Program(ast, cel.CostTracking(nil), cel.CostLimit(maxCELCostLimit), cel.OptimizeRegex(interpreter.MatchesRegexOptimization))
 		celCompileMu.Unlock()
 		if err != nil {
 			return nil, fmt.Errorf("rules[%d] (%q) build CEL program: %w", i, id, err)
