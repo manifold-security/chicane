@@ -171,6 +171,7 @@ type CDNFormProofConfig struct {
 	RequireFetchMetadata      bool   `json:"require_fetch_metadata"`
 	AllowUnverifiedOrigin     bool   `json:"allow_unverified_origin"`
 	ViewerScheme              string `json:"viewer_scheme"`
+	ephemeralAttestSecret     string
 }
 
 // CryptoPuzzleConfig configures a stateless, O(1) compute-asymmetric decoy trap

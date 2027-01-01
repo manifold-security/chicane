@@ -348,9 +348,18 @@ func (p *PolicySubset) Validate() error {
 	if err := validateScannerAllowlistConfig(p.ScannerAllowlist); err != nil {
 		return err
 	}
-	if vh := p.DecoyVHost; vh.Enabled || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" || len(vh.RobotsDisallowPaths) > 0 || len(vh.RobotsLureComments) > 0 {
+	if vh := p.DecoyVHost; vh.Enabled || vh.WildcardSuffix != "" || vh.CrossPolicyTaint || len(vh.TaintTargets) > 0 || vh.TaintTTLSeconds != 0 || vh.SiteName != "" || vh.LandingHTML != "" || len(vh.RobotsDisallowPaths) > 0 || len(vh.RobotsLureComments) > 0 {
 		if vh.Enabled && len(p.Hosts) == 0 {
 			return errors.New("decoy_vhost.enabled requires at least one explicit hostname in hosts")
+		}
+		if vh.WildcardSuffix != "" {
+			if !vh.Enabled {
+				return errors.New("decoy_vhost.wildcard_suffix requires decoy_vhost.enabled: true")
+			}
+			normSuffix := normalizeHost(vh.WildcardSuffix)
+			if vh.WildcardSuffix != normSuffix || len(normSuffix) > 200 || !strings.ContainsRune(normSuffix, '.') || !isValidLiteralHostname(normSuffix) {
+				return fmt.Errorf("decoy_vhost.wildcard_suffix %q must be a lowercase multi-label DNS hostname without leading dot or wildcard (e.g. trap.example.com)", vh.WildcardSuffix)
+			}
 		}
 		if len(vh.RobotsDisallowPaths) > 0 && !vh.Enabled {
 			return errors.New("decoy_vhost.robots_disallow_paths requires decoy_vhost.enabled: true")

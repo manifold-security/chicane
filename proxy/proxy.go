@@ -442,6 +442,42 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 	}, nil
 }
 
+// NewHoneypotHandler constructs a zero-upstream standalone HTTP Handler for routers whose
+// policies all enable decoy_vhost. No upstream dialer or ReverseProxy is constructed, so
+// requests can never be forwarded to an external backend.
+func NewHoneypotHandler(router *processor.Router, logger *slog.Logger, opts ...Options) (*Handler, error) {
+	if router == nil {
+		return nil, errors.New("router is required")
+	}
+	if !router.AllDecoyVHosts() {
+		return nil, errors.New("honeypot handler requires decoy_vhost.enabled: true on every loaded policy")
+	}
+	if logger == nil {
+		logger = slog.New(slog.DiscardHandler)
+	}
+	var cfg Options
+	if len(opts) > 0 {
+		cfg = opts[0]
+	}
+	serverHeader := strings.TrimSpace(cfg.ServerHeader)
+	if serverHeader != "" {
+		if len(serverHeader) > 128 {
+			return nil, fmt.Errorf("ServerHeader length %d exceeds maximum of 128", len(serverHeader))
+		}
+		for i := range len(serverHeader) {
+			if b := serverHeader[i]; b < 0x20 || b > 0x7e {
+				return nil, fmt.Errorf("ServerHeader %q must contain printable ASCII characters only", serverHeader)
+			}
+		}
+	}
+	return &Handler{
+		router:       router,
+		logger:       logger,
+		trustedProxy: cfg.TrustedProxy,
+		serverHeader: serverHeader,
+	}, nil
+}
+
 // ServeHTTP evaluates incoming requests through the policy pipeline and either serves a synthetic
 // immediate response (decoy, labyrinth, 422 probe, shadow CRUD, CDN form proof, 413) or forwards to upstream.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -564,6 +600,18 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			maps.Copy(headerMuts, bodyDec.HeaderMutation)
 		}
+	}
+
+	if h.proxy == nil {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		if h.serverHeader != "" {
+			w.Header().Set("Server", h.serverHeader)
+		}
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte("not found\n"))
+		return
 	}
 
 	upCtx, cancel := context.WithTimeout(r.Context(), h.upstreamTimeout)

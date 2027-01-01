@@ -2,6 +2,7 @@ package processor
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,12 +27,18 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+type wildcardVHostRoute struct {
+	suffix string
+	srv    *Server
+}
+
 // Router dispatches Envoy ext_proc streams to per-site Server instances matched by
 // normalized :authority / host header, falling back to the primary (first) policy.
 type Router struct {
 	extprocv3.UnimplementedExternalProcessorServer
 	defaultSrv             *Server
 	byHost                 map[string]*Server
+	wildcardSuffixes       []wildcardVHostRoute
 	hostPolicy             map[string]string
 	servers                []*Server
 	registry               *prometheus.Registry
@@ -52,6 +59,7 @@ func ValidatePolicySet(policies []*PolicySubset) error {
 	}
 	seenNames := make(map[string]struct{}, len(policies))
 	seenHosts := make(map[string]string)
+	seenWildcards := make(map[string]string)
 	originVerifyPolicy := ""
 	originVerifyHeader := ""
 	for i, pol := range policies {
@@ -81,6 +89,17 @@ func ValidatePolicySet(policies []*PolicySubset) error {
 				return fmt.Errorf("host %q claimed by both policy %q and %q", h, owner, pol.Name)
 			}
 			seenHosts[h] = pol.Name
+		}
+		if ws := normalizeHost(pol.DecoyVHost.WildcardSuffix); ws != "" {
+			if owner, dup := seenWildcards[ws]; dup {
+				return fmt.Errorf("decoy_vhost.wildcard_suffix %q claimed by both policy %q and %q", ws, owner, pol.Name)
+			}
+			for existing, owner := range seenWildcards {
+				if strings.HasSuffix(ws, "."+existing) || strings.HasSuffix(existing, "."+ws) {
+					return fmt.Errorf("decoy_vhost.wildcard_suffix %q (policy %q) overlaps %q (policy %q)", ws, pol.Name, existing, owner)
+				}
+			}
+			seenWildcards[ws] = pol.Name
 		}
 	}
 	if len(policies) > 1 && policies[0].DecoyVHost.Enabled {
@@ -139,6 +158,7 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 
 	servers := make([]*Server, 0, len(policies))
 	byHost := make(map[string]*Server)
+	var wildcardSuffixes []wildcardVHostRoute
 	hostPolicy := make(map[string]string)
 
 	sharedBudget := opts.SharedHourlyBudget
@@ -218,7 +238,17 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 				hostPolicy[h] = pol.Name
 			}
 		}
+		if ws := normalizeHost(pol.DecoyVHost.WildcardSuffix); ws != "" {
+			wildcardSuffixes = append(wildcardSuffixes, wildcardVHostRoute{suffix: ws, srv: srv})
+			hostPolicy["*."+ws] = pol.Name
+		}
 	}
+	slices.SortFunc(wildcardSuffixes, func(a, b wildcardVHostRoute) int {
+		if len(a.suffix) != len(b.suffix) {
+			return cmp.Compare(len(b.suffix), len(a.suffix))
+		}
+		return cmp.Compare(a.suffix, b.suffix)
+	})
 
 	byPolicy := make(map[string]*Server, len(servers))
 	for _, srv := range servers {
@@ -287,6 +317,7 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 	return &Router{
 		defaultSrv:             servers[0],
 		byHost:                 byHost,
+		wildcardSuffixes:       wildcardSuffixes,
 		hostPolicy:             hostPolicy,
 		servers:                servers,
 		registry:               reg,
@@ -297,6 +328,40 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		registeredIPCollectors: registeredCols,
 		logger:                 logger,
 	}, nil
+}
+
+// matchHost resolves a normalized hostname against exact policy hosts first, then opt-in
+// decoy_vhost wildcard_suffix domains.
+func (r *Router) matchHost(normHost string) (*Server, bool) {
+	if normHost == "" {
+		return nil, false
+	}
+	if matched, ok := r.byHost[normHost]; ok {
+		return matched, true
+	}
+	if len(r.wildcardSuffixes) == 0 || !isValidLiteralHostname(normHost) {
+		return nil, false
+	}
+	for _, w := range r.wildcardSuffixes {
+		if strings.HasSuffix(normHost, "."+w.suffix) {
+			return w.srv, true
+		}
+	}
+	return nil, false
+}
+
+// AllDecoyVHosts reports whether every loaded policy in the router has decoy_vhost.enabled: true
+// (zero-upstream standalone honeynet mode).
+func (r *Router) AllDecoyVHosts() bool {
+	if r == nil || len(r.servers) == 0 {
+		return false
+	}
+	for _, srv := range r.servers {
+		if !srv.pol.DecoyVHost.Enabled {
+			return false
+		}
+	}
+	return true
 }
 
 // Process routes each Envoy ext_proc stream to the Server matching :authority / host,
@@ -323,11 +388,9 @@ func (r *Router) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	var host string
 	if reqHdrs := firstReq.GetRequestHeaders(); reqHdrs != nil {
 		host = extractHostFromHeaderMap(reqHdrs.GetHeaders())
-		if host != "" {
-			if matched, ok := r.byHost[host]; ok {
-				target = matched
-				matchedHost = true
-			}
+		if matched, ok := r.matchHost(host); ok {
+			target = matched
+			matchedHost = true
 		}
 	}
 	if !matchedHost {

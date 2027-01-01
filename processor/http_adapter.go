@@ -52,13 +52,11 @@ type HTTPDecision struct {
 // host-fallback telemetry, allowing HTTP adapters to inspect policy header config before calling
 // Router.EvaluateHTTPHeadersWithOptions.
 func (r *Router) PeekServer(host string) *Server {
-	if len(r.servers) == 1 || len(r.byHost) == 0 {
+	if len(r.servers) == 1 || (len(r.byHost) == 0 && len(r.wildcardSuffixes) == 0) {
 		return r.defaultSrv
 	}
-	if norm := normalizeHost(host); norm != "" {
-		if matched, ok := r.byHost[norm]; ok {
-			return matched
-		}
+	if matched, ok := r.matchHost(normalizeHost(host)); ok {
+		return matched
 	}
 	return r.defaultSrv
 }
@@ -66,14 +64,12 @@ func (r *Router) PeekServer(host string) *Server {
 // SelectServer resolves the policy Server matching the normalized Host header (or default fallback),
 // incrementing host-fallback telemetry identically to Envoy ext_proc gRPC routing.
 func (r *Router) SelectServer(host string) *Server {
-	if len(r.servers) == 1 || len(r.byHost) == 0 {
+	if len(r.servers) == 1 || (len(r.byHost) == 0 && len(r.wildcardSuffixes) == 0) {
 		return r.defaultSrv
 	}
 	norm := normalizeHost(host)
-	if norm != "" {
-		if matched, ok := r.byHost[norm]; ok {
-			return matched
-		}
+	if matched, ok := r.matchHost(norm); ok {
+		return matched
 	}
 	n := r.hostFallbacks.Add(1)
 	if r.hostFallbackMetric != nil {
@@ -134,9 +130,9 @@ func (r *Router) EvaluateHTTPHeadersWithOptions(
 	endOfStream bool,
 	opts HTTPRequestOptions,
 ) (*Server, *RequestContext, HTTPDecision) {
-	if len(r.servers) == 1 && r.defaultSrv.pol.DecoyVHost.Enabled && len(r.byHost) > 0 {
+	if len(r.servers) == 1 && r.defaultSrv.pol.DecoyVHost.Enabled && (len(r.byHost) > 0 || len(r.wildcardSuffixes) > 0) {
 		norm := normalizeHost(host)
-		if _, ok := r.byHost[norm]; !ok {
+		if _, ok := r.matchHost(norm); !ok {
 			return r.defaultSrv, &RequestContext{
 				Mode:   r.defaultSrv.mode,
 				Method: strings.ToUpper(cmp.Or(method, http.MethodGet)),

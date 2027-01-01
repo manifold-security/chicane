@@ -35,6 +35,7 @@ const (
 type DecoyVHostConfig struct {
 	Enabled             bool     `json:"enabled"`
 	SiteName            string   `json:"site_name,omitempty"`
+	WildcardSuffix      string   `json:"wildcard_suffix,omitempty"`
 	RobotsDisallowAll   *bool    `json:"robots_disallow_all,omitempty"`
 	RobotsDisallowPaths []string `json:"robots_disallow_paths,omitempty"`
 	RobotsLureComments  []string `json:"robots_lure_comments,omitempty"`
@@ -743,7 +744,36 @@ func (s *DecoyVHostStage) renderLandingHTML(rc *RequestContext, cfg DecoyVHostCo
 	if links.Len() > 0 {
 		b.WriteString("<footer><p>Developer endpoints:</p><ul>")
 		b.WriteString(links.String())
-		b.WriteString("</ul></footer>\n")
+		b.WriteString("</ul>")
+		if suffix := normalizeHost(cfg.WildcardSuffix); suffix != "" {
+			curHost := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+			scheme := "https"
+			if strings.EqualFold(strings.TrimSpace(rc.Headers["x-forwarded-proto"]), "http") {
+				scheme = "http"
+			}
+			var peerLinks strings.Builder
+			for _, sub := range []struct {
+				prefix string
+				label  string
+			}{
+				{"api-01", "Internal API Gateway"},
+				{"vault", "Secrets & Key Rotation"},
+				{"ci-runner", "Build & Artifact Runner"},
+				{"staging-db", "Read-Replica Admin Console"},
+			} {
+				peerHost := sub.prefix + "." + suffix
+				if peerHost == curHost {
+					continue
+				}
+				fmt.Fprintf(&peerLinks, `<li><a href="%s://%s/">%s (%s)</a></li>`, scheme, html.EscapeString(peerHost), html.EscapeString(sub.label), html.EscapeString(peerHost))
+			}
+			if peerLinks.Len() > 0 {
+				b.WriteString("<p>Cluster peers:</p><ul>")
+				b.WriteString(peerLinks.String())
+				b.WriteString("</ul>")
+			}
+		}
+		b.WriteString("</footer>\n")
 	}
 	b.WriteString("</main>\n</body>\n</html>\n")
 	return []byte(b.String())

@@ -219,6 +219,7 @@ var (
 	allowedDecoyVHostKeys = map[string]struct{}{
 		"enabled":               {},
 		"site_name":             {},
+		"wildcard_suffix":       {},
 		"robots_disallow_all":   {},
 		"robots_disallow_paths": {},
 		"robots_lure_comments":  {},

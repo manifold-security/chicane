@@ -360,6 +360,7 @@ func (s *Server) recordRequestDisposition(rc *RequestContext, immediate bool) {
 	rc.dispositionRecorded = true
 	if !immediate {
 		s.metrics.incDisposition("origin_pass")
+		s.recordLiveOriginPass(rc)
 		return
 	}
 	switch {
@@ -381,6 +382,7 @@ func (s *Server) recordRequestDisposition(rc *RequestContext, immediate bool) {
 		(!rc.GraphQLMutationsOnly || (rc.BodyEvaluated && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlMutation))
 	if confirmedMutation {
 		s.metrics.incOriginMutationPrevented(rc.ProtectedRoute)
+		s.recordLiveMutationPrevented()
 	}
 }
 
@@ -606,6 +608,8 @@ func telemetryRuleID(rc *RequestContext, extra []slog.Attr) string {
 }
 
 func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, action string, extra ...slog.Attr) {
+	ruleID := telemetryRuleID(rc, extra)
+	s.recordLiveTelemetryEvent(rc, action, ruleID, extra)
 	if !s.logger.Enabled(context.Background(), level) {
 		return
 	}
@@ -619,7 +623,6 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	if host == "" {
 		host = normalizeHost(rc.Headers["host"])
 	}
-	ruleID := telemetryRuleID(rc, extra)
 	dims := s.AssessDimensions(rc)
 	attrs := make([]slog.Attr, 0, 25+len(extra))
 	attrs = append(attrs,
