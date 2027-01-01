@@ -4,651 +4,306 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Chicane Live Defense Topology</title>
+  <link rel="icon" href="data:,">
   <style>
+    /* Colour carries one meaning each: user = reached your app, threat = flagged visitor,
+       trap = answered by a decoy, link = a fake password seen twice. */
     :root {
-      color-scheme: light;
-      --bg: oklch(0.985 0.004 85);
-      --surface: oklch(0.958 0.006 85);
-      --panel: oklch(0.994 0.002 85);
-      --border: oklch(0.885 0.008 85);
-      --border-strong: oklch(0.79 0.01 85);
-      --ink: oklch(0.21 0.014 255);
-      --ink-muted: oklch(0.47 0.012 255);
-      --ink-faint: oklch(0.60 0.01 255);
-      --emerald: oklch(0.49 0.13 155);
-      --emerald-soft: oklch(0.94 0.035 155);
-      --amber: oklch(0.57 0.145 68);
-      --amber-soft: oklch(0.95 0.04 75);
-      --coral: oklch(0.54 0.175 28);
-      --coral-soft: oklch(0.95 0.038 28);
-      --indigo: oklch(0.48 0.155 262);
-      --indigo-soft: oklch(0.94 0.035 262);
-      --plum: oklch(0.48 0.14 312);
-      --plum-soft: oklch(0.94 0.035 312);
-      --accent: oklch(0.42 0.13 255);
-      --accent-soft: oklch(0.93 0.03 255);
-      --mono: ui-monospace, "SF Mono", SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      color-scheme: dark;
+      --bg: #0a0714;
+      --panel: #130d24;
+      --raised: #1e1638;
+      --border: #2e2452;
+      --ink: #f6f3ff;
+      --muted: #b3a9d1;
+      --user: #35d08c;
+      --user-soft: #0d2a20;
+      --threat: #ff4d78;
+      --trap: #a995ff;
+      --trap-soft: #1d1440;
+      --link: #ffd166;
+      --kerb: #ffffff;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
       --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
     }
 
-    [data-theme="dark"] {
-      color-scheme: dark;
-      --bg: oklch(0.165 0.012 255);
-      --surface: oklch(0.205 0.013 255);
-      --panel: oklch(0.185 0.012 255);
-      --border: oklch(0.29 0.014 255);
-      --border-strong: oklch(0.39 0.015 255);
-      --ink: oklch(0.93 0.008 85);
-      --ink-muted: oklch(0.71 0.01 255);
-      --ink-faint: oklch(0.56 0.012 255);
-      --emerald: oklch(0.72 0.135 155);
-      --emerald-soft: oklch(0.26 0.045 155);
-      --amber: oklch(0.78 0.14 74);
-      --amber-soft: oklch(0.27 0.05 74);
-      --coral: oklch(0.73 0.16 28);
-      --coral-soft: oklch(0.27 0.055 28);
-      --indigo: oklch(0.74 0.145 262);
-      --indigo-soft: oklch(0.26 0.05 262);
-      --plum: oklch(0.74 0.135 312);
-      --plum-soft: oklch(0.26 0.05 312);
-      --accent: oklch(0.75 0.13 255);
-      --accent-soft: oklch(0.26 0.045 255);
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg: #f6f4fb;
+      --panel: #ffffff;
+      --raised: #efebf8;
+      --border: #ddd6ee;
+      --ink: #16102a;
+      --muted: #5d5478;
+      --user: #0a7d4b;
+      --user-soft: #e4f6ed;
+      --threat: #d60036;
+      --trap: #5b3fd6;
+      --trap-soft: #efebff;
+      --link: #96620a;
+      --kerb: #e6dff5;
     }
 
     * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
 
-    html, body {
+    body {
       margin: 0;
-      padding: 0;
       background: var(--bg);
       color: var(--ink);
-      font-family: var(--sans);
-      font-size: 13px;
-      line-height: 1.45;
+      font: 14px/1.45 var(--sans);
       -webkit-font-smoothing: antialiased;
     }
+
+    h1, h2, p { margin: 0; }
+    h1 { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; }
+    h2 { font-size: 16px; font-weight: 600; }
+
+    .muted { color: var(--muted); }
+    .mono { font-family: var(--mono); }
+
+    .topbar, .summary, .workspace { padding-inline: 24px; }
 
     .topbar {
       display: flex;
       align-items: center;
       justify-content: space-between;
-      gap: 12px;
-      padding: 10px 20px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      position: sticky;
-      top: 0;
-      z-index: 20;
+      gap: 16px;
       flex-wrap: wrap;
+      padding-block: 12px;
+      border-bottom: 1px solid var(--border);
     }
 
-    .brand {
-      display: flex;
-      align-items: center;
-      gap: 10px;
-      min-width: 0;
-    }
-
-    .brand-mark {
-      width: 26px;
-      height: 26px;
-      border-radius: 6px;
-      border: 1px solid var(--border-strong);
-      background: var(--panel);
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      flex: none;
-    }
-
-    .brand-title {
-      font-size: 15px;
-      font-weight: 600;
-      letter-spacing: -0.015em;
-    }
-
-    .pill {
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      padding: 2px 8px;
-      border-radius: 999px;
-      border: 1px solid var(--border);
-      background: var(--panel);
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--ink-muted);
-      white-space: nowrap;
-    }
-
-    .pill-mode {
-      border-color: var(--amber);
-      color: var(--amber);
-      background: var(--amber-soft);
-      font-weight: 600;
-    }
-
-    .pill-mode[data-mode="observe"] {
-      border-color: var(--indigo);
-      color: var(--indigo);
-      background: var(--indigo-soft);
-    }
+    .brand, .controls { display: flex; align-items: center; gap: 4px 12px; flex-wrap: wrap; }
+    .controls { gap: 4px; margin-inline: -10px; }
+    .brand strong { font-size: 16px; }
+    .brand svg { color: var(--threat); }
 
     .status-dot {
-      width: 7px;
-      height: 7px;
-      border-radius: 50%;
-      background: var(--emerald);
       display: inline-block;
+      width: 8px;
+      height: 8px;
+      margin-right: 6px;
+      border-radius: 50%;
+      background: var(--user);
     }
 
-    .status-dot[data-state="paused"] { background: var(--amber); }
-    .status-dot[data-state="error"] { background: var(--coral); }
+    .status-dot[data-state="paused"] { background: var(--link); }
+    .status-dot[data-state="error"] { background: var(--threat); }
 
-    .controls {
-      display: flex;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
+    button, input { font: inherit; color: inherit; }
 
     button {
-      font-family: var(--sans);
-      font-size: 12px;
-      font-weight: 500;
-      padding: 6px 11px;
-      border-radius: 6px;
-      border: 1px solid var(--border-strong);
-      background: var(--panel);
-      color: var(--ink);
+      padding: 6px 10px;
+      border: 0;
+      border-radius: 8px;
+      background: transparent;
+      color: var(--muted);
       cursor: pointer;
-      transition: background 150ms ease-out, border-color 150ms ease-out;
     }
 
-    button:hover { background: var(--surface); }
-    button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
-    button:active { transform: translateY(0.5px); }
-    button[aria-pressed="true"] {
-      background: var(--accent-soft);
-      border-color: var(--accent);
-      color: var(--accent);
-    }
+    button:hover, button[aria-pressed="true"] { background: var(--raised); color: var(--ink); }
+    button:focus-visible, input:focus-visible { outline: 2px solid var(--trap); outline-offset: 1px; }
 
     .auth-banner {
       display: none;
       align-items: center;
       justify-content: space-between;
       gap: 12px;
-      padding: 10px 20px;
-      background: var(--amber-soft);
-      border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
+      padding: 12px 24px;
+      background: var(--raised);
     }
 
     .auth-banner[data-visible="true"] { display: flex; }
+    .auth-form { display: flex; gap: 8px; }
+    .auth-form input { width: 240px; padding: 6px 10px; border: 1px solid var(--border); border-radius: 8px; background: var(--panel); }
 
-    .auth-form {
+    .summary {
       display: flex;
-      align-items: center;
-      gap: 8px;
+      align-items: flex-end;
+      justify-content: space-between;
+      gap: 24px 48px;
+      flex-wrap: wrap;
+      padding-block: 24px;
     }
 
-    .auth-input {
-      font-family: var(--mono);
-      font-size: 12px;
-      padding: 5px 9px;
-      border-radius: 6px;
-      border: 1px solid var(--border-strong);
-      background: var(--panel);
-      color: var(--ink);
-      width: 240px;
-    }
-
-    .ribbon {
-      display: grid;
-      grid-template-columns: repeat(6, minmax(0, 1fr));
-      border-bottom: 1px solid var(--border);
-      background: var(--panel);
-    }
-
-    .metric-cell {
-      padding: 12px 16px;
-      border-right: 1px solid var(--border);
-      min-width: 0;
-    }
-
-    .metric-cell:last-child { border-right: 0; }
-
-    .metric-label {
-      font-size: 11px;
-      font-weight: 500;
-      text-transform: uppercase;
-      letter-spacing: 0.04em;
-      color: var(--ink-muted);
-      margin-bottom: 4px;
-    }
-
-    .metric-val {
-      font-family: var(--mono);
-      font-variant-numeric: tabular-nums;
-      font-size: 20px;
-      font-weight: 600;
-      letter-spacing: -0.02em;
-      line-height: 1.15;
-    }
-
-    .metric-sub {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--ink-muted);
-      margin-top: 3px;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .tone-emerald { color: var(--emerald); }
-    .tone-amber { color: var(--amber); }
-    .tone-coral { color: var(--coral); }
-    .tone-indigo { color: var(--indigo); }
-    .tone-plum { color: var(--plum); }
+    .summary p { margin-top: 6px; font-size: 16px; }
+    .stats { display: flex; gap: 40px; margin: 0; flex-wrap: wrap; }
+    .stats dt { font-size: 13px; color: var(--muted); }
+    .stats dd { margin: 0; }
+    .stats dd:first-of-type { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .stats dd:last-of-type { font-size: 13px; color: var(--muted); }
 
     .workspace {
       display: grid;
-      grid-template-columns: minmax(0, 1.55fr) minmax(320px, 1fr);
-      min-height: calc(100vh - 134px);
+      grid-template-columns: minmax(0, 1.9fr) minmax(330px, 1fr);
+      gap: 16px;
+      padding-bottom: 24px;
     }
 
-    .pane-left {
-      border-right: 1px solid var(--border);
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-    }
+    .wide { grid-column: 1 / -1; }
+    .auth-banner[data-visible="true"] ~ .summary, .auth-banner[data-visible="true"] ~ .workspace { display: none; }
+    .panel { min-width: 0; padding: 16px; border-radius: 12px; background: var(--panel); }
+    .panel-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 32px; flex-wrap: wrap; }
+    .graph-wrap { margin-top: 12px; overflow-x: auto; }
+    .graph-svg { display: block; width: 100%; min-width: 620px; height: auto; }
+    .visitor { cursor: pointer; }
 
-    .pane-right {
-      display: flex;
-      flex-direction: column;
-      min-width: 0;
-      background: var(--panel);
-    }
+    .empty-hint { padding: 16px 0 4px; }
+    .empty-hint code { display: inline-block; margin-top: 8px; padding: 6px 10px; border-radius: 8px; background: var(--raised); font-family: var(--mono); font-size: 13px; }
 
-    .pane-header {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      padding: 10px 16px;
-      background: var(--surface);
-      border-bottom: 1px solid var(--border);
-      flex-wrap: wrap;
-    }
+    .table-wrap { overflow-x: auto; margin-top: 8px; }
+    table { width: 100%; border-collapse: collapse; }
+    th, td { padding: 8px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    th { font-size: 13px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--border); }
+    th:nth-child(-n+2), td:nth-child(-n+2) { text-align: left; }
+    tbody tr { cursor: pointer; }
+    tbody tr:hover, tbody tr.selected { background: var(--raised); }
+    td button { padding: 0; font-family: var(--mono); font-size: 13px; color: var(--user); }
+    td button:hover, td button[aria-pressed="true"] { background: transparent; color: inherit; }
+    .flagged td button { color: var(--threat); }
 
-    .pane-title {
-      font-size: 13px;
-      font-weight: 600;
-      margin: 0;
-    }
+    .visitor-facts { margin-top: 8px; color: var(--muted); }
 
-    .pane-meta {
-      font-family: var(--mono);
-      font-size: 11px;
-      color: var(--ink-muted);
-    }
+    .filters { display: flex; gap: 2px; margin: 8px 0; flex-wrap: wrap; }
+    .filters button { padding: 4px 8px; font-size: 13px; }
 
-    .graph-stage {
-      padding: 14px 16px 10px;
-      background: var(--bg);
-      position: relative;
-    }
-
-    .graph-svg {
-      width: 100%;
-      height: auto;
-      display: block;
-      border: 1px solid var(--border);
-      border-radius: 8px;
-      background: var(--panel);
-    }
-
-    .empty-hint {
-      margin-top: 10px;
-      padding: 12px 14px;
-      border: 1px dashed var(--border-strong);
-      border-radius: 8px;
-      background: var(--surface);
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 12px;
-      flex-wrap: wrap;
-    }
-
-    .empty-hint[hidden] { display: none; }
-
-    .cmd-code {
-      font-family: var(--mono);
-      font-size: 12px;
-      padding: 4px 8px;
-      border-radius: 5px;
-      background: var(--panel);
-      border: 1px solid var(--border);
-      color: var(--ink);
-    }
-
-    .inspector {
-      border-top: 1px solid var(--border);
-      background: var(--panel);
-      padding: 12px 16px 16px;
-      flex: 1;
-    }
-
-    .inspector-head {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      margin-bottom: 10px;
-      flex-wrap: wrap;
-    }
-
-    #session-table-wrap {
-      overflow-x: auto;
-    }
-
-    .sess-btn {
-      font-family: var(--mono);
-      font-size: 12px;
-      font-weight: 600;
-      padding: 2px 6px;
-      border: 1px solid transparent;
-      border-radius: 4px;
-      background: transparent;
-      color: inherit;
-      text-align: left;
-    }
-
-    .sess-btn:hover {
-      border-color: var(--border-strong);
-      background: var(--panel);
-    }
-
-    .session-table {
-      width: 100%;
-      border-collapse: collapse;
-      font-size: 12px;
-    }
-
-    .session-table th {
-      text-align: left;
-      font-size: 11px;
-      font-weight: 500;
-      text-transform: uppercase;
-      letter-spacing: 0.03em;
-      color: var(--ink-muted);
-      padding: 6px 8px;
-      border-bottom: 1px solid var(--border);
-    }
-
-    .session-table td {
-      padding: 7px 8px;
-      border-bottom: 1px solid var(--border);
-      font-family: var(--mono);
-      font-variant-numeric: tabular-nums;
-      vertical-align: middle;
-    }
-
-    .session-table tr.selectable {
-      cursor: pointer;
-      transition: background 140ms ease-out;
-    }
-
-    .session-table tr.selectable:hover { background: var(--surface); }
-    .session-table tr.selected { background: var(--accent-soft); }
-
-    .filter-bar {
-      display: flex;
-      align-items: center;
-      gap: 4px;
-      flex-wrap: wrap;
-    }
-
-    .filter-tab {
-      padding: 4px 8px;
-      font-size: 11px;
-      border-radius: 5px;
-      border: 1px solid transparent;
-      background: transparent;
-      color: var(--ink-muted);
-    }
-
-    .filter-tab:hover {
-      background: var(--panel);
-      color: var(--ink);
-    }
-
-    .filter-tab[aria-pressed="true"] {
-      background: var(--panel);
-      border-color: var(--border-strong);
-      color: var(--ink);
-    }
-
+    /* The list takes the height of the graph next to it and scrolls inside. */
+    .requests { display: flex; flex-direction: column; }
     .event-list {
-      flex: 1;
+      flex: 1 1 0;
+      min-height: 0;
+      margin-inline: -8px;
+      padding-bottom: 32px;
       overflow-y: auto;
-      max-height: calc(100vh - 180px);
+      mask-image: linear-gradient(#000 calc(100% - 48px), transparent);
     }
 
-    .event-row {
+    .event {
       display: grid;
-      grid-template-columns: 64px 72px minmax(0, 1fr) 86px;
-      gap: 8px;
-      align-items: baseline;
-      padding: 7px 14px;
-      border-bottom: 1px solid var(--border);
-      font-family: var(--mono);
-      font-size: 11.5px;
+      grid-template-columns: 8px minmax(0, 1fr) auto;
+      gap: 0 12px;
+      align-items: center;
+      padding: 7px 8px;
+      border-radius: 8px;
       cursor: pointer;
-      transition: background 140ms ease-out;
     }
 
-    .event-row:hover { background: var(--surface); }
+    .event:hover { background: var(--raised); }
+    .event.fresh { animation: arrive 1.6s ease-out; }
+    @keyframes arrive { from { background: var(--raised); } }
 
-    .event-time { color: var(--ink-faint); font-variant-numeric: tabular-nums; }
-
-    .cat-tag {
-      display: inline-block;
-      text-align: center;
-      padding: 1px 6px;
-      border-radius: 4px;
-      font-size: 10.5px;
-      font-weight: 600;
-      border: 1px solid var(--border);
-      background: var(--surface);
-      color: var(--ink-muted);
-    }
-
-    .cat-origin_pass { color: var(--emerald); background: var(--emerald-soft); border-color: transparent; }
-    .cat-decoy, .cat-probe { color: var(--amber); background: var(--amber-soft); border-color: transparent; }
-    .cat-replay, .cat-shadow, .cat-block { color: var(--coral); background: var(--coral-soft); border-color: transparent; }
-    .cat-labyrinth { color: var(--indigo); background: var(--indigo-soft); border-color: transparent; }
-    .cat-vhost { color: var(--plum); background: var(--plum-soft); border-color: transparent; }
-
-    .event-main {
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-    }
-
-    .event-detail {
-      color: var(--ink-muted);
-      font-size: 11px;
-      margin-left: 6px;
-    }
-
-    .event-sess {
-      text-align: right;
-      color: var(--ink-muted);
-      overflow: hidden;
-      text-overflow: ellipsis;
-    }
-
-    .chip-row {
-      display: flex;
-      gap: 6px;
-      flex-wrap: wrap;
-      margin-top: 6px;
-    }
-
-    .detail-grid {
-      display: grid;
-      grid-template-columns: repeat(4, minmax(0, 1fr));
-      gap: 10px;
-      margin-bottom: 10px;
-      padding: 10px 12px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background: var(--surface);
-    }
-
-    .detail-k { font-size: 10.5px; color: var(--ink-muted); text-transform: uppercase; letter-spacing: 0.03em; }
-    .detail-v { font-family: var(--mono); font-size: 13px; font-weight: 600; margin-top: 2px; }
+    .event i { width: 8px; height: 8px; border-radius: 50%; background: var(--trap); }
+    .event[data-tone="user"] i { background: var(--user); }
+    .event[data-tone="threat"] i { background: var(--threat); }
+    .event[data-tone="link"] i { background: var(--link); }
+    .event div { min-width: 0; }
+    .event span { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .event .mono { font-size: 13px; }
+    .event .muted { font-size: 12px; }
+    .event .when { text-align: right; }
 
     @media (max-width: 1080px) {
-      .ribbon { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-      .metric-cell { border-bottom: 1px solid var(--border); }
-      .workspace { grid-template-columns: 1fr; }
-      .pane-left { border-right: 0; border-bottom: 1px solid var(--border); }
-      .event-list { max-height: 440px; }
+      .workspace { grid-template-columns: minmax(0, 1fr); }
+      .event-list { flex: none; max-height: 440px; }
+      .wide { order: 1; }
     }
 
-    @media (max-width: 640px) {
-      .ribbon { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .detail-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-      .event-row { grid-template-columns: 58px 66px minmax(0, 1fr); }
-      .event-sess { display: none; }
+    @media (prefers-reduced-motion: reduce) {
+      .moving { display: none; }
+      .event.fresh { animation: none; }
     }
   </style>
 </head>
 <body>
   <header class="topbar">
     <div class="brand">
-      <span class="brand-mark" aria-hidden="true">
-        <svg width="16" height="16" viewBox="0 0 16 16" fill="none">
-          <path d="M2 12L6 4L10 12L14 4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>
-      </span>
-      <span class="brand-title">Chicane</span>
-      <span class="pill pill-mode" id="mode-pill" data-mode="shadow">shadow</span>
-      <span class="pill" id="policy-pill">loading...</span>
-      <span class="pill"><span class="status-dot" id="live-dot" data-state="live"></span><span id="live-label">Live</span></span>
+      <svg width="22" height="22" viewBox="0 0 22 22" fill="none" aria-hidden="true">
+        <path d="M1 17H5C12 17 10 5 17 5H21" stroke="currentColor" stroke-width="3.5" stroke-linecap="round"/>
+      </svg>
+      <strong>Chicane</strong>
+      <span><span class="status-dot" id="live-dot" data-state="live"></span><span id="live-label">Live</span></span>
+      <span class="muted" id="mode-label"></span>
     </div>
     <div class="controls">
       <button type="button" id="btn-pause" aria-pressed="false">Pause</button>
-      <button type="button" id="btn-export-svg">Export SVG</button>
-      <button type="button" id="btn-theme">Dark theme</button>
+      <button type="button" id="btn-export-svg">Export image</button>
+      <button type="button" id="btn-theme">Light theme</button>
     </div>
   </header>
 
   <section class="auth-banner" id="auth-banner" data-visible="false" aria-live="polite">
     <div>
-      <strong>Admin bearer token required.</strong>
-      <span id="auth-msg">This admin listener enforces EXTPROC_ADMIN_TOKEN on /_extproc/activity.</span>
+      <strong>This dashboard is locked.</strong>
+      <span id="auth-msg"></span>
     </div>
     <form class="auth-form" id="auth-form">
-      <input class="auth-input" id="auth-input" type="password" autocomplete="off" placeholder="EXTPROC_ADMIN_TOKEN">
+      <input id="auth-input" type="password" autocomplete="off" placeholder="EXTPROC_ADMIN_TOKEN" aria-label="Admin token">
       <button type="submit">Unlock</button>
     </form>
   </section>
 
-  <section class="ribbon" aria-label="Defense summary">
-    <div class="metric-cell">
-      <div class="metric-label">Real origin</div>
-      <div class="metric-val tone-emerald" id="m-origin-pass">0</div>
-      <div class="metric-sub" id="m-origin-sub">0 malicious writes prevented</div>
+  <section class="summary" aria-label="Summary">
+    <div>
+      <h1 id="headline">Waiting for traffic</h1>
+      <p class="muted" id="subline">Requests show up here as they arrive.</p>
     </div>
-    <div class="metric-cell">
-      <div class="metric-label">Decoy hits</div>
-      <div class="metric-val tone-amber" id="m-decoy-hits">0</div>
-      <div class="metric-sub" id="m-decoy-sub">0 tainted sessions</div>
-    </div>
-    <div class="metric-cell">
-      <div class="metric-label">Canary replays</div>
-      <div class="metric-val tone-coral" id="m-replays">0</div>
-      <div class="metric-sub" id="m-replay-sub">0 cross-session links</div>
-    </div>
-    <div class="metric-cell">
-      <div class="metric-label">Shadow writes</div>
-      <div class="metric-val tone-coral" id="m-shadow">0</div>
-      <div class="metric-sub" id="m-shadow-sub">simulated locally, DB untouched</div>
-    </div>
-    <div class="metric-cell">
-      <div class="metric-label">Labyrinth depth</div>
-      <div class="metric-val tone-indigo" id="m-depth">0</div>
-      <div class="metric-sub" id="m-lab-sub">0 paginated hops</div>
-    </div>
-    <div class="metric-cell">
-      <div class="metric-label">Attacker burn vs defender</div>
-      <div class="metric-val" id="m-burn">$0.0000</div>
-      <div class="metric-sub" id="m-burn-sub">0 est. tok · $0.00 defender LLM</div>
-    </div>
+    <dl class="stats">
+      <div><dt>Flagged visitors</dt><dd id="m-flagged">0</dd><dd id="m-flagged-sub">of 0</dd></div>
+      <div><dt>Fake passwords reused</dt><dd id="m-replays">0</dd><dd id="m-replays-sub">0 visitors linked</dd></div>
+      <div><dt>Attacker cost, estimated</dt><dd id="m-cost">$0.00</dd><dd id="m-cost-sub">Yours: $0.00</dd></div>
+    </dl>
   </section>
 
   <main class="workspace">
-    <section class="pane-left">
-      <div class="pane-header">
-        <h2 class="pane-title">Live traffic split and attack topology</h2>
-        <span class="pane-meta" id="graph-meta">waiting for traffic...</span>
+    <section class="panel">
+      <div class="panel-head"><h2>Who is getting through</h2></div>
+      <div class="graph-wrap">
+        <svg id="topology-svg" class="graph-svg" role="img" aria-label="Visitors on the left, your app and the decoys on the right"></svg>
       </div>
-      <div class="graph-stage">
-        <svg id="topology-svg" class="graph-svg" viewBox="0 0 840 450" role="img" aria-label="Live attack topology graph"></svg>
-        <div class="empty-hint" id="empty-hint" hidden>
-          <div>
-            <strong>No traffic recorded yet.</strong> Run the built-in attacker simulator to populate benign passthrough, decoy credential harvesting, cross-session HMAC replay, shadow writes, and labyrinth crawl:
-          </div>
-          <code class="cmd-code">chicane sim --target http://127.0.0.1:8080</code>
-        </div>
-      </div>
-      <div class="inspector">
-        <div class="inspector-head">
-          <h3 class="pane-title" id="inspector-title">Active sessions (click a session to inspect)</h3>
-          <button type="button" id="btn-clear-session" hidden>Show all sessions</button>
-        </div>
-        <div id="session-detail" hidden></div>
-        <div id="session-table-wrap">
-          <table class="session-table">
-            <thead>
-              <tr>
-                <th>Session</th>
-                <th>Actor</th>
-                <th>Origin</th>
-                <th>Decoys</th>
-                <th>Replays</th>
-                <th>Shadow</th>
-                <th>Depth</th>
-                <th>Est. tok</th>
-              </tr>
-            </thead>
-            <tbody id="session-tbody"></tbody>
-          </table>
-        </div>
+      <div class="empty-hint" id="empty-hint" hidden>
+        <p>No traffic yet. To see an attack, run:</p>
+        <code>chicane sim --target http://127.0.0.1:8080</code>
       </div>
     </section>
 
-    <section class="pane-right">
-      <div class="pane-header">
-        <h2 class="pane-title">Live event stream</h2>
-        <div class="filter-bar" role="group" aria-label="Event category filter">
-          <button type="button" class="filter-tab" data-filter="all" aria-pressed="true">All</button>
-          <button type="button" class="filter-tab" data-filter="deception" aria-pressed="false">Deception</button>
-          <button type="button" class="filter-tab" data-filter="replay" aria-pressed="false">Replays</button>
-          <button type="button" class="filter-tab" data-filter="shadow" aria-pressed="false">Shadow</button>
-          <button type="button" class="filter-tab" data-filter="labyrinth" aria-pressed="false">Labyrinth</button>
-          <button type="button" class="filter-tab" data-filter="origin_pass" aria-pressed="false">Origin</button>
-        </div>
+    <section class="panel requests">
+      <div class="panel-head"><h2>Requests</h2></div>
+      <div class="filters" role="group" aria-label="Filter requests">
+        <button type="button" class="filter-tab" data-filter="all" aria-pressed="true">All</button>
+        <button type="button" class="filter-tab" data-filter="origin_pass" aria-pressed="false">Your app</button>
+        <button type="button" class="filter-tab" data-filter="deception" aria-pressed="false">Trapped</button>
+        <button type="button" class="filter-tab" data-filter="shadow" aria-pressed="false">Faked</button>
+        <button type="button" class="filter-tab" data-filter="labyrinth" aria-pressed="false">Endless</button>
+        <button type="button" class="filter-tab" data-filter="replay" aria-pressed="false">Reused</button>
       </div>
-      <div class="event-list" id="event-list" aria-live="polite"></div>
+      <div class="event-list" id="event-list"></div>
+    </section>
+
+    <section class="panel wide">
+      <div class="panel-head">
+        <h2 id="inspector-title">Visitors</h2>
+        <button type="button" id="btn-clear-session" hidden>Show all visitors</button>
+      </div>
+      <p class="visitor-facts" id="session-detail" hidden></p>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Visitor</th>
+              <th>Type</th>
+              <th>Reached app</th>
+              <th>Decoys</th>
+              <th>Reused fakes</th>
+              <th>Fake receipts</th>
+              <th>Deepest page</th>
+              <th>Est. tokens</th>
+            </tr>
+          </thead>
+          <tbody id="session-tbody"></tbody>
+        </table>
+      </div>
     </section>
   </main>
 
@@ -694,25 +349,20 @@
       }
 
       function applyTheme(theme) {
-        if (theme === "dark") {
-          document.documentElement.setAttribute("data-theme", "dark");
-          el("btn-theme").textContent = "Light theme";
-        } else {
-          document.documentElement.removeAttribute("data-theme");
-          el("btn-theme").textContent = "Dark theme";
-        }
+        document.documentElement.setAttribute("data-theme", theme);
+        el("btn-theme").textContent = theme === "light" ? "Dark theme" : "Light theme";
         try { localStorage.setItem(THEME_KEY, theme); } catch (_) {}
         if (lastSnapshot) renderTopology(lastSnapshot);
       }
 
       try {
         const savedTheme = localStorage.getItem(THEME_KEY);
-        if (savedTheme === "dark") applyTheme("dark");
+        if (savedTheme === "light") applyTheme("light");
       } catch (_) {}
 
       el("btn-theme").addEventListener("click", () => {
-        const isDark = document.documentElement.getAttribute("data-theme") === "dark";
-        applyTheme(isDark ? "light" : "dark");
+        const isLight = document.documentElement.getAttribute("data-theme") === "light";
+        applyTheme(isLight ? "dark" : "light");
       });
 
       el("btn-pause").addEventListener("click", () => {
@@ -757,14 +407,14 @@
       el("btn-export-svg").addEventListener("click", () => {
         const svgNode = el("topology-svg");
         const clone = svgNode.cloneNode(true);
-        clone.setAttribute("width", "840");
-        clone.setAttribute("height", "450");
+        clone.setAttribute("width", String(GRAPH_W));
+        clone.setAttribute("height", svgNode.getAttribute("viewBox").split(" ")[3]);
         const xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
         const blob = new Blob([xml], { type: "image/svg+xml;charset=utf-8" });
         const url = URL.createObjectURL(blob);
         const a = document.createElement("a");
         a.href = url;
-        a.download = "chicane-attack-topology.svg";
+        a.download = "chicane-traffic.svg";
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -777,8 +427,8 @@
 
       function fmtUSD(v) {
         const num = Number(v || 0);
-        if (num >= 1) return "$" + num.toFixed(2);
-        return "$" + num.toFixed(4);
+        if (num > 0 && num < 0.01) return "under $0.01";
+        return "$" + num.toFixed(2);
       }
 
       function fmtTime(iso) {
@@ -799,344 +449,248 @@
         return node;
       }
 
+      const GRAPH_W = 840;
+      const ACTIVE_MS = 20000;
+      const MAX_VISITORS = 6;
+      const ACTOR_LABEL = { unknown: "Unknown", human: "Person", classic_script: "Script", ai_agent: "AI agent" };
+      const ROBOTS = ["classic_script", "ai_agent"];
+
+      // What happened to a request, in words. Tone picks the colour.
+      const OUTCOME = {
+        origin_pass: { label: "Reached your app", tone: "user" },
+        decoy: { label: "Decoy", tone: "trap" },
+        labyrinth: { label: "Endless page", tone: "trap" },
+        shadow: { label: "Fake reply", tone: "trap" },
+        vhost: { label: "Fake site", tone: "trap" },
+        probe: { label: "Test question", tone: "trap" },
+        replay: { label: "Reused fake password", tone: "link" },
+        block: { label: "Blocked", tone: "threat" },
+        signal: { label: "Suspicious", tone: "threat" }
+      };
+      const outcomeOf = (category) => OUTCOME[category] || OUTCOME.signal;
+      const shortId = (id) => (id || "anon").slice(0, 6);
+      const plural = (n, one, many) => fmtNum(n) + " " + (Number(n) === 1 ? one : many);
+
+      // Exported images can't read CSS variables, so the graph uses resolved colours.
       function palette() {
-        const dark = document.documentElement.getAttribute("data-theme") === "dark";
-        if (dark) {
-          return {
-            bg: "#1e222a",
-            surface: "#262b35",
-            border: "#3b4252",
-            ink: "#eceff4",
-            muted: "#9aa5b8",
-            emerald: "#4ade80",
-            emeraldSoft: "#193528",
-            amber: "#fbbf24",
-            amberSoft: "#3a2d14",
-            coral: "#fb7185",
-            coralSoft: "#3b1d24",
-            indigo: "#818cf8",
-            indigoSoft: "#1f2544",
-            plum: "#c084fc",
-            plumSoft: "#2f1e42"
-          };
+        const css = getComputedStyle(document.documentElement);
+        const names = ["bg", "panel", "border", "ink", "muted", "user", "user-soft", "threat", "trap", "trap-soft", "link", "kerb"];
+        return Object.fromEntries(names.map((n) => [n, css.getPropertyValue("--" + n).trim()]));
+      }
+
+      function headlineFor(snap) {
+        const s = snap.summary || {};
+        const total = Number(s.streams_processed || 0);
+        const trapped = Number(s.contained_local || 0);
+        const reached = Number(s.origin_pass || 0);
+
+        if (total === 0) {
+          return ["Waiting for traffic", "Requests show up here as they arrive."];
         }
-        return {
-          bg: "#fdfcfa",
-          surface: "#f4f2ee",
-          border: "#ddd8cf",
-          ink: "#1f2430",
-          muted: "#5f6675",
-          emerald: "#157f4b",
-          emeraldSoft: "#e7f6ee",
-          amber: "#b26309",
-          amberSoft: "#fdf2df",
-          coral: "#c4382b",
-          coralSoft: "#fdebe9",
-          indigo: "#3c4fc9",
-          indigoSoft: "#ebeffe",
-          plum: "#7c3aad",
-          plumSoft: "#f3eafb"
-        };
+
+        if (snap.mode === "observe") {
+          return ["Watching " + plural(total, "request", "requests"), "Observe mode only records. Every request still reaches your app."];
+        }
+
+        const verb = snap.mode === "block" ? " stopped" : " trapped";
+        const faked = Number(s.origin_mutations_prevented || 0);
+        return [
+          fmtNum(trapped) + " of " + plural(total, "request", "requests") + verb,
+          fmtNum(reached) + " reached your app. " + plural(faked, "attempt", "attempts") + " to change data " + (faked === 1 ? "was" : "were") + " kept out."
+        ];
       }
 
       function renderSummary(snap) {
         const s = snap.summary || {};
-        el("mode-pill").textContent = snap.mode || "unknown";
-        el("mode-pill").setAttribute("data-mode", snap.mode || "shadow");
-        el("policy-pill").textContent = (snap.policies || []).join(", ") || "no policy";
+        const [headline, subline] = headlineFor(snap);
+        el("headline").textContent = headline;
+        el("subline").textContent = subline;
+        el("mode-label").textContent = (snap.mode || "unknown") + " mode · " + ((snap.policies || []).join(", ") || "no policy");
 
-        el("m-origin-pass").textContent = fmtNum(s.origin_pass);
-        el("m-origin-sub").textContent = fmtNum(s.origin_mutations_prevented) + " protected mutations prevented";
-
-        el("m-decoy-hits").textContent = fmtNum(s.decoy_hits);
-        el("m-decoy-sub").textContent = fmtNum(s.tainted_sessions) + " tainted of " + fmtNum(s.tracked_sessions) + " sessions";
-
+        el("m-flagged").textContent = fmtNum(s.tainted_sessions);
+        el("m-flagged-sub").textContent = "of " + fmtNum(s.tracked_sessions);
         el("m-replays").textContent = fmtNum(s.canary_replays);
-        const edgeCount = (snap.replay_edges || []).length;
-        el("m-replay-sub").textContent = fmtNum(edgeCount) + " cross-session link" + (edgeCount === 1 ? "" : "s");
-
-        el("m-shadow").textContent = fmtNum(s.shadow_writes);
-        el("m-shadow-sub").textContent = s.shadow_writes > 0 ? "simulated locally, DB untouched" : "awaiting flagged writes";
-
-        el("m-depth").textContent = "p" + fmtNum(s.max_depth);
-        el("m-lab-sub").textContent = fmtNum(s.labyrinth_hops) + " paginated hops";
-
-        el("m-burn").textContent = fmtUSD(s.estimated_attacker_usd);
-        el("m-burn-sub").textContent = fmtNum(s.estimated_tokens_burned) + " tok · $0.00 defender LLM";
-
-        const total = Number(s.streams_processed || 0);
-        const contained = Number(s.contained_local || 0);
-        el("graph-meta").textContent = total > 0
-          ? fmtNum(total) + " requests evaluated · " + fmtNum(contained) + " contained locally"
-          : "waiting for traffic...";
-
-        el("empty-hint").hidden = total > 0;
+        el("m-replays-sub").textContent = plural((snap.replay_edges || []).length, "pair of visitors linked", "pairs of visitors linked");
+        el("m-cost").textContent = fmtUSD(s.estimated_attacker_usd);
+        el("m-cost-sub").textContent = "Yours: " + fmtUSD(s.defender_llm_usd);
+        el("empty-hint").hidden = Number(s.streams_processed || 0) > 0;
       }
 
+      // Rows inside the decoy box. The last two only appear when they have something to show.
+      function trapRows(snap) {
+        const s = snap.summary || {};
+        const pathsOf = (category) => [...new Set((snap.events || []).filter((e) => e.category === category).map((e) => e.path))];
+        const links = (snap.replay_edges || []).length;
+        const rows = [
+          { key: "decoy_hits", title: "Decoys", sub: pathsOf("decoy").slice(0, 3).join("  ") || "Fake files and logins", count: s.decoy_hits },
+          { key: "labyrinth_hops", title: "Endless pages", sub: s.max_depth > 0 ? "Deepest visitor is on page " + s.max_depth : "Every page links to one more", count: s.labyrinth_hops },
+          { key: "shadow_writes", title: "Fake receipts", sub: "Nothing saved in your app", count: s.shadow_writes },
+          { key: "canary_replays", title: "Reused fake passwords", sub: links > 0 ? plural(links, "pair of visitors linked", "pairs of visitors linked") : "Links visitors to each other", count: s.canary_replays }
+        ];
+        if (s.decoy_vhost_hits > 0) {
+          rows.push({ key: "vhost_hits", title: "Fake site", sub: pathsOf("vhost").slice(0, 3).join("  ") || "Answered without your app", count: s.decoy_vhost_hits });
+        }
+        if (s.blocked_responses > 0) {
+          rows.push({ key: "", title: "Blocked", sub: "Got an error page", count: s.blocked_responses });
+        }
+        return rows;
+      }
+
+      // Smiley for people, robot for scripts and agents. Colour shows whether they were flagged.
+      function visitorIcon(sess, color, paper) {
+        const g = svgEl("g");
+        if (ROBOTS.includes(sess.actor_class)) {
+          g.appendChild(svgEl("path", { d: "M0 -11V-17", stroke: color, "stroke-width": 2.5 }));
+          g.appendChild(svgEl("circle", { cy: -18, r: 2.8, fill: color }));
+          g.appendChild(svgEl("rect", { x: -14, y: -12, width: 28, height: 24, rx: 7, fill: color }));
+          g.appendChild(svgEl("path", { d: "M-8 -4L-2 -1V3H-8ZM8 -4L2 -1V3H8Z", fill: paper }));
+          return g;
+        }
+        g.appendChild(svgEl("circle", { r: 14, fill: color }));
+        g.appendChild(svgEl("circle", { cx: -4.5, cy: -3, r: 2, fill: paper }));
+        g.appendChild(svgEl("circle", { cx: 4.5, cy: -3, r: 2, fill: paper }));
+        g.appendChild(svgEl("path", { d: sess.tainted ? "M-6 7Q0 1 6 7" : "M-6 4Q0 10 6 4", fill: "none", stroke: paper, "stroke-width": 2.2, "stroke-linecap": "round" }));
+        return g;
+      }
+
+      // Dots run along a visitor's route. They stop when the visitor goes quiet, so motion means traffic.
+      function addDots(svg, routes, color) {
+        const seconds = 2.8;
+        routes.forEach((d, i) => {
+          const dot = svgEl("g", { class: "moving" });
+          dot.appendChild(svgEl("circle", { r: 9, fill: color, "fill-opacity": 0.22 }));
+          dot.appendChild(svgEl("circle", { r: 4, fill: color }));
+          dot.appendChild(svgEl("animateMotion", {
+            path: d, dur: seconds + "s", repeatCount: "indefinite",
+            begin: (-seconds * i / routes.length).toFixed(2) + "s"
+          }));
+          svg.appendChild(dot);
+        });
+      }
+
+      //  visitors          your app
+      //  :) ─────────────▶ ┌────────┐
+      //  :) ─────────────▶ └────────┘
+      //  [robot] ─┐ bend   ┌ decoys ┐
+      //  [robot] ─┴──╲──▶  └────────┘
       function renderTopology(snap) {
         const svg = el("topology-svg");
         while (svg.firstChild) svg.removeChild(svg.firstChild);
+
         const p = palette();
         const s = snap.summary || {};
+        const rows = trapRows(snap);
+        const rowH = 60, boxX = 492, boxW = GRAPH_W - boxX, appY = 8, appH = 76, trapY = 108, headH = 46;
+        const height = trapY + headH + rows.length * rowH + 8;
+        svg.setAttribute("viewBox", "0 0 " + GRAPH_W + " " + height);
+        svg.appendChild(svgEl("rect", { width: GRAPH_W, height, fill: p.panel }));
 
-        // Background canvas
-        svg.appendChild(svgEl("rect", { x: 0, y: 0, width: 840, height: 450, fill: p.bg }));
+        const write = (parent, x, y, str, o) => parent.appendChild(svgEl("text", {
+          x, y, fill: (o && o.fill) || p.ink, "font-size": (o && o.size) || 14, "font-weight": (o && o.weight) || 400,
+          "text-anchor": (o && o.anchor) || "start", "font-family": "-apple-system, Segoe UI, Roboto, system-ui, sans-serif"
+        }, str));
 
-        // Column headers
-        const headers = [
-          { x: 118, text: "CALLERS & SESSIONS" },
-          { x: 405, text: "CHICANE PROXY" },
-          { x: 678, text: "DESTINATIONS" }
-        ];
-        headers.forEach((h) => {
-          svg.appendChild(svgEl("text", {
-            x: h.x, y: 26, "text-anchor": "middle",
-            fill: p.muted, "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 10.5, "font-weight": 600, "letter-spacing": "0.06em"
-          }, h.text));
+        // Destinations
+        const appMid = appY + appH / 2;
+        const fromFlagged = (snap.sessions || []).filter((x) => x.tainted).reduce((n, x) => n + Number(x.origin_pass || 0), 0);
+        svg.appendChild(svgEl("rect", { x: boxX, y: appY, width: boxW, height: appH, rx: 12, fill: p["user-soft"] }));
+        write(svg, boxX + 20, appMid - 4, "Your app", { size: 17, weight: 650 });
+        write(svg, boxX + 20, appMid + 17, fromFlagged > 0 ? "Includes " + fmtNum(fromFlagged) + " from flagged visitors" : "Real pages", { size: 13, fill: p.user });
+        write(svg, GRAPH_W - 20, appMid + 8, fmtNum(s.origin_pass), { size: 24, weight: 700, anchor: "end" });
+
+        const trapped = Number(s.contained_local || 0);
+        svg.appendChild(svgEl("rect", { x: boxX, y: trapY, width: boxW, height: height - trapY, rx: 12, fill: p["trap-soft"] }));
+        const watching = snap.mode === "observe";
+        write(svg, boxX + 20, trapY + 32, watching ? "Would be trapped" : "Trapped by Chicane", { size: 17, weight: 650 });
+        if (!watching) {
+          write(svg, GRAPH_W - 20, trapY + 33, fmtNum(trapped), { size: 24, weight: 700, anchor: "end" });
+        }
+        rows.forEach((row, i) => {
+          row.mid = trapY + headH + i * rowH + rowH / 2;
+          const on = Number(row.count || 0) > 0;
+          write(svg, boxX + 20, row.mid - 3, row.title, { size: 15, weight: 600, fill: on ? p.ink : p.muted });
+          write(svg, boxX + 20, row.mid + 16, row.sub.length > 40 ? row.sub.slice(0, 39) + "…" : row.sub, { size: 13, fill: p.trap });
+          write(svg, GRAPH_W - 20, row.mid + 5, fmtNum(row.count), { size: 17, weight: 650, anchor: "end", fill: on ? p.ink : p.muted });
         });
 
-        // Containment boundary divider on right side
-        svg.appendChild(svgEl("line", {
-          x1: 525, y1: 124, x2: 816, y2: 124,
-          stroke: p.border, "stroke-width": 1, "stroke-dasharray": "4 4"
-        }));
-        svg.appendChild(svgEl("text", {
-          x: 678, y: 139, "text-anchor": "middle",
-          fill: p.muted, "font-family": "ui-monospace, Menlo, monospace",
-          "font-size": 9.5, "letter-spacing": "0.05em"
-        }, "CONTAINED LOCALLY (NEVER REACHES ORIGIN)"));
-
-        // Central Chicane gate
-        const gateX = 345, gateY = 66, gateW = 120, gateH = 340;
-        svg.appendChild(svgEl("rect", {
-          x: gateX, y: gateY, width: gateW, height: gateH, rx: 10,
-          fill: p.surface, stroke: p.border, "stroke-width": 1.25
-        }));
-        svg.appendChild(svgEl("text", {
-          x: gateX + gateW / 2, y: 104, "text-anchor": "middle",
-          fill: p.ink, "font-family": "-apple-system, system-ui, sans-serif",
-          "font-size": 14, "font-weight": 700
-        }, "Chicane"));
-        svg.appendChild(svgEl("text", {
-          x: gateX + gateW / 2, y: 122, "text-anchor": "middle",
-          fill: p.muted, "font-family": "ui-monospace, Menlo, monospace",
-          "font-size": 10.5
-        }, "mode: " + (snap.mode || "shadow")));
-
-        // Gate metrics summary inside central spine
-        const gateRows = [
-          { y: 170, label: "EVALUATED", val: fmtNum(s.streams_processed), color: p.ink },
-          { y: 222, label: "TO ORIGIN", val: fmtNum(s.origin_pass), color: p.emerald },
-          { y: 274, label: "DECOY + MAZE", val: fmtNum((s.decoy_hits || 0) + (s.labyrinth_hops || 0) + (s.decoy_vhost_hits || 0)), color: p.amber },
-          { y: 326, label: "SHADOWED", val: fmtNum(s.shadow_writes), color: p.coral },
-          { y: 378, label: "DEFENDER LLM", val: "$0.00", color: p.emerald }
-        ];
-        gateRows.forEach((gr) => {
-          svg.appendChild(svgEl("text", {
-            x: gateX + gateW / 2, y: gr.y, "text-anchor": "middle",
-            fill: p.muted, "font-family": "ui-monospace, Menlo, monospace", "font-size": 9
-          }, gr.label));
-          svg.appendChild(svgEl("text", {
-            x: gateX + gateW / 2, y: gr.y + 16, "text-anchor": "middle",
-            fill: gr.color, "font-family": "ui-monospace, Menlo, monospace", "font-size": 13, "font-weight": 700
-          }, gr.val));
-        });
-
-        // Destination lanes on the right
-        const allDecoys = [];
-        const vhostHosts = [];
-        (snap.sessions || []).forEach((sess) => {
-          (sess.decoys_hit || []).forEach((d) => { if (!allDecoys.includes(d)) allDecoys.push(d); });
-          (sess.vhost_hosts || []).forEach((h) => { if (!vhostHosts.includes(h)) vhostHosts.push(h); });
-        });
-
-        const dests = [
-          {
-            id: "origin", y: 50, h: 62,
-            title: "Real Application Origin",
-            sub: fmtNum(s.origin_pass) + " forwarded · " + fmtNum(s.origin_mutations_prevented) + " protected prevented",
-            count: Number(s.origin_pass || 0),
-            stroke: p.emerald, fill: p.emeraldSoft, text: p.emerald
-          },
-          {
-            id: "decoy", y: 152, h: 62,
-            title: "Decoys & Watermarked Canaries",
-            sub: allDecoys.length > 0 ? allDecoys.slice(0, 3).join(", ") : "synthetic .env, .git, OpenAPI, MCP",
-            count: Number(s.decoy_hits || 0),
-            stroke: p.amber, fill: p.amberSoft, text: p.amber
-          },
-          {
-            id: "shadow", y: 226, h: 62,
-            title: "Shadow CRUD Store",
-            sub: fmtNum(s.shadow_writes) + " simulated write" + (Number(s.shadow_writes || 0) === 1 ? "" : "s") + " · 0 DB rows",
-            count: Number(s.shadow_writes || 0),
-            stroke: p.coral, fill: p.coralSoft, text: p.coral
-          },
-          {
-            id: "labyrinth", y: 300, h: 62,
-            title: "Pagination Labyrinth",
-            sub: "depth p" + fmtNum(s.max_depth) + " · " + fmtNum(s.labyrinth_hops) + " hops · " + fmtNum(s.labyrinth_tokens_burned) + " est. tok",
-            count: Number(s.labyrinth_hops || 0),
-            stroke: p.indigo, fill: p.indigoSoft, text: p.indigo
-          },
-          {
-            id: "vhost", y: 374, h: 62,
-            title: "Decoy Subdomains & Phantom Origin",
-            sub: vhostHosts.length > 0 ? vhostHosts.slice(0, 2).join(", ") + (vhostHosts.length > 2 ? " +" + (vhostHosts.length - 2) : "") : fmtNum(s.decoy_vhost_hits) + " zero-upstream vhost responses",
-            count: Number(s.decoy_vhost_hits || 0),
-            stroke: p.plum, fill: p.plumSoft, text: p.plum
-          }
-        ];
-
-        const destX = 540, destW = 278;
-        dests.forEach((d) => {
-          const active = d.count > 0;
-          const cy = d.y + d.h / 2;
-          const gateOutY = Math.max(gateY + 26, Math.min(gateY + gateH - 26, cy));
-          const pathD = "M " + (gateX + gateW) + " " + gateOutY + " C " + (gateX + gateW + 40) + " " + gateOutY + ", " + (destX - 40) + " " + cy + ", " + destX + " " + cy;
-          svg.appendChild(svgEl("path", {
-            d: pathD, fill: "none",
-            stroke: active ? d.stroke : p.border,
-            "stroke-width": active ? Math.min(4.5, 1.5 + Math.log2(d.count + 1) * 0.7) : 1.1,
-            "stroke-opacity": active ? 0.9 : 0.5
-          }));
-
-          svg.appendChild(svgEl("rect", {
-            x: destX, y: d.y, width: destW, height: d.h, rx: 8,
-            fill: active ? d.fill : p.surface,
-            stroke: active ? d.stroke : p.border,
-            "stroke-width": active ? 1.4 : 1
-          }));
-          svg.appendChild(svgEl("text", {
-            x: destX + 12, y: d.y + 23,
-            fill: active ? d.text : p.ink,
-            "font-family": "-apple-system, system-ui, sans-serif",
-            "font-size": 12.5, "font-weight": 600
-          }, d.title));
-          svg.appendChild(svgEl("text", {
-            x: destX + 12, y: d.y + 42,
-            fill: p.muted,
-            "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 10
-          }, d.sub.length > 42 ? d.sub.slice(0, 41) + "…" : d.sub));
-          svg.appendChild(svgEl("text", {
-            x: destX + destW - 12, y: d.y + 24, "text-anchor": "end",
-            fill: active ? d.text : p.muted,
-            "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 13, "font-weight": 700
-          }, fmtNum(d.count)));
-        });
-
-        // Sessions on the left (up to 6 visible: benign on top, tainted attackers below)
-        const allSessions = (snap.sessions || []).slice();
-        const benign = allSessions.filter((x) => !x.tainted).slice(0, 2);
-        const tainted = allSessions.filter((x) => x.tainted).slice(0, 6 - benign.length);
-        const shown = benign.concat(tainted);
-
+        const all = snap.sessions || [];
+        const calm = all.filter((x) => !x.tainted).slice(0, 2);
+        const shown = calm.concat(all.filter((x) => x.tainted).slice(0, MAX_VISITORS - calm.length));
         if (shown.length === 0) {
-          svg.appendChild(svgEl("rect", {
-            x: 36, y: 185, width: 204, height: 80, rx: 8,
-            fill: p.surface, stroke: p.border, "stroke-dasharray": "4 4"
-          }));
-          svg.appendChild(svgEl("text", {
-            x: 138, y: 219, "text-anchor": "middle",
-            fill: p.ink, "font-family": "-apple-system, system-ui, sans-serif",
-            "font-size": 12.5, "font-weight": 600
-          }, "Awaiting callers"));
-          svg.appendChild(svgEl("text", {
-            x: 138, y: 239, "text-anchor": "middle",
-            fill: p.muted, "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 10
-          }, "benign + attacker sessions appear here"));
+          write(svg, 20, height / 2, "Visitors appear here", { fill: p.muted });
           return;
         }
 
-        const sessX = 56, sessW = 194, sessH = 48, gap = 12;
-        const totalH = shown.length * sessH + (shown.length - 1) * gap;
-        const startY = Math.max(52, Math.round((450 - totalH) / 2) + 8);
-        const sessPos = {};
+        // The bend: flagged visitors merge, swerve through the kerbs and fan out to the decoys
+        const diverts = trapped > 0;
+        const lineX = 196, bendX = 300, exitX = 408;
+        const trapMid = trapY + headH + rows.length * rowH / 2;
+        const inY = trapMid - 52, outY = trapMid + 30;
+        const bend = "C " + (bendX + 62) + " " + inY + " " + (exitX - 62) + " " + outY + " " + exitX + " " + outY;
+        if (diverts) {
+          const road = "M " + bendX + " " + inY + " " + bend;
+          svg.appendChild(svgEl("path", { d: road, fill: "none", stroke: p.kerb, "stroke-width": 34 }));
+          svg.appendChild(svgEl("path", { d: road, fill: "none", stroke: p.threat, "stroke-width": 34, "stroke-dasharray": "10 10" }));
+          svg.appendChild(svgEl("path", { d: road, fill: "none", stroke: p.panel, "stroke-width": 24 }));
+          rows.filter((row) => row.count > 0).forEach((row) => {
+            svg.appendChild(svgEl("path", {
+              d: "M " + exitX + " " + outY + " C " + (exitX + 44) + " " + outY + " " + (boxX - 44) + " " + row.mid + " " + boxX + " " + row.mid,
+              fill: "none", stroke: p.trap, "stroke-opacity": 0.55, "stroke-width": 2
+            }));
+          });
+        }
 
-        shown.forEach((sess, idx) => {
-          const sy = startY + idx * (sessH + gap);
-          const cy = sy + sessH / 2;
-          const skey = sessKeyOf(sess.policy, sess.session);
-          sessPos[skey] = { y: cy };
+        const now = new Date(snap.generated_at).getTime();
+        const step = Math.min(64, (height - 40) / shown.length);
+        const top = (height - step * (shown.length - 1)) / 2;
+        const spots = {};
+        shown.forEach((sess, i) => {
+          const y = calm.length > 0 && i < calm.length && shown.length > calm.length ? appMid - (calm.length - 1) * step / 2 + i * step : top + i * step + (calm.length > 0 ? 14 : 0);
+          const key = sessKeyOf(sess.policy, sess.session);
+          const color = sess.tainted ? p.threat : p.user;
+          const chosen = selectedSessionKey === key;
+          const dim = selectedSessionKey && !chosen ? 0.25 : 1;
+          spots[key] = y;
 
-          const isSelected = selectedSessionKey === skey;
-          const color = !sess.tainted
-            ? { stroke: p.emerald, fill: p.emeraldSoft, text: p.emerald }
-            : (sess.canary_replays > 0 || sess.shadow_writes > 0)
-              ? { stroke: p.coral, fill: p.coralSoft, text: p.coral }
-              : sess.labyrinth_hops > 0
-                ? { stroke: p.indigo, fill: p.indigoSoft, text: p.indigo }
-                : { stroke: p.amber, fill: p.amberSoft, text: p.amber };
-
-          // Edge from caller -> Chicane gate
-          const gateInY = Math.max(gateY + 26, Math.min(gateY + gateH - 26, cy));
-          const edgeD = "M " + (sessX + sessW) + " " + cy + " C " + (sessX + sessW + 40) + " " + cy + ", " + (gateX - 40) + " " + gateInY + ", " + gateX + " " + gateInY;
+          const toApp = "M " + lineX + " " + y + " C " + (lineX + 110) + " " + y + " " + (boxX - 170) + " " + appMid + " " + boxX + " " + appMid;
+          const toBend = "M " + lineX + " " + y + " C " + (lineX + 56) + " " + y + " " + (bendX - 56) + " " + inY + " " + bendX + " " + inY;
+          const swerves = sess.tainted && diverts;
           svg.appendChild(svgEl("path", {
-            d: edgeD, fill: "none",
-            stroke: color.stroke,
-            "stroke-width": isSelected ? 3.2 : Math.min(3.5, 1.3 + Math.log2(sess.requests + 1) * 0.55),
-            "stroke-opacity": selectedSessionKey && !isSelected ? 0.25 : 0.85
+            d: swerves ? toBend + " " + bend : toApp, fill: "none", stroke: color,
+            "stroke-width": chosen ? 3.5 : 2, "stroke-opacity": 0.7 * dim
           }));
 
-          const g = svgEl("g", { style: "cursor:pointer" });
+          if (dim === 1 && now - new Date(sess.last_seen).getTime() < ACTIVE_MS) {
+            const routes = swerves
+              ? rows.filter((row) => Number(sess[row.key] || 0) > 0).map((row) => toBend + " " + bend + " C " + (exitX + 44) + " " + outY + " " + (boxX - 44) + " " + row.mid + " " + boxX + " " + row.mid)
+              : [toApp, toApp];
+            addDots(svg, routes, color);
+          }
+
+          const g = svgEl("g", { class: "visitor", opacity: dim });
           g.addEventListener("click", () => {
-            selectedSessionKey = selectedSessionKey === skey ? null : skey;
+            selectedSessionKey = chosen ? null : key;
             renderAll(snap);
           });
-
-          g.appendChild(svgEl("rect", {
-            x: sessX, y: sy, width: sessW, height: sessH, rx: 7,
-            fill: color.fill, stroke: color.stroke,
-            "stroke-width": isSelected ? 2.2 : 1.25
-          }));
-          g.appendChild(svgEl("text", {
-            x: sessX + 10, y: sy + 19,
-            fill: color.text, "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 11.5, "font-weight": 700
-          }, sess.session));
-          g.appendChild(svgEl("text", {
-            x: sessX + sessW - 10, y: sy + 19, "text-anchor": "end",
-            fill: p.muted, "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 10
-          }, sess.actor_class || "unknown"));
-
-          const detailParts = [fmtNum(sess.requests) + " req"];
-          if (sess.max_depth > 0) detailParts.push("p" + sess.max_depth);
-          if (sess.est_tokens_burned > 0) detailParts.push(fmtNum(sess.est_tokens_burned) + " tok");
-          else if (!sess.tainted) detailParts.push("forwarded");
-
-          g.appendChild(svgEl("text", {
-            x: sessX + 10, y: sy + 36,
-            fill: p.muted, "font-family": "ui-monospace, Menlo, monospace",
-            "font-size": 10
-          }, detailParts.join(" · ")));
-
+          g.appendChild(svgEl("rect", { x: 24, y: y - 26, width: lineX - 24, height: 52, fill: "transparent" }));
+          const icon = visitorIcon(sess, color, p.panel);
+          icon.setAttribute("transform", "translate(54 " + y + ")");
+          g.appendChild(icon);
+          write(g, 80, y - 2, sess.actor_class === "unknown" ? "Visitor" : ACTOR_LABEL[sess.actor_class] || "Visitor", { size: 15, weight: 600 });
+          write(g, 80, y + 16, plural(sess.requests, "request", "requests"), { size: 13, fill: p.muted });
           svg.appendChild(g);
         });
 
-        // Cross-session HMAC canary replay arcs on the left margin
-        (snap.replay_edges || []).forEach((edge, i) => {
-          const from = sessPos[sessKeyOf(edge.policy, edge.from_session)];
-          const to = sessPos[sessKeyOf(edge.policy, edge.to_session)];
-          if (!from || !to) return;
-          const arcX = Math.max(12, sessX - 24 - i * 10);
-          const d = "M " + sessX + " " + from.y + " C " + arcX + " " + from.y + ", " + arcX + " " + to.y + ", " + sessX + " " + to.y;
-          svg.appendChild(svgEl("path", {
-            d: d, fill: "none", stroke: p.coral,
-            "stroke-width": 1.8, "stroke-dasharray": "4 3"
-          }));
-          svg.appendChild(svgEl("circle", { cx: sessX, cy: to.y, r: 3.5, fill: p.coral }));
-          const midY = (from.y + to.y) / 2;
-          svg.appendChild(svgEl("text", {
-            x: Math.max(14, arcX - 2), y: midY,
-            transform: "rotate(-90 " + Math.max(14, arcX - 2) + " " + midY + ")",
-            "text-anchor": "middle", fill: p.coral,
-            "font-family": "ui-monospace, Menlo, monospace", "font-size": 9, "font-weight": 700
-          }, "HMAC REPLAY"));
+        // Same fake password seen from two visitors
+        (snap.replay_edges || []).forEach((edge) => {
+          const a = spots[sessKeyOf(edge.policy, edge.from_session)];
+          const b = spots[sessKeyOf(edge.policy, edge.to_session)];
+          if (a === undefined || b === undefined) {
+            return;
+          }
+          const arc = svgEl("path", { d: "M 34 " + a + " C 6 " + a + " 6 " + b + " 34 " + b, fill: "none", stroke: p.link, "stroke-width": 2, "stroke-dasharray": "4 4" });
+          arc.appendChild(svgEl("title", null, "Both used the same fake password"));
+          svg.appendChild(arc);
         });
       }
 
@@ -1149,119 +703,74 @@
 
         const sessions = snap.sessions || [];
         const multiPolicy = (snap.policies || []).length > 1;
-        el("btn-clear-session").hidden = !selectedSessionKey;
+        const active = sessions.find((x) => sessKeyOf(x.policy, x.session) === selectedSessionKey);
+        el("btn-clear-session").hidden = !active;
+        el("inspector-title").textContent = active ? "Visitor " + active.session : "Visitors";
 
-        const detailEl = el("session-detail");
-        while (detailEl.firstChild) detailEl.removeChild(detailEl.firstChild);
-
-        const active = selectedSessionKey ? sessions.find((s) => sessKeyOf(s.policy, s.session) === selectedSessionKey) : null;
+        const facts = el("session-detail");
+        facts.hidden = !active;
         if (active) {
-          const stateLabel = active.tainted
-            ? (active.origin_pass > 0 ? "tainted · " + fmtNum(active.origin_pass) + " forwarded" : "tainted")
-            : "forwarded";
-          el("inspector-title").textContent = "Session " + active.session + (multiPolicy ? " [" + active.policy + "]" : "") + " (" + stateLabel + ")";
-          detailEl.hidden = false;
-
-          const grid = document.createElement("div");
-          grid.className = "detail-grid";
-          [
-            ["Actor class", active.actor_class || "unknown"],
-            ["Policy", active.policy || "-"],
-            ["Last action", active.last_action || "-"],
-            ["Tokens burned", fmtNum(active.est_tokens_burned)]
-          ].forEach(([k, v]) => {
-            const box = document.createElement("div");
-            const kl = document.createElement("div");
-            kl.className = "detail-k";
-            kl.textContent = k;
-            const vl = document.createElement("div");
-            vl.className = "detail-v";
-            vl.textContent = v;
-            box.appendChild(kl);
-            box.appendChild(vl);
-            grid.appendChild(box);
-          });
-          detailEl.appendChild(grid);
-
-          if ((active.decoys_hit || []).length > 0 || (active.hosts || []).length > 0) {
-            const chips = document.createElement("div");
-            chips.className = "chip-row";
-            (active.decoys_hit || []).forEach((d) => {
-              const sp = document.createElement("span");
-              sp.className = "pill";
-              sp.textContent = "decoy: " + d;
-              chips.appendChild(sp);
-            });
-            (active.hosts || []).forEach((h) => {
-              const sp = document.createElement("span");
-              sp.className = "pill";
-              sp.textContent = "host: " + h;
-              chips.appendChild(sp);
-            });
-            detailEl.appendChild(chips);
-          }
-        } else {
-          el("inspector-title").textContent = "Active sessions (" + sessions.length + ")";
-          detailEl.hidden = true;
+          facts.textContent = [
+            active.tainted ? "Flagged" : "Not flagged",
+            "last request " + fmtTime(active.last_seen) + " " + (active.last_path || ""),
+            "rule result " + (active.last_action || "none"),
+            (active.decoys_hit || []).length > 0 ? "decoys " + active.decoys_hit.join(", ") : "",
+            (active.hosts || []).length > 0 ? "host " + active.hosts.join(", ") : "",
+            multiPolicy ? "policy " + active.policy : ""
+          ].filter(Boolean).join(" · ");
         }
 
         if (sessions.length === 0) {
-          const tr = document.createElement("tr");
           const td = document.createElement("td");
           td.colSpan = 8;
-          td.style.color = "var(--ink-muted)";
-          td.textContent = "No sessions recorded yet.";
+          td.className = "muted";
+          td.textContent = "No visitors yet.";
+          const tr = document.createElement("tr");
           tr.appendChild(td);
           tbody.appendChild(tr);
           return;
         }
 
-        let restoreBtn = null;
-        sessions.slice(0, 20).forEach((s) => {
-          const skey = sessKeyOf(s.policy, s.session);
-          const tr = document.createElement("tr");
-          tr.className = "selectable" + (selectedSessionKey === skey ? " selected" : "");
-          const selectThis = () => {
-            selectedSessionKey = selectedSessionKey === skey ? null : skey;
+        sessions.slice(0, 20).forEach((x) => {
+          const key = sessKeyOf(x.policy, x.session);
+          const chosen = selectedSessionKey === key;
+          const toggle = () => {
+            selectedSessionKey = chosen ? null : key;
             renderAll(snap);
           };
-          tr.addEventListener("click", selectThis);
 
-          const tdSess = document.createElement("td");
-          if (s.tainted) tdSess.className = "tone-coral";
-          else tdSess.className = "tone-emerald";
           const btn = document.createElement("button");
           btn.type = "button";
-          btn.className = "sess-btn";
-          btn.setAttribute("data-sess-btn", skey);
-          btn.setAttribute("aria-pressed", String(selectedSessionKey === skey));
-          btn.textContent = multiPolicy ? (s.session + " (" + s.policy + ")") : s.session;
+          btn.setAttribute("data-sess-btn", key);
+          btn.setAttribute("aria-pressed", String(chosen));
+          btn.textContent = multiPolicy ? x.session + " (" + x.policy + ")" : x.session;
           btn.addEventListener("click", (e) => {
             e.stopPropagation();
-            selectThis();
+            toggle();
           });
-          if (focusedKey && focusedKey === skey) restoreBtn = btn;
-          tdSess.appendChild(btn);
-          tr.appendChild(tdSess);
 
+          const tr = document.createElement("tr");
+          tr.className = (x.tainted ? "flagged" : "") + (chosen ? " selected" : "");
+          tr.addEventListener("click", toggle);
           [
-            s.actor_class || "unknown",
-            fmtNum(s.origin_pass),
-            fmtNum(s.decoy_hits),
-            fmtNum(s.canary_replays),
-            fmtNum(s.shadow_writes),
-            s.max_depth > 0 ? "p" + s.max_depth : "-",
-            fmtNum(s.est_tokens_burned)
-          ].forEach((val) => {
+            btn,
+            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted ? ", flagged" : ""),
+            fmtNum(x.origin_pass),
+            fmtNum(x.decoy_hits),
+            fmtNum(x.canary_replays),
+            fmtNum(x.shadow_writes),
+            fmtNum(x.max_depth),
+            fmtNum(x.est_tokens_burned)
+          ].forEach((cell) => {
             const td = document.createElement("td");
-            td.textContent = val;
+            td.append(cell);
             tr.appendChild(td);
           });
           tbody.appendChild(tr);
+          if (focusedKey === key) {
+            btn.focus({ preventScroll: true });
+          }
         });
-        if (restoreBtn) {
-          try { restoreBtn.focus({ preventScroll: true }); } catch (_) {}
-        }
       }
 
       function matchesFilter(ev) {
@@ -1277,65 +786,65 @@
         return ev.category === activeFilter;
       }
 
+      let newestSeq = null;
+
       function renderEvents(snap) {
         const list = el("event-list");
         while (list.firstChild) list.removeChild(list.firstChild);
 
-        const filtered = (snap.events || []).filter(matchesFilter);
-        if (filtered.length === 0) {
-          const empty = document.createElement("div");
-          empty.style.padding = "20px 16px";
-          empty.style.color = "var(--ink-muted)";
-          empty.textContent = selectedSessionKey
-            ? "No events match this filter for the selected session."
-            : "No events match this filter yet.";
+        const shown = (snap.events || []).filter(matchesFilter).slice(0, 120);
+        if (shown.length === 0) {
+          const empty = document.createElement("p");
+          empty.className = "muted";
+          empty.style.padding = "8px";
+          empty.textContent = selectedSessionKey ? "This visitor has no requests of this kind." : "No requests of this kind yet.";
           list.appendChild(empty);
           return;
         }
 
-        filtered.slice(0, 120).forEach((ev) => {
+        const line = (className, str) => {
+          const span = document.createElement("span");
+          span.className = className;
+          span.textContent = str;
+          return span;
+        };
+
+        shown.forEach((ev) => {
+          const key = sessKeyOf(ev.policy, ev.session);
+          const outcome = outcomeOf(ev.category);
           const row = document.createElement("div");
-          row.className = "event-row";
-          const evKey = sessKeyOf(ev.policy, ev.session);
+          row.className = "event" + (newestSeq !== null && ev.seq > newestSeq ? " fresh" : "");
+          row.dataset.tone = outcome.tone;
+          row.title = [ev.action, ev.rule_id].filter(Boolean).join(" · ");
           row.addEventListener("click", () => {
-            selectedSessionKey = selectedSessionKey === evKey ? null : evKey;
+            selectedSessionKey = selectedSessionKey === key ? null : key;
             renderAll(snap);
           });
 
-          const t = document.createElement("span");
-          t.className = "event-time";
-          t.textContent = fmtTime(ev.timestamp);
-
-          const tag = document.createElement("span");
-          tag.className = "cat-tag cat-" + (ev.category || "signal");
-          tag.textContent = ev.category === "origin_pass" ? "origin" : (ev.category || "signal");
-
-          const main = document.createElement("span");
-          main.className = "event-main";
-          main.textContent = (ev.method || "GET") + " " + (ev.path || "/");
-
-          const extraParts = [];
-          if (ev.rule_id) extraParts.push(ev.rule_id);
-          if (ev.depth > 0) extraParts.push("page=" + ev.depth);
-          if (ev.cross_session && ev.source_session) extraParts.push("from " + ev.source_session);
-          if (ev.est_tokens > 0) extraParts.push("+" + ev.est_tokens + " tok");
-          if (extraParts.length > 0) {
-            const det = document.createElement("span");
-            det.className = "event-detail";
-            det.textContent = extraParts.join(" · ");
-            main.appendChild(det);
+          const what = document.createElement("div");
+          what.appendChild(line("mono", (ev.method || "GET") + " " + (ev.path || "/")));
+          const facts = [outcome.label + (ev.depth > 0 ? " " + ev.depth : "")];
+          if (ev.mode === "observe" && outcome.tone === "trap") {
+            facts.push("recorded only");
           }
+          if (ev.cross_session && ev.source_session) {
+            facts.push("first given to " + shortId(ev.source_session));
+          }
+          what.appendChild(line("muted", facts.join(", ")));
 
-          const sess = document.createElement("span");
-          sess.className = "event-sess";
-          sess.textContent = ev.session || "anon";
+          const who = document.createElement("div");
+          who.className = "when";
+          who.appendChild(line("mono muted", shortId(ev.session)));
+          who.appendChild(line("muted", fmtTime(ev.timestamp)));
 
-          row.appendChild(t);
-          row.appendChild(tag);
-          row.appendChild(main);
-          row.appendChild(sess);
+          row.append(document.createElement("i"), what, who);
           list.appendChild(row);
         });
+      }
+
+      // Remember what was on screen, so the next poll can highlight only new requests.
+      function markSeen(snap) {
+        newestSeq = Math.max(newestSeq || 0, ...(snap.events || []).map((e) => e.seq));
       }
 
       function renderAll(snap) {
@@ -1377,15 +886,15 @@
             const authMsg = el("auth-msg");
             const authForm = el("auth-form");
             if (resp.status === 403) {
-              authMsg.textContent = "Activity endpoint is disabled: set EXTPROC_ADMIN_TOKEN on the Chicane server (or pass --ui-no-auth on loopback for local testing).";
+              authMsg.textContent = "Set EXTPROC_ADMIN_TOKEN on the Chicane server, or start it with --ui-no-auth for local testing.";
               authForm.hidden = true;
             } else {
-              authMsg.textContent = "This admin listener enforces Bearer EXTPROC_ADMIN_TOKEN on /_extproc/activity.";
+              authMsg.textContent = "Enter the EXTPROC_ADMIN_TOKEN set on the Chicane server.";
               authForm.hidden = false;
             }
             authBanner.setAttribute("data-visible", "true");
             el("live-dot").setAttribute("data-state", "error");
-            el("live-label").textContent = resp.status === 403 ? "Disabled" : "Locked";
+            el("live-label").textContent = "Locked";
             return;
           }
           if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -1396,6 +905,7 @@
           el("live-label").textContent = paused ? "Paused" : "Live";
           lastSnapshot = data;
           renderAll(data);
+          markSeen(data);
         } catch (err) {
           if (myGen !== fetchGen) return;
           if (err && err.name === "AbortError" && !timedOut) return;
