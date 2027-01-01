@@ -48,11 +48,42 @@ func newHealthMux(ready *atomic.Bool) *http.ServeMux {
 	return mux
 }
 
+type adminServerOptions struct {
+	// AllowUnauthLoopbackActivity permits unauthenticated GET /_extproc/activity ONLY when
+	// EXTPROC_ADMIN_TOKEN is unset AND the bound admin listener address is a loopback IP.
+	// Defaults to false (fail-closed) for serve, forward-auth, proxy, and honeypot.
+	AllowUnauthLoopbackActivity bool
+	// OnAdminBound, when non-nil, is called with the actual bound admin TCP address after
+	// all listeners succeed and before primary serving starts.
+	OnAdminBound func(boundAdminAddr string)
+}
+
+func isLoopbackListenerAddr(addr net.Addr) bool {
+	if addr == nil {
+		return false
+	}
+	tcpAddr, ok := addr.(*net.TCPAddr)
+	if !ok || tcpAddr.IP == nil {
+		return false
+	}
+	return tcpAddr.IP.IsLoopback()
+}
+
 func newAdminAndHealthServers(
 	cfg *config.Config,
 	router *processor.Router,
 	ready *atomic.Bool,
 	logger *slog.Logger,
+) (net.Listener, *http.Server, net.Listener, *http.Server, error) {
+	return newAdminAndHealthServersWithOptions(cfg, router, ready, logger, adminServerOptions{})
+}
+
+func newAdminAndHealthServersWithOptions(
+	cfg *config.Config,
+	router *processor.Router,
+	ready *atomic.Bool,
+	logger *slog.Logger,
+	adminOpts adminServerOptions,
 ) (net.Listener, *http.Server, net.Listener, *http.Server, error) {
 	adminToken, err := secretfile.Read("EXTPROC_ADMIN_TOKEN")
 	if err != nil {
@@ -121,11 +152,12 @@ func newAdminAndHealthServers(
 		}
 		return true
 	}
+	allowUnauthLoopbackActivity := adminOpts.AllowUnauthLoopbackActivity && adminToken == "" && isLoopbackListenerAddr(adminLis.Addr())
 	uiHandler := ui.Handler()
 	mux.Handle("GET /ui", uiHandler)
 	mux.Handle("GET /ui/", uiHandler)
 	mux.HandleFunc("GET /_extproc/activity", func(w http.ResponseWriter, r *http.Request) {
-		if adminToken != "" && !authorizeAdmin(w, r, "activity_disabled", "/_extproc/activity") {
+		if !allowUnauthLoopbackActivity && !authorizeAdmin(w, r, "activity_disabled", "/_extproc/activity") {
 			return
 		}
 		payload, err := json.Marshal(router.LiveActivitySnapshot())
@@ -611,12 +643,27 @@ func runWithAdmin(
 	serve func() error,
 	shutdown func(),
 ) error {
+	return runWithAdminOptions(cfg, router, primaryLis, logger, adminServerOptions{}, serve, shutdown)
+}
+
+func runWithAdminOptions(
+	cfg *config.Config,
+	router *processor.Router,
+	primaryLis net.Listener,
+	logger *slog.Logger,
+	adminOpts adminServerOptions,
+	serve func() error,
+	shutdown func(),
+) error {
 	var ready atomic.Bool
 	ready.Store(true)
 
-	adminLis, adminSrv, healthLis, healthSrvHTTP, err := newAdminAndHealthServers(cfg, router, &ready, logger)
+	adminLis, adminSrv, healthLis, healthSrvHTTP, err := newAdminAndHealthServersWithOptions(cfg, router, &ready, logger, adminOpts)
 	if err != nil {
 		return errors.Join(err, primaryLis.Close())
+	}
+	if adminOpts.OnAdminBound != nil {
+		adminOpts.OnAdminBound(adminLis.Addr().String())
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)

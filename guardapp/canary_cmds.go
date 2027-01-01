@@ -101,10 +101,11 @@ type auditStealthCmd struct {
 	JSON          bool     `help:"Emit structured JSON stealth audit report instead of human-readable summary."`
 	FailOn        string   `name:"fail-on" default:"high" help:"Fail with exit status 1 if any finding meets or exceeds this severity (high, medium, low, none)."`
 	MaxStaleDays  int      `name:"max-stale-days" default:"365" help:"Maximum age in days for the newest hardcoded date across decoys before flagging stale_newest_date (offline mode)."`
-	Target        string   `name:"target" help:"Optional live HTTP(S) Chicane proxy/honeypot base URL to probe for wire-level giveaways instead of offline policy checks."`
+	Target        string   `name:"target" help:"Optional live origin-only HTTP(S) Chicane proxy/honeypot URL to probe for wire-level giveaways instead of offline policy checks."`
 	Host          string   `name:"host" help:"Optional Host header override for --target live stealth checks."`
 	BenignPath    string   `name:"benign-path" default:"/contact" help:"Known real/benign baseline path for --target header and latency parity checks."`
 	DecoyPath     []string `name:"decoy-path" help:"Decoy path(s) to probe in --target mode (repeatable; defaults to /.env, /.git/config, /openapi.json)."`
+	SessionCookie string   `name:"session-cookie" default:"session_id" help:"Session cookie name used for per-session canary rotation probes in --target mode (e.g. __Host-chicane-sid for honeypots)."`
 	TimingSamples int      `name:"timing-samples" default:"5" help:"Number of latency samples per path in --target mode (1..20)."`
 	AllowCatchAll bool     `name:"allow-catch-all" help:"Skip the random nonsense-path 200 OK check when auditing a catch-all honeypot in --target mode."`
 	Path          string   `arg:"" optional:"" help:"Path to YAML policy file for offline checks (defaults to POLICY_PATH)."`
@@ -131,19 +132,23 @@ func (c *auditStealthCmd) Run(opts *Options) error {
 		if strings.TrimSpace(c.Path) != "" {
 			return errors.New("--target and positional policy path are mutually exclusive")
 		}
+		if c.TimingSamples < 1 || c.TimingSamples > 20 {
+			return fmt.Errorf("--timing-samples %d must be in range 1..20", c.TimingSamples)
+		}
 		modeLabel = "Live Wire-Level Stealth Audit"
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		rep, err = processor.AuditLiveStealth(ctx, processor.LiveStealthAuditOptions{
-			TargetURL:     target,
-			HostHeader:    c.Host,
-			BenignPath:    c.BenignPath,
-			DecoyPaths:    c.DecoyPath,
-			TimingSamples: c.TimingSamples,
-			AllowCatchAll: c.AllowCatchAll,
+			TargetURL:         target,
+			HostHeader:        c.Host,
+			BenignPath:        c.BenignPath,
+			DecoyPaths:        c.DecoyPath,
+			SessionCookieName: c.SessionCookie,
+			TimingSamples:     c.TimingSamples,
+			AllowCatchAll:     c.AllowCatchAll,
 		})
 		if err != nil {
-			return fmt.Errorf("audit live stealth %q: %w", target, err)
+			return fmt.Errorf("audit live stealth: %w", err)
 		}
 	} else {
 		policyPath := cmp.Or(strings.TrimSpace(c.Path), strings.TrimSpace(os.Getenv("POLICY_PATH")), eff.resolveDefaultPolicyPath())

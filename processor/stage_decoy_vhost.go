@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"html"
 	"log/slog"
+	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -746,7 +748,14 @@ func (s *DecoyVHostStage) renderLandingHTML(rc *RequestContext, cfg DecoyVHostCo
 		b.WriteString(links.String())
 		b.WriteString("</ul>")
 		if suffix := normalizeHost(cfg.WildcardSuffix); suffix != "" {
-			curHost := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+			rawAuth := strings.TrimSpace(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
+			curHost := normalizeHost(rawAuth)
+			portSuffix := ""
+			if _, port, splitErr := net.SplitHostPort(rawAuth); splitErr == nil {
+				if pNum, convErr := strconv.Atoi(port); convErr == nil && pNum > 0 && pNum <= 65535 {
+					portSuffix = ":" + port
+				}
+			}
 			scheme := "https"
 			if strings.EqualFold(strings.TrimSpace(rc.Headers["x-forwarded-proto"]), "http") {
 				scheme = "http"
@@ -765,7 +774,11 @@ func (s *DecoyVHostStage) renderLandingHTML(rc *RequestContext, cfg DecoyVHostCo
 				if peerHost == curHost {
 					continue
 				}
-				fmt.Fprintf(&peerLinks, `<li><a href="%s://%s/">%s (%s)</a></li>`, scheme, html.EscapeString(peerHost), html.EscapeString(sub.label), html.EscapeString(peerHost))
+				if _, isReal := s.srv.reservedNonDecoyHosts[peerHost]; isReal {
+					continue
+				}
+				peerURLHost := peerHost + portSuffix
+				fmt.Fprintf(&peerLinks, `<li><a href="%s://%s/">%s (%s)</a></li>`, scheme, html.EscapeString(peerURLHost), html.EscapeString(sub.label), html.EscapeString(peerHost))
 			}
 			if peerLinks.Len() > 0 {
 				b.WriteString("<p>Cluster peers:</p><ul>")

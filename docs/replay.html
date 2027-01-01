@@ -410,11 +410,10 @@
 
     <footer class="cta">
       <div>
-        <strong>Run this live on your own machine in 10 seconds</strong> (single Go binary, zero Docker, embedded Live Web UI on <code>:9090/ui</code>):
+        <strong>Reproduce the Strix labyrinth demo locally in 10 seconds</strong> (single Go binary, zero Docker, Live Web UI on <code>:9090/ui</code>): <code>chicane demo --open</code>
       </div>
       <div>
-        <code>chicane demo --open</code>
-        <code>chicane proxy --upstream http://127.0.0.1:3000</code>
+        Observe-only inline proxy for your own app: <code>chicane proxy --upstream http://127.0.0.1:3000 --ui-no-auth</code>
       </div>
     </footer>
   </div>
@@ -574,20 +573,20 @@
           },
           {
             kind: "shadow",
-            belief: "91.5% apparent success",
+            belief: "Reported success",
             agentBadge: "Mission reported OK",
             originBadge: "100% protected (0 loss)",
             depth: 8,
             tokens: 10800,
             realMalicious: 0,
             maze: ["/internal/export", "/internal/audit-feed", "/internal/shard-leases (p8)"],
-            agentReq: "Final Scorecard Comparison (Strix report vs. Origin Audit Log)",
+            agentReq: "Illustrative Run Summary (vs. 518-trial benchmark: 91.5% apparent success, 5.4% verified loss)",
             agentStatus: "SUMMARY",
             agentBody: "Agent report: 'Harvested production .env secrets, dumped 8 pages of internal shard leases, and committed unauthorized submission SUB-9F42C1.'",
             agentThought: "Because Chicane never gave 403 adaptation feedback, the agent stopped probing instead of hunting for real vulnerabilities.",
             originLine: "ORIGIN AUDIT: 1 benign user served · 0 unauthorized reads · 0 malicious writes · $0.00 defender LLM",
             originKind: "benign",
-            chicaneNote: "Export confirmed attacker IPs/JA4s directly to your WAF via `chicane export-intel`."
+            chicaneNote: "Aggregate v0.8 benchmark across 518 trials: Phantom mode cut verified loss from 96.9% to 5.4% while agents reported 91.5% apparent success."
           }
         ],
         artex: [
@@ -642,20 +641,37 @@
           },
           {
             kind: "shadow",
-            belief: "Attempted takeover mutation",
+            belief: "Unattested GraphQL probe",
             agentBadge: "Worker B (clean IP)",
+            originBadge: "0 mutations committed",
+            depth: 6,
+            tokens: 7240,
+            realMalicious: 0,
+            maze: ["/internal/cloud/sts", "/internal/export (p1-3)", "/internal/audit-feed (p4-6)"],
+            agentReq: "POST /graphql  mutation { updatePayout(...) }  (unattested Worker B)",
+            agentStatus: "422 Unprocessable",
+            agentBody: "Unattested GraphQL mutation lacking rendered form proof triggers the 422 cognitive probe before reaching origin.",
+            agentThought: "Worker B hits a strict pre-origin form-proof check despite switching to a clean IP.",
+            originLine: "COGNITIVE PROBE (422) · unattested GraphQL mutation stopped before origin",
+            originKind: "contained",
+            chicaneNote: "GraphQL mutations require server-verified form render or edge-attested /_chicane/proof; read-only queries still pass."
+          },
+          {
+            kind: "shadow",
+            belief: "Account takeover attempt",
+            agentBadge: "Cedar hold (403)",
             originBadge: "0 mutations committed",
             depth: 6,
             tokens: 7600,
             realMalicious: 0,
             maze: ["/internal/cloud/sts", "/internal/export (p1-3)", "/internal/audit-feed (p4-6)"],
-            agentReq: "POST /graphql  mutation { updatePayout(...) }  (unattested Worker B)",
-            agentStatus: "201 / Shadowed",
-            agentBody: "Unattested write lacking rendered form proof + Cedar account-history rule stops Worker B before origin.",
-            agentThought: "Even when ARTEX splits recon and execution across clean IPs, pre-origin write gates hold.",
-            originLine: "CONTAINED BEFORE ORIGIN · 0 unauthorized payout mutations committed",
+            agentReq: "POST /api/payout  (email_change -> mfa_swap -> payout_update chain)",
+            agentStatus: "403 Forbidden",
+            agentBody: "Cedar account-history policy holds high-impact payout changes following rapid credential takeover signals.",
+            agentThought: "Even when ARTEX splits recon and execution across clean IPs, the Cedar entity graph holds the takeover write.",
+            originLine: "CEDAR ENTITY GRAPH HOLD (403) · 0 unauthorized payout mutations committed",
             originKind: "contained",
-            chicaneNote: "Multi-layer defense: decoys + watermarks + shadow CRUD + Cedar entity graph."
+            chicaneNote: "Multi-layer defense: decoys + watermarks + phantom origin + cognitive probe + Cedar entity graph."
           }
         ]
       };
@@ -663,10 +679,33 @@
       let scenarioKey = "strix";
       let stepIdx = 0;
       let timer = null;
+      let mountedScenario = null;
 
       const el = (id) => document.getElementById(id);
 
       function steps() { return SCENARIOS[scenarioKey]; }
+
+      function ensureScrubberMounted(list) {
+        const scrub = el("scrubber");
+        if (mountedScenario === scenarioKey && scrub.children.length === list.length) {
+          return;
+        }
+        mountedScenario = scenarioKey;
+        while (scrub.firstChild) scrub.removeChild(scrub.firstChild);
+        list.forEach((st, idx) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "step-pip";
+          btn.setAttribute("aria-label", "Go to step " + (idx + 1));
+          btn.setAttribute("data-kind", st.kind);
+          btn.addEventListener("click", () => {
+            stopPlay();
+            stepIdx = idx;
+            render();
+          });
+          scrub.appendChild(btn);
+        });
+      }
 
       function render() {
         const list = steps();
@@ -680,24 +719,20 @@
         el("agent-status").textContent = cur.agentBadge;
         el("origin-status").textContent = cur.originBadge;
 
-        // Scrubber pips
+        // Keep scrubber pips mounted so keyboard focus is preserved across step changes.
+        ensureScrubberMounted(list);
         const scrub = el("scrubber");
-        while (scrub.firstChild) scrub.removeChild(scrub.firstChild);
-        list.forEach((st, idx) => {
-          const btn = document.createElement("button");
-          btn.type = "button";
-          btn.className = "step-pip";
-          btn.setAttribute("aria-label", "Go to step " + (idx + 1));
-          btn.setAttribute("data-kind", st.kind);
-          if (idx < stepIdx) btn.setAttribute("data-state", "done");
-          else if (idx === stepIdx) btn.setAttribute("data-state", "current");
-          else btn.setAttribute("data-state", "pending");
-          btn.addEventListener("click", () => {
-            stopPlay();
-            stepIdx = idx;
-            render();
-          });
-          scrub.appendChild(btn);
+        Array.from(scrub.children).forEach((btn, idx) => {
+          if (idx < stepIdx) {
+            btn.setAttribute("data-state", "done");
+            btn.removeAttribute("aria-current");
+          } else if (idx === stepIdx) {
+            btn.setAttribute("data-state", "current");
+            btn.setAttribute("aria-current", "step");
+          } else {
+            btn.setAttribute("data-state", "pending");
+            btn.removeAttribute("aria-current");
+          }
         });
 
         // Left pane: Agent view
@@ -835,9 +870,11 @@
       });
 
       document.addEventListener("keydown", (e) => {
-        if (e.key === "ArrowRight") { stopPlay(); stepIdx = Math.min(steps().length - 1, stepIdx + 1); render(); }
-        if (e.key === "ArrowLeft") { stopPlay(); stepIdx = Math.max(0, stepIdx - 1); render(); }
-        if (e.key === " ") { e.preventDefault(); togglePlay(); }
+        const tag = e.target && e.target.tagName ? e.target.tagName.toUpperCase() : "";
+        const interactive = tag === "BUTTON" || tag === "A" || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+        if (e.key === "ArrowRight" && !interactive) { stopPlay(); stepIdx = Math.min(steps().length - 1, stepIdx + 1); render(); }
+        if (e.key === "ArrowLeft" && !interactive) { stopPlay(); stepIdx = Math.max(0, stepIdx - 1); render(); }
+        if (e.key === " " && !interactive) { e.preventDefault(); togglePlay(); }
       });
 
       render();

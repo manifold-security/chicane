@@ -50,6 +50,9 @@ var DefaultSupportedProviders = []string{ProviderNone, ProviderWebhook}
 // LoadOptions customizes runtime config validation for embedders that register extra evaluator providers.
 type LoadOptions struct {
 	SupportedProviders []string
+	// Mutate, when non-nil, is invoked after decoding environment variables and before
+	// ValidateWithProviders so CLI flag overrides apply cleanly ahead of semantic validation.
+	Mutate func(*Config)
 }
 
 type emptySafeBool struct {
@@ -310,6 +313,9 @@ func LoadWithOptions(opts LoadOptions) (Config, error) {
 		EvaluatorMaxPerHour:     raw.EvaluatorMaxPerHour.val,
 		IntelWebhookURL:         strings.TrimSpace(raw.IntelWebhookURL),
 		IntelWebhookSecret:      strings.TrimSpace(raw.IntelWebhookSecret),
+	}
+	if opts.Mutate != nil {
+		opts.Mutate(&cfg)
 	}
 	if err := cfg.ValidateWithProviders(opts.SupportedProviders); err != nil {
 		return Config{}, err

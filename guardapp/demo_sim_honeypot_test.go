@@ -65,11 +65,11 @@ func TestDemoSimulationEndToEndProtectsOriginAndLinksReplay(t *testing.T) {
 		Client:         proxySrv.Client(),
 	})
 	require.NoError(t, err)
-	assert.GreaterOrEqual(t, sum.BenignPassed, 2)
-	assert.GreaterOrEqual(t, sum.DecoyHits, 3)
+	assert.GreaterOrEqual(t, sum.BenignHTTP2xx, 2)
+	assert.GreaterOrEqual(t, sum.DecoyHTTP2xx, 3)
 	assert.True(t, sum.CanaryReplayed)
 	assert.Equal(t, 4, sum.LabyrinthPages)
-	assert.Equal(t, 1, sum.ShadowWrites)
+	assert.Equal(t, 1, sum.WriteHTTP2xx)
 
 	// Real origin received benign traffic only; ZERO attacker writes leaked!
 	assert.Positive(t, counters.reads.Load())

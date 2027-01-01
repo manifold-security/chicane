@@ -13,7 +13,7 @@ import (
 )
 
 func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
-	t.Run("clean proxy passes all 6 checks", func(t *testing.T) {
+	t.Run("clean proxy passes all 6 checks with custom session cookie", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Server", "nginx")
 			switch r.URL.Path {
@@ -21,7 +21,10 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("<html>contact</html>"))
 			case "/.env":
-				sess := r.Header.Get("Cookie")
+				sess := "anon"
+				if c, cErr := r.Cookie("__Host-chicane-sid"); cErr == nil && c.Value != "" {
+					sess = c.Value
+				}
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("API_SECRET=tok_" + sess + "\n"))
 			default:
@@ -32,11 +35,12 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 		defer srv.Close()
 
 		rep, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
-			TargetURL:     srv.URL,
-			BenignPath:    "/contact",
-			DecoyPaths:    []string{"/.env"},
-			TimingSamples: 2,
-			Client:        srv.Client(),
+			TargetURL:         srv.URL,
+			BenignPath:        "/contact",
+			DecoyPaths:        []string{"/.env"},
+			SessionCookieName: "__Host-chicane-sid",
+			TimingSamples:     2,
+			Client:            srv.Client(),
 		})
 		require.NoError(t, err)
 		assert.Equal(t, 6, rep.TotalChecks)
@@ -46,7 +50,8 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 		assert.True(t, rep.PassesThreshold("low"))
 	})
 
-	t.Run("detects exposed admin, debug headers, server mismatch, timing delta, static canary, and nonsense 200", func(t *testing.T) {
+	t.Run("detects exposed admin, debug headers, server mismatch, timing delta, static canary despite changing timestamp, and nonsense 200", func(t *testing.T) {
+		tick := 0
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			switch {
 			case r.URL.Path == "/_extproc/stats":
@@ -58,10 +63,11 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("<html>real origin</html>"))
 			case r.URL.Path == "/.env":
+				tick++
 				w.Header().Set("Server", "Go-http-server")
 				w.Header().Set("X-Defense-Action", "shadow_fake_win")
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("API_KEY=static-hardcoded-value-12345\n"))
+				_, _ = w.Write([]byte("REQ_SEQ=" + string(rune('0'+tick)) + "\nAPI_KEY=static-hardcoded-value-12345\n"))
 			case strings.HasPrefix(r.URL.Path, "/_nonexistent_probe_"):
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("catch-all 200"))
@@ -95,5 +101,40 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 		assert.Contains(t, checks, "timing_side_channel")
 		assert.Contains(t, checks, "static_canary_across_sessions")
 		assert.Contains(t, checks, "nonsense_path_200_live")
+	})
+
+	t.Run("rejects target URL with path prefix or userinfo and skips un-evaluated checks on 404 decoys", func(t *testing.T) {
+		_, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL: "https://user:supersecret@example.com",
+		})
+		require.Error(t, err)
+		assert.NotContains(t, err.Error(), "supersecret")
+
+		_, err = AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL: "https://example.com/subpath",
+		})
+		require.Error(t, err)
+
+		srv404 := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == "/contact" {
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv404.Close()
+
+		rep, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL:  srv404.URL,
+			BenignPath: "/contact",
+			DecoyPaths: []string{"/.env"},
+			Client:     srv404.Client(),
+		})
+		require.NoError(t, err)
+		// Only admin, debug_headers, and nonsense_path_200_live ran; parity, timing, and rotation were skipped.
+		assert.Equal(t, 3, rep.TotalChecks)
+		assert.Equal(t, 3, rep.PassedChecks)
+		assert.Len(t, rep.SkippedSurfaces, 3)
 	})
 }

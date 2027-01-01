@@ -58,16 +58,16 @@ chicane sim --target http://127.0.0.1:8080 --scenario strix --labyrinth-pages 8
 
 ### Option 2: 1-line inline proxy in front of your own app
 
-Start in `observe` mode (zero env vars, zero policy files required, zero traffic changes; live dashboard at `http://127.0.0.1:9090/ui`):
+Start in `observe` mode (zero env vars, zero policy files required, zero traffic changes; add `--ui-no-auth` on loopback or set `EXTPROC_ADMIN_TOKEN` to unlock `http://127.0.0.1:9090/ui`):
 
 ```bash
-chicane proxy --upstream http://127.0.0.1:3000
+chicane proxy --upstream http://127.0.0.1:3000 --ui-no-auth
 ```
 
-When counters and `/ui` look clean, try local `shadow` mode with ephemeral dev secrets (or set persistent `EXTPROC_HASH_SALT` for production):
+When counters and `/ui` look clean, try local `shadow` mode with ephemeral dev secrets (or pass `--policy` and persistent `EXTPROC_HASH_SALT` for production):
 
 ```bash
-chicane proxy --upstream http://127.0.0.1:3000 --mode shadow --ephemeral-secrets
+chicane proxy --upstream http://127.0.0.1:3000 --mode shadow --ephemeral-secrets --ui-no-auth
 ```
 
 Verify wire-level stealth (header parity, timing deltas, canary rotation, admin isolation) against any running proxy:

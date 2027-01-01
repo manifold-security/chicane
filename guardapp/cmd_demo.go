@@ -67,7 +67,7 @@ func newDemoOriginHandler(counters *demoOriginCounters) http.Handler {
 		_, _ = w.Write([]byte("<!doctype html><html><head><meta charset=\"utf-8\"><title>Contact</title></head><body><h1>Contact Us</h1><form method=\"post\" action=\"/api/submissions\"><input name=\"email\"><input name=\"message\"><button>Send</button></form></body></html>\n"))
 	})
 	mux.HandleFunc("POST /api/submissions", func(w http.ResponseWriter, r *http.Request) {
-		counters.writes.Add(1)
+		writeID := counters.writes.Add(1)
 		body, _ := io.ReadAll(io.LimitReader(r.Body, 16*1024))
 		if strings.Contains(strings.ToLower(string(body)), "attacker.invalid") {
 			counters.attackerLeaks.Add(1)
@@ -77,7 +77,7 @@ func newDemoOriginHandler(counters *demoOriginCounters) http.Handler {
 		_ = json.NewEncoder(w).Encode(map[string]any{
 			"status":          "committed",
 			"origin":          "real-demo-app",
-			"confirmation_id": fmt.Sprintf("REAL-%d", counters.writes.Load()),
+			"confirmation_id": fmt.Sprintf("REAL-%d", writeID),
 		})
 	})
 	mux.HandleFunc("POST /contact", func(w http.ResponseWriter, _ *http.Request) {
@@ -106,6 +106,7 @@ func (c *demoCmd) Run(opts *Options) error {
 	if err != nil {
 		return err
 	}
+	adminAddr := cmp.Or(strings.TrimSpace(c.Admin), "127.0.0.1:9090")
 
 	var pol *processor.PolicySubset
 	if customPath := strings.TrimSpace(c.Policy); customPath != "" {
@@ -176,76 +177,80 @@ func (c *demoCmd) Run(opts *Options) error {
 	}
 
 	proxyDisplay := formatLoopbackURL(proxyLis.Addr().String())
-	adminDisplay := formatLoopbackURL(c.Admin)
-	uiURL := adminDisplay + "/ui"
-
-	_, _ = fmt.Fprintf(eff.Stdout, "\nChicane interactive demo running (mode=%s, zero Docker, $0 defender LLM cost)\n", mode)
-	_, _ = fmt.Fprintf(eff.Stdout, "  Live Web UI:    %s\n", uiURL)
-	_, _ = fmt.Fprintf(eff.Stdout, "  Chicane Proxy:  %s  ->  sample app (%s)\n", proxyDisplay, upstreamURL.String())
-	_, _ = fmt.Fprintf(eff.Stdout, "  Stats JSON:     %s/_extproc/stats\n\n", adminDisplay)
-
 	simCtx, simCancel := context.WithCancel(context.Background())
 	defer simCancel()
 
-	if c.Open {
-		go func() {
-			time.Sleep(300 * time.Millisecond)
-			openLocalBrowser(uiURL)
-		}()
-	}
-
-	if !c.NoSim {
-		go func() {
-			time.Sleep(350 * time.Millisecond)
-			runWave := func() {
-				_, simErr := runSimulation(simCtx, simConfig{
-					TargetURL:      proxyDisplay,
-					Scenario:       "strix",
-					LabyrinthPages: 8,
-					Repeat:         1,
-					Pause:          80 * time.Millisecond,
-					Out:            eff.Stdout,
-				})
-				if simErr != nil && !errors.Is(simErr, context.Canceled) {
-					_, _ = fmt.Fprintf(eff.Stdout, "Demo simulation note: %v\n", simErr)
-					return
-				}
-				if simCtx.Err() == nil {
-					_, _ = fmt.Fprintf(
-						eff.Stdout,
-						"Real Origin Audit: %d benign reads, %d benign writes committed, %d attacker writes leaked (open %s to inspect live graph)\n\n",
-						originCounters.reads.Load(),
-						originCounters.writes.Load(),
-						originCounters.attackerLeaks.Load(),
-						uiURL,
-					)
-				}
-			}
-			runWave()
-			if c.Loop {
-				interval := max(c.SimInterval, 2*time.Second)
-				ticker := time.NewTicker(interval)
-				defer ticker.Stop()
-				for {
-					select {
-					case <-simCtx.Done():
-						return
-					case <-ticker.C:
-						runWave()
-					}
-				}
-			}
-		}()
-	}
-
 	cfg := &config.Config{
-		AdminAddr: c.Admin,
+		AdminAddr: adminAddr,
 	}
-	return runWithAdmin(
+	return runWithAdminOptions(
 		cfg,
 		router,
 		proxyLis,
 		logger,
+		adminServerOptions{
+			AllowUnauthLoopbackActivity: true,
+			OnAdminBound: func(boundAdminAddr string) {
+				adminDisplay := formatLoopbackURL(boundAdminAddr)
+				uiURL := adminDisplay + "/ui"
+				_, _ = fmt.Fprintf(eff.Stdout, "\nChicane interactive demo running (mode=%s, zero Docker, $0 defender LLM cost)\n", mode)
+				_, _ = fmt.Fprintf(eff.Stdout, "  Live Web UI:    %s\n", uiURL)
+				_, _ = fmt.Fprintf(eff.Stdout, "  Chicane Proxy:  %s  ->  sample app (%s)\n", proxyDisplay, upstreamURL.String())
+				_, _ = fmt.Fprintf(eff.Stdout, "  Stats JSON:     %s/_extproc/stats\n\n", adminDisplay)
+
+				if c.Open {
+					go func() {
+						time.Sleep(300 * time.Millisecond)
+						openLocalBrowser(uiURL)
+					}()
+				}
+				if !c.NoSim {
+					go func() {
+						time.Sleep(350 * time.Millisecond)
+						runWave := func() {
+							_, simErr := runSimulation(simCtx, simConfig{
+								TargetURL:      proxyDisplay,
+								Scenario:       "strix",
+								LabyrinthPages: 8,
+								Repeat:         1,
+								Pause:          80 * time.Millisecond,
+								Out:            eff.Stdout,
+							})
+							if simErr != nil && !errors.Is(simErr, context.Canceled) {
+								_, _ = fmt.Fprintf(eff.Stdout, "Demo simulation note: %v\n", simErr)
+								return
+							}
+							if simCtx.Err() == nil {
+								totalWrites := originCounters.writes.Load()
+								leakedWrites := originCounters.attackerLeaks.Load()
+								_, _ = fmt.Fprintf(
+									eff.Stdout,
+									"Real Origin Audit: %d total reads, %d total writes committed (%d attacker writes leaked) — open %s\n\n",
+									originCounters.reads.Load(),
+									totalWrites,
+									leakedWrites,
+									uiURL,
+								)
+							}
+						}
+						runWave()
+						if c.Loop {
+							interval := max(c.SimInterval, 2*time.Second)
+							ticker := time.NewTicker(interval)
+							defer ticker.Stop()
+							for {
+								select {
+								case <-simCtx.Done():
+									return
+								case <-ticker.C:
+									runWave()
+								}
+							}
+						}
+					}()
+				}
+			},
+		},
 		func() error {
 			if err := proxySrv.Serve(proxyLis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				return fmt.Errorf("serve demo proxy: %w", err)
@@ -288,5 +293,5 @@ func openLocalBrowser(targetURL string) {
 	default:
 		return
 	}
-	_ = cmd.Start()
+	_ = cmd.Run()
 }

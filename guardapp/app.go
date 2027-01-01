@@ -5,6 +5,7 @@ package guardapp
 import (
 	"cmp"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -84,9 +85,14 @@ func (o Options) resolveDefaultPolicyPath() string {
 }
 
 func (o Options) loadConfig() (config.Config, error) {
+	return o.loadConfigWithMutate(nil)
+}
+
+func (o Options) loadConfigWithMutate(mutate func(*config.Config)) (config.Config, error) {
 	o = o.withDefaults()
 	return config.LoadWithOptions(config.LoadOptions{
 		SupportedProviders: o.SupportedProviders,
+		Mutate:             mutate,
 	})
 }
 
@@ -218,7 +224,15 @@ func initRouterWithOptions(
 	}
 	var policies []*processor.PolicySubset
 	if len(fallbackPolicy) > 0 && strings.TrimSpace(cfg.PolicyPath) == "" && len(cfg.ExtraPolicyPaths) == 0 {
-		if _, statErr := os.Stat(opts.resolveDefaultPolicyPath()); statErr != nil {
+		defaultPath := opts.resolveDefaultPolicyPath()
+		_, statErr := os.Stat(defaultPath)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return nil, "", fmt.Errorf("stat default policy %q: %w", defaultPath, statErr)
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			if mode != processor.ModeObserve && !secretOpts.AllowEphemeralSecrets {
+				return nil, "", fmt.Errorf("default policy %q not found; pass --policy / POLICY_PATH explicitly in %s mode (or use observe mode for the built-in starter policy)", defaultPath, mode)
+			}
 			policies = fallbackPolicy
 			if logger != nil {
 				logger.Info("no POLICY_PATH file found on disk; loaded embedded starter policy", "policy", policies[0].Name)

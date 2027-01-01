@@ -352,6 +352,27 @@
       flex-wrap: wrap;
     }
 
+    #session-table-wrap {
+      overflow-x: auto;
+    }
+
+    .sess-btn {
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 600;
+      padding: 2px 6px;
+      border: 1px solid transparent;
+      border-radius: 4px;
+      background: transparent;
+      color: inherit;
+      text-align: left;
+    }
+
+    .sess-btn:hover {
+      border-color: var(--border-strong);
+      background: var(--panel);
+    }
+
     .session-table {
       width: 100%;
       border-collapse: collapse;
@@ -639,10 +660,36 @@
 
       let paused = false;
       let activeFilter = "all";
-      let selectedSession = null;
+      let selectedSessionKey = null;
       let lastSnapshot = null;
+      let pollTimer = null;
+      let activeController = null;
+      let fetchGen = 0;
 
       const el = (id) => document.getElementById(id);
+      const sessKeyOf = (policy, sess) => (policy || "") + "|" + (sess || "");
+
+      function clearPollTimer() {
+        if (pollTimer !== null) {
+          clearTimeout(pollTimer);
+          pollTimer = null;
+        }
+      }
+
+      function abortInFlight() {
+        fetchGen++;
+        if (activeController) {
+          try { activeController.abort(); } catch (_) {}
+          activeController = null;
+        }
+      }
+
+      function scheduleNextPoll() {
+        clearPollTimer();
+        if (!paused) {
+          pollTimer = setTimeout(() => fetchSnapshot(false), 1200);
+        }
+      }
 
       function applyTheme(theme) {
         if (theme === "dark") {
@@ -672,11 +719,16 @@
         el("btn-pause").textContent = paused ? "Resume" : "Pause";
         el("live-dot").setAttribute("data-state", paused ? "paused" : "live");
         el("live-label").textContent = paused ? "Paused" : "Live";
-        if (!paused) fetchSnapshot();
+        if (paused) {
+          clearPollTimer();
+          abortInFlight();
+        } else {
+          fetchSnapshot(false);
+        }
       });
 
       el("btn-clear-session").addEventListener("click", () => {
-        selectedSession = null;
+        selectedSessionKey = null;
         if (lastSnapshot) renderAll(lastSnapshot);
       });
 
@@ -686,7 +738,7 @@
         if (!tok) return;
         try { sessionStorage.setItem(TOKEN_KEY, tok); } catch (_) {}
         el("auth-input").value = "";
-        fetchSnapshot();
+        fetchSnapshot(true);
       });
 
       document.querySelectorAll(".filter-tab").forEach((btn) => {
@@ -792,7 +844,7 @@
         el("policy-pill").textContent = (snap.policies || []).join(", ") || "no policy";
 
         el("m-origin-pass").textContent = fmtNum(s.origin_pass);
-        el("m-origin-sub").textContent = fmtNum(s.origin_mutations_prevented) + " malicious writes prevented";
+        el("m-origin-sub").textContent = fmtNum(s.origin_mutations_prevented) + " protected mutations prevented";
 
         el("m-decoy-hits").textContent = fmtNum(s.decoy_hits);
         el("m-decoy-sub").textContent = fmtNum(s.tainted_sessions) + " tainted of " + fmtNum(s.tracked_sessions) + " sessions";
@@ -811,12 +863,12 @@
         el("m-burn-sub").textContent = fmtNum(s.estimated_tokens_burned) + " tok · $0.00 defender LLM";
 
         const total = Number(s.streams_processed || 0);
-        const contained = Math.min(total, Number(s.decoy_hits || 0) + Number(s.shadow_writes || 0) + Number(s.labyrinth_hops || 0) + Number(s.decoy_vhost_hits || 0) + Number(s.blocked_responses || 0));
+        const contained = Number(s.contained_local || 0);
         el("graph-meta").textContent = total > 0
           ? fmtNum(total) + " requests evaluated · " + fmtNum(contained) + " contained locally"
           : "waiting for traffic...";
 
-        el("empty-hint").hidden = (snap.events || []).length > 0;
+        el("empty-hint").hidden = total > 0;
       }
 
       function renderTopology(snap) {
@@ -891,17 +943,17 @@
 
         // Destination lanes on the right
         const allDecoys = [];
-        const allHosts = [];
+        const vhostHosts = [];
         (snap.sessions || []).forEach((sess) => {
           (sess.decoys_hit || []).forEach((d) => { if (!allDecoys.includes(d)) allDecoys.push(d); });
-          (sess.hosts || []).forEach((h) => { if (!allHosts.includes(h)) allHosts.push(h); });
+          (sess.vhost_hosts || []).forEach((h) => { if (!vhostHosts.includes(h)) vhostHosts.push(h); });
         });
 
         const dests = [
           {
             id: "origin", y: 50, h: 62,
             title: "Real Application Origin",
-            sub: fmtNum(s.origin_pass) + " clean · " + fmtNum(s.origin_mutations_prevented) + " attack" + (Number(s.origin_mutations_prevented || 0) === 1 ? "" : "s") + " stopped",
+            sub: fmtNum(s.origin_pass) + " forwarded · " + fmtNum(s.origin_mutations_prevented) + " protected prevented",
             count: Number(s.origin_pass || 0),
             stroke: p.emerald, fill: p.emeraldSoft, text: p.emerald
           },
@@ -909,7 +961,7 @@
             id: "decoy", y: 152, h: 62,
             title: "Decoys & Watermarked Canaries",
             sub: allDecoys.length > 0 ? allDecoys.slice(0, 3).join(", ") : "synthetic .env, .git, OpenAPI, MCP",
-            count: Number(s.decoy_hits || 0) + Number(s.canary_replays || 0),
+            count: Number(s.decoy_hits || 0),
             stroke: p.amber, fill: p.amberSoft, text: p.amber
           },
           {
@@ -929,7 +981,7 @@
           {
             id: "vhost", y: 374, h: 62,
             title: "Decoy Subdomains & Phantom Origin",
-            sub: allHosts.length > 1 ? allHosts.slice(0, 2).join(", ") + (allHosts.length > 2 ? " +" + (allHosts.length - 2) : "") : fmtNum(s.decoy_vhost_hits) + " zero-upstream vhost responses",
+            sub: vhostHosts.length > 0 ? vhostHosts.slice(0, 2).join(", ") + (vhostHosts.length > 2 ? " +" + (vhostHosts.length - 2) : "") : fmtNum(s.decoy_vhost_hits) + " zero-upstream vhost responses",
             count: Number(s.decoy_vhost_hits || 0),
             stroke: p.plum, fill: p.plumSoft, text: p.plum
           }
@@ -1006,9 +1058,10 @@
         shown.forEach((sess, idx) => {
           const sy = startY + idx * (sessH + gap);
           const cy = sy + sessH / 2;
-          sessPos[sess.session] = { y: cy };
+          const skey = sessKeyOf(sess.policy, sess.session);
+          sessPos[skey] = { y: cy };
 
-          const isSelected = selectedSession === sess.session;
+          const isSelected = selectedSessionKey === skey;
           const color = !sess.tainted
             ? { stroke: p.emerald, fill: p.emeraldSoft, text: p.emerald }
             : (sess.canary_replays > 0 || sess.shadow_writes > 0)
@@ -1024,12 +1077,12 @@
             d: edgeD, fill: "none",
             stroke: color.stroke,
             "stroke-width": isSelected ? 3.2 : Math.min(3.5, 1.3 + Math.log2(sess.requests + 1) * 0.55),
-            "stroke-opacity": selectedSession && !isSelected ? 0.25 : 0.85
+            "stroke-opacity": selectedSessionKey && !isSelected ? 0.25 : 0.85
           }));
 
           const g = svgEl("g", { style: "cursor:pointer" });
           g.addEventListener("click", () => {
-            selectedSession = selectedSession === sess.session ? null : sess.session;
+            selectedSessionKey = selectedSessionKey === skey ? null : skey;
             renderAll(snap);
           });
 
@@ -1052,7 +1105,7 @@
           const detailParts = [fmtNum(sess.requests) + " req"];
           if (sess.max_depth > 0) detailParts.push("p" + sess.max_depth);
           if (sess.est_tokens_burned > 0) detailParts.push(fmtNum(sess.est_tokens_burned) + " tok");
-          else if (!sess.tainted) detailParts.push("clean origin");
+          else if (!sess.tainted) detailParts.push("forwarded");
 
           g.appendChild(svgEl("text", {
             x: sessX + 10, y: sy + 36,
@@ -1065,8 +1118,8 @@
 
         // Cross-session HMAC canary replay arcs on the left margin
         (snap.replay_edges || []).forEach((edge, i) => {
-          const from = sessPos[edge.from_session];
-          const to = sessPos[edge.to_session];
+          const from = sessPos[sessKeyOf(edge.policy, edge.from_session)];
+          const to = sessPos[sessKeyOf(edge.policy, edge.to_session)];
           if (!from || !to) return;
           const arcX = Math.max(12, sessX - 24 - i * 10);
           const d = "M " + sessX + " " + from.y + " C " + arcX + " " + from.y + ", " + arcX + " " + to.y + ", " + sessX + " " + to.y;
@@ -1086,18 +1139,22 @@
       }
 
       function renderSessions(snap) {
+        const focusedKey = document.activeElement && document.activeElement.getAttribute
+          ? document.activeElement.getAttribute("data-sess-btn")
+          : null;
         const tbody = el("session-tbody");
         while (tbody.firstChild) tbody.removeChild(tbody.firstChild);
 
         const sessions = snap.sessions || [];
-        el("btn-clear-session").hidden = !selectedSession;
+        const multiPolicy = (snap.policies || []).length > 1;
+        el("btn-clear-session").hidden = !selectedSessionKey;
 
         const detailEl = el("session-detail");
         while (detailEl.firstChild) detailEl.removeChild(detailEl.firstChild);
 
-        const active = selectedSession ? sessions.find((s) => s.session === selectedSession) : null;
+        const active = selectedSessionKey ? sessions.find((s) => sessKeyOf(s.policy, s.session) === selectedSessionKey) : null;
         if (active) {
-          el("inspector-title").textContent = "Session " + active.session + " (" + (active.tainted ? "contained" : "clean origin") + ")";
+          el("inspector-title").textContent = "Session " + active.session + (multiPolicy ? " [" + active.policy + "]" : "") + " (" + (active.tainted ? "contained" : "forwarded") + ")";
           detailEl.hidden = false;
 
           const grid = document.createElement("div");
@@ -1154,15 +1211,35 @@
           return;
         }
 
+        let restoreBtn = null;
         sessions.slice(0, 20).forEach((s) => {
+          const skey = sessKeyOf(s.policy, s.session);
           const tr = document.createElement("tr");
-          tr.className = "selectable" + (selectedSession === s.session ? " selected" : "");
-          tr.addEventListener("click", () => {
-            selectedSession = selectedSession === s.session ? null : s.session;
+          tr.className = "selectable" + (selectedSessionKey === skey ? " selected" : "");
+          const selectThis = () => {
+            selectedSessionKey = selectedSessionKey === skey ? null : skey;
             renderAll(snap);
+          };
+          tr.addEventListener("click", selectThis);
+
+          const tdSess = document.createElement("td");
+          if (s.tainted) tdSess.className = "tone-coral";
+          else tdSess.className = "tone-emerald";
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "sess-btn";
+          btn.setAttribute("data-sess-btn", skey);
+          btn.setAttribute("aria-pressed", String(selectedSessionKey === skey));
+          btn.textContent = multiPolicy ? (s.session + " (" + s.policy + ")") : s.session;
+          btn.addEventListener("click", (e) => {
+            e.stopPropagation();
+            selectThis();
           });
-          const cells = [
-            s.session,
+          if (focusedKey && focusedKey === skey) restoreBtn = btn;
+          tdSess.appendChild(btn);
+          tr.appendChild(tdSess);
+
+          [
             s.actor_class || "unknown",
             fmtNum(s.origin_pass),
             fmtNum(s.decoy_hits),
@@ -1170,21 +1247,25 @@
             fmtNum(s.shadow_writes),
             s.max_depth > 0 ? "p" + s.max_depth : "-",
             fmtNum(s.est_tokens_burned)
-          ];
-          cells.forEach((val, idx) => {
+          ].forEach((val) => {
             const td = document.createElement("td");
             td.textContent = val;
-            if (idx === 0 && s.tainted) td.className = "tone-coral";
-            if (idx === 0 && !s.tainted) td.className = "tone-emerald";
             tr.appendChild(td);
           });
           tbody.appendChild(tr);
         });
+        if (restoreBtn) {
+          try { restoreBtn.focus({ preventScroll: true }); } catch (_) {}
+        }
       }
 
       function matchesFilter(ev) {
-        if (selectedSession && ev.session !== selectedSession && ev.source_session !== selectedSession) {
-          return false;
+        if (selectedSessionKey) {
+          const evKey = sessKeyOf(ev.policy, ev.session);
+          const srcKey = ev.source_session ? sessKeyOf(ev.policy, ev.source_session) : "";
+          if (evKey !== selectedSessionKey && srcKey !== selectedSessionKey) {
+            return false;
+          }
         }
         if (activeFilter === "all") return true;
         if (activeFilter === "deception") return ev.category !== "origin_pass";
@@ -1200,8 +1281,8 @@
           const empty = document.createElement("div");
           empty.style.padding = "20px 16px";
           empty.style.color = "var(--ink-muted)";
-          empty.textContent = selectedSession
-            ? "No events match this filter for session " + selectedSession + "."
+          empty.textContent = selectedSessionKey
+            ? "No events match this filter for the selected session."
             : "No events match this filter yet.";
           list.appendChild(empty);
           return;
@@ -1210,8 +1291,9 @@
         filtered.slice(0, 120).forEach((ev) => {
           const row = document.createElement("div");
           row.className = "event-row";
+          const evKey = sessKeyOf(ev.policy, ev.session);
           row.addEventListener("click", () => {
-            selectedSession = selectedSession === ev.session ? null : ev.session;
+            selectedSessionKey = selectedSessionKey === evKey ? null : evKey;
             renderAll(snap);
           });
 
@@ -1252,21 +1334,33 @@
       }
 
       function renderAll(snap) {
+        if (selectedSessionKey) {
+          const stillPresent = (snap.sessions || []).some((s) => sessKeyOf(s.policy, s.session) === selectedSessionKey);
+          if (!stillPresent) selectedSessionKey = null;
+        }
         renderSummary(snap);
         renderTopology(snap);
         renderSessions(snap);
         renderEvents(snap);
       }
 
-      async function fetchSnapshot() {
-        if (paused) return;
+      async function fetchSnapshot(forceOnce) {
+        if (paused && !forceOnce) return;
+        clearPollTimer();
+        abortInFlight();
+        const myGen = fetchGen;
+        const controller = new AbortController();
+        activeController = controller;
+        const reqTimeout = setTimeout(() => controller.abort(), 5000);
+
         const headers = { "Accept": "application/json" };
         let tok = "";
         try { tok = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
         if (tok) headers["Authorization"] = "Bearer " + tok;
 
         try {
-          const resp = await fetch("/_extproc/activity", { headers, cache: "no-store" });
+          const resp = await fetch("/_extproc/activity", { headers, cache: "no-store", signal: controller.signal });
+          if (myGen !== fetchGen || (paused && !forceOnce)) return;
           if (resp.status === 401 || resp.status === 403) {
             el("auth-banner").setAttribute("data-visible", "true");
             el("live-dot").setAttribute("data-state", "error");
@@ -1274,20 +1368,25 @@
             return;
           }
           if (!resp.ok) throw new Error("HTTP " + resp.status);
-          el("auth-banner").setAttribute("data-visible", "false");
-          el("live-dot").setAttribute("data-state", "live");
-          el("live-label").textContent = "Live";
           const data = await resp.json();
+          if (myGen !== fetchGen || (paused && !forceOnce)) return;
+          el("auth-banner").setAttribute("data-visible", "false");
+          el("live-dot").setAttribute("data-state", paused ? "paused" : "live");
+          el("live-label").textContent = paused ? "Paused" : "Live";
           lastSnapshot = data;
           renderAll(data);
-        } catch (_) {
+        } catch (err) {
+          if (myGen !== fetchGen || (err && err.name === "AbortError")) return;
           el("live-dot").setAttribute("data-state", "error");
           el("live-label").textContent = "Reconnecting";
+        } finally {
+          clearTimeout(reqTimeout);
+          if (activeController === controller) activeController = null;
+          scheduleNextPoll();
         }
       }
 
-      fetchSnapshot();
-      setInterval(fetchSnapshot, 1200);
+      fetchSnapshot(false);
     })();
   </script>
 </body>

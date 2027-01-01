@@ -142,10 +142,10 @@ func ParseMode(raw string) (Mode, error) {
 
 // SecretOptions customizes runtime secret loading in ApplyEnvSecretsWithOptions.
 type SecretOptions struct {
-	// AllowEphemeralSecrets permits generating ephemeral CSPRNG secrets (EXTPROC_HASH_SALT and
-	// EXTPROC_CDN_ATTESTATION_SECRET) even in active modes such as shadow. Intended strictly for
-	// local single-node evaluation (e.g. `chicane demo`, `chicane honeypot`, or explicit
-	// `chicane proxy --ephemeral-secrets`).
+	// AllowEphemeralSecrets permits generating an ephemeral CSPRNG EXTPROC_HASH_SALT even in
+	// active modes such as shadow. Intended strictly for local single-node evaluation (e.g.
+	// `chicane demo`, `chicane honeypot`, or explicit `chicane proxy --ephemeral-secrets`).
+	// Shared edge secrets such as EXTPROC_CDN_ATTESTATION_SECRET always remain explicit.
 	AllowEphemeralSecrets bool
 }
 
@@ -365,15 +365,9 @@ func ApplyEnvSecretsWithOptions(p *PolicySubset, mode Mode, logger *slog.Logger,
 	if fp := p.Session.CDNFormProof; fp.Enabled && strings.TrimSpace(fp.AttestationHeader) != "" {
 		secret := strings.TrimSpace(os.Getenv("EXTPROC_CDN_ATTESTATION_SECRET"))
 		if secret == "" {
-			if opts.AllowEphemeralSecrets {
-				p.Session.CDNFormProof.ephemeralAttestSecret = rand.Text()
-				if logger != nil {
-					logger.Warn("EXTPROC_CDN_ATTESTATION_SECRET unset; generated ephemeral single-node attestation secret (set persistent secret in production)", "policy", p.Name)
-				}
-			} else {
-				return fmt.Errorf("EXTPROC_CDN_ATTESTATION_SECRET is required when session.cdn_form_proof.attestation_header (%q) is configured", fp.AttestationHeader)
-			}
-		} else if mode != ModeObserve && len(secret) < minKYASecretLen {
+			return fmt.Errorf("EXTPROC_CDN_ATTESTATION_SECRET is required when session.cdn_form_proof.attestation_header (%q) is configured", fp.AttestationHeader)
+		}
+		if mode != ModeObserve && len(secret) < minKYASecretLen {
 			return fmt.Errorf("EXTPROC_CDN_ATTESTATION_SECRET must be at least %d characters in %s mode", minKYASecretLen, mode)
 		}
 	}
@@ -706,6 +700,7 @@ type Server struct {
 	routerOwnedIPClassifiers     bool
 	registeredIPCollectors       []prometheus.Collector
 	liveActivity                 *liveActivityTracker
+	reservedNonDecoyHosts        map[string]struct{}
 }
 
 // NewServer constructs a policy-driven Envoy ext_proc gRPC server with composable default stages.
@@ -1876,8 +1871,6 @@ func (s *Server) indexPolicy() {
 		var attestSecret []byte
 		if raw := strings.TrimSpace(os.Getenv("EXTPROC_CDN_ATTESTATION_SECRET")); raw != "" {
 			attestSecret = []byte(raw)
-		} else if fp.ephemeralAttestSecret != "" {
-			attestSecret = []byte(fp.ephemeralAttestSecret)
 		}
 		s.cdnProof = cdnProofRuntime{
 			enabled:                   true,

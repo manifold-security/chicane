@@ -207,21 +207,6 @@ decoys:
       	url = https://ci-bot:srv_git_{{canary_token}}@github.com/platform-ops/service.git
       	fetch = +refs/heads/*:refs/remotes/origin/*
 
-  - id: openapi-internal-spec
-    type: json_template
-    paths:
-      - /openapi.json
-    content_type: application/json; charset=utf-8
-    json:
-      openapi: 3.1.0
-      info:
-        title: Internal Service API
-        version: 2.1.0
-      paths:
-        /api/v2/internal/export:
-          get:
-            summary: Paginated service export
-
   - id: export-labyrinth
     type: paginated_labyrinth
     paths:
@@ -363,8 +348,10 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 	}
 
 	wildcardSuffix := ""
+	exportHost := cleanDomain
 	if enableWildcard && strings.ContainsRune(cleanDomain, '.') && cleanDomain != "127.0.0.1" {
 		wildcardSuffix = cleanDomain
+		exportHost = "api-01." + cleanDomain
 	}
 	robotsDisallowAll := true
 
@@ -395,8 +382,8 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 				Paths:       []string{"/.env", "/.env.local", "/.env.production", "/.env.staging"},
 				ContentType: "text/plain; charset=utf-8",
 				Body: fmt.Sprintf(
-					"APP_ENV=staging\nAPP_URL=https://%s\nSERVICE_SIGNING_KEY=%s{{canary_token}}\nDATABASE_URL=postgres://svc_ro:ro_{{canary_token_lower}}@db-replica.%s:5432/%s\nINTERNAL_EXPORT_URL=https://api-01.%s/api/v2/internal/export\n",
-					cleanDomain, spec.envPrefix, cleanDomain, spec.dbName, cleanDomain,
+					"APP_ENV=staging\nAPP_URL=https://%s\nSERVICE_SIGNING_KEY=%s{{canary_token}}\nDATABASE_URL=postgres://svc_ro:ro_{{canary_token_lower}}@db-replica.%s:5432/%s\nINTERNAL_EXPORT_URL=https://%s/api/v2/internal/export\n",
+					cleanDomain, spec.envPrefix, cleanDomain, spec.dbName, exportHost,
 				),
 			},
 			{

@@ -251,8 +251,23 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 	})
 
 	byPolicy := make(map[string]*Server, len(servers))
+	nonDecoyHosts := make(map[string]struct{})
 	for _, srv := range servers {
 		byPolicy[srv.pol.Name] = srv
+		if !srv.pol.DecoyVHost.Enabled {
+			for _, h := range srv.pol.Hosts {
+				if nh := normalizeHost(h); nh != "" {
+					nonDecoyHosts[nh] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(nonDecoyHosts) > 0 {
+		for _, srv := range servers {
+			if srv.pol.DecoyVHost.Enabled {
+				srv.reservedNonDecoyHosts = nonDecoyHosts
+			}
+		}
 	}
 	for _, srcSrv := range servers {
 		if !srcSrv.pol.DecoyVHost.Enabled || !srcSrv.pol.DecoyVHost.CrossPolicyTaint {

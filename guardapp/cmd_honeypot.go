@@ -25,8 +25,9 @@ type honeypotCmd struct {
 	Admin        string   `default:"127.0.0.1:9090" help:"Loopback admin, Prometheus metrics, and Live Web UI listen address."`
 	Mode         string   `short:"m" default:"shadow" help:"Defense mode: shadow (default), decoy_alert, or observe."`
 	ServerHeader string   `name:"server-header" default:"nginx" help:"Uniform Server response header value."`
-	TrustedProxy bool     `name:"trusted-proxy" help:"Trust inbound X-Forwarded-For / X-Forwarded-Proto from a fronting TLS proxy (e.g. Caddy or NGINX)."`
+	TrustedProxy bool     `name:"trusted-proxy" help:"Trust inbound X-Envoy-External-Address / X-Forwarded-For / X-Forwarded-Proto from a fronting TLS proxy (e.g. Caddy or NGINX)."`
 	NoWildcard   bool     `name:"no-wildcard" help:"Disable wildcard *.<domain> subdomain routing and match only explicit hosts."`
+	UINoAuth     bool     `name:"ui-no-auth" help:"Allow unauthenticated /_extproc/activity on loopback-only admin listeners when EXTPROC_ADMIN_TOKEN is unset."`
 }
 
 func (c *honeypotCmd) Run(_ *Options) error {
@@ -34,6 +35,8 @@ func (c *honeypotCmd) Run(_ *Options) error {
 	if err != nil {
 		return err
 	}
+	adminAddr := cmp.Or(strings.TrimSpace(c.Admin), "127.0.0.1:9090")
+	listenAddr := cmp.Or(strings.TrimSpace(c.Listen), ":8080")
 	logger := observability.SetupLogging("info", "auto")
 
 	var pol *processor.PolicySubset
@@ -76,12 +79,12 @@ func (c *honeypotCmd) Run(_ *Options) error {
 		return fmt.Errorf("init honeypot handler: %w", err)
 	}
 
-	lis, err := net.Listen("tcp", c.Listen)
+	lis, err := net.Listen("tcp", listenAddr)
 	if err != nil {
-		return fmt.Errorf("listen honeypot %q: %w", c.Listen, err)
+		return fmt.Errorf("listen honeypot %q: %w", listenAddr, err)
 	}
 	hpSrv := &http.Server{
-		Addr:              c.Listen,
+		Addr:              listenAddr,
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       30 * time.Second,
@@ -91,19 +94,26 @@ func (c *honeypotCmd) Run(_ *Options) error {
 	}
 
 	cfg := &config.Config{
-		AdminAddr: c.Admin,
+		AdminAddr: adminAddr,
 	}
-	return runWithAdmin(
+	boundAdminAddr := adminAddr
+	return runWithAdminOptions(
 		cfg,
 		router,
 		lis,
 		logger,
+		adminServerOptions{
+			AllowUnauthLoopbackActivity: c.UINoAuth,
+			OnAdminBound: func(addr string) {
+				boundAdminAddr = addr
+			},
+		},
 		func() error {
 			logger.Info(
 				"standalone zero-upstream honeypot listening",
-				"listen_addr", c.Listen,
-				"admin_addr", c.Admin,
-				"live_ui", formatLoopbackURL(c.Admin)+"/ui",
+				"listen_addr", lis.Addr().String(),
+				"admin_addr", boundAdminAddr,
+				"live_ui", formatLoopbackURL(boundAdminAddr)+"/ui",
 				"policy", pol.Name,
 				"hosts", pol.Hosts,
 				"wildcard_suffix", pol.DecoyVHost.WildcardSuffix,

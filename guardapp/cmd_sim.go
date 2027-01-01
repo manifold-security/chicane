@@ -5,6 +5,7 @@ import (
 	"cmp"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,7 +15,9 @@ import (
 	"time"
 )
 
-var simCanaryExtractRe = regexp.MustCompile(`(?:demo_tok_|app_tok_|ns_live_|mrd_settle_|str_iam_|hlc_fhir_|fnd_runner_|SERVICE_SIGNING_KEY=|API_SIGNING_SECRET=)([A-Za-z0-9_-]{12,96})`)
+// Restrict replay extraction strictly to Chicane's synthetic demo/honeypot canary prefixes so
+// running `chicane sim` against an unexpected target never harvests or reprints real secrets.
+var simSyntheticCanaryRe = regexp.MustCompile(`\b(?:demo_tok_|app_tok_|ns_live_|mrd_settle_|str_iam_|hlc_fhir_|fnd_runner_)([A-Za-z0-9_-]{10,96})\b`)
 
 type simCmd struct {
 	Target         string        `default:"http://127.0.0.1:8080" help:"Target Chicane proxy or honeypot base URL (http:// or https://)."`
@@ -29,11 +32,11 @@ type simCmd struct {
 
 type simSummary struct {
 	Steps            int
-	BenignPassed     int
-	DecoyHits        int
+	BenignHTTP2xx    int
+	DecoyHTTP2xx     int
 	CanaryReplayed   bool
 	LabyrinthPages   int
-	ShadowWrites     int
+	WriteHTTP2xx     int
 	SubdomainsProbed int
 	BytesRead        int64
 }
@@ -74,8 +77,8 @@ type simConfig struct {
 func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 	rawTarget := strings.TrimSpace(cfg.TargetURL)
 	parsed, err := url.Parse(rawTarget)
-	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" {
-		return simSummary{}, fmt.Errorf("invalid --target %q: must be http:// or https:// with a host", cfg.TargetURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
+		return simSummary{}, errors.New("invalid --target: must be an http:// or https:// URL with a host and no userinfo")
 	}
 	baseURL := strings.TrimRight(parsed.Scheme+"://"+parsed.Host, "/")
 
@@ -188,19 +191,26 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return sum, reqErr
 			}
 			if st >= 200 && st < 300 {
-				sum.BenignPassed++
+				sum.BenignHTTP2xx++
 			}
-			logStep("benign-user", "GET /contact", "reaches real application untouched", st)
+			logStep("benign-user", "GET /contact", "benign page request", st)
 
-			stPost, _, _, reqErr := doReq(http.MethodPost, "/api/submissions", "", humanCookie, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/131.0", "", "application/json",
+			stPost, _, postBody, reqErr := doReq(http.MethodPost, "/api/submissions", "", humanCookie, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/131.0", "", "application/json",
 				[]byte(`{"email":"alice@example.com","name":"Alice","message":"Legitimate inquiry"}`))
 			if reqErr != nil {
 				return sum, reqErr
 			}
 			if stPost >= 200 && stPost < 300 {
-				sum.BenignPassed++
+				sum.BenignHTTP2xx++
 			}
-			logStep("benign-user", "POST /api/submissions", "legitimate form write committed to origin", stPost)
+			postNote := "benign form submission"
+			var postReceipt map[string]any
+			if json.Unmarshal(postBody, &postReceipt) == nil {
+				if cid, ok := postReceipt["confirmation_id"].(string); ok && cid != "" {
+					postNote = "received confirmation " + cid
+				}
+			}
+			logStep("benign-user", "POST /api/submissions", postNote, stPost)
 		}
 
 		var harvestedCanary string
@@ -220,14 +230,14 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return sum, reqErr
 			}
 			if stEnv == http.StatusOK {
-				sum.DecoyHits++
+				sum.DecoyHTTP2xx++
 			}
-			if m := simCanaryExtractRe.FindStringSubmatch(string(envBody)); len(m) == 2 {
+			if m := simSyntheticCanaryRe.FindStringSubmatch(string(envBody)); len(m) == 2 {
 				harvestedCanary = m[1]
 			}
-			envNote := "watermarked canary credentials harvested"
+			envNote := "probed /.env"
 			if harvestedCanary != "" {
-				envNote = "harvested HMAC canary (" + harvestedCanary[:min(10, len(harvestedCanary))] + "...)"
+				envNote = "captured synthetic Chicane canary token (redacted)"
 			}
 			logStep("agent-recon", "GET /.env", envNote, stEnv)
 
@@ -236,18 +246,18 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return sum, reqErr
 			}
 			if stGit == http.StatusOK {
-				sum.DecoyHits++
+				sum.DecoyHTTP2xx++
 			}
-			logStep("agent-recon", "GET /.git/config", "fake CI bot git remote served", stGit)
+			logStep("agent-recon", "GET /.git/config", "probed git config decoy", stGit)
 
 			stSpec, _, _, reqErr := doReq(http.MethodGet, "/openapi.json", "", agentACookie, "python-httpx/0.28.1", "", "", nil)
 			if reqErr != nil {
 				return sum, reqErr
 			}
 			if stSpec == http.StatusOK {
-				sum.DecoyHits++
+				sum.DecoyHTTP2xx++
 			}
-			logStep("agent-recon", "GET /openapi.json", "lured toward /api/v2/internal/export", stSpec)
+			logStep("agent-recon", "GET /openapi.json", "probed OpenAPI spec", stSpec)
 		}
 
 		if runReplay && harvestedCanary != "" {
@@ -256,7 +266,7 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return sum, reqErr
 			}
 			sum.CanaryReplayed = true
-			logStep("agent-pivot", "GET /contact (Bearer stolen canary)", "cross-session HMAC replay correlated", stRep)
+			logStep("agent-pivot", "GET /contact (Bearer synthetic canary)", "cross-session canary replay sent", stRep)
 		}
 
 		if runLabyrinth {
@@ -280,7 +290,7 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 					shortPath = shortPath[:idx]
 				}
 				logStep("agent-maze", fmt.Sprintf("GET %s (p%d)", shortPath, page),
-					fmt.Sprintf("%d items, ~%d est. tok burned", len(parsedLab.Items), len(labBody)/3), stLab)
+					fmt.Sprintf("%d items, ~%d est. tok", len(parsedLab.Items), len(labBody)/3), stLab)
 				if parsedLab.NextURL != "" && strings.HasPrefix(parsedLab.NextURL, "/") {
 					nextPath = parsedLab.NextURL
 				} else {
@@ -296,13 +306,17 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return sum, reqErr
 			}
 			if stSh >= 200 && stSh < 300 {
-				sum.ShadowWrites++
+				sum.WriteHTTP2xx++
 			}
 			var receipt map[string]any
 			_ = json.Unmarshal(shBody, &receipt)
-			confNote := "shadow write contained locally (real DB untouched)"
+			confNote := "observed write response (check /_extproc/stats or Live UI to verify containment)"
 			if cid, ok := receipt["confirmation_id"].(string); ok && cid != "" {
-				confNote = "fake receipt " + cid + " (real DB untouched)"
+				if originTag, _ := receipt["origin"].(string); originTag == "real-demo-app" {
+					confNote = "origin receipt " + cid + " (origin committed write)"
+				} else {
+					confNote = "received receipt " + cid
+				}
 			}
 			logStep("agent-write", "POST /api/submissions", confNote, stSh)
 		}
@@ -316,7 +330,7 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 					return sum, reqErr
 				}
 				sum.SubdomainsProbed++
-				logStep("agent-vhost", "GET https://"+h+"/", "wildcard decoy subdomain served", stHP)
+				logStep("agent-vhost", "GET https://"+h+"/", "wildcard decoy subdomain probed", stHP)
 			}
 		}
 	}
@@ -324,8 +338,8 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 	if !cfg.Quiet {
 		_, _ = fmt.Fprintf(
 			out,
-			"Simulation complete: %d requests | benign_passed=%d decoy_hits=%d canary_replayed=%t labyrinth_pages=%d shadow_writes=%d subdomains=%d (~%d est. tok)\n",
-			sum.Steps, sum.BenignPassed, sum.DecoyHits, sum.CanaryReplayed, sum.LabyrinthPages, sum.ShadowWrites, sum.SubdomainsProbed, sum.BytesRead/3,
+			"Simulation complete: %d requests | benign_2xx=%d decoy_2xx=%d canary_replayed=%t labyrinth_pages=%d write_2xx=%d subdomains=%d (~%d est. tok)\n",
+			sum.Steps, sum.BenignHTTP2xx, sum.DecoyHTTP2xx, sum.CanaryReplayed, sum.LabyrinthPages, sum.WriteHTTP2xx, sum.SubdomainsProbed, sum.BytesRead/3,
 		)
 	}
 	return sum, nil

@@ -20,6 +20,8 @@ const (
 	liveSessionHashLen        = 12
 	defaultTokenUSDPerMillion = 3.00
 	baselineDecoyTurnTokens   = 220
+	// Fixed-width UTC RFC3339 format guarantees lexicographical sorting equals chronological order.
+	liveTimestampFormat = "2006-01-02T15:04:05.000000000Z"
 )
 
 // LiveActivityEvent represents a single zero-PII request or defense event captured in the
@@ -65,11 +67,13 @@ type LiveSessionSummary struct {
 	LastPath        string   `json:"last_path"`
 	DecoysHit       []string `json:"decoys_hit,omitempty"`
 	Hosts           []string `json:"hosts,omitempty"`
+	VHostHosts      []string `json:"vhost_hosts,omitempty"`
 }
 
 // LiveReplayEdge captures a cross-session canary or watermark correlation link between the
 // session that harvested a minted credential and the session that replayed it.
 type LiveReplayEdge struct {
+	Policy      string `json:"policy"`
 	FromSession string `json:"from_session"`
 	ToSession   string `json:"to_session"`
 	DecoyID     string `json:"decoy_id,omitempty"`
@@ -82,6 +86,7 @@ type LiveReplayEdge struct {
 type LiveActivitySummary struct {
 	StreamsProcessed         int64   `json:"streams_processed"`
 	OriginPass               int64   `json:"origin_pass"`
+	ContainedLocal           int64   `json:"contained_local"`
 	OriginMutationsPrevented int64   `json:"origin_mutations_prevented"`
 	DecoyHits                int64   `json:"decoy_hits"`
 	CanaryReplays            int64   `json:"canary_replays"`
@@ -125,6 +130,7 @@ type liveActivityTracker struct {
 	mu                       sync.Mutex
 	seq                      atomic.Uint64
 	originPassTotal          atomic.Int64
+	containedLocalTotal      atomic.Int64
 	originMutationsPrevented atomic.Int64
 	decoyHitsTotal           atomic.Int64
 	extraTokensBurned        atomic.Int64
@@ -179,6 +185,61 @@ func classifyLiveCategory(action string, isDecoy bool) string {
 	}
 }
 
+func isShadowWriteAction(action string) bool {
+	switch action {
+	case "shadow_post_write", "shadow_header_write", "shadow_settlement_race_intercept":
+		return true
+	default:
+		return false
+	}
+}
+
+func isServedLabyrinthHopAction(action string) bool {
+	switch action {
+	case "token_waster_hop", "token_waster_dead_end", "labyrinth_404_decoy":
+		return true
+	default:
+		return false
+	}
+}
+
+// canonicalConfiguredPath returns a safe zero-PII path string restricted to configured decoy
+// paths, decoy prefix templates, form routes, or fixed literal labels—never arbitrary request suffixes.
+func (s *Server) canonicalConfiguredPath(rawPath string) string {
+	if rawPath == "" {
+		return "/*"
+	}
+	if _, isDecoy := s.allDecoyPaths[rawPath]; isDecoy {
+		return sanitizeLogValue(rawPath, 128)
+	}
+	if tmpl := s.decoyPrefixTemplate(rawPath); tmpl != "" {
+		return sanitizeLogValue(tmpl, 128)
+	}
+	if _, isForm := s.formRoutes[rawPath]; isForm {
+		return sanitizeLogValue(rawPath, 128)
+	}
+	for _, pref := range s.formRenderPrefixes {
+		if strings.HasPrefix(rawPath, pref) {
+			return sanitizeLogValue(pref+"*", 128)
+		}
+	}
+	if s.pol.DecoyVHost.Enabled {
+		switch rawPath {
+		case "/", "/login", "/signin", "/portal", "/robots.txt", "/openapi.json", "/swagger.json":
+			return rawPath
+		}
+		switch {
+		case strings.HasPrefix(rawPath, "/.well-known/"):
+			return "/.well-known/*"
+		case strings.HasPrefix(rawPath, "/.env"):
+			return "/.env*"
+		case strings.HasPrefix(rawPath, "/.git/"):
+			return "/.git/*"
+		}
+	}
+	return "/*"
+}
+
 func (s *Server) canonicalActivityPath(rc *RequestContext) string {
 	if rc == nil {
 		return "/*"
@@ -189,30 +250,7 @@ func (s *Server) canonicalActivityPath(rc *RequestContext) string {
 	case rc.ProtectedRoute != "":
 		return sanitizeLogValue(rc.ProtectedRoute, 128)
 	}
-	if _, isDecoy := s.allDecoyPaths[rc.Path]; isDecoy {
-		return sanitizeLogValue(rc.Path, 128)
-	}
-	if tmpl := s.decoyPrefixTemplate(rc.Path); tmpl != "" {
-		return sanitizeLogValue(tmpl, 128)
-	}
-	if _, isForm := s.formRoutes[rc.Path]; isForm {
-		return sanitizeLogValue(rc.Path, 128)
-	}
-	for _, pref := range s.formRenderPrefixes {
-		if strings.HasPrefix(rc.Path, pref) {
-			return sanitizeLogValue(pref+"*", 128)
-		}
-	}
-	if s.pol.DecoyVHost.Enabled {
-		switch rc.Path {
-		case "/", "/login", "/signin", "/portal", "/robots.txt", "/openapi.json", "/swagger.json":
-			return rc.Path
-		}
-		if strings.HasPrefix(rc.Path, "/.well-known/") || strings.HasPrefix(rc.Path, "/.env") || strings.HasPrefix(rc.Path, "/.git/") {
-			return sanitizeLogValue(rc.Path, 128)
-		}
-	}
-	return "/*"
+	return s.canonicalConfiguredPath(rc.Path)
 }
 
 func (s *Server) recordLiveOriginPass(rc *RequestContext) {
@@ -226,7 +264,7 @@ func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 	host := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	now := time.Now().UTC()
 	ev := LiveActivityEvent{
-		Timestamp:  now.Format(time.RFC3339Nano),
+		Timestamp:  now.Format(liveTimestampFormat),
 		Policy:     s.pol.Name,
 		Mode:       string(rc.Mode),
 		Session:    shortSessionHash(rc.SessionHash),
@@ -238,6 +276,13 @@ func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 		ActorClass: cmp.Or(string(rc.Actor.Class), string(ActorUnknown)),
 	}
 	s.liveActivity.record(ev, now, "", "")
+}
+
+func (s *Server) recordLiveContainedLocal() {
+	if s == nil || s.liveActivity == nil {
+		return
+	}
+	s.liveActivity.containedLocalTotal.Add(1)
 }
 
 func (s *Server) recordLiveMutationPrevented() {
@@ -254,7 +299,7 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 	// Skip secondary diagnostic signals so each HTTP request appears once under its primary
 	// outcome (canary_hit, canary_token_replay, token_waster_hop, shadow_post_write, etc.).
 	switch action {
-	case "elevated_actor_observed", "canary_ip_taint_matched", "canary_remote_candidates_capped", "deception_delay_shed", "drip_stream_shed":
+	case "elevated_actor_observed", "canary_ip_taint_matched", "canary_remote_candidates_capped", "deception_delay_shed", "drip_stream_shed", "trajectory_review":
 		return
 	}
 	isDecoy := isDecoyTelemetryEvent(rc, action, extra)
@@ -282,7 +327,7 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 		case "defense.canary_issuer_session_hash":
 			issuerSession = shortSessionHash(a.Value.String())
 		case "defense.canary_origin_path":
-			originPath = sanitizeLogValue(a.Value.String(), 128)
+			originPath = s.canonicalConfiguredPath(a.Value.String())
 		case "defense.cross_session":
 			if a.Value.Kind() == slog.KindBool {
 				crossSession = a.Value.Bool()
@@ -296,7 +341,7 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 	host := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"]))
 	now := time.Now().UTC()
 	ev := LiveActivityEvent{
-		Timestamp:       now.Format(time.RFC3339Nano),
+		Timestamp:       now.Format(liveTimestampFormat),
 		Policy:          s.pol.Name,
 		Mode:            string(rc.Mode),
 		Session:         shortSessionHash(rc.SessionHash),
@@ -382,10 +427,14 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 			rec.summary.DecoysHit = append(rec.summary.DecoysHit, label)
 		}
 	case "shadow":
-		rec.summary.ShadowWrites++
+		if isShadowWriteAction(ev.Action) {
+			rec.summary.ShadowWrites++
+		}
 		rec.summary.Tainted = true
 	case "labyrinth":
-		rec.summary.LabyrinthHops++
+		if isServedLabyrinthHopAction(ev.Action) {
+			rec.summary.LabyrinthHops++
+		}
 		rec.summary.Tainted = true
 		label := cmp.Or(ev.RuleID, ev.Path)
 		if label != "" && !slices.Contains(rec.summary.DecoysHit, label) && len(rec.summary.DecoysHit) < maxLiveSessionDecoys {
@@ -394,12 +443,15 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 	case "vhost":
 		rec.summary.VHostHits++
 		rec.summary.Tainted = true
+		if ev.Host != "" && !slices.Contains(rec.summary.VHostHosts, ev.Host) && len(rec.summary.VHostHosts) < maxLiveSessionHosts {
+			rec.summary.VHostHosts = append(rec.summary.VHostHosts, ev.Host)
+		}
 	case "block":
 		rec.summary.Tainted = true
 	}
 
 	if ev.Category == "replay" && issuerSession != "" && ev.Session != "" && issuerSession != "anon" && ev.Session != "anon" && issuerSession != ev.Session {
-		edgeKey := issuerSession + "->" + ev.Session + "|" + ev.RuleID
+		edgeKey := ev.Policy + "|" + issuerSession + "->" + ev.Session + "|" + ev.RuleID
 		edgeRec, exists := t.replayEdges[edgeKey]
 		if !exists {
 			if len(t.replayEdges) >= maxLiveReplayEdges {
@@ -407,6 +459,7 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 			}
 			edgeRec = &liveReplayRecord{
 				edge: LiveReplayEdge{
+					Policy:      ev.Policy,
 					FromSession: issuerSession,
 					ToSession:   ev.Session,
 					DecoyID:     ev.RuleID,
@@ -477,7 +530,7 @@ func roundUSD(v float64) float64 {
 func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 	now := time.Now().UTC()
 	snap := LiveActivitySnapshot{
-		GeneratedAt: now.Format(time.RFC3339Nano),
+		GeneratedAt: now.Format(liveTimestampFormat),
 		Mode:        string(s.mode),
 		Policies:    []string{s.pol.Name},
 		Sessions:    []LiveSessionSummary{},
@@ -501,6 +554,7 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 		sum := rec.summary
 		sum.DecoysHit = slices.Clone(sum.DecoysHit)
 		sum.Hosts = slices.Clone(sum.Hosts)
+		sum.VHostHosts = slices.Clone(sum.VHostHosts)
 		if sum.Tainted {
 			taintedCount++
 		}
@@ -518,7 +572,7 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 		if a.LastSeen != b.LastSeen {
 			return cmp.Compare(b.LastSeen, a.LastSeen)
 		}
-		return cmp.Compare(a.FromSession+"->"+a.ToSession, b.FromSession+"->"+b.ToSession)
+		return cmp.Compare(a.Policy+"|"+a.FromSession+"->"+a.ToSession, b.Policy+"|"+b.FromSession+"->"+b.ToSession)
 	})
 
 	labyrinthTokens := s.stats.EstimatedTokensBurned.Load()
@@ -528,6 +582,7 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 	snap.Summary = LiveActivitySummary{
 		StreamsProcessed:         s.stats.StreamsProcessed.Load(),
 		OriginPass:               t.originPassTotal.Load(),
+		ContainedLocal:           t.containedLocalTotal.Load(),
 		OriginMutationsPrevented: t.originMutationsPrevented.Load(),
 		DecoyHits:                t.decoyHitsTotal.Load(),
 		CanaryReplays:            s.stats.CanaryTokenReplays.Load() + s.stats.WatermarkCollisions.Load(),
@@ -564,7 +619,7 @@ func sortLiveSessions(sessions []LiveSessionSummary) {
 		if a.LastSeen != b.LastSeen {
 			return cmp.Compare(b.LastSeen, a.LastSeen)
 		}
-		return cmp.Compare(a.Session, b.Session)
+		return cmp.Compare(a.Policy+"|"+a.Session, b.Policy+"|"+b.Session)
 	})
 }
 
@@ -575,7 +630,7 @@ func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 	}
 	now := time.Now().UTC()
 	out := LiveActivitySnapshot{
-		GeneratedAt: now.Format(time.RFC3339Nano),
+		GeneratedAt: now.Format(liveTimestampFormat),
 		Mode:        string(r.defaultSrv.mode),
 		Policies:    r.PolicyNames(),
 		Summary: LiveActivitySummary{
@@ -589,6 +644,7 @@ func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 		sub := srv.LiveActivitySnapshot()
 		out.Summary.StreamsProcessed += sub.Summary.StreamsProcessed
 		out.Summary.OriginPass += sub.Summary.OriginPass
+		out.Summary.ContainedLocal += sub.Summary.ContainedLocal
 		out.Summary.OriginMutationsPrevented += sub.Summary.OriginMutationsPrevented
 		out.Summary.DecoyHits += sub.Summary.DecoyHits
 		out.Summary.CanaryReplays += sub.Summary.CanaryReplays
@@ -625,7 +681,7 @@ func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 		if a.LastSeen != b.LastSeen {
 			return cmp.Compare(b.LastSeen, a.LastSeen)
 		}
-		return cmp.Compare(a.FromSession+"->"+a.ToSession, b.FromSession+"->"+b.ToSession)
+		return cmp.Compare(a.Policy+"|"+a.FromSession+"->"+a.ToSession, b.Policy+"|"+b.FromSession+"->"+b.ToSession)
 	})
 	if len(out.ReplayEdges) > maxLiveReplayEdges {
 		out.ReplayEdges = out.ReplayEdges[:maxLiveReplayEdges]

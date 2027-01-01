@@ -8,6 +8,7 @@ import (
 	"math"
 	"mime"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"slices"
 	"strings"
@@ -359,6 +360,9 @@ func (p *PolicySubset) Validate() error {
 			normSuffix := normalizeHost(vh.WildcardSuffix)
 			if vh.WildcardSuffix != normSuffix || len(normSuffix) > 200 || !strings.ContainsRune(normSuffix, '.') || !isValidLiteralHostname(normSuffix) {
 				return fmt.Errorf("decoy_vhost.wildcard_suffix %q must be a lowercase multi-label DNS hostname without leading dot or wildcard (e.g. trap.example.com)", vh.WildcardSuffix)
+			}
+			if _, ipErr := netip.ParseAddr(normSuffix); ipErr == nil {
+				return fmt.Errorf("decoy_vhost.wildcard_suffix %q must be a DNS domain name, not an IP address", vh.WildcardSuffix)
 			}
 		}
 		if len(vh.RobotsDisallowPaths) > 0 && !vh.Enabled {

@@ -209,7 +209,8 @@ func TestDecoyVHostWildcardSuffixRoutingAndValidation(t *testing.T) {
 	badTLD.DecoyVHost.WildcardSuffix = "localhost"
 	require.Error(t, badTLD.Validate())
 
-	// ApplyEnvSecretsWithOptions generates ephemeral salt + CDN attestation secret when opted in.
+	// ApplyEnvSecretsWithOptions generates ephemeral salt when opted in, while still requiring
+	// explicit EXTPROC_CDN_ATTESTATION_SECRET when an edge attestation header is configured.
 	ephemeralPol := &PolicySubset{
 		Name:  "ephemeral-test",
 		Hosts: []string{"127.0.0.1"},
@@ -218,12 +219,12 @@ func TestDecoyVHostWildcardSuffixRoutingAndValidation(t *testing.T) {
 		},
 	}
 	ephemeralPol.Session.CookieName = "sid"
-	ephemeralPol.Session.CDNFormProof = CDNFormProofConfig{
-		Enabled:           true,
-		AttestationHeader: "x-edge-attest",
-	}
 	require.Error(t, ApplyEnvSecrets(ephemeralPol, ModeShadow, slog.New(slog.DiscardHandler)))
 	require.NoError(t, ApplyEnvSecretsWithOptions(ephemeralPol, ModeShadow, slog.New(slog.DiscardHandler), SecretOptions{AllowEphemeralSecrets: true}))
 	assert.GreaterOrEqual(t, len(ephemeralPol.Session.HashSalt), minActiveSaltLen)
-	assert.NotEmpty(t, ephemeralPol.Session.CDNFormProof.ephemeralAttestSecret)
+
+	// IPv4 literal must be rejected as wildcard_suffix.
+	badIP := *honeypotPol
+	badIP.DecoyVHost.WildcardSuffix = "192.168.1.10"
+	require.Error(t, badIP.Validate())
 }

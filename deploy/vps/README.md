@@ -13,8 +13,8 @@ sudo ./setup.sh
 What `setup.sh` does:
 1. Prompts for your spare domain (e.g. `trap.example.com`), organization persona (`saas`, `fintech`, `cloud`, `healthcare`, or `ci-cd`), optional portal title, wildcard subdomain support (`*.trap.example.com`), and Caddy HTTPS setup.
 2. Downloads the latest GitHub Release binary (`chicane_linux_<arch>.tar.gz`) and verifies its SHA-256 digest against `SHA256SUMS`.
-3. Generates a persistent 256-bit `EXTPROC_HASH_SALT` in `/etc/chicane/hash_salt` (`0600`, owned by `chicane`).
-4. Installs and starts a hardened `systemd` unit (`chicane-honeypot.service`) with the Live Web UI and Prometheus metrics bound strictly to `127.0.0.1:9090`.
+3. Generates a persistent 256-bit `EXTPROC_HASH_SALT` in `/etc/chicane/hash_salt` and `EXTPROC_ADMIN_TOKEN` in `/etc/chicane/admin_token` (`0640`, owned by `root:chicane`).
+4. Installs, restarts, and verifies readiness of a hardened `systemd` unit (`chicane-honeypot.service`) with the Live Web UI and Prometheus metrics bound strictly to `127.0.0.1:9090` (protected by `EXTPROC_ADMIN_TOKEN`).
 
 ## Viewing the Live Web UI Safely
 
@@ -40,5 +40,5 @@ chicane honeypot \
 To verify wire-level stealth after deployment:
 
 ```bash
-chicane audit-stealth --target https://trap.example.com --allow-catch-all
+chicane audit-stealth --target https://trap.example.com --session-cookie __Host-chicane-sid --allow-catch-all
 ```

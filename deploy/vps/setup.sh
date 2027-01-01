@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Interactive setup script for deploying a standalone zero-upstream Chicane honeypot on a Linux VPS.
 # Installs a checksum-verified release binary, configures a hardened systemd unit, and optionally
-# writes a Caddy HTTPS reverse-proxy configuration. The Live Web UI stays bound to 127.0.0.1:9090.
+# writes a validated Caddy HTTPS site configuration. The Live Web UI stays bound to 127.0.0.1:9090.
 set -euo pipefail
 
 REPO="${CHICANE_REPO:-manifold-security/chicane}"
@@ -11,7 +11,7 @@ SERVICE_NAME="chicane-honeypot"
 
 if [[ "$(uname -s)" != "Linux" ]]; then
   echo "Error: deploy/vps/setup.sh targets Linux servers (detected $(uname -s))." >&2
-  echo "For local evaluation on macOS/Linux, run: chicane demo  or  chicane honeypot --domain trap.local" >&2
+  echo "For local evaluation on macOS/Linux, run: chicane demo  or  chicane honeypot --domain trap.local --ui-no-auth" >&2
   exit 1
 fi
 
@@ -60,6 +60,14 @@ esac
 
 read -r -p "3. Custom portal title (leave blank for persona default) [${CHICANE_SITE_NAME:-}]: " INPUT_SITE
 SITE_NAME="${INPUT_SITE:-${CHICANE_SITE_NAME:-}}"
+if [[ "$SITE_NAME" == *$'\n'* || "$SITE_NAME" == *$'\r'* ]]; then
+  echo "Error: portal title must be a single line without CR/LF characters." >&2
+  exit 1
+fi
+if [[ ${#SITE_NAME} -gt 80 ]]; then
+  echo "Error: portal title exceeds 80 characters." >&2
+  exit 1
+fi
 
 read -r -p "4. Enable wildcard subdomains (*.${DOMAIN})? [Y/n]: " INPUT_WILDCARD
 WILDCARD_FLAG=""
@@ -71,6 +79,12 @@ read -r -p "5. Configure Caddy automatic HTTPS fronting 127.0.0.1:8080? [Y/n]: "
 USE_CADDY="yes"
 if [[ "${INPUT_CADDY:-Y}" =~ ^[Nn]$ ]]; then
   USE_CADDY="no"
+fi
+
+if [[ "$USE_CADDY" == "yes" ]] && ! command -v caddy >/dev/null 2>&1; then
+  echo "Error: Caddy HTTPS was selected, but 'caddy' is not installed on this host." >&2
+  echo "Install Caddy first (https://caddyserver.com/docs/install) and rerun, or re-run choosing 'n' for direct HTTP." >&2
+  exit 1
 fi
 
 # Resolve release version.
@@ -94,18 +108,47 @@ echo "Downloading Chicane ${VERSION} (${ARCHIVE}) and verifying SHA256SUMS..."
 curl -fsSL -o "${TMP_DIR}/${ARCHIVE}" "${BASE_URL}/${ARCHIVE}"
 curl -fsSL -o "${TMP_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
 (cd "$TMP_DIR" && grep "  ${ARCHIVE}\$" SHA256SUMS | sha256sum -c -)
+if command -v gh >/dev/null 2>&1; then
+  echo "Verifying GitHub SLSA build provenance attestation via gh..."
+  gh attestation verify "${TMP_DIR}/${ARCHIVE}" \
+    --repo "${REPO}" \
+    --signer-workflow "${REPO}/.github/workflows/release.yml"
+else
+  echo "Note: install GitHub CLI (gh) to also verify SLSA build provenance attestations automatically."
+fi
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" chicane
 install -m 0755 "${TMP_DIR}/chicane" "$INSTALL_BIN"
 
-# Create dedicated unprivileged user and persistent HMAC salt.
+# Create dedicated unprivileged user and root-owned secret directory (read-only for chicane group).
 if ! id -u chicane >/dev/null 2>&1; then
   useradd --system --no-create-home --shell /usr/sbin/nologin chicane
 fi
-install -d -m 0750 -o chicane -g chicane "$CONFIG_DIR"
-if [[ ! -f "${CONFIG_DIR}/hash_salt" ]]; then
-  openssl rand -hex 32 > "${CONFIG_DIR}/hash_salt"
-  chown chicane:chicane "${CONFIG_DIR}/hash_salt"
-  chmod 0600 "${CONFIG_DIR}/hash_salt"
+install -d -m 0750 -o root -g chicane "$CONFIG_DIR"
+
+SALT_FILE="${CONFIG_DIR}/hash_salt"
+if [[ -f "$SALT_FILE" ]]; then
+  if grep -q $'[\r\n]' "$SALT_FILE" || [[ "$(wc -c < "$SALT_FILE")" -lt 32 ]]; then
+    echo "Error: existing ${SALT_FILE} contains CR/LF or is shorter than 32 bytes." >&2
+    echo "Repair it with: printf '%s' \"\$(openssl rand -hex 32 | tr -d '\\r\\n')\" > ${SALT_FILE} && chown root:chicane ${SALT_FILE} && chmod 0640 ${SALT_FILE}" >&2
+    exit 1
+  fi
+else
+  SALT_VALUE="$(openssl rand -hex 32 | tr -d '\r\n')"
+  SALT_TMP="$(mktemp "${TMP_DIR}/hash_salt.XXXXXX")"
+  chmod 0640 "$SALT_TMP"
+  chown root:chicane "$SALT_TMP"
+  printf '%s' "$SALT_VALUE" > "$SALT_TMP"
+  mv -f "$SALT_TMP" "$SALT_FILE"
+fi
+
+ADMIN_TOKEN_FILE="${CONFIG_DIR}/admin_token"
+if [[ ! -f "$ADMIN_TOKEN_FILE" ]]; then
+  TOK_VALUE="$(openssl rand -hex 24 | tr -d '\r\n')"
+  TOK_TMP="$(mktemp "${TMP_DIR}/admin_token.XXXXXX")"
+  chmod 0640 "$TOK_TMP"
+  chown root:chicane "$TOK_TMP"
+  printf '%s' "$TOK_VALUE" > "$TOK_TMP"
+  mv -f "$TOK_TMP" "$ADMIN_TOKEN_FILE"
 fi
 
 LISTEN_ADDR=":8080"
@@ -115,7 +158,7 @@ if [[ "$USE_CADDY" == "yes" ]]; then
   TRUSTED_FLAG="--trusted-proxy"
 fi
 
-# Build quoted ExecStart arguments safely.
+# Build quoted ExecStart arguments safely, escaping backslashes, quotes, systemd % specifiers, and $ env expansion.
 EXEC_ARGS=("$INSTALL_BIN" "honeypot" "--domain" "$DOMAIN" "--persona" "$PERSONA" "--listen" "$LISTEN_ADDR" "--admin" "127.0.0.1:9090" "--mode" "shadow")
 if [[ -n "$SITE_NAME" ]]; then
   EXEC_ARGS+=("--site-name" "$SITE_NAME")
@@ -127,11 +170,12 @@ if [[ -n "$TRUSTED_FLAG" ]]; then
   EXEC_ARGS+=("$TRUSTED_FLAG")
 fi
 
-# Escape ExecStart tokens for systemd.
 EXEC_START=""
 for arg in "${EXEC_ARGS[@]}"; do
   escaped="${arg//\\/\\\\}"
   escaped="${escaped//\"/\\\"}"
+  escaped="${escaped//%/%%}"
+  escaped="${escaped//\$/\$\$}"
   EXEC_START+="\"${escaped}\" "
 done
 
@@ -145,7 +189,8 @@ Wants=network-online.target
 Type=simple
 User=chicane
 Group=chicane
-Environment=EXTPROC_HASH_SALT_FILE=${CONFIG_DIR}/hash_salt
+Environment=EXTPROC_HASH_SALT_FILE=${SALT_FILE}
+Environment=EXTPROC_ADMIN_TOKEN_FILE=${ADMIN_TOKEN_FILE}
 ExecStart=${EXEC_START% }
 Restart=on-failure
 RestartSec=3s
@@ -163,41 +208,81 @@ WantedBy=multi-user.target
 EOF
 
 systemctl daemon-reload
-systemctl enable --now "${SERVICE_NAME}.service"
+systemctl enable "${SERVICE_NAME}.service"
+systemctl restart "${SERVICE_NAME}.service"
+
+# Bounded readiness check so startup failures (e.g. port already bound) are never masked as success.
+READY=0
+for _ in $(seq 1 20); do
+  if systemctl is-active --quiet "${SERVICE_NAME}.service" && curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 0.5
+done
+if [[ "$READY" -ne 1 ]]; then
+  echo "Error: ${SERVICE_NAME}.service failed readiness check on http://127.0.0.1:9090/readyz." >&2
+  journalctl -u "${SERVICE_NAME}.service" -n 30 --no-pager >&2 || true
+  exit 1
+fi
 
 if [[ "$USE_CADDY" == "yes" ]]; then
-  if command -v caddy >/dev/null 2>&1; then
-    install -d -m 0755 /etc/caddy
-    cat > /etc/caddy/Caddyfile <<EOF
+  CADDY_MANAGED_MARKER="# Managed by chicane deploy/vps/setup.sh"
+  CANDIDATE_CADDY="${TMP_DIR}/chicane-${DOMAIN}.caddy"
+  cat > "$CANDIDATE_CADDY" <<EOF
+${CADDY_MANAGED_MARKER}
 ${DOMAIN} {
     reverse_proxy 127.0.0.1:8080 {
+        header_up X-Envoy-External-Address {remote_host}
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto {scheme}
+        header_up -X-JA4
+        header_up -X-TLS-JA4
+        header_up -CloudFront-Viewer-JA4-Fingerprint
+        header_up -CloudFront-Viewer-ASN
     }
 }
 EOF
-    if [[ -z "$WILDCARD_FLAG" ]]; then
-      cat >> /etc/caddy/Caddyfile <<EOF
+  if [[ -z "$WILDCARD_FLAG" ]]; then
+    cat >> "$CANDIDATE_CADDY" <<EOF
 
-# For wildcard HTTPS (*.${DOMAIN}), configure a DNS-01 provider plugin in Caddy, or use
-# on-demand TLS with a strict ask endpoint. HTTP wildcard subdomains are served directly:
+# For wildcard HTTPS (*.${DOMAIN}), configure a Caddy DNS-01 plugin or on-demand TLS with a strict ask endpoint.
 http://*.${DOMAIN} {
     reverse_proxy 127.0.0.1:8080 {
+        header_up X-Envoy-External-Address {remote_host}
         header_up X-Forwarded-For {remote_host}
         header_up X-Forwarded-Proto http
+        header_up -X-JA4
+        header_up -X-TLS-JA4
+        header_up -CloudFront-Viewer-JA4-Fingerprint
+        header_up -CloudFront-Viewer-ASN
     }
 }
 EOF
-    fi
-    systemctl reload caddy || systemctl restart caddy || true
+  fi
+
+  caddy validate --adapter caddyfile --config "$CANDIDATE_CADDY"
+
+  if [[ -f /etc/caddy/Caddyfile ]] && ! grep -qF "$CADDY_MANAGED_MARKER" /etc/caddy/Caddyfile; then
+    SNIPPET_PATH="${CONFIG_DIR}/caddy-${DOMAIN}.caddy"
+    install -m 0644 -o root -g root "$CANDIDATE_CADDY" "$SNIPPET_PATH"
+    echo ""
+    echo "Preserved existing unmanaged /etc/caddy/Caddyfile."
+    echo "Add the following line to /etc/caddy/Caddyfile, then run 'caddy validate' and 'systemctl reload caddy':"
+    echo "  import ${SNIPPET_PATH}"
   else
-    echo "Note: Caddy is not installed yet. Install Caddy (https://caddyserver.com) and proxy ${DOMAIN} -> 127.0.0.1:8080."
+    install -d -m 0755 /etc/caddy
+    install -m 0644 -o root -g root "$CANDIDATE_CADDY" /etc/caddy/Caddyfile
+    caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+    systemctl reload caddy || systemctl restart caddy
   fi
 fi
 
 echo ""
-echo "=== Chicane Honeypot Installed ==="
+echo "=== Chicane Honeypot Installed & Ready ==="
 echo "  Service:     systemctl status ${SERVICE_NAME}"
 echo "  Logs:        journalctl -u ${SERVICE_NAME} -f"
-echo "  Live Web UI: ssh -L 9090:127.0.0.1:9090 root@<your-vps>  ->  http://127.0.0.1:9090/ui"
+echo "  Admin token: sudo cat ${ADMIN_TOKEN_FILE}"
+echo "  Live Web UI: ssh -L 9090:127.0.0.1:9090 user@<your-vps>  ->  http://127.0.0.1:9090/ui"
 echo "  Test probe:  curl -sS -H 'Host: ${DOMAIN}' http://127.0.0.1:8080/.env"
+echo "  Stealth QA:  chicane audit-stealth --target http://127.0.0.1:8080 --host ${DOMAIN} --session-cookie __Host-chicane-sid --allow-catch-all"
