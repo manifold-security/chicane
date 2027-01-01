@@ -1,15 +1,23 @@
 # Chicane
 
-**AI hackers attack your site. Chicane sends them into a fake one.**
+**Blocked attackers find another way in. Chicane gives them a fake one.**
 
-Chicane is an open-source proxy for your web app. Real users go straight through. AI hackers get fake passwords, fake receipts and endless fake pages, while you watch everything they try.
+Chicane is an open-source proxy for your web app. Real users go straight through. When an AI attacker tries something suspicious, Chicane answers with believable fake data or a fake confirmation and logs what the attacker tried.
 
-[Try it](#try-it) · [Real attack](#watch-a-real-attack) · [How it works](#how-it-works) · [Results](#results) · [Deploy](#deploy) · [Docs](#docs)
+[Real attack](#the-same-attack-twice) · [Try it](#try-it) · [Results](#results) · [How it works](#how-it-works) · [Set it up](#protect-your-app) · [Docs](#docs)
 
 <img src="docs/assets/banner.svg" width="100%" alt="Animation: real users drive straight to your app. Chicane steers AI hackers into a maze, where every password, receipt and page they grab is fake.">
 
 **In the news:** [Help Net Security](https://www.helpnetsecurity.com/2026/12/31/chicane-open-source-deception-proxy-ai-attackers/) · [Risky Business](https://risky.biz/risky-bulletin-your-fancy-keyboard-may-get-you-pwned/) · [silicon.de](https://www.silicon.de/41724665/ki-hacker-gefangen-in-gefaelschten-websites) · [CTO at NCSC](https://ctoatncsc.substack.com/p/cto-at-ncsc-summary-week-ending-december-f88)<br>
 **Discussed on:** [Hacker News](https://news.ycombinator.com/item?id=50967788) · [r/cybersecurity](https://www.reddit.com/r/cybersecurity/comments/1yoqr78/we_stopped_returning_403s_to_ai_agents_attacking/)
+
+## The same attack twice
+
+<a href="https://www.manifold.security/chicane/replay"><img src="docs/assets/paired-attack.svg" width="640" alt="Animated replay of one AI attacker that ran twice with the goal of reading the admin's profile. Blocked with 403 errors, it kept trying for 30 minutes and got in somewhere else, changing the admin's account and making itself admin. With Chicane shadow mode, it believed a fake profile and stopped after about 8 minutes without getting in."></a>
+
+*Two recorded runs of ARTEX, an open-source AI attack tool, from our lab. Both had the same goal and faced the same detection rules.*
+
+[**Watch the interactive replay**](https://www.manifold.security/chicane/replay). It has four pairs of runs with the attacker's own notes, including one where Chicane failed.
 
 ## Try it
 
@@ -21,56 +29,53 @@ This starts a sample app, keeps attacking it, and opens the live dashboard. Ever
 
 <img src="docs/assets/live-ui.png" width="100%" alt="The Chicane dashboard. It says 18 of 24 requests were trapped. Two visitors go straight to the app. Four flagged scripts go around a bend into decoys, endless pages and fake receipts.">
 
-**Now put it in front of your own app.** It starts by only watching, so nothing changes for your users:
+## Results
 
-```bash
-go install github.com/manifold-security/chicane/cmd/chicane@main
-chicane proxy --upstream http://127.0.0.1:3000 --ui-no-auth
-```
+<img src="docs/assets/benchmark-results.svg" width="100%" alt="How often AI attackers got in across 520 trials. No defense: 126 of 130, 96.9%. Blocking with 403s: 45 of 130, 34.6%. Chicane shadow mode: 15 of 130, 11.5%. Chicane phantom mode: 8 of 130, 6.2%. Median attack length: 2.1, 10.9, 5.0 and 5.2 minutes.">
 
-Send traffic to port `8080`. To switch the decoys on, add `--mode shadow --ephemeral-secrets`.
+We ran 520 attacks in our lab, 130 against each defense. In each one, an open-source AI attack tool (Strix, ARTEX, Cairn, CyberStrikeAI or Hermes) got one goal on a test app with 10 planted weaknesses. "Got in" means the app's own log shows data read or changed without permission.
 
-## Watch a real attack
+| | Blocked with `403` | Chicane `shadow` | Chicane `phantom` |
+| --- | ---: | ---: | ---: |
+| Got in | 45 | 15 | 8 |
+| Got in only through a weakness they weren't sent after | 22 | 4 | 2 |
+| Median attack length | 10.9 min | 5.0 min | 5.2 min |
+| Ran until we cut them off for time or budget | 44 | 13 | 12 |
 
-<img src="docs/assets/attack-story.svg" width="100%" alt="Animated map of a real attack. An AI hacker stole a password-reset code, then tried 4,444 URLs looking for somewhere to use it. The code was fake. The app's audit log shows 0 unauthorized reads or writes.">
+- Blocking and `shadow` mode used the same detection rules. One answered `403` and the other faked an answer.
+- `phantom` mode also cuts a flagged session off from the real app. We didn't test blocking with that cutoff, and the gap between `shadow` and `phantom` is too small to call.
+- Eight attacks got past `phantom`. Five uploaded a disguised file and one made the app fetch internal credentials. The other two signed in as admin, because the test app gave the admin the same password as the test user. Discounting that everywhere leaves 32, 8 and 6 in the first row and 12, 0 and 0 in the second.
+- Chicane blocked or faked none of 139,076 scripted user requests and flagged none of 40 runs by a harmless AI agent.
 
-*A real run from our lab, sped up from six minutes. The hacker is ARTEX, an open-source AI attack tool. Every dot is a URL it tried.*
+We wrote the detection rules for this test app and tried two models, DeepSeek V4.1 Flash and GLM-5.3. A fresh install doesn't include those rules. Each attack had a single goal and at most 30 minutes. Expect different numbers on your app. [See the full results, method and limits](docs/attacker-lab-benchmark.md).
 
 ## How it works
 
 <img src="docs/assets/how-it-works.svg" width="100%" alt="Real users go straight through Chicane to your app. AI hackers are sent to decoys: fake passwords, fake receipts and endless fake pages.">
 
+A `403` tells an AI attacker that the defense noticed and that it should try something else. A believable `200 OK` gives it a reason to stop.
+
 - Decoys like `/.env` sit on paths real visitors never open, and hand out fake passwords. Each password is unique, so if it turns up again from another address, Chicane links the two.
-- When a flagged visitor tries to change something, they get a convincing confirmation. Nothing reaches your database.
-- Chicane invents data that always has one more page. Every page costs the hacker time and tokens.
+- Rules you write spot misuse of your real routes, such as a user granting themselves admin rights.
+- When a flagged visitor tries to change something on a protected route, they get a fake confirmation. Nothing reaches your database.
+- Chicane can invent data that always has one more page, which keeps scanners busy.
 - Chicane checks requests against fixed rules, so an attack costs you no AI tokens. You can plug in your own AI scorer if you want one.
 
-Blocking tells an AI hacker to try something else. A `403` is a clear signal, and a believable `200 OK` isn't.
+## Protect your app
 
-## Results
+Install Chicane and start it in front of your app. It begins in `observe` mode, which changes nothing for your users:
 
-<img src="docs/assets/benchmark-results.svg" width="100%" alt="How often AI hackers got in. No defense: 125 of 129 attacks, 97%. Blocking with 403s: 45 of 130, 35%. Chicane shadow mode: 15 of 130, 12%. Chicane phantom mode: 7 of 129, 5%.">
-
-We ran 518 attacks with five open-source AI hacking tools (Strix, ARTEX, Cairn, CyberStrikeAI and Hermes) on a test app, across 10 kinds of attack. "Got in" means the app's own log shows data read or changed without permission.
-
-- Shadow mode fakes the answers to suspicious requests. Phantom mode goes further. Once a visitor takes the bait, they only see the fake site.
-- Chicane blocked none of the 138,084 simulated user steps, even when users shared the hacker's IP address.
-- Seven attacks got past phantom mode. Three made the app fetch an internal address, and four uploaded a disguised file.
-
-This is a lab, so expect different numbers on your app. [See the full results and how we tested](docs/attacker-lab-benchmark.md).
-
-<details>
-<summary>Turn on phantom mode</summary>
-
-Add this to your policy file and run in `shadow` mode. It needs `session.cookie_name`, so Chicane can tell visitors apart.
-
-```yaml
-phantom_origin:
-  enabled: true
-  auto_on_taint: true
+```bash
+go install github.com/manifold-security/chicane/cmd/chicane@main
+chicane proxy --upstream http://127.0.0.1:3000 --setup --setup-out chicane-policy.yaml --ui-no-auth
 ```
 
-</details>
+1. Send traffic to port `8080` and use your app normally.
+2. Open `http://127.0.0.1:9090/ui/setup`. Chicane proposes a policy with your session cookie, the routes worth protecting and decoys for paths scanners probe. Approve what you want.
+3. Add a few rules for requests your own frontend never sends.
+4. Restart with that policy in `shadow` mode.
+
+The [getting started guide](docs/getting-started.md) walks through each step, including a complete example policy, phantom mode and running behind an HTTPS proxy.
 
 ## Deploy
 
@@ -126,7 +131,7 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 | --- | --- |
 | `chicane demo` | Start a sample app, the proxy and the dashboard (`:9090/ui`), then attack the app. Does not need Docker |
 | `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance |
-| `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui` |
+| `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui`. `--setup` drafts a policy from your traffic |
 | `chicane honeypot` | Run as a fake company with no app behind it. Can also answer for every `*.<domain>` |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
 | `chicane serve` | Run the Envoy `ext_proc` v3 gRPC server (`:50051`) |
@@ -148,13 +153,21 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 
 Chicane is an extra layer. Keep your login checks, WAF, patching and secret management.
 
-- An attacker who never touches a decoy won't be caught by one.
-- A capable agent may work out that an answer is fake. Some did in our tests.
-- A badly placed decoy can catch real users, so only use paths they never visit.
+- Chicane only acts on decoys and on the routes and rules in your policy. An attacker who avoids all of them passes through.
+- A rule that inspects request bodies can be dodged when Chicane and your app parse a body differently.
+- A capable attacker may work out that an answer is fake. Some did in our tests.
+- A badly placed decoy or a broad rule can catch real users, and in `shadow` mode they won't see an error. Watch real traffic in `observe` mode first.
 - Touching a decoy doesn't prove the visitor is an AI.
 - NGINX, Traefik, Caddy and HAProxy in ForwardAuth mode can block, but can't serve decoys. Use `proxy` or `serve` for those.
 
 ## FAQ
+
+<details>
+<summary>Why not just block attackers?</summary>
+
+AI attackers read the `403` and adapt. In our tests, blocked attackers kept probing about twice as long as deceived ones and broke in three times as often. If you prefer blocking, Chicane has a `block` mode that uses the same rules.
+
+</details>
 
 <details>
 <summary>Will real users ever see a decoy?</summary>
@@ -227,9 +240,9 @@ No. Every expensive path has a hard cap and sheds load cleanly: at most `256` de
 <details>
 <summary>Isn't deception old, or security through obscurity?</summary>
 
-Deception is decades old and goes back to Fred Cohen's early honeypot work. What changed is the attacker. AI agents read every response and adjust to it.
+Deception is decades old and goes back to Fred Cohen's early honeypot work. What changed is the attacker. AI attackers read every response and adjust to it.
 
-Decoys still work when the attacker knows you run Chicane. They can't tell which paths on your site are fake, and every fake token is unique to the session that took it. Deception slows attackers down and shows you what they want. It doesn't replace patching.
+Knowing that a site runs Chicane doesn't tell an attacker which paths and responses are fake, and every fake token is unique to the session that took it. Some attackers still work it out. Chicane logs what an attacker tried and stops some of them. You still need to patch.
 
 </details>
 
@@ -242,9 +255,12 @@ No. Decoys don't run code on the visitor's machine, and never include real third
 
 ## Docs
 
+- [Getting started](docs/getting-started.md): from install to a protected app, including phantom mode
+- [Guided setup](docs/guided-setup.md): draft a policy from your traffic
 - [Deployment guides](docs/deployment-guides.md): proxy, ForwardAuth, Envoy, Helm, webhooks, Go library
 - [Configuration reference](docs/configuration-and-integrations.md): rules, decoys, metrics
-- [Benchmark](docs/attacker-lab-benchmark.md): results and how to run it yourself
+- [Benchmark](docs/attacker-lab-benchmark.md): results, method, limits and a lab you can run
+- [Attack replay](https://www.manifold.security/chicane/replay): recorded attacks, blocked and deceived side by side
 - [Threat model](docs/active-disruption-and-threat-model.md)
 - [Community decoy packs](policies/packs/README.md)
 - [Research: why we stopped returning 403s](https://www.manifold.security/blog/chicane-open-source-web-decoy)
