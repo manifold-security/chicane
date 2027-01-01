@@ -408,7 +408,22 @@ Chicane changes HTML only in ASCII-compatible `text/html` responses of a known l
 
 #### Response timing (`deception_timing`)
 
-`deception_timing: { min_ms: 15, max_ms: 50 }` (`0..250ms`) adds a random delay to decoy responses in the standalone proxy, so they don't stand out for being fast. Benign traffic and KYA-verified callers get `0 ms`. Up to `256` responses per policy can wait at once. Beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`. Envoy `ext_proc` mode adds no delay, so it can't run into Envoy's `messageTimeout`.
+`deception_timing` adds bounded latency exclusively to synthetic decoy responses in the standalone proxy. Benign traffic, KYA-verified callers, `OPTIONS` preflights and Envoy `ext_proc` streams always get `0 ms`:
+
+- **Flat jitter:** `{ min_ms: 15, max_ms: 50 }` (`0..250 ms`) prevents decoys from replying unrealistically fast.
+- **Endpoint-aware profiles:** `{ endpoint_aware: true }` keys latency by decoy class (`static_file` 18–65 ms, `api_query` 95–240 ms, `auth_hash` 220–460 ms, `llm_inference` 450–950 ms), with optional per-decoy `timing_class` overrides.
+- **Progressive pacing:** `{ progressive: true, base_ms: 250, growth_ms: 900, max_delay_ms: 18000, max_concurrent_per_session: 2 }` scales delay logarithmically per session depth while staying below typical `24 s` agent HTTP timeouts.
+
+Up to `256` responses per policy can wait at once (and at most `64` slow-drip streams); beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`.
+
+#### Opt-in arithmetic PoC verifiers (`param_probe.poc_arithmetic_echo`)
+
+By default, `param_probe` never echoes user input and returns plausible near-misses (`packs/verification_probes.yaml`). Setting `poc_arithmetic_echo: true` on a decoy's `param_probe` opts into pure-memory bounded integer arithmetic (`{{a*b}}`, `SELECT a+b`) and `/etc/passwd` path-boundary verification (`packs/poc_validation_sink.yaml`), substituting `{{poc_echo}}` / `{{poc_type}}` with zero eval, shell or disk I/O and logging `defense.poc_verifier_type`.
+
+#### Bypass-rewrite headers & decoded JWT stealth checks
+
+- Client-supplied ACL/path-override headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Override-URL`, `X-Custom-IP-Authorization`) set `bypass_rewrite_header` / `bypass_rewrite_header_name` in CEL, log `http.bypass_rewrite_header`, and escalate actor classification (excluding ForwardAuth-validated `X-Original-Url` metadata so Traefik/NGINX ForwardAuth never false-positives).
+- `chicane audit-stealth` (both offline and `--target` live mode) Base64URL-decodes compact JWT header/payload claims (including `\uXXXX` escapes), raw JWT signatures, response bodies, headers and all configured decoy paths to flag overt deception tells before deployment.
 
 #### Response headers (`deception_headers`)
 
