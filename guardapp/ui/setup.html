@@ -336,6 +336,7 @@
       let previewTimer = null;
       let previewGen = 0;
       let previewed = null;        // request body behind the YAML on screen
+      let previewedKey = "";
       let approving = false;
       let approved = null;
       let lastShape = "";
@@ -459,6 +460,12 @@
         }
         if (hostEdited) body.host = el("host-input").value.trim();
         return body;
+      }
+
+      // What the page shows as chosen, independent of the plan id.
+      function selectionKey() {
+        const chosen = allProposals().filter(isChecked).map((p) => [p.id, p.title, p.paths || [], p.id.startsWith("drop-") ? p.reason : ""]);
+        return JSON.stringify([chosen, currentSession(), el("cookie-input").value.trim(), el("host-input").value.trim()]);
       }
 
       function localProblem(body) {
@@ -655,6 +662,7 @@
       async function loadPreview(background) {
         const gen = ++previewGen;
         const body = selection();
+        const key = selectionKey();
         const problem = localProblem(body);
         if (problem) {
           previewed = null;
@@ -669,6 +677,7 @@
           if (el("preview").textContent !== data.yaml) el("preview").textContent = data.yaml;
           show("preview-error", "");
           previewed = body;
+          previewedKey = key;
           el("btn-approve").disabled = approving;
         } catch (err) {
           if (gen !== previewGen || err.code === "locked") return;
@@ -775,7 +784,14 @@
           state = data;
           render();
           // A pending user edit will fetch its own preview.
-          if (state.requests > 0 && previewTimer === null) loadPreview(true);
+          if (state.requests > 0 && previewTimer === null) {
+            // Approval must not save an older choice than the one now on screen.
+            if (previewed && selectionKey() !== previewedKey) {
+              previewed = null;
+              el("btn-approve").disabled = true;
+            }
+            loadPreview(true);
+          }
         } catch (err) {
           if (err.code === "locked") return;
           setLive(false, "Reconnecting");
