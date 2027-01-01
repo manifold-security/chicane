@@ -10,17 +10,15 @@
        trap = answered by a decoy, link = a fake password seen twice. */
     :root {
       color-scheme: dark;
-      --bg: #0a0714;
-      --panel: #130d24;
-      --raised: #1e1638;
-      --border: #2e2452;
-      --ink: #f6f3ff;
-      --muted: #b3a9d1;
+      --bg: #0f0f10;
+      --panel: #19191b;
+      --raised: #232325;
+      --border: #2f2f32;
+      --ink: #ededed;
+      --muted: #a1a1a6;
       --user: #35d08c;
-      --user-soft: #0d2a20;
       --threat: #ff4d78;
       --trap: #a995ff;
-      --trap-soft: #1d1440;
       --link: #ffd166;
       --kerb: #ffffff;
       --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
@@ -29,19 +27,17 @@
 
     [data-theme="light"] {
       color-scheme: light;
-      --bg: #f6f4fb;
+      --bg: #fafafa;
       --panel: #ffffff;
-      --raised: #efebf8;
-      --border: #ddd6ee;
-      --ink: #16102a;
-      --muted: #5d5478;
+      --raised: #f1f1f2;
+      --border: #e2e2e4;
+      --ink: #171717;
+      --muted: #525252;
       --user: #0a7d4b;
-      --user-soft: #e4f6ed;
       --threat: #d60036;
       --trap: #5b3fd6;
-      --trap-soft: #efebff;
       --link: #96620a;
-      --kerb: #e6dff5;
+      --kerb: #e2e2e4;
     }
 
     * { box-sizing: border-box; }
@@ -56,13 +52,14 @@
     }
 
     h1, h2, p { margin: 0; }
-    h1 { font-size: 32px; font-weight: 700; letter-spacing: -0.02em; line-height: 1.15; }
-    h2 { font-size: 16px; font-weight: 600; }
+    h1 { font-size: 32px; font-weight: 500; letter-spacing: -0.02em; line-height: 1.15; }
+    h2 { font-size: 16px; font-weight: 500; }
 
     .muted { color: var(--muted); }
     .mono { font-family: var(--mono); }
 
-    .topbar, .summary, .workspace { padding-inline: 24px; }
+    /* Full-width bars, but the content stops growing at 1600px. */
+    .topbar, .summary, .workspace { padding-inline: max(24px, calc(50% - 800px)); }
 
     .topbar {
       display: flex;
@@ -128,11 +125,11 @@
       padding-block: 24px;
     }
 
-    .summary p { margin-top: 6px; font-size: 16px; }
+    .summary p { margin-top: 4px; font-size: 16px; }
     .stats { display: flex; gap: 40px; margin: 0; flex-wrap: wrap; }
     .stats dt { font-size: 13px; color: var(--muted); }
     .stats dd { margin: 0; }
-    .stats dd:first-of-type { font-size: 22px; font-weight: 650; font-variant-numeric: tabular-nums; }
+    .stats dd:first-of-type { font-size: 24px; font-weight: 500; font-variant-numeric: tabular-nums; }
     .stats dd:last-of-type { font-size: 13px; color: var(--muted); }
 
     .workspace {
@@ -185,7 +182,7 @@
       grid-template-columns: 8px minmax(0, 1fr) auto;
       gap: 0 12px;
       align-items: center;
-      padding: 7px 8px;
+      padding: 8px;
       border-radius: 8px;
       cursor: pointer;
     }
@@ -474,7 +471,7 @@
       // Exported images can't read CSS variables, so the graph uses resolved colours.
       function palette() {
         const css = getComputedStyle(document.documentElement);
-        const names = ["bg", "panel", "border", "ink", "muted", "user", "user-soft", "threat", "trap", "trap-soft", "link", "kerb"];
+        const names = ["bg", "panel", "border", "ink", "muted", "raised", "user", "threat", "trap", "link", "kerb"];
         return Object.fromEntries(names.map((n) => [n, css.getPropertyValue("--" + n).trim()]));
       }
 
@@ -593,24 +590,24 @@
         // Destinations
         const appMid = appY + appH / 2;
         const fromFlagged = (snap.sessions || []).filter((x) => x.tainted).reduce((n, x) => n + Number(x.origin_pass || 0), 0);
-        svg.appendChild(svgEl("rect", { x: boxX, y: appY, width: boxW, height: appH, rx: 12, fill: p["user-soft"] }));
-        write(svg, boxX + 20, appMid - 4, "Your app", { size: 17, weight: 650 });
-        write(svg, boxX + 20, appMid + 17, fromFlagged > 0 ? "Includes " + fmtNum(fromFlagged) + " from flagged visitors" : "Real pages", { size: 13, fill: p.user });
-        write(svg, GRAPH_W - 20, appMid + 8, fmtNum(s.origin_pass), { size: 24, weight: 700, anchor: "end" });
+        svg.appendChild(svgEl("rect", { x: boxX, y: appY, width: boxW, height: appH, rx: 12, fill: p.raised }));
+        write(svg, boxX + 20, appMid - 4, "Your app", { size: 17, weight: 500 });
+        write(svg, boxX + 20, appMid + 17, fromFlagged > 0 ? "Includes " + fmtNum(fromFlagged) + " from flagged visitors" : "Real pages", { size: 13, fill: p.muted });
+        write(svg, GRAPH_W - 20, appMid + 8, fmtNum(s.origin_pass), { size: 24, weight: 500, anchor: "end" });
 
         const trapped = Number(s.contained_local || 0);
-        svg.appendChild(svgEl("rect", { x: boxX, y: trapY, width: boxW, height: height - trapY, rx: 12, fill: p["trap-soft"] }));
+        svg.appendChild(svgEl("rect", { x: boxX, y: trapY, width: boxW, height: height - trapY, rx: 12, fill: p.raised }));
         const watching = snap.mode === "observe";
-        write(svg, boxX + 20, trapY + 32, watching ? "Would be trapped" : "Trapped by Chicane", { size: 17, weight: 650 });
+        write(svg, boxX + 20, trapY + 32, watching ? "Would be trapped" : "Trapped by Chicane", { size: 17, weight: 500 });
         if (!watching) {
-          write(svg, GRAPH_W - 20, trapY + 33, fmtNum(trapped), { size: 24, weight: 700, anchor: "end" });
+          write(svg, GRAPH_W - 20, trapY + 33, fmtNum(trapped), { size: 24, weight: 500, anchor: "end" });
         }
         rows.forEach((row, i) => {
           row.mid = trapY + headH + i * rowH + rowH / 2;
           const on = Number(row.count || 0) > 0;
-          write(svg, boxX + 20, row.mid - 3, row.title, { size: 15, weight: 600, fill: on ? p.ink : p.muted });
-          write(svg, boxX + 20, row.mid + 16, row.sub.length > 40 ? row.sub.slice(0, 39) + "…" : row.sub, { size: 13, fill: p.trap });
-          write(svg, GRAPH_W - 20, row.mid + 5, fmtNum(row.count), { size: 17, weight: 650, anchor: "end", fill: on ? p.ink : p.muted });
+          write(svg, boxX + 20, row.mid - 3, row.title, { size: 15, weight: 500, fill: on ? p.ink : p.muted });
+          write(svg, boxX + 20, row.mid + 16, row.sub.length > 40 ? row.sub.slice(0, 39) + "…" : row.sub, { size: 13, fill: p.muted });
+          write(svg, GRAPH_W - 20, row.mid + 5, fmtNum(row.count), { size: 17, weight: 500, anchor: "end", fill: on ? p.ink : p.muted });
         });
 
         const all = snap.sessions || [];
@@ -676,7 +673,7 @@
           const icon = visitorIcon(sess, color, p.panel);
           icon.setAttribute("transform", "translate(54 " + y + ")");
           g.appendChild(icon);
-          write(g, 80, y - 2, sess.actor_class === "unknown" ? "Visitor" : ACTOR_LABEL[sess.actor_class] || "Visitor", { size: 15, weight: 600 });
+          write(g, 80, y - 2, sess.actor_class === "unknown" ? "Visitor" : ACTOR_LABEL[sess.actor_class] || "Visitor", { size: 15, weight: 500 });
           write(g, 80, y + 16, plural(sess.requests, "request", "requests"), { size: 13, fill: p.muted });
           svg.appendChild(g);
         });
