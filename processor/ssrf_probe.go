@@ -47,11 +47,36 @@ var (
 		"/computemetadata/v1",
 		"/metadata/instance",
 		"/metadata/identity/oauth2/token",
-		"/metadata/v1",
 		"/metadata/v1.json",
-		"/openstack/latest",
 		"/opc/v1/instance",
 		"/opc/v2/instance",
+	}
+
+	// digitalOceanMetadataLeaves lists documented DigitalOcean IMDS v1 leaves so unrelated
+	// internal services serving e.g. /metadata/v1/schemas are not falsely flagged.
+	digitalOceanMetadataLeaves = []string{
+		"id",
+		"hostname",
+		"user-data",
+		"vendor-data",
+		"public-keys",
+		"region",
+		"interfaces",
+		"dns",
+		"floating_ip",
+		"reserved_ip",
+		"tags",
+	}
+
+	// openStackMetadataLeaves lists documented OpenStack IMDS resources under
+	// /openstack/latest or /openstack/YYYY-MM-DD.
+	openStackMetadataLeaves = []string{
+		"meta_data.json",
+		"user_data",
+		"network_data.json",
+		"vendor_data.json",
+		"vendor_data2.json",
+		"password",
 	}
 
 	internalHostSuffixes = []string{
@@ -641,18 +666,35 @@ func isISODateSegment(seg string) bool {
 		day >= 1 && day <= 31
 }
 
-// isVersionedCloudMetadataPath matches dated/versioned AWS EC2 IMDS paths (e.g. /1.0/meta-data,
-// /2009-04-04/meta-data, /2021-03-23/dynamic/instance-identity) and dated OpenStack IMDS paths
-// (e.g. /openstack/2012-08-10/meta_data.json) on already-classified internal hosts.
+// isVersionedCloudMetadataPath matches documented DigitalOcean IMDS v1 leaves
+// (/metadata/v1, /metadata/v1/<leaf>), dated/versioned AWS EC2 IMDS paths (e.g. /1.0/meta-data,
+// /2009-04-04/meta-data, /2021-03-23/dynamic/instance-identity), and OpenStack IMDS paths
+// (/openstack/latest/<resource>, /openstack/YYYY-MM-DD/<resource>) on already-classified
+// internal hosts without matching unrelated internal routes such as /metadata/v1/schemas or
+// /openstack/2026-01-15/invoices.
 func isVersionedCloudMetadataPath(clean string) bool {
+	if clean == "/metadata/v1" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(clean, "/metadata/v1/"); ok {
+		leaf, _, _ := strings.Cut(rest, "/")
+		return slices.Contains(digitalOceanMetadataLeaves, leaf)
+	}
 	trimmed := strings.TrimPrefix(clean, "/")
 	seg, rest, hasRest := strings.Cut(trimmed, "/")
 	if !hasRest || seg == "" || rest == "" {
 		return false
 	}
 	if seg == "openstack" {
-		dateSeg, _, _ := strings.Cut(rest, "/")
-		return isISODateSegment(dateSeg)
+		verSeg, subRest, hasSub := strings.Cut(rest, "/")
+		if verSeg != "latest" && !isISODateSegment(verSeg) {
+			return false
+		}
+		if !hasSub || subRest == "" {
+			return true
+		}
+		leaf, _, _ := strings.Cut(subRest, "/")
+		return slices.Contains(openStackMetadataLeaves, leaf)
 	}
 	if seg != "1.0" && !isISODateSegment(seg) {
 		return false

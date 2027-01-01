@@ -703,6 +703,15 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			wantReason:     "cloud_metadata_path",
 		},
 		{
+			rawURL:         "http://imds.internal/metadata/v1/user-data",
+			wantSuspicious: true,
+			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://catalog.internal/metadata/v1/schemas",
+			wantSuspicious: false,
+		},
+		{
 			rawURL:         "http://imds.internal/openstack/latest/meta_data.json",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_path",
@@ -711,6 +720,10 @@ func TestSSRFProbeCloudMetadataPaths(t *testing.T) {
 			rawURL:         "http://imds.internal/openstack/2012-08-10/meta_data.json",
 			wantSuspicious: true,
 			wantReason:     "cloud_metadata_path",
+		},
+		{
+			rawURL:         "http://internal-api:8080/openstack/2026-01-15/invoices",
+			wantSuspicious: false,
 		},
 		{
 			rawURL:         "https://docs.example.com/2009-04-04/meta-data/",
@@ -835,12 +848,19 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 			wantReason:     "magic_mismatch",
 		},
 		{
-			label:          "polyglot shebang at line start in txt",
+			label:          "leading shebang in txt is flagged as magic_mismatch",
 			filename:       "probe.txt",
 			contentType:    "text/plain",
-			content:        []byte("header\n#!/bin/sh\nid\n"),
+			content:        []byte("#!/bin/sh\nid\n"),
 			wantSuspicious: true,
 			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "txt doc with indented shebang example stays benign",
+			filename:       "docs.txt",
+			contentType:    "text/plain",
+			content:        []byte("Example script:\n  #!/bin/sh\n  echo hello\n"),
+			wantSuspicious: false,
 		},
 		{
 			label:          "SVG with embedded script tag",
@@ -849,6 +869,13 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>`),
 			wantSuspicious: true,
 			wantReason:     "magic_mismatch",
+		},
+		{
+			label:          "SVG with script tag inside XML comment stays benign",
+			filename:       "logo.svg",
+			contentType:    "image/svg+xml",
+			content:        []byte(`<svg xmlns="http://www.w3.org/2000/svg"><!-- <script>alert(1)</script> --><circle cx="5" cy="5" r="4"/></svg>`),
+			wantSuspicious: false,
 		},
 		{
 			label:          "benign SVG icon without script tag",
@@ -894,4 +921,11 @@ func TestUploadProbeHardenedExtensionsPolyglotsAndParserTricks(t *testing.T) {
 	})
 	is.True(svgHit.suspicious)
 	is.Equal("magic_mismatch", svgHit.reason)
+
+	// Mixed repeated form filenames (icon.svg + notes.txt) do not apply markup-only <script>
+	// inspection ambiguously across plain-text fields.
+	is.False(inspectStructuredUpload(map[string]any{
+		"filename": []string{"icon.svg", "notes.txt"},
+		"content":  []string{`<svg><circle r="4"/></svg>`, `Always escape <script> tags.`},
+	}).suspicious)
 }

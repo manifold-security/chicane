@@ -10,6 +10,8 @@ import (
 	"mime/multipart"
 	"slices"
 	"strings"
+
+	"golang.org/x/net/html"
 )
 
 const (
@@ -408,12 +410,41 @@ func isHTMLOrSVGContentType(contentType string) bool {
 	return low == "image/svg+xml" || low == "text/html" || low == "application/xhtml+xml" || low == "application/xml" || low == "text/xml"
 }
 
+func hasPolyglotBinaryHeader(head []byte) bool {
+	if len(head) >= 6 && (bytes.HasPrefix(head, []byte("GIF87a")) || bytes.HasPrefix(head, []byte("GIF89a"))) {
+		return true
+	}
+	if len(head) >= 8 && bytes.Equal(head[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		return true
+	}
+	if len(head) >= 3 && head[0] == 0xff && head[1] == 0xd8 && head[2] == 0xff {
+		return true
+	}
+	if len(head) >= 5 && bytes.HasPrefix(head, []byte("%PDF-")) {
+		return true
+	}
+	if len(head) >= 12 && bytes.HasPrefix(head, []byte("RIFF")) && bytes.Equal(head[8:12], []byte("WEBP")) {
+		return true
+	}
+	if len(head) >= 4 && bytes.Equal(head[:4], []byte{'P', 'K', 0x03, 0x04}) {
+		return true
+	}
+	return false
+}
+
+// hasEmbeddedServerScriptMarker detects server-side script tags embedded after a leading file
+// header (polyglot uploads such as `GIF89a; <?php ...` or `%PDF-1.4\n<%@ Page ... %>`).
+// To avoid false positives on plain-text documentation containing code snippets, open `<?php`
+// without a closing tag requires a recognized binary/document magic header, while non-binary
+// files require an explicit paired closing delimiter (`?>` or `%>`) and mid-file shebangs are
+// not matched.
 func hasEmbeddedServerScriptMarker(head []byte) bool {
 	if len(head) < 5 {
 		return false
 	}
+	isBinaryPolyglot := hasPolyglotBinaryHeader(head)
 	low := bytes.ToLower(head)
-	// Polyglot PHP tag (`<?php` followed by whitespace, `/`, or `(`), e.g. `GIF89a; <?php ...`.
+	// Polyglot PHP tag (`<?php` followed by whitespace, `/`, or `(`).
 	off := 0
 	for off < len(low) {
 		idx := bytes.Index(low[off:], []byte("<?php"))
@@ -424,7 +455,9 @@ func hasEmbeddedServerScriptMarker(head []byte) bool {
 		if after < len(low) {
 			c := low[after]
 			if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' || c == '(' {
-				return true
+				if isBinaryPolyglot || bytes.Contains(low[after:], []byte("?>")) {
+					return true
+				}
 			}
 		}
 		off = after
@@ -441,47 +474,29 @@ func hasEmbeddedServerScriptMarker(head []byte) bool {
 			return true
 		}
 	}
-	// Embedded Unix shebang at line start inside a polyglot payload.
-	lineStart := 0
-	for lineStart < len(head) {
-		line := head[lineStart:]
-		if nl := bytes.IndexAny(line, "\r\n"); nl >= 0 {
-			line = line[:nl]
-			lineStart += nl + 1
-		} else {
-			lineStart = len(head)
-		}
-		trimmedLine := bytes.TrimLeft(line, " \t")
-		if bytes.HasPrefix(trimmedLine, []byte("#!/bin/")) ||
-			bytes.HasPrefix(trimmedLine, []byte("#!/usr/bin/")) ||
-			bytes.HasPrefix(trimmedLine, []byte("#!/usr/local/bin/")) {
-			return true
-		}
-	}
 	return false
 }
 
+// hasEmbeddedHTMLScriptTag tokenizes the bounded prefix with golang.org/x/net/html so actual
+// <script> start elements in SVG/HTML/XML uploads are detected while comments (<!-- <script> -->)
+// and text nodes are ignored.
 func hasEmbeddedHTMLScriptTag(head []byte) bool {
 	if len(head) < 8 {
 		return false
 	}
-	low := bytes.ToLower(head)
-	off := 0
-	for off < len(low) {
-		idx := bytes.Index(low[off:], []byte("<script"))
-		if idx < 0 {
-			break
-		}
-		after := off + idx + 7
-		if after < len(low) {
-			c := low[after]
-			if c == '>' || c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '/' {
+	tok := html.NewTokenizer(bytes.NewReader(head))
+	for {
+		tt := tok.Next()
+		switch tt {
+		case html.ErrorToken:
+			return false
+		case html.StartTagToken, html.SelfClosingTagToken:
+			name, _ := tok.TagName()
+			if bytes.EqualFold(name, []byte("script")) {
 				return true
 			}
 		}
-		off = after
 	}
-	return false
 }
 
 func hasExecutableOrScriptMagic(head []byte) bool {
@@ -589,7 +604,7 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 	hasPayload := hasStructuredUploadPayloadField(bodyMap)
 	var out multipartUploadInfo
 	inspectMagic := false
-	inspectHTMLScript := false
+	allMarkupFilenames := len(rawFilenames) > 0
 	for _, rawFilename := range rawFilenames {
 		if len(out.filenames) < maxMultipartInspectParts {
 			out.filenames = append(out.filenames, sanitizeLogValue(rawFilename, maxMultipartFilenameLogLen))
@@ -605,10 +620,14 @@ func inspectStructuredUpload(bodyMap map[string]any) multipartUploadInfo {
 		if m {
 			inspectMagic = true
 		}
-		if h {
-			inspectHTMLScript = true
+		if !h {
+			allMarkupFilenames = false
 		}
 	}
+	// Only apply HTML/SVG <script> inspection to structured body content when every filename in
+	// the request is a markup extension (avoiding ambiguous association across mixed repeated
+	// form fields such as icon.svg + notes.txt).
+	inspectHTMLScript := allMarkupFilenames
 	if out.suspicious || !inspectMagic || !hasPayload {
 		return out
 	}
