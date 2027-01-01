@@ -486,10 +486,26 @@ func foldWrites(ws []writeStat) []writeStat {
 		}
 		out = append(out, m)
 	}
+	folded := make(map[string]int, len(out))
+	for i, m := range out {
+		folded[m.method+" "+m.path] = i
+	}
 	for i, w := range ws {
-		if !used[i] {
-			out = append(out, w)
+		if used[i] {
+			continue
 		}
+		// A route learned with a real id may already have the folded shape.
+		if j, ok := folded[w.method+" "+w.path]; ok {
+			m := &out[j]
+			m.requests += w.requests
+			m.clients.merge(w.clients)
+			m.oversized = m.oversized || w.oversized
+			m.upload = m.upload || w.upload
+			m.stream = m.stream || w.stream
+			m.graphql = m.graphql || w.graphql
+			continue
+		}
+		out = append(out, w)
 	}
 	return out
 }

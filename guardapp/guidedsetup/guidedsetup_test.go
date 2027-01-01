@@ -302,6 +302,19 @@ func TestFoldSiblingWrites(t *testing.T) {
 	p, ok := f.byTitle("POST /teams/{id}/notes")
 	require.True(t, ok)
 	assert.Equal(t, int64(8), p.Requests)
+
+	// A route that already has the folded shape joins it.
+	f.hit("POST", "/teams/123/notes", 200, 2)
+	p, ok = f.byTitle("POST /teams/{id}/notes")
+	require.True(t, ok)
+	assert.Equal(t, int64(9), p.Requests)
+	assert.Equal(t, 2, p.Clients)
+	_, pol := f.build(false)
+	assert.Len(t, pol.Routing.ProtectedWrites, 1)
+
+	f.l.Observe(Observation{Method: "POST", Path: "/teams/456/notes", Status: 200, ReqLength: 1 << 20})
+	_, ok = f.byTitle("POST /teams/{id}/notes")
+	assert.False(t, ok)
 }
 
 func TestDecoyProposals(t *testing.T) {
