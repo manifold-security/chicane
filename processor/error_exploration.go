@@ -240,9 +240,11 @@ func (s *Server) recordErrorExplorationOnResponse(rc *RequestContext, statusCode
 	rc.ErrorExplorationRoutes = routes
 	if triggered {
 		rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
-			identityConflict: rc.HeaderIdentityConflict,
-			fetchConflict:    rc.FetchMetadataConflict,
-			headlessCH:       rc.HeadlessClientHints,
+			identityConflict:    rc.HeaderIdentityConflict,
+			fetchConflict:       rc.FetchMetadataConflict,
+			headlessCH:          rc.HeadlessClientHints,
+			wireUAMismatch:      rc.WireUAMismatch != "",
+			bypassRewriteHeader: rc.BypassRewriteHeader != "",
 		}, s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash))
 	}
 	sh.mu.Unlock()

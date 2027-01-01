@@ -863,11 +863,13 @@ func (s *Server) evaluateResponseCore(
 			rc.FormRendered = true
 			rc.FormExpiresAt = rc.Telemetry.FormExpiresAt
 			rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
-				identityConflict: rc.HeaderIdentityConflict,
-				fetchConflict:    rc.FetchMetadataConflict,
-				headlessCH:       rc.HeadlessClientHints,
-				tlsNameMismatch:  rc.TLSNameMismatch,
-				severalSigns:     rc.SeveralSignsFlagged,
+				identityConflict:    rc.HeaderIdentityConflict,
+				fetchConflict:       rc.FetchMetadataConflict,
+				headlessCH:          rc.HeadlessClientHints,
+				tlsNameMismatch:     rc.TLSNameMismatch,
+				severalSigns:        rc.SeveralSignsFlagged,
+				wireUAMismatch:      rc.WireUAMismatch != "",
+				bypassRewriteHeader: rc.BypassRewriteHeader != "",
 			}, s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash))
 			sh.mu.Unlock()
 		} else {
@@ -899,11 +901,13 @@ func (s *Server) evaluateResponseCore(
 				rc.FormRendered = true
 				rc.FormExpiresAt = rc.Telemetry.FormExpiresAt
 				rc.Actor = rc.Telemetry.classifyForRequestWithAnomalies(false, false, headerAnomalies{
-					identityConflict: rc.HeaderIdentityConflict,
-					fetchConflict:    rc.FetchMetadataConflict,
-					headlessCH:       rc.HeadlessClientHints,
-					tlsNameMismatch:  rc.TLSNameMismatch,
-					severalSigns:     rc.SeveralSignsFlagged,
+					identityConflict:    rc.HeaderIdentityConflict,
+					fetchConflict:       rc.FetchMetadataConflict,
+					headlessCH:          rc.HeadlessClientHints,
+					tlsNameMismatch:     rc.TLSNameMismatch,
+					severalSigns:        rc.SeveralSignsFlagged,
+					wireUAMismatch:      rc.WireUAMismatch != "",
+					bypassRewriteHeader: rc.BypassRewriteHeader != "",
 				}, s.isLocallyShadowed(rc.SessionHash) || s.isShadowActorCachedPositive(rc.SessionHash))
 				sh.mu.Unlock()
 			}

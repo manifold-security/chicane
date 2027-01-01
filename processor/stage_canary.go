@@ -628,6 +628,9 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		hitAttrs = append(hitAttrs, slog.String("defense.lure_placement", rc.LurePlacement))
 	}
 	s.srv.logTelemetry(rc, "canary_hit", hitAttrs...)
+	if rc.PoCVerifierType != "" && s.srv.asyncStage != nil {
+		s.srv.asyncStage.enqueueIfEligible(rc)
+	}
 
 	if rc.Mode == ModeObserve {
 		return Decision{Kind: DecisionContinue}
@@ -643,7 +646,15 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 var staticCanaryMethodNotAllowedJSON = []byte(`{"error":"method_not_allowed","message":"Method not allowed."}`)
 
 func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestContext) *extprocv3.ProcessingResponse {
+	d := s.srv.pol.Decoys[decoyIdx]
+	rc.DeceptionTimingClass = resolveDecoyTimingClass(d, rc.Path)
 	answer, probed := s.srv.answerParamProbe(decoyIdx, rc.RawPath)
+	if probed && answer.pocType != "" {
+		rc.PoCVerifierType = answer.pocType
+		if s.srv.asyncStage != nil {
+			s.srv.asyncStage.enqueueIfEligible(rc)
+		}
+	}
 	return s.buildCanaryResponseWithProbe(decoyIdx, rc, answer, probed)
 }
 

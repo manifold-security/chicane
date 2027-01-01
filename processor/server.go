@@ -673,6 +673,7 @@ type Server struct {
 	shadowTrackedMaxLen          int
 	emitSchemaContractHeader     bool
 	allDecoyPaths                map[string]struct{}
+	decoyTimingClassByPath       map[string]string
 	hasBankingFields             bool
 	formRoutes                   map[string]struct{}
 	formRenderPrefixes           []string
@@ -868,6 +869,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		redisConfigured:             strings.TrimSpace(cfg.RedisAddr) != "",
 		shadowPaths:                 map[string]shadowRouteConfig{},
 		allDecoyPaths:               map[string]struct{}{},
+		decoyTimingClassByPath:      map[string]string{},
 		formRoutes:                  map[string]struct{}{},
 		protectedWrites:             map[routeKey]protectedWriteConfig{},
 		entityRoutes:                map[routeKey]*entityRouteConfig{},
@@ -1383,6 +1385,10 @@ func (s *Server) UseResponseStage(st ResponseHeaderStage) {
 
 func (s *Server) indexPolicy() {
 	for i, d := range s.pol.Decoys {
+		for _, p := range collectDecoyConfiguredPaths(d) {
+			norm, _ := normalizePath(p)
+			s.decoyTimingClassByPath[norm] = resolveDecoyTimingClass(d, norm)
+		}
 		for _, p := range d.Paths {
 			norm, _ := normalizePath(p)
 			s.allDecoyPaths[norm] = struct{}{}

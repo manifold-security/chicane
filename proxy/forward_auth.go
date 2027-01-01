@@ -329,6 +329,7 @@ func (h *ForwardAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		RepeatedHeaderLines:         processor.RepeatedHeaderLinesFromHTTP(r.Header),
 		SyntheticAuthHeaderValues:   synthJWTCands,
 		SyntheticAuthHeaderOverflow: synthJWTOverflow,
+		TrustedOriginalURLMetadata:  true,
 	})
 
 	if dec.Action == processor.HTTPActionImmediate && dec.Immediate != nil {

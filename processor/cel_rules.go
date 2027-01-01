@@ -659,19 +659,21 @@ func repeatedHeaderVars(rc *RequestContext, base map[string]any) []map[string]an
 		return nil
 	}
 
-	return []map[string]any{withHeaders(base, first), withHeaders(base, joined)}
+	return []map[string]any{
+		withHeaders(base, first, detectBypassRewriteHeaderWithOptions(first, nil, rc.TrustedOriginalURLMetadata)),
+		withHeaders(base, joined, detectBypassRewriteHeaderWithOptions(rc.Headers, rc.RepeatedHeaderLines, rc.TrustedOriginalURLMetadata)),
+	}
 }
 
 // withHeaders copies vars, reading every header variable from headers.
-func withHeaders(vars map[string]any, headers map[string]string) map[string]any {
+func withHeaders(vars map[string]any, headers map[string]string, bypassRewriteHdr string) map[string]any {
 	out := maps.Clone(vars)
 	out[celVarHeaders] = headers
 	out[celVarUserAgent] = headers["user-agent"]
 	out[celVarContentType] = headers["content-type"]
 	out[celVarSecFetchSite] = headers["sec-fetch-site"]
-	brh := detectBypassRewriteHeader(headers)
-	out["bypass_rewrite_header"] = brh != ""
-	out["bypass_rewrite_header_name"] = brh
+	out[celVarBypassRewriteHeader] = bypassRewriteHdr != ""
+	out[celVarBypassRewriteHeaderName] = bypassRewriteHdr
 
 	return out
 }

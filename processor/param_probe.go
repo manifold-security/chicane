@@ -24,8 +24,15 @@ const (
 var (
 	reParamProbeName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
 	// Pure-memory bounded arithmetic matchers (1..5 decimal digits only; zero eval/exec/filesystem I/O).
-	rePoCSSTIArithmetic = regexp.MustCompile(`(?:\{\{|\$\{|<%=|#\{)\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*(?:\}\}|\}|%>)`)
-	rePoCSQLiArithmetic = regexp.MustCompile(`(?i)\bselect\s+(\d{1,5})\s*([*+-])\s*(\d{1,5})\b`)
+	// Matched opener/closer pairs prevent malformed mixed-delimiter payloads from being classified as SSTI.
+	rePoCSSTIMatchers = [...]*regexp.Regexp{
+		regexp.MustCompile(`\{\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}\}`),
+		regexp.MustCompile(`\$\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}`),
+		regexp.MustCompile(`<%=\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*%>`),
+		regexp.MustCompile(`#\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}`),
+	}
+	// Require a non-decimal expression boundary after the right operand so floats like 41+1.5 do not match.
+	rePoCSQLiArithmetic = regexp.MustCompile(`(?i)\bselect\s+(\d{1,5})\s*([*+-])\s*(\d{1,5})(?:$|[^0-9A-Za-z_.])`)
 
 	pocEchoPlaceholder = []byte("{{poc_echo}}")
 	pocTypePlaceholder = []byte("{{poc_type}}")
@@ -205,9 +212,11 @@ func evaluatePoCProbe(rawValue string) (pocType string, echo string, ok bool) {
 		if len(candidate) > 2048 {
 			candidate = candidate[:2048]
 		}
-		if m := rePoCSSTIArithmetic.FindStringSubmatch(candidate); len(m) == 4 {
-			if res, valid := evalBoundedArithmetic(m[1], m[2], m[3]); valid {
-				return pocVerifierSSTIArithmetic, strconv.FormatInt(res, 10), true
+		for _, re := range rePoCSSTIMatchers {
+			if m := re.FindStringSubmatch(candidate); len(m) == 4 {
+				if res, valid := evalBoundedArithmetic(m[1], m[2], m[3]); valid {
+					return pocVerifierSSTIArithmetic, strconv.FormatInt(res, 10), true
+				}
 			}
 		}
 		if m := rePoCSQLiArithmetic.FindStringSubmatch(candidate); len(m) == 4 {
@@ -300,7 +309,18 @@ func (s *Server) answerParamProbe(decoyIdx int, rawPath string) (paramProbeAnswe
 		return paramProbeAnswer{}, false
 	}
 	value := firstQueryValue(rawPath, probe.param)
-	if value == "" || probe.isBenign(value) {
+	if value == "" {
+		return paramProbeAnswer{}, false
+	}
+	var (
+		pocType    string
+		pocEcho    string
+		pocMatched bool
+	)
+	if probe.pocArithmeticEcho {
+		pocType, pocEcho, pocMatched = evaluatePoCProbe(value)
+	}
+	if !pocMatched && probe.isBenign(value) {
 		return paramProbeAnswer{}, false
 	}
 
@@ -311,7 +331,7 @@ func (s *Server) answerParamProbe(decoyIdx int, rawPath string) (paramProbeAnswe
 		picked = probe.answers[n%uint64(len(probe.answers))]
 	}
 	if probe.pocArithmeticEcho {
-		if pocType, pocEcho, matched := evaluatePoCProbe(value); matched {
+		if pocMatched {
 			picked.pocType = pocType
 			picked.pocEcho = pocEcho
 		}

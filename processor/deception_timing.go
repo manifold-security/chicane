@@ -72,7 +72,7 @@ type DeceptionTimingConfig struct {
 }
 
 func isValidTimingClass(class string) bool {
-	switch strings.ToLower(strings.TrimSpace(class)) {
+	switch class {
 	case "", timingClassStaticFile, timingClassAPIQuery, timingClassAuthHash, timingClassLLMInference:
 		return true
 	default:
@@ -81,8 +81,8 @@ func isValidTimingClass(class string) bool {
 }
 
 func resolveDecoyTimingClass(d DecoySpec, path string) string {
-	if explicit := strings.ToLower(strings.TrimSpace(d.TimingClass)); explicit != "" {
-		return explicit
+	if d.TimingClass != "" {
+		return d.TimingClass
 	}
 	return inferDecoyTimingClass(d.Type, path)
 }
@@ -159,6 +159,18 @@ func (s *Server) nextProgressiveDepth(sessionHash string) int {
 	return depth
 }
 
+func (s *Server) timingClassForRequest(rc *RequestContext) string {
+	if rc.DeceptionTimingClass != "" {
+		return rc.DeceptionTimingClass
+	}
+	if s != nil && s.decoyTimingClassByPath != nil {
+		if cls, ok := s.decoyTimingClassByPath[rc.Path]; ok && cls != "" {
+			return cls
+		}
+	}
+	return inferDecoyTimingClass("", rc.Path)
+}
+
 func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Duration {
 	if s == nil || s.pol == nil || rc == nil {
 		return 0
@@ -195,13 +207,10 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 			jitteredMs = min(float64(capMs), float64(cfg.FloorMs)*(1.0+jitter*u))
 		}
 		if cfg.EndpointAware {
-			class := rc.DeceptionTimingClass
-			if class == "" {
-				class = inferDecoyTimingClass("", rc.Path)
-			}
-			classLo, _ := endpointAwareDelayBounds(class)
-			if jitteredMs < float64(classLo) {
-				jitteredMs = min(float64(capMs), float64(classLo)*(1.0+jitter*u))
+			classLo, _ := endpointAwareDelayBounds(s.timingClassForRequest(rc))
+			classFloor := min(float64(capMs), float64(classLo)*(1.0+jitter*u))
+			if jitteredMs < classFloor {
+				jitteredMs = classFloor
 			}
 		}
 		if jitteredMs <= 0 {
@@ -210,11 +219,7 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 		return time.Duration(jitteredMs) * time.Millisecond
 	}
 	if cfg.EndpointAware && maxCapMs > 0 {
-		class := rc.DeceptionTimingClass
-		if class == "" {
-			class = inferDecoyTimingClass("", rc.Path)
-		}
-		loMs, hiMs := endpointAwareDelayBounds(class)
+		loMs, hiMs := endpointAwareDelayBounds(s.timingClassForRequest(rc))
 		lo := min(max(loMs, 0), maxCapMs)
 		hi := max(min(hiMs, maxCapMs), lo)
 		if hi <= 0 {

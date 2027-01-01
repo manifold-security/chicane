@@ -72,6 +72,32 @@ func TestBypassRewriteHeaderDetectionAndCELAndActor(t *testing.T) {
 	for _, hdr := range []string{"x-original-url", "x-rewrite-url", "x-override-url", "x-custom-ip-authorization"} {
 		assert.Equal(t, hdr, detectBypassRewriteHeader(map[string]string{hdr: "/internal"}))
 	}
+
+	// ForwardAuth-validated X-Original-Url metadata is excluded from client bypass-rewrite detection.
+	rcFA, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/dashboard", map[string]string{
+		"host":                     "app.example.com",
+		"x-envoy-external-address": "198.51.100.22",
+		"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36",
+		"accept":                   "text/html,application/xhtml+xml",
+		"accept-language":          "en-US,en;q=0.9",
+		"sec-fetch-site":           "none",
+		"sec-fetch-mode":           "navigate",
+		"sec-fetch-dest":           "document",
+		"x-original-url":           "/dashboard",
+	}, true, HTTPRequestOptions{TrustedOriginalURLMetadata: true})
+	assert.Empty(t, rcFA.BypassRewriteHeader)
+	assert.Equal(t, ActorHuman, rcFA.Actor.Class)
+
+	// Repeated override header with non-blank earlier line and blank final line is still detected.
+	rcRep, _ := srv.EvaluateHTTPHeadersWithOptions(http.MethodGet, "/dashboard", map[string]string{
+		"host":                     "app.example.com",
+		"x-envoy-external-address": "198.51.100.23",
+		"user-agent":               "Mozilla/5.0",
+		"x-rewrite-url":            "",
+	}, true, HTTPRequestOptions{
+		RepeatedHeaderLines: map[string][]string{"x-rewrite-url": {"/admin", ""}},
+	})
+	assert.Equal(t, "x-rewrite-url", rcRep.BypassRewriteHeader)
 }
 
 func TestStealthAuditDetectsDecodedJWTTellsAndPathTells(t *testing.T) {
@@ -167,13 +193,27 @@ session:
 	assert.Equal(t, "49", sstiBody["rendered_preview"])
 	assert.Equal(t, pocVerifierSSTIArithmetic, sstiBody["verifier_class"])
 
-	// 2. SQLi arithmetic probe SELECT 41+1 -> 42
+	// 2. SQLi arithmetic probe SELECT 41+1 -> 42, subtraction SELECT 50-8 -> 42, and decimals rejected.
 	rcSQLi, decSQLi := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/query-check?q=SELECT%2041%2B1", hdrs, true)
 	require.NotNil(t, decSQLi.Immediate)
 	assert.Equal(t, pocVerifierSQLiArithmetic, rcSQLi.PoCVerifierType)
 	var sqliBody map[string]any
 	require.NoError(t, json.Unmarshal(decSQLi.Immediate.Body, &sqliBody))
 	assert.Equal(t, "42", sqliBody["row_result"])
+
+	rcSub, decSub := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/query-check?q=SELECT%2050-8", hdrs, true)
+	require.NotNil(t, decSub.Immediate)
+	assert.Equal(t, pocVerifierSQLiArithmetic, rcSub.PoCVerifierType)
+	var subBody map[string]any
+	require.NoError(t, json.Unmarshal(decSub.Immediate.Body, &subBody))
+	assert.Equal(t, "42", subBody["row_result"])
+
+	rcFloat, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/query-check?q=SELECT%2041%2B1.5", hdrs, true)
+	assert.Empty(t, rcFloat.PoCVerifierType)
+
+	// Mismatched SSTI delimiters must not be classified as SSTI arithmetic.
+	rcBadSSTI, _ := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/render-check?template=%7B%7B7*7%7D", hdrs, true)
+	assert.Empty(t, rcBadSSTI.PoCVerifierType)
 
 	// 3. LFI /etc/passwd probe -> synthetic root entry (zero disk I/O)
 	rcLFI, decLFI := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/file-preview?path=../../../../etc/passwd", hdrs, true)

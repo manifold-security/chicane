@@ -388,12 +388,33 @@ var bypassRewriteHeaderNames = [...]string{
 // present in hdrs. Standard browsers never emit these headers; offensive scanners and autonomous
 // agents send them to probe reverse-proxy ACL bypasses.
 func detectBypassRewriteHeader(hdrs map[string]string) string {
+	return detectBypassRewriteHeaderWithOptions(hdrs, nil, false)
+}
+
+// detectBypassRewriteHeaderWithOptions inspects hdrs (and any visible repeated field lines) for
+// client-supplied ACL/path-override headers, excluding x-original-url when validated as trusted
+// ForwardAuth proxy metadata.
+func detectBypassRewriteHeaderWithOptions(hdrs map[string]string, repeated map[string][]string, skipOriginalURL bool) string {
 	if len(hdrs) == 0 {
 		return ""
 	}
 	for _, name := range bypassRewriteHeaderNames {
-		if strings.TrimSpace(hdrs[name]) != "" {
+		if skipOriginalURL && name == "x-original-url" {
+			continue
+		}
+		val, present := hdrs[name]
+		if !present {
+			continue
+		}
+		if strings.TrimSpace(val) != "" {
 			return name
+		}
+		if lines := repeated[name]; len(lines) > 0 && val == lines[len(lines)-1] {
+			for _, ln := range lines {
+				if strings.TrimSpace(ln) != "" {
+					return name
+				}
+			}
 		}
 	}
 	return ""
@@ -402,11 +423,15 @@ func detectBypassRewriteHeader(hdrs map[string]string) string {
 // detectHeaderAnomalies checks for unambiguous contradictions between User-Agent, Client Hints
 // (Sec-CH-UA / Sec-CH-UA-Platform), and Fetch Metadata (Sec-Fetch-Mode / Dest / User).
 func detectHeaderAnomalies(hdrs map[string]string, ua string) headerAnomalies {
+	return detectHeaderAnomaliesWithOptions(hdrs, ua, nil, false)
+}
+
+func detectHeaderAnomaliesWithOptions(hdrs map[string]string, ua string, repeated map[string][]string, skipOriginalURL bool) headerAnomalies {
 	var out headerAnomalies
 	if len(hdrs) == 0 {
 		return out
 	}
-	if detectBypassRewriteHeader(hdrs) != "" {
+	if detectBypassRewriteHeaderWithOptions(hdrs, repeated, skipOriginalURL) != "" {
 		out.bypassRewriteHeader = true
 	}
 

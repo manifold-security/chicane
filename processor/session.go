@@ -119,8 +119,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	if isOpenHackEngagementUUID(rc.Headers["x-openhack-engagement"]) {
 		declaredOffensiveHarness = "openhack"
 	}
-	rc.BypassRewriteHeader = detectBypassRewriteHeader(rc.Headers)
-	anomalies := detectHeaderAnomalies(rc.Headers, ua)
+	rc.BypassRewriteHeader = detectBypassRewriteHeaderWithOptions(rc.Headers, rc.RepeatedHeaderLines, rc.TrustedOriginalURLMetadata)
+	anomalies := detectHeaderAnomaliesWithOptions(rc.Headers, ua, rc.RepeatedHeaderLines, rc.TrustedOriginalURLMetadata)
 	if rc.WireUAMismatch != "" {
 		anomalies.wireUAMismatch = true
 	}

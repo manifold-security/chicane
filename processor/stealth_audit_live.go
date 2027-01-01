@@ -229,8 +229,9 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		resp liveProbeResp
 	}
 	var (
-		debugLeaks []string
-		liveDecoys []liveDecoyHit
+		debugLeaks   []string
+		liveDecoys   []liveDecoyHit
+		probedDecoys []liveDecoyHit
 	)
 	checkDebugHeaders := func(path string, hdrs http.Header) {
 		for _, k := range []string{"X-Defense-Action", "X-Defense-Actor-Class", "X-Decoy-Plugin", "X-Defense-Rule-Id"} {
@@ -254,6 +255,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 			return nil, fmt.Errorf("probe decoy %s: %w", dp, probeErr)
 		}
 		checkDebugHeaders(dp, pr.headers)
+		probedDecoys = append(probedDecoys, liveDecoyHit{path: dp, resp: pr})
 		if pr.statusCode >= 200 && pr.statusCode < 300 {
 			liveDecoys = append(liveDecoys, liveDecoyHit{path: dp, resp: pr})
 		}
@@ -387,11 +389,11 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		markSkipped("static_canary_across_sessions (no credential-bearing 2xx decoy responses observed)")
 	}
 
-	// Check 6: scan live 2xx decoy responses and headers for Base64URL-decoded JWT tells or overt giveaway strings.
-	if len(liveDecoys) > 0 {
+	// Check 6: scan all fetched decoy responses (including deliberate non-2xx error gates) for Base64URL-decoded JWT tells or overt giveaway strings.
+	if len(probedDecoys) > 0 {
 		markEvaluated()
 		var liveTells []string
-		for _, d := range liveDecoys {
+		for _, d := range probedDecoys {
 			flatHdrs := make(map[string]string, len(d.resp.headers))
 			for k, vals := range d.resp.headers {
 				if len(vals) > 0 {
@@ -408,7 +410,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 				liveTells)
 		}
 	} else {
-		markSkipped("live_hidden_deception_tell (no live 2xx decoy responses observed)")
+		markSkipped("live_hidden_deception_tell (no decoy responses fetched)")
 	}
 
 	// Check 7: random unconfigured path must not return 200 OK (skipped on catch-all honeypots).

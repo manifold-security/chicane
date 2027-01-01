@@ -136,10 +136,11 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 			Client:     srv404.Client(),
 		})
 		require.NoError(t, err)
-		// Only admin, debug_headers, and nonsense_path_200_live ran; parity, timing, rotation, and live tells were skipped.
-		assert.Equal(t, 3, rep.TotalChecks)
-		assert.Equal(t, 3, rep.PassedChecks)
-		assert.Len(t, rep.SkippedSurfaces, 4)
+		// Admin, debug_headers, live_hidden_deception_tell (scans fetched non-2xx responses too),
+		// and nonsense_path_200_live ran; parity, timing, and rotation were skipped.
+		assert.Equal(t, 4, rep.TotalChecks)
+		assert.Equal(t, 4, rep.PassedChecks)
+		assert.Len(t, rep.SkippedSurfaces, 3)
 	})
 
 	t.Run("detects static quoted JSON secrets and 401/403 Chicane admin endpoints", func(t *testing.T) {

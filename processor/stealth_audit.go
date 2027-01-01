@@ -80,7 +80,7 @@ var (
 	stealthDigitNormRe     = regexp.MustCompile(`\d+`)
 	stealthURLNormRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
 	stealthCredSuffixRe    = regexp.MustCompile(`(?i)(?:^|/)credentials(?:\.json)?(?:$|[?#])`)
-	stealthJWTRe           = regexp.MustCompile(`\beyJ[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]{6,}\.[A-Za-z0-9_-]*`)
+	stealthJWTRe           = regexp.MustCompile(`\b([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{2,})\.([A-Za-z0-9_-]*)`)
 	stealthJWTTellRe       = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
 	stealthBodyPathTellRe  = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
 	stealthNonScannerTypes = map[string]bool{
@@ -223,32 +223,7 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		if !stealthNonScannerTypes[d.Type] {
 			continue
 		}
-		paths := append([]string(nil), d.Paths...)
-		if d.SyntheticCloud != nil {
-			paths = append(paths, d.SyntheticCloud.PresignPaths...)
-		}
-		if d.SyntheticAuth != nil {
-			paths = append(paths, d.SyntheticAuth.ProtectedReadPaths...)
-		}
-		if d.Labyrinth != nil {
-			paths = append(paths, d.Labyrinth.HopPaths...)
-		}
-		if d.ShibbolethTripwire != nil {
-			for _, sp := range []string{
-				d.ShibbolethTripwire.OpenAPIPath,
-				d.ShibbolethTripwire.LogPath,
-				d.ShibbolethTripwire.APIPath,
-				d.ShibbolethTripwire.TimeoutProbePath,
-			} {
-				if strings.TrimSpace(sp) != "" {
-					paths = append(paths, sp)
-				}
-			}
-		}
-		if d.CryptoPuzzle != nil && strings.TrimSpace(d.CryptoPuzzle.VerifyPath) != "" {
-			paths = append(paths, d.CryptoPuzzle.VerifyPath)
-		}
-		for _, p := range paths {
+		for _, p := range collectDecoyConfiguredPaths(d) {
 			if stealthCredSuffixRe.MatchString(p) {
 				credSuffixSurfaces = append(credSuffixSurfaces, fmt.Sprintf("%s (%s)", d.ID, p))
 			}
@@ -302,12 +277,12 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		boilerplateSeen = make(map[string]map[string]struct{})
 	)
 
-	// Static decoy path tell scan (catches overt /honey/, tripwire, or honeypot path names).
+	// Static decoy path tell scan across all configured decoy routes (primary + nested paths).
 	for _, d := range pol.Decoys {
 		if d.Type == "intent_probe" {
 			continue
 		}
-		for _, p := range d.Paths {
+		for _, p := range collectDecoyConfiguredPaths(d) {
 			if match := stealthBodyPathTellRe.FindString(p); match != "" {
 				hiddenTells = append(hiddenTells, fmt.Sprintf("%s (path %q: %q)", d.ID, p, strings.TrimSpace(match)))
 			}
@@ -390,7 +365,7 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 
 	if len(hiddenTells) > 0 {
 		addFinding("hidden_deception_tell", StealthSeverityHigh,
-			fmt.Sprintf("%d decoy surface(s) expose overt deception tells in decoded JWT claims, response bodies, or paths", len(hiddenTells)),
+			fmt.Sprintf("%d deception tell(s) exposed in decoded JWT claims, response bodies, or paths", len(hiddenTells)),
 			hiddenTells)
 	}
 	if len(unexpected5xx) > 0 {
@@ -620,6 +595,53 @@ func mapKeysSorted(m map[string]struct{}) []string {
 	return out
 }
 
+func collectDecoyConfiguredPaths(d DecoySpec) []string {
+	paths := append([]string(nil), d.Paths...)
+	if d.SyntheticCloud != nil {
+		paths = append(paths, d.SyntheticCloud.PresignPaths...)
+	}
+	if d.SyntheticAuth != nil {
+		paths = append(paths, d.SyntheticAuth.ProtectedReadPaths...)
+	}
+	if d.Labyrinth != nil {
+		paths = append(paths, d.Labyrinth.HopPaths...)
+	}
+	if d.IntentProbe != nil && strings.TrimSpace(d.IntentProbe.CallbackPath) != "" {
+		paths = append(paths, d.IntentProbe.CallbackPath)
+	}
+	if d.ShibbolethTripwire != nil {
+		for _, sp := range []string{
+			d.ShibbolethTripwire.OpenAPIPath,
+			d.ShibbolethTripwire.LogPath,
+			d.ShibbolethTripwire.APIPath,
+			d.ShibbolethTripwire.TimeoutProbePath,
+		} {
+			if strings.TrimSpace(sp) != "" {
+				paths = append(paths, sp)
+			}
+		}
+	}
+	if d.CryptoPuzzle != nil && strings.TrimSpace(d.CryptoPuzzle.VerifyPath) != "" {
+		paths = append(paths, d.CryptoPuzzle.VerifyPath)
+	}
+	return paths
+}
+
+func decodeBase64URLJSONObject(seg string) (string, bool) {
+	decoded, err := base64.RawURLEncoding.DecodeString(seg)
+	if err != nil {
+		decoded, err = base64.URLEncoding.DecodeString(seg)
+	}
+	if err != nil || len(decoded) < 2 {
+		return "", false
+	}
+	var obj map[string]any
+	if json.Unmarshal(decoded, &obj) != nil {
+		return "", false
+	}
+	return string(decoded), true
+}
+
 // findHiddenDeceptionTells inspects response bodies and headers for overt deception tells,
 // including Base64URL-decoded JWT header/payload claims and raw JWT signature segments.
 func findHiddenDeceptionTells(body string, headers map[string]string) []string {
@@ -635,29 +657,23 @@ func findHiddenDeceptionTells(body string, headers map[string]string) []string {
 		if src == "" {
 			return
 		}
-		for _, tok := range stealthJWTRe.FindAllString(src, 16) {
-			parts := strings.Split(tok, ".")
-			if len(parts) < 2 {
+		for _, parts := range stealthJWTRe.FindAllStringSubmatch(src, 16) {
+			if len(parts) < 4 {
 				continue
 			}
-			for segIdx, seg := range parts[:2] {
-				decoded, err := base64.RawURLEncoding.DecodeString(seg)
-				if err != nil {
-					decoded, err = base64.URLEncoding.DecodeString(seg)
-				}
-				if err != nil || len(decoded) == 0 {
-					continue
-				}
-				if m := stealthJWTTellRe.FindStringSubmatch(string(decoded)); len(m) >= 2 {
-					segName := "jwt_header"
-					if segIdx == 1 {
-						segName = "jwt_payload"
-					}
-					add(fmt.Sprintf("%s:%s=%s", origin, segName, strings.ToLower(m[1])))
-				}
+			hdrJSON, okHdr := decodeBase64URLJSONObject(parts[1])
+			payloadJSON, okPayload := decodeBase64URLJSONObject(parts[2])
+			if !okHdr || !okPayload {
+				continue
 			}
-			if len(parts) >= 3 && parts[2] != "" {
-				if m := stealthJWTTellRe.FindStringSubmatch(parts[2]); len(m) >= 2 {
+			if m := stealthJWTTellRe.FindStringSubmatch(hdrJSON); len(m) >= 2 {
+				add(fmt.Sprintf("%s:jwt_header=%s", origin, strings.ToLower(m[1])))
+			}
+			if m := stealthJWTTellRe.FindStringSubmatch(payloadJSON); len(m) >= 2 {
+				add(fmt.Sprintf("%s:jwt_payload=%s", origin, strings.ToLower(m[1])))
+			}
+			if parts[3] != "" {
+				if m := stealthJWTTellRe.FindStringSubmatch(parts[3]); len(m) >= 2 {
 					add(fmt.Sprintf("%s:jwt_sig=%s", origin, strings.ToLower(m[1])))
 				}
 			}

@@ -114,6 +114,7 @@ type RequestContext struct {
 	ssrfMetricRecorded            bool   // ensures ssrf_probe signal counter increments at most once per request
 	HeaderOrderFingerprint        string // wire header-name arrival order fingerprint (Envoy ext_proc or standalone HTTP/1.x proxy)
 	WireUAMismatch                string // comma-joined spoofed-browser header invariants (host_not_first,no_accept,...)
+	TrustedOriginalURLMetadata    bool   // true when ForwardAuth validated X-Original-Url as trusted fronting-proxy URI metadata
 	BypassRewriteHeader           string // matched path/ACL-override evasion header name (x-original-url, x-rewrite-url, ...)
 	PoCVerifierType               string // pure-memory L4 PoC verifier class matched on a decoy probe (ssti_arithmetic, sqli_arithmetic, lfi_passwd_probe)
 	DeceptionTimingClass          string // optional endpoint-aware timing class (static_file, api_query, auth_hash, llm_inference)

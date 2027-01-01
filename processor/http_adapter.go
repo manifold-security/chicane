@@ -106,6 +106,10 @@ type HTTPRequestOptions struct {
 	WireHeaderFP                string
 	WireUAMismatch              string
 	RelaySessionKey             string
+	// TrustedOriginalURLMetadata marks requests whose X-Original-Url header was validated as
+	// trusted fronting-proxy URI metadata (e.g. ForwardAuth) so it is excluded from client
+	// bypass-rewrite evasion detection without removing the raw header.
+	TrustedOriginalURLMetadata bool
 	// ExpectUpstreamResponse should be set true by adapters that invoke EvaluateHTTPResponse /
 	// EvaluateHTTPResponseHeaders after forwarding upstream (e.g. standalone reverse proxy).
 	// Headers-only adapters such as ForwardAuth leave it false so static .map credit is not deferred.
@@ -204,6 +208,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		VerifiedClientIPSet:         opts.VerifiedClientIPSet,
 		HeaderOrderFingerprint:      opts.WireHeaderFP,
 		WireUAMismatch:              opts.WireUAMismatch,
+		TrustedOriginalURLMetadata:  opts.TrustedOriginalURLMetadata,
 		RelaySessionKey:             opts.RelaySessionKey,
 		EndOfStream:                 endOfStream,
 		RawMethod:                   cmp.Or(method, http.MethodGet),

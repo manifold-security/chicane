@@ -1269,6 +1269,12 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					return fmt.Errorf("%s decoys[%d].response_format must be \"json\" or \"graphql\", not null or empty", scope, i)
 				}
 			}
+			if k == "timing_class" {
+				trimmed := string(bytes.TrimSpace(rawVal))
+				if trimmed == "null" || trimmed == `""` {
+					return fmt.Errorf("%s decoys[%d].timing_class must be static_file, api_query, auth_hash, or llm_inference, not null or empty", scope, i)
+				}
+			}
 			if k == "param_probe" {
 				if err := validateParamProbeKeys(rawVal, fmt.Sprintf("%s decoys[%d].param_probe", scope, i)); err != nil {
 					return err
