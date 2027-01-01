@@ -363,6 +363,7 @@ func TestDecoyProposals(t *testing.T) {
 		assert.Contains(t, content, "/api/v2/internal/export", d.ID)
 	}
 	assert.Equal(t, 13, generated)
+	assert.NotContains(t, out, "://shop.example.com")
 	for _, bad := range []string{"coreplatform", "github.com", "persona_domain", "persona_db_host", "amazonaws"} {
 		assert.NotContains(t, out, bad)
 	}

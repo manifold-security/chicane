@@ -413,7 +413,9 @@ func (l *Learner) recordCookie(c seenCookie, client uint64, write bool) {
 			l.overflow = true
 			return
 		}
-		st = &cookieStat{name: strings.Clone(c.name), base: base, short: true}
+		// Clone so the stored name doesn't keep the whole header alive.
+		name := strings.Clone(c.name)
+		st = &cookieStat{name: name, base: cookieBase(name), short: true}
 		l.cookies[st.name] = st
 	}
 	if c.set {

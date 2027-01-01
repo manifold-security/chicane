@@ -47,15 +47,8 @@ func (s site) internal(name string) string {
 	return name + "." + strings.TrimPrefix(s.host, "www.")
 }
 
+// link is relative because the public scheme and port are unknown.
 func (s site) link() string { return s.labyrinth + "?page=1" }
-
-func (s site) absLink() string {
-	scheme := "https://"
-	if _, err := netip.ParseAddr(s.host); err == nil || !strings.Contains(s.host, ".") {
-		scheme = "http://"
-	}
-	return scheme + s.host + s.link()
-}
 
 func decoyFor(kind decoyKind, id string, paths []string, s site) decoyDoc {
 	d := decoyDoc{ID: id, Type: "text_template", Paths: paths, ContentType: ctText}
@@ -73,7 +66,7 @@ func decoyFor(kind decoyKind, id string, paths []string, s site) decoyDoc {
 			"APP_HOST=" + s.host + "\n" +
 			"SERVICE_API_KEY=svc_{{canary_token}}\n" +
 			"DATABASE_URL=postgres://app_ro:ro_{{canary_token_lower}}@" + s.internal("db") + ":5432/app\n" +
-			"INTERNAL_EXPORT_URL=" + s.absLink() + "\n"
+			"INTERNAL_EXPORT_PATH=" + s.link() + "\n"
 	case kindGit:
 		d.Body = "[core]\n" +
 			"    repositoryformatversion = 0\n" +
@@ -83,7 +76,7 @@ func decoyFor(kind decoyKind, id string, paths []string, s site) decoyDoc {
 			"    url = https://deploy:git_{{canary_token}}@" + s.internal("git") + "/platform/service.git\n" +
 			"    fetch = +refs/heads/*:refs/remotes/origin/*\n" +
 			"[deploy]\n" +
-			"    exportUrl = " + s.absLink() + "\n"
+			"    exportPath = " + s.link() + "\n"
 	case kindGitLog:
 		d.Body = "0000000000000000000000000000000000000000 {{persona_parent_sha}} Release Bot <release@" + s.internal("git") + "> {{persona_initial_unix}} +0000\tcommit (initial): add export job for " + s.link() + "\n" +
 			"{{persona_parent_sha}} {{persona_commit_sha}} Release Bot <release@" + s.internal("git") + "> {{persona_latest_unix}} +0000\tcommit: set deploy key git_{{canary_token}}\n"
@@ -99,7 +92,7 @@ func decoyFor(kind decoyKind, id string, paths []string, s site) decoyDoc {
 	case kindDump:
 		d.Body = "-- Database dump\n" +
 			"-- Source: " + s.internal("db") + "\n" +
-			"-- Remaining tables moved to " + s.absLink() + "\n\n" +
+			"-- Remaining tables moved to " + s.link() + "\n\n" +
 			"CREATE TABLE service_keys (id int, name varchar(64), secret varchar(128));\n" +
 			"INSERT INTO service_keys VALUES (1, 'export-worker', 'svc_{{canary_token}}');\n"
 	case kindLogin:
@@ -123,7 +116,7 @@ func decoyFor(kind decoyKind, id string, paths []string, s site) decoyDoc {
 			"  user: app_ro\n" +
 			"  password: ro_{{canary_token_lower}}\n" +
 			"services:\n" +
-			"  export_url: " + s.absLink() + "\n" +
+			"  export_path: " + s.link() + "\n" +
 			"  api_key: svc_{{canary_token}}\n"
 	case kindConfig:
 		return asJSON(obj{

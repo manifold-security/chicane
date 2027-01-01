@@ -856,7 +856,7 @@ func (p *Plan) Build(sel Selection) ([]byte, error) {
 	}
 	for i, d := range kept {
 		if d.Type == "text_template" && strings.Contains(d.Body, "APP_ENV=") {
-			kept[i].Body = strings.TrimRight(d.Body, "\n") + "\nINTERNAL_EXPORT_URL=" + b.site.absLink() + "\n"
+			kept[i].Body = strings.TrimRight(d.Body, "\n") + "\nINTERNAL_EXPORT_PATH=" + b.site.link() + "\n"
 			break
 		}
 	}
