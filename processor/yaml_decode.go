@@ -212,6 +212,7 @@ var (
 	allowedDeceptionTimingKeys = map[string]struct{}{
 		"min_ms":                     {},
 		"max_ms":                     {},
+		"endpoint_aware":             {},
 		"progressive":                {},
 		"base_ms":                    {},
 		"growth_ms":                  {},
@@ -381,6 +382,7 @@ var (
 		"observe_only":           {},
 		"read_only":              {},
 		"case_insensitive":       {},
+		"timing_class":           {},
 		"body":                   {},
 		"json":                   {},
 		"confirmation_prefix":    {},
@@ -1265,6 +1267,12 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				trimmed := string(bytes.TrimSpace(rawVal))
 				if trimmed == "null" || trimmed == `""` {
 					return fmt.Errorf("%s decoys[%d].response_format must be \"json\" or \"graphql\", not null or empty", scope, i)
+				}
+			}
+			if k == "timing_class" {
+				trimmed := string(bytes.TrimSpace(rawVal))
+				if trimmed == "null" || trimmed == `""` {
+					return fmt.Errorf("%s decoys[%d].timing_class must be static_file, api_query, auth_hash, or llm_inference, not null or empty", scope, i)
 				}
 			}
 			if k == "param_probe" {

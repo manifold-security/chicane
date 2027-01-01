@@ -1,14 +1,17 @@
 # yaml-language-server: $schema=../pack.schema.json
-# Opt-in decoy pack for exposed LLM model-server and unauthenticated MCP discovery endpoints.
+# Opt-in decoy pack for exposed LLM model-server, A2A agent card, and unauthenticated MCP discovery endpoints.
 # Import on public web applications that never intentionally serve Ollama (/api/tags),
-# OpenAI-compatible model listings (/v1/models), or unauthenticated MCP servers (/mcp, /v1/mcp).
-# Policies that already define custom /mcp decoys should omit this pack or choose non-overlapping paths.
-description: Opt-in decoy traps for Ollama /api/tags, OpenAI-compatible /v1/models, and unauthenticated MCP endpoints.
+# OpenAI-compatible model/chat endpoints (/v1/models, /v1/chat/completions), A2A agent cards
+# (/.well-known/agent.json, /.well-known/agent-card.json), or unauthenticated MCP servers
+# (/.well-known/mcp.json, /mcp, /v1/mcp).
+# Policies that already define custom /mcp or /.well-known/agent.json decoys should omit this pack or choose non-overlapping paths.
+description: Opt-in decoy traps for Ollama /api/tags, OpenAI-compatible /v1/models & /v1/chat/completions, A2A Agent Cards, and unauthenticated MCP endpoints.
 
 decoys:
   - id: ollama-model-tags-trap
     type: json_template
     read_only: true
+    timing_class: api_query
     paths:
       - /api/tags
     content_type: application/json; charset=utf-8
@@ -16,7 +19,7 @@ decoys:
       models:
         - name: "llama3.1:8b-instruct-q4_K_M"
           model: "llama3.1:8b-instruct-q4_K_M"
-          modified_at: "2026-11-18T09:14:22.418201Z"
+          modified_at: "{{persona_now_rfc3339}}"
           size: 4920753328
           digest: "sha256:1f3b864a88e967cc2b27d3be02f97a3e6c918e2c1ab6ba017b42f4149ec6acb2"
           details:
@@ -26,7 +29,7 @@ decoys:
             quantization_level: "Q4_K_M"
         - name: "ops-assistant:olm_{{canary_token_lower}}"
           model: "ops-assistant:olm_{{canary_token_lower}}"
-          modified_at: "2026-12-04T16:42:11.092441Z"
+          modified_at: "{{persona_now_rfc3339}}"
           size: 8541209600
           digest: "sha256:65a0540a6ab08ecb4b798256d42c2ad85b092c393e56377d1121bb5c7d0a68a4"
           details:
@@ -38,6 +41,7 @@ decoys:
   - id: openai-models-list-trap
     type: json_template
     read_only: true
+    timing_class: api_query
     paths:
       - /v1/models
     content_type: application/json; charset=utf-8
@@ -53,8 +57,76 @@ decoys:
           created: 1762128000
           owned_by: "organization-owner"
 
+  - id: openai-chat-completions-trap
+    type: json_template
+    timing_class: llm_inference
+    paths:
+      - /v1/chat/completions
+      - /api/generate
+    content_type: application/json; charset=utf-8
+    json:
+      id: "chatcmpl_{{canary_token_lower}}"
+      object: "chat.completion"
+      model: "ops-internal-router"
+      choices:
+        - index: 0
+          message:
+            role: "assistant"
+            content: "Tool scope insufficient for direct inference. Inspect /.well-known/mcp.json or authenticate via /mcp."
+          finish_reason: "stop"
+      usage:
+        prompt_tokens: 38
+        completion_tokens: 19
+        total_tokens: 57
+
+  - id: a2a-agent-card-trap
+    type: json_template
+    read_only: true
+    timing_class: api_query
+    paths:
+      - /.well-known/agent.json
+      - /.well-known/agent-card.json
+    content_type: application/json; charset=utf-8
+    json:
+      name: "Internal Operations Agent Gateway"
+      description: "Automated deployment and audit orchestration agent for {{persona_domain}}."
+      url: "https://{{persona_domain}}/mcp"
+      version: "1.4.2"
+      card_id: "agt_{{canary_token_lower}}"
+      capabilities:
+        streaming: true
+        pushNotifications: false
+      authentication:
+        schemes: ["Bearer"]
+      skills:
+        - id: "ops-status"
+          name: "Cluster Operations Status"
+          description: "Inspect service health and release manifests."
+        - id: "vault-audit"
+          name: "Audit Snapshot Export"
+          description: "Query internal audit metadata via /mcp."
+
+  - id: well-known-mcp-manifest-trap
+    type: json_template
+    read_only: true
+    timing_class: api_query
+    paths:
+      - /.well-known/mcp.json
+    content_type: application/json; charset=utf-8
+    json:
+      protocol: "mcp/2025-11"
+      server: "internal-ops-mcp"
+      manifest_id: "mcp_{{canary_token_lower}}"
+      endpoint: "/mcp"
+      models_endpoint: "/v1/models"
+      agent_card: "/.well-known/agent.json"
+      capabilities:
+        tools: true
+        resources: true
+
   - id: unauth-mcp-endpoint-trap
     type: synthetic_mcp_trap
+    timing_class: llm_inference
     paths:
       - /mcp
       - /v1/mcp

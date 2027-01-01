@@ -20,6 +20,8 @@ A new pack for a framework or industry you know is a good first pull request. It
 | `vite_dev_traps.yaml` | A Vite dev server: `/@vite/client`, `vite.config.js` and `.env.development`, with checksum-valid `{{canary_ghp}}`, `{{canary_npm}}` and `{{canary_stripe}}` tokens |
 | `exposed_backups_traps.yaml` | CSV, SQL and JSONL dumps (`bulk_export`), generated on request and never stored, and realistic `403` pages for `web.config` and `trace.axd` |
 | `jsonapi_rules_traps.yaml` | A JSON:API directory, a rules-runner manifest (`{{canary_slack}}`, `{{canary_sendgrid}}`) and a login trap that gives each session the same answer (`pin_uncommon_guess`) |
+| `model_server_decoys.yaml` | Ollama `/api/tags`, OpenAI `/v1/models` and `/v1/chat/completions`, A2A Agent Cards (`/.well-known/agent.json`), and MCP endpoints (`/.well-known/mcp.json`, `/mcp`) |
+| `poc_validation_sink.yaml` | Opt-in pure-memory SSTI, SQLi, and LFI arithmetic verifier endpoints (`poc_arithmetic_echo: true`) with canary steering |
 
 ## Rules for a good pack
 

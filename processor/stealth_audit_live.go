@@ -229,8 +229,9 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		resp liveProbeResp
 	}
 	var (
-		debugLeaks []string
-		liveDecoys []liveDecoyHit
+		debugLeaks   []string
+		liveDecoys   []liveDecoyHit
+		probedDecoys []liveDecoyHit
 	)
 	checkDebugHeaders := func(path string, hdrs http.Header) {
 		for _, k := range []string{"X-Defense-Action", "X-Defense-Actor-Class", "X-Decoy-Plugin", "X-Defense-Rule-Id"} {
@@ -254,6 +255,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 			return nil, fmt.Errorf("probe decoy %s: %w", dp, probeErr)
 		}
 		checkDebugHeaders(dp, pr.headers)
+		probedDecoys = append(probedDecoys, liveDecoyHit{path: dp, resp: pr})
 		if pr.statusCode >= 200 && pr.statusCode < 300 {
 			liveDecoys = append(liveDecoys, liveDecoyHit{path: dp, resp: pr})
 		}
@@ -387,7 +389,31 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		markSkipped("static_canary_across_sessions (no credential-bearing 2xx decoy responses observed)")
 	}
 
-	// Check 6: random unconfigured path must not return 200 OK (skipped on catch-all honeypots).
+	// Check 6: scan all fetched decoy responses (including deliberate non-2xx error gates) for Base64URL-decoded JWT tells or overt giveaway strings.
+	if len(probedDecoys) > 0 {
+		markEvaluated()
+		var liveTells []string
+		for _, d := range probedDecoys {
+			flatHdrs := make(map[string]string, len(d.resp.headers))
+			for k, vals := range d.resp.headers {
+				if len(vals) > 0 {
+					flatHdrs[strings.ToLower(k)] = strings.Join(vals, ", ")
+				}
+			}
+			for _, tell := range findHiddenDeceptionTells(d.resp.body, flatHdrs) {
+				liveTells = append(liveTells, fmt.Sprintf("%s (%s)", d.path, tell))
+			}
+		}
+		if len(liveTells) > 0 {
+			addFinding("live_hidden_deception_tell", StealthSeverityHigh,
+				"live decoy response exposes an overt deception tell in decoded JWT claims, response headers, or body",
+				liveTells)
+		}
+	} else {
+		markSkipped("live_hidden_deception_tell (no decoy responses fetched)")
+	}
+
+	// Check 7: random unconfigured path must not return 200 OK (skipped on catch-all honeypots).
 	if !opts.AllowCatchAll {
 		markEvaluated()
 		var rnd [6]byte

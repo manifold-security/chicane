@@ -505,6 +505,8 @@ func SanitizeSnapshot(snap processor.ClusterSnapshot) processor.ClusterSnapshot 
 		SyntheticFormEmailCount:    snap.SyntheticFormEmailCount,
 		HeaderOrderFingerprint:     SanitizePromptString(snap.HeaderOrderFingerprint, 64),
 		WireUAMismatch:             SanitizePromptString(snap.WireUAMismatch, 128),
+		BypassRewriteHeader:        SanitizePromptString(snap.BypassRewriteHeader, 64),
+		PoCVerifierType:            SanitizePromptString(snap.PoCVerifierType, 32),
 		PayloadClusterID:           SanitizePromptString(snap.PayloadClusterID, 64),
 		PayloadClusterRule:         SanitizePromptString(snap.PayloadClusterRule, 32),
 	}

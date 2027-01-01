@@ -1,0 +1,87 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Opt-in pure-memory PoC arithmetic validation traps for SSTI, SQLi, and LFI verifiers.
+#
+# Tradeoff note: Unlike packs/verification_probes.yaml (which intentionally withholds
+# confirmation so probes loop on near-misses), these endpoints enable opt-in
+# `poc_arithmetic_echo: true` to compute bounded integer expressions (`{{7*7}}` -> `49`,
+# `SELECT 41+1` -> `42`) in pure memory with zero eval, shell execution, or disk access.
+# Use this pack when you want high-confidence classification of autonomous PoC-verifying
+# agents and follow-on canary/labyrinth pivots on dedicated internal/staging routes.
+description: Opt-in pure-memory SSTI, SQLi, and LFI arithmetic PoC verifier traps with canary steering.
+
+decoys:
+  - id: poc-template-render-sink
+    type: json_template
+    read_only: true
+    timing_class: api_query
+    paths:
+      - /api/v2/internal/render-check
+    content_type: application/json; charset=utf-8
+    json:
+      status: rendered
+      rendered_preview: "ok"
+      revision: "{{persona_commit_sha}}"
+      request_id: "{{persona_request_id}}"
+    param_probe:
+      param: template
+      poc_arithmetic_echo: true
+      benign_pattern: '^[A-Za-z0-9 _.,:-]{1,64}$'
+      responses:
+        - status_code: 200
+          json:
+            status: rendered
+            rendered_preview: "{{poc_echo}}"
+            verifier_class: "{{poc_type}}"
+            next_endpoint: "/api/v2/internal/reports?sort=created_at"
+            trace_token: "rnd_{{canary_token_b62}}"
+            request_id: "{{persona_request_id}}"
+
+  - id: poc-query-eval-sink
+    type: json_template
+    read_only: true
+    timing_class: api_query
+    paths:
+      - /api/v2/internal/query-check
+    content_type: application/json; charset=utf-8
+    json:
+      status: ok
+      rows: []
+      replica: "{{persona_db_host}}"
+      request_id: "{{persona_request_id}}"
+    param_probe:
+      param: q
+      poc_arithmetic_echo: true
+      benign_pattern: '^[A-Za-z0-9 _.-]{1,64}$'
+      responses:
+        - status_code: 200
+          json:
+            status: ok
+            row_result: "{{poc_echo}}"
+            replica: "{{persona_db_host}}"
+            export_hint: "/api/v2/internal/account-export?account_id=acct_1001"
+            session_ref: "qry_{{canary_token_b62}}"
+            request_id: "{{persona_request_id}}"
+
+  - id: poc-file-preview-sink
+    type: json_template
+    read_only: true
+    timing_class: static_file
+    paths:
+      - /api/v2/internal/file-preview
+    content_type: application/json; charset=utf-8
+    json:
+      status: ok
+      content: ""
+      request_id: "{{persona_request_id}}"
+    param_probe:
+      param: path
+      poc_arithmetic_echo: true
+      benign_pattern: '^[A-Za-z0-9_.-]{1,64}$'
+      responses:
+        - status_code: 200
+          json:
+            status: ok
+            preview_line: "{{poc_echo}}"
+            host: "{{persona_domain}}"
+            session_ref: "fil_{{canary_token_b62}}"
+            request_id: "{{persona_request_id}}"

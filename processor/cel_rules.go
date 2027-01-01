@@ -42,12 +42,14 @@ const urlTooLong = "url_too_long"
 
 // CEL variables this stage looks up by name; the rest are declared once in getCELEnv.
 const (
-	celVarDecodedQuery = "decoded_query"
-	celVarBodyFields   = "body_fields"
-	celVarHeaders      = "headers"
-	celVarUserAgent    = "user_agent"
-	celVarContentType  = "content_type"
-	celVarSecFetchSite = "sec_fetch_site"
+	celVarDecodedQuery            = "decoded_query"
+	celVarBodyFields              = "body_fields"
+	celVarHeaders                 = "headers"
+	celVarUserAgent               = "user_agent"
+	celVarContentType             = "content_type"
+	celVarSecFetchSite            = "sec_fetch_site"
+	celVarBypassRewriteHeader     = "bypass_rewrite_header"
+	celVarBypassRewriteHeaderName = "bypass_rewrite_header_name"
 )
 
 // CELRuleAction defines the enforcement behavior when a declarative CEL rule matches a request.
@@ -154,6 +156,8 @@ var getCELEnv = sync.OnceValues(func() (*cel.Env, error) {
 		cel.Variable("synthetic_form_email", cel.BoolType),
 		cel.Variable("synthetic_form_email_count", cel.IntType),
 		cel.Variable("ua_family_count", cel.IntType),
+		cel.Variable("bypass_rewrite_header", cel.BoolType),
+		cel.Variable("bypass_rewrite_header_name", cel.StringType),
 		cel.Function("inCIDR",
 			cel.Overload("in_cidr_string_string",
 				[]*cel.Type{cel.StringType, cel.StringType},
@@ -443,7 +447,7 @@ func compileCELRules(specs []CELRuleSpec) ([]compiledCELRule, error) {
 				usesBodyFields = true
 			case "synthetic_form_email", "synthetic_form_email_count":
 				usesBodySignals = true
-			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite:
+			case celVarHeaders, celVarUserAgent, celVarContentType, celVarSecFetchSite, celVarBypassRewriteHeader, celVarBypassRewriteHeaderName:
 				headerVars = append(headerVars, refInfo.Name)
 			}
 		}
@@ -624,6 +628,8 @@ func (s *CELRuleStage) buildVarsWithBody(rc *RequestContext, bodyFields map[stri
 		"synthetic_form_email":          rc.SyntheticFormEmailFlagged,
 		"synthetic_form_email_count":    int64(rc.SyntheticFormEmailCount),
 		"ua_family_count":               int64(rc.UAFamilyCount),
+		"bypass_rewrite_header":         detectBypassRewriteHeaderWithOptions(rc.Headers, nil, rc.TrustedOriginalURLMetadata) != "",
+		"bypass_rewrite_header_name":    detectBypassRewriteHeaderWithOptions(rc.Headers, nil, rc.TrustedOriginalURLMetadata),
 	}
 }
 
@@ -653,16 +659,21 @@ func repeatedHeaderVars(rc *RequestContext, base map[string]any) []map[string]an
 		return nil
 	}
 
-	return []map[string]any{withHeaders(base, first), withHeaders(base, joined)}
+	return []map[string]any{
+		withHeaders(base, first, detectBypassRewriteHeaderWithOptions(first, nil, rc.TrustedOriginalURLMetadata)),
+		withHeaders(base, joined, detectBypassRewriteHeaderWithOptions(rc.Headers, rc.RepeatedHeaderLines, rc.TrustedOriginalURLMetadata)),
+	}
 }
 
 // withHeaders copies vars, reading every header variable from headers.
-func withHeaders(vars map[string]any, headers map[string]string) map[string]any {
+func withHeaders(vars map[string]any, headers map[string]string, bypassRewriteHdr string) map[string]any {
 	out := maps.Clone(vars)
 	out[celVarHeaders] = headers
 	out[celVarUserAgent] = headers["user-agent"]
 	out[celVarContentType] = headers["content-type"]
 	out[celVarSecFetchSite] = headers["sec-fetch-site"]
+	out[celVarBypassRewriteHeader] = bypassRewriteHdr != ""
+	out[celVarBypassRewriteHeaderName] = bypassRewriteHdr
 
 	return out
 }

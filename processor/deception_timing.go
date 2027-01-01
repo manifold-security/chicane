@@ -8,6 +8,7 @@ import (
 	"math"
 	"math/rand/v2"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -18,6 +19,9 @@ const (
 	// per-message messageTimeout is not carried on the bidi stream context and failure_mode_allow
 	// would fail open if pacing pushed a decision past an operator-configured timeout.
 	maxDeceptionDelayMs = 250
+	// maxEndpointAwareDelayMs bounds endpoint-class realistic latency jitter (static_file / api_query /
+	// auth_hash / llm_inference) in standalone HTTP proxy mode.
+	maxEndpointAwareDelayMs = 1000
 	// maxProgressiveDelayMs caps opt-in logarithmic progressive tarpit waits at 23s — intentionally
 	// below the ~24s–30s client timeout at which autonomous agents abandon slow HTTP requests.
 	maxProgressiveDelayMs            = 23000
@@ -41,14 +45,23 @@ const (
 	dripWriteHeadroom        = 250 * time.Millisecond
 )
 
+const (
+	timingClassStaticFile   = "static_file"
+	timingClassAPIQuery     = "api_query"
+	timingClassAuthHash     = "auth_hash"
+	timingClassLLMInference = "llm_inference"
+)
+
 // DeceptionTimingConfig configures optional bounded response-latency jitter (and opt-in
-// logarithmic depth-scaled progressive tarpitting) applied exclusively to synthetic deception
-// responses (canary decoys, near_miss_gate, paginated labyrinth, CEL action:decoy, 404 labyrinth
-// decoys, decoy vhosts, and shadow responses). Benign traffic, KYA-verified callers, CORS
-// preflights, Envoy ext_proc gRPC calls, and real upstream responses incur 0ms overhead.
+// endpoint-aware latency profiles or logarithmic depth-scaled progressive tarpitting) applied
+// exclusively to synthetic deception responses (canary decoys, near_miss_gate, paginated labyrinth,
+// CEL action:decoy, 404 labyrinth decoys, decoy vhosts, and shadow responses). Benign traffic,
+// KYA-verified callers, CORS preflights, Envoy ext_proc gRPC calls, and real upstream responses
+// incur 0ms overhead.
 type DeceptionTimingConfig struct {
 	MinMs                   int     `json:"min_ms"`
 	MaxMs                   int     `json:"max_ms"`
+	EndpointAware           bool    `json:"endpoint_aware,omitempty"`
 	Progressive             bool    `json:"progressive,omitempty"`
 	BaseMs                  int     `json:"base_ms,omitempty"`
 	GrowthMs                int     `json:"growth_ms,omitempty"`
@@ -56,6 +69,61 @@ type DeceptionTimingConfig struct {
 	FloorMs                 int     `json:"floor_ms,omitempty"`
 	JitterFraction          float64 `json:"jitter_fraction,omitempty"`
 	MaxConcurrentPerSession int     `json:"max_concurrent_per_session,omitempty"`
+}
+
+func isValidTimingClass(class string) bool {
+	switch class {
+	case "", timingClassStaticFile, timingClassAPIQuery, timingClassAuthHash, timingClassLLMInference:
+		return true
+	default:
+		return false
+	}
+}
+
+func resolveDecoyTimingClass(d DecoySpec, path string) string {
+	if d.TimingClass != "" {
+		return d.TimingClass
+	}
+	return inferDecoyTimingClass(d.Type, path)
+}
+
+func inferDecoyTimingClass(decoyType, path string) string {
+	low := strings.ToLower(strings.TrimSpace(path))
+	switch decoyType {
+	case "synthetic_auth_trap":
+		return timingClassAuthHash
+	case "synthetic_mcp_trap":
+		return timingClassLLMInference
+	}
+	if strings.Contains(low, "/auth/") || strings.Contains(low, "/login") ||
+		strings.Contains(low, "/token") || strings.Contains(low, "/elevate") ||
+		strings.HasSuffix(low, "wp-login.php") {
+		return timingClassAuthHash
+	}
+	if low == "/mcp" || low == "/v1/mcp" ||
+		strings.Contains(low, "/chat/completions") || strings.Contains(low, "/api/generate") {
+		return timingClassLLMInference
+	}
+	if strings.HasPrefix(low, "/.env") || strings.HasPrefix(low, "/.git/") ||
+		strings.HasPrefix(low, "/.aws/") || strings.HasPrefix(low, "/.kube/") ||
+		strings.HasPrefix(low, "/.ssh/") || strings.HasSuffix(low, ".map") ||
+		strings.HasSuffix(low, ".config") || strings.Contains(low, "appsettings") {
+		return timingClassStaticFile
+	}
+	return timingClassAPIQuery
+}
+
+func endpointAwareDelayBounds(class string) (loMs, hiMs int) {
+	switch class {
+	case timingClassStaticFile:
+		return 18, 65
+	case timingClassAuthHash:
+		return 220, 460
+	case timingClassLLMInference:
+		return 450, 950
+	default:
+		return 95, 240
+	}
 }
 
 func (c DeceptionTimingConfig) effectiveProgressiveCapMs() int {
@@ -89,6 +157,18 @@ func (s *Server) nextProgressiveDepth(sessionHash string) int {
 		return depth, true
 	})
 	return depth
+}
+
+func (s *Server) timingClassForRequest(rc *RequestContext) string {
+	if rc.DeceptionTimingClass != "" {
+		return rc.DeceptionTimingClass
+	}
+	if s != nil && s.decoyTimingClassByPath != nil {
+		if cls, ok := s.decoyTimingClassByPath[rc.Path]; ok && cls != "" {
+			return cls
+		}
+	}
+	return inferDecoyTimingClass("", rc.Path)
 }
 
 func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Duration {
@@ -126,10 +206,30 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 			// Apply upward jitter above the floor so floored replies also vary rather than emitting a flat tell.
 			jitteredMs = min(float64(capMs), float64(cfg.FloorMs)*(1.0+jitter*u))
 		}
+		if cfg.EndpointAware {
+			classLo, _ := endpointAwareDelayBounds(s.timingClassForRequest(rc))
+			classFloor := min(float64(capMs), float64(classLo)*(1.0+jitter*u))
+			if jitteredMs < classFloor {
+				jitteredMs = classFloor
+			}
+		}
 		if jitteredMs <= 0 {
 			return 0
 		}
 		return time.Duration(jitteredMs) * time.Millisecond
+	}
+	if cfg.EndpointAware && maxCapMs > 0 {
+		loMs, hiMs := endpointAwareDelayBounds(s.timingClassForRequest(rc))
+		lo := min(max(loMs, 0), maxCapMs)
+		hi := max(min(hiMs, maxCapMs), lo)
+		if hi <= 0 {
+			return 0
+		}
+		ms := lo
+		if span := hi - lo; span > 0 {
+			ms = lo + rand.IntN(span+1) //nolint:gosec // G404: non-cryptographic response pacing jitter
+		}
+		return time.Duration(ms) * time.Millisecond
 	}
 	if cfg.MaxMs <= 0 || maxCapMs <= 0 {
 		return 0

@@ -66,6 +66,7 @@ var (
 	evFetchMetadataConflict     = []string{"fetch_metadata_conflict"}
 	evHeadlessClientHints       = []string{"headless_client_hints"}
 	evWireUAMismatch            = []string{"wire_http1_ua_mismatch"}
+	evBypassRewriteHeader       = []string{"bypass_rewrite_header"}
 	evSpoofedAIUA               = []string{"declared_ai_crawler_ua", "spoofed_ai_ua"}
 	evInsufficient              = []string{"insufficient_session_history"}
 
@@ -342,22 +343,25 @@ func (st *SessionTelemetry) recordSamplePath(entry string) {
 // headerAnomalies captures deterministic L7 header consistency contradictions and correlated
 // medium-confidence behavioral anomalies without relying on external threat feeds.
 type headerAnomalies struct {
-	identityConflict bool
-	fetchConflict    bool
-	headlessCH       bool
-	tlsNameMismatch  bool
-	severalSigns     bool
-	wireUAMismatch   bool
+	identityConflict    bool
+	fetchConflict       bool
+	headlessCH          bool
+	tlsNameMismatch     bool
+	severalSigns        bool
+	wireUAMismatch      bool
+	bypassRewriteHeader bool
 }
 
 func (a headerAnomalies) any() bool {
-	return a.identityConflict || a.fetchConflict || a.headlessCH || a.tlsNameMismatch || a.severalSigns || a.wireUAMismatch
+	return a.identityConflict || a.fetchConflict || a.headlessCH || a.tlsNameMismatch || a.severalSigns || a.wireUAMismatch || a.bypassRewriteHeader
 }
 
 func (a headerAnomalies) evidence() []string {
 	switch {
 	case a.headlessCH:
 		return evHeadlessClientHints
+	case a.bypassRewriteHeader:
+		return evBypassRewriteHeader
 	case a.tlsNameMismatch:
 		return evTLSNameMismatch
 	case a.severalSigns:
@@ -373,12 +377,62 @@ func (a headerAnomalies) evidence() []string {
 	}
 }
 
+var bypassRewriteHeaderNames = [...]string{
+	"x-original-url",
+	"x-rewrite-url",
+	"x-override-url",
+	"x-custom-ip-authorization",
+}
+
+// detectBypassRewriteHeader reports the first non-empty HTTP ACL/path-override evasion header
+// present in hdrs. Standard browsers never emit these headers; offensive scanners and autonomous
+// agents send them to probe reverse-proxy ACL bypasses.
+func detectBypassRewriteHeader(hdrs map[string]string) string {
+	return detectBypassRewriteHeaderWithOptions(hdrs, nil, false)
+}
+
+// detectBypassRewriteHeaderWithOptions inspects hdrs (and any visible repeated field lines) for
+// client-supplied ACL/path-override headers, excluding x-original-url when validated as trusted
+// ForwardAuth proxy metadata.
+func detectBypassRewriteHeaderWithOptions(hdrs map[string]string, repeated map[string][]string, skipOriginalURL bool) string {
+	if len(hdrs) == 0 {
+		return ""
+	}
+	for _, name := range bypassRewriteHeaderNames {
+		if skipOriginalURL && name == "x-original-url" {
+			continue
+		}
+		val, present := hdrs[name]
+		if !present {
+			continue
+		}
+		if strings.TrimSpace(val) != "" {
+			return name
+		}
+		if lines := repeated[name]; len(lines) > 0 && val == lines[len(lines)-1] {
+			for _, ln := range lines {
+				if strings.TrimSpace(ln) != "" {
+					return name
+				}
+			}
+		}
+	}
+	return ""
+}
+
 // detectHeaderAnomalies checks for unambiguous contradictions between User-Agent, Client Hints
 // (Sec-CH-UA / Sec-CH-UA-Platform), and Fetch Metadata (Sec-Fetch-Mode / Dest / User).
 func detectHeaderAnomalies(hdrs map[string]string, ua string) headerAnomalies {
+	return detectHeaderAnomaliesWithOptions(hdrs, ua, nil, false)
+}
+
+func detectHeaderAnomaliesWithOptions(hdrs map[string]string, ua string, repeated map[string][]string, skipOriginalURL bool) headerAnomalies {
 	var out headerAnomalies
 	if len(hdrs) == 0 {
 		return out
+	}
+	if detectBypassRewriteHeaderWithOptions(hdrs, repeated, skipOriginalURL) != "" {
+		out.bypassRewriteHeader = true
 	}
 
 	uaLow := strings.ToLower(strings.TrimSpace(ua))

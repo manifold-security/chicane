@@ -211,7 +211,7 @@ func AuditPolicyCoverage(pol *PolicySubset) CoverageReport {
 		TotalDecoys:        len(pol.Decoys),
 		ProtectedWrites:    len(pol.Routing.ProtectedWrites),
 		TotalPhases:        len(phaseOrder),
-		DeceptionTiming:    pol.DeceptionTiming.MaxMs > 0,
+		DeceptionTiming:    pol.DeceptionTiming.MaxMs > 0 || pol.DeceptionTiming.Progressive || pol.DeceptionTiming.EndpointAware,
 		EntityGraphEnabled: pol.EntityGraph.Enabled,
 		Phases:             make([]CoveragePhaseStatus, 0, len(phaseOrder)),
 		TrapClasses:        auditTrapClasses(pol.Decoys),

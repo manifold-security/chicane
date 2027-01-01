@@ -632,6 +632,9 @@ func (p *PolicySubset) Validate() error {
 		if strings.TrimSpace(d.ID) == "" {
 			return fmt.Errorf("decoys[%d].id is required", i)
 		}
+		if !isValidTimingClass(d.TimingClass) {
+			return fmt.Errorf("decoys[%d] (%q) timing_class %q must be static_file, api_query, auth_hash, or llm_inference", i, d.ID, d.TimingClass)
+		}
 		if _, dup := seenDecoyIDs[d.ID]; dup {
 			return fmt.Errorf("decoys[%d] duplicate decoy id %q", i, d.ID)
 		}

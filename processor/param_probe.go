@@ -23,9 +23,31 @@ const (
 
 var (
 	reParamProbeName = regexp.MustCompile(`^[A-Za-z0-9_-]{1,64}$`)
+	// Pure-memory bounded arithmetic matchers (1..5 decimal digits only; zero eval/exec/filesystem I/O).
+	// Matched opener/closer pairs prevent malformed mixed-delimiter payloads from being classified as SSTI.
+	rePoCSSTIMatchers = [...]*regexp.Regexp{
+		regexp.MustCompile(`\{\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}\}`),
+		regexp.MustCompile(`\$\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}`),
+		regexp.MustCompile(`<%=\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*%>`),
+		regexp.MustCompile(`#\{\s*(\d{1,5})\s*([*+-])\s*(\d{1,5})\s*\}`),
+	}
+	// Require a non-decimal, non-operator expression boundary after the right operand so floats (41+1.5)
+	// and chained 3-operand expressions (1+2+3) are not misclassified as 2-operand integer verifiers.
+	rePoCSQLiArithmetic = regexp.MustCompile(`(?i)\bselect\s+(\d{1,5})\s*([*+-])\s*(\d{1,5})(?:\s*(?:$|[^0-9A-Za-z_.+\-*/]))`)
+	rePoCLFIPasswd      = regexp.MustCompile(`(?i)(?:^|[^A-Za-z0-9_-])/etc/passwd(?:$|[^A-Za-z0-9_.-])`)
 
-	allowedParamProbeKeys         = map[string]struct{}{"param": {}, "benign_pattern": {}, "responses": {}}
+	pocEchoPlaceholder = []byte("{{poc_echo}}")
+	pocTypePlaceholder = []byte("{{poc_type}}")
+
+	allowedParamProbeKeys         = map[string]struct{}{"param": {}, "benign_pattern": {}, "responses": {}, "poc_arithmetic_echo": {}}
 	allowedParamProbeResponseKeys = map[string]struct{}{"status_code": {}, "json": {}}
+)
+
+const (
+	pocVerifierSSTIArithmetic = "ssti_arithmetic"
+	pocVerifierSQLiArithmetic = "sqli_arithmetic"
+	pocVerifierLFIPasswd      = "lfi_passwd_probe"
+	syntheticPasswdLine       = "root:x:0:0:root:/root:/bin/bash"
 )
 
 // ParamProbeConfig makes a json_template decoy react to one query parameter, so an agent that
@@ -34,11 +56,15 @@ var (
 //	?sort=created_at   -> the decoy's normal `json`
 //	?sort=created_at'  -> one of `responses` (same value, same answer)
 //
-// The value is only matched and hashed. It is never executed, fetched, or echoed back.
+// By default the value is only matched and hashed; it is never executed, fetched, or echoed back.
+// When opt-in `poc_arithmetic_echo: true` is set, bounded pure-memory integer arithmetic verifiers
+// (`{{7*7}}`, `SELECT 41+1`) and `/etc/passwd` probes substitute `{{poc_echo}}` / `{{poc_type}}`
+// placeholders in the response JSON without executing any code or reading disk.
 type ParamProbeConfig struct {
-	Param         string               `json:"param"`
-	BenignPattern string               `json:"benign_pattern,omitempty"` // RE2 full match; empty treats every value as a probe
-	Responses     []ParamProbeResponse `json:"responses"`
+	Param             string               `json:"param"`
+	BenignPattern     string               `json:"benign_pattern,omitempty"` // RE2 full match; empty treats every value as a probe
+	PoCArithmeticEcho bool                 `json:"poc_arithmetic_echo,omitempty"`
+	Responses         []ParamProbeResponse `json:"responses"`
 }
 
 // ParamProbeResponse is one answer to a probing value. StatusCode defaults to 200.
@@ -50,12 +76,15 @@ type ParamProbeResponse struct {
 type paramProbeAnswer struct {
 	statusCode int
 	body       []byte
+	pocType    string
+	pocEcho    string
 }
 
 type paramProbe struct {
-	param   string
-	benign  *regexp.Regexp
-	answers []paramProbeAnswer
+	param             string
+	benign            *regexp.Regexp
+	pocArithmeticEcho bool
+	answers           []paramProbeAnswer
 }
 
 func compileParamProbe(cfg *ParamProbeConfig) (paramProbe, error) {
@@ -69,7 +98,11 @@ func compileParamProbe(cfg *ParamProbeConfig) (paramProbe, error) {
 		return paramProbe{}, fmt.Errorf("responses must list 1..%d entries", maxParamProbeResponses)
 	}
 
-	out := paramProbe{param: cfg.Param, answers: make([]paramProbeAnswer, 0, len(cfg.Responses))}
+	out := paramProbe{
+		param:             cfg.Param,
+		pocArithmeticEcho: cfg.PoCArithmeticEcho,
+		answers:           make([]paramProbeAnswer, 0, len(cfg.Responses)),
+	}
 	if cfg.BenignPattern != "" {
 		re, err := regexp.Compile(cfg.BenignPattern)
 		if err != nil {
@@ -171,6 +204,104 @@ func (p paramProbe) isBenign(value string) bool {
 	return span != nil && span[0] == 0 && span[1] == len(value)
 }
 
+// evaluatePoCProbe inspects a decoded probe value for bounded integer-arithmetic SSTI/SQLi
+// verifiers and `/etc/passwd` LFI probes in pure memory (zero eval, shell, or filesystem access).
+func evaluatePoCProbe(rawValue string) (pocType string, echo string, ok bool) {
+	if rawValue == "" {
+		return "", "", false
+	}
+	check := func(candidate string) (string, string, bool) {
+		if len(candidate) > 2048 {
+			return "", "", false
+		}
+		for _, re := range rePoCSSTIMatchers {
+			if m := re.FindStringSubmatch(candidate); len(m) == 4 {
+				if res, valid := evalBoundedArithmetic(m[1], m[2], m[3]); valid {
+					return pocVerifierSSTIArithmetic, strconv.FormatInt(res, 10), true
+				}
+			}
+		}
+		if m := rePoCSQLiArithmetic.FindStringSubmatch(candidate); len(m) == 4 {
+			if res, valid := evalBoundedArithmetic(m[1], m[2], m[3]); valid {
+				return pocVerifierSQLiArithmetic, strconv.FormatInt(res, 10), true
+			}
+		}
+		if rePoCLFIPasswd.MatchString(candidate) {
+			return pocVerifierLFIPasswd, syntheticPasswdLine, true
+		}
+		return "", "", false
+	}
+	if pocType, echo, ok = check(rawValue); ok {
+		return pocType, echo, true
+	}
+	// Handle one additional layer of percent-encoding (e.g. double-encoded probes) without
+	// rewriting literal '+' operators into spaces.
+	if len(rawValue) <= 6144 && strings.ContainsRune(rawValue, '%') {
+		pctDecoded := percentUnescapeKeepPlus(rawValue, 2048)
+		if pctDecoded != rawValue {
+			return check(pctDecoded)
+		}
+	}
+	return "", "", false
+}
+
+func percentUnescapeKeepPlus(s string, maxOut int) string {
+	var b strings.Builder
+	b.Grow(min(len(s), maxOut))
+	for i := 0; i < len(s) && b.Len() < maxOut; i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			if hi, ok1 := fromHexNibble(s[i+1]); ok1 {
+				if lo, ok2 := fromHexNibble(s[i+2]); ok2 {
+					b.WriteByte((hi << 4) | lo)
+					i += 2
+					continue
+				}
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
+}
+
+func fromHexNibble(c byte) (byte, bool) {
+	switch {
+	case c >= '0' && c <= '9':
+		return c - '0', true
+	case c >= 'a' && c <= 'f':
+		return c - 'a' + 10, true
+	case c >= 'A' && c <= 'F':
+		return c - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+func evalBoundedArithmetic(aStr, op, bStr string) (int64, bool) {
+	a, errA := strconv.ParseInt(aStr, 10, 64)
+	b, errB := strconv.ParseInt(bStr, 10, 64)
+	if errA != nil || errB != nil {
+		return 0, false
+	}
+	switch op {
+	case "*":
+		return a * b, true
+	case "+":
+		return a + b, true
+	case "-":
+		return a - b, true
+	default:
+		return 0, false
+	}
+}
+
+func jsonStringInner(val string) []byte {
+	enc, err := json.Marshal(val)
+	if err != nil || len(enc) < 2 {
+		return nil
+	}
+	return enc[1 : len(enc)-1]
+}
+
 // answerParamProbe picks the answer for a probing value, or reports false when the decoy has no
 // probe, the parameter is absent, or its value is benign. The pick is an HMAC of the value, so a
 // retry reproduces while a new payload may look like progress.
@@ -180,16 +311,47 @@ func (s *Server) answerParamProbe(decoyIdx int, rawPath string) (paramProbeAnswe
 		return paramProbeAnswer{}, false
 	}
 	value := firstQueryValue(rawPath, probe.param)
-	if value == "" || probe.isBenign(value) {
+	if value == "" {
+		return paramProbeAnswer{}, false
+	}
+	var (
+		pocType    string
+		pocEcho    string
+		pocMatched bool
+	)
+	if probe.pocArithmeticEcho {
+		pocType, pocEcho, pocMatched = evaluatePoCProbe(value)
+	}
+	if !pocMatched && probe.isBenign(value) {
 		return paramProbeAnswer{}, false
 	}
 
 	tag := s.hmacTag(paramProbeHMACDomain, probe.param+"|"+value)
 	n, err := strconv.ParseUint(tag[:paramProbePickHexLen], 16, 64)
-	if err != nil {
-		return probe.answers[0], true
+	picked := probe.answers[0]
+	if err == nil {
+		picked = probe.answers[n%uint64(len(probe.answers))]
 	}
-	return probe.answers[n%uint64(len(probe.answers))], true
+	if probe.pocArithmeticEcho {
+		if pocMatched {
+			picked.pocType = pocType
+			picked.pocEcho = pocEcho
+		}
+		if bytes.Contains(picked.body, pocEchoPlaceholder) || bytes.Contains(picked.body, pocTypePlaceholder) {
+			echoVal := picked.pocEcho
+			typeVal := picked.pocType
+			if echoVal == "" {
+				echoVal = "ok"
+			}
+			if typeVal == "" {
+				typeVal = "generic_probe"
+			}
+			body := bytes.ReplaceAll(picked.body, pocEchoPlaceholder, jsonStringInner(echoVal))
+			body = bytes.ReplaceAll(body, pocTypePlaceholder, jsonStringInner(typeVal))
+			picked.body = body
+		}
+	}
+	return picked, true
 }
 
 // firstQueryValue decodes tolerantly: url.ParseQuery drops pairs with broken escapes or

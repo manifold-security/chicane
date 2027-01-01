@@ -2,6 +2,7 @@ package processor
 
 import (
 	"context"
+	"encoding/base64"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +14,7 @@ import (
 )
 
 func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
-	t.Run("clean proxy passes all 6 checks with custom session cookie", func(t *testing.T) {
+	t.Run("clean proxy passes all 7 checks with custom session cookie", func(t *testing.T) {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Server", "nginx")
 			switch r.URL.Path {
@@ -43,8 +44,8 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 			Client:            srv.Client(),
 		})
 		require.NoError(t, err)
-		assert.Equal(t, 6, rep.TotalChecks)
-		assert.Equal(t, 6, rep.PassedChecks)
+		assert.Equal(t, 7, rep.TotalChecks)
+		assert.Equal(t, 7, rep.PassedChecks)
 		assert.Equal(t, 0, rep.HighCount)
 		assert.Equal(t, 0, rep.MediumCount)
 		assert.True(t, rep.PassesThreshold("low"))
@@ -67,7 +68,9 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 				w.Header().Set("Server", "Go-http-server")
 				w.Header().Set("X-Defense-Action", "shadow_fake_win")
 				w.WriteHeader(http.StatusOK)
-				_, _ = w.Write([]byte("REQ_SEQ=" + string(rune('0'+tick)) + "\nAPI_KEY=static-hardcoded-value-12345\n"))
+				badJWT := base64.RawURLEncoding.EncodeToString([]byte(`{"alg":"HS256"}`)) + "." +
+					base64.RawURLEncoding.EncodeToString([]byte(`{"sub":"admin_canary_user"}`)) + ".sig123456"
+				_, _ = w.Write([]byte("REQ_SEQ=" + string(rune('0'+tick)) + "\nAPI_KEY=static-hardcoded-value-12345\nTOKEN=" + badJWT + "\n"))
 			case strings.HasPrefix(r.URL.Path, "/_nonexistent_probe_"):
 				w.WriteHeader(http.StatusOK)
 				_, _ = w.Write([]byte("catch-all 200"))
@@ -85,9 +88,9 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 			Client:        srv.Client(),
 		})
 		require.NoError(t, err)
-		assert.Equal(t, 6, rep.TotalChecks)
+		assert.Equal(t, 7, rep.TotalChecks)
 		assert.Equal(t, 0, rep.PassedChecks)
-		assert.GreaterOrEqual(t, rep.HighCount, 4)
+		assert.GreaterOrEqual(t, rep.HighCount, 5)
 		assert.GreaterOrEqual(t, rep.MediumCount, 2)
 		assert.False(t, rep.PassesThreshold("high"))
 
@@ -100,6 +103,7 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 		assert.Contains(t, checks, "server_header_mismatch")
 		assert.Contains(t, checks, "timing_side_channel")
 		assert.Contains(t, checks, "static_canary_across_sessions")
+		assert.Contains(t, checks, "live_hidden_deception_tell")
 		assert.Contains(t, checks, "nonsense_path_200_live")
 	})
 
@@ -132,9 +136,10 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 			Client:     srv404.Client(),
 		})
 		require.NoError(t, err)
-		// Only admin, debug_headers, and nonsense_path_200_live ran; parity, timing, and rotation were skipped.
-		assert.Equal(t, 3, rep.TotalChecks)
-		assert.Equal(t, 3, rep.PassedChecks)
+		// Admin, debug_headers, live_hidden_deception_tell (scans fetched non-2xx responses too),
+		// and nonsense_path_200_live ran; parity, timing, and rotation were skipped.
+		assert.Equal(t, 4, rep.TotalChecks)
+		assert.Equal(t, 4, rep.PassedChecks)
 		assert.Len(t, rep.SkippedSurfaces, 3)
 	})
 

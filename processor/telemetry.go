@@ -650,6 +650,12 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	if rc.WireUAMismatch != "" {
 		attrs = append(attrs, slog.String("http.ua_mismatch", rc.WireUAMismatch))
 	}
+	if rc.BypassRewriteHeader != "" {
+		attrs = append(attrs, slog.String("http.bypass_rewrite_header", rc.BypassRewriteHeader))
+	}
+	if rc.PoCVerifierType != "" {
+		attrs = append(attrs, slog.String("defense.poc_verifier_type", rc.PoCVerifierType))
+	}
 	if rc.PayloadClusterID != "" {
 		attrs = append(attrs,
 			slog.String("defense.payload_cluster_id", rc.PayloadClusterID),
