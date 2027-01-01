@@ -21,7 +21,9 @@ primary_region = "iad"
 [processes]
   # Dedicated relay listener returns immediately to stay inside the 800ms Edge fail-open budget
   # (enable --progressive-tarpit on direct proxy/honeypot listeners, not short-timeout Edge relays).
-  app = "honeypot --domain your-app.vercel.app --persona saas --listen 127.0.0.1:8080 --admin 127.0.0.1:9090 --relay-addr 0.0.0.0:8443 --mode shadow"
+  # fly-local-6pn is this machine's private network address. `fly proxy 9090:9090` connects to it,
+  # so a loopback admin port would refuse the connection. It is never public.
+  app = "honeypot --domain your-app.vercel.app --persona saas --listen 127.0.0.1:8080 --admin fly-local-6pn:9090 --relay-addr 0.0.0.0:8443 --mode shadow"
 
 [http_service]
   internal_port = 8443

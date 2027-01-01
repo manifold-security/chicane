@@ -7,6 +7,7 @@
 
 import assert from "node:assert/strict";
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { readFile } from "node:fs/promises";
 import http from "node:http";
 import { after, before, describe, test } from "node:test";
 
@@ -315,5 +316,27 @@ describe("Chicane PaaS relay templates (Vercel, Express, Cloudflare)", () => {
     );
     assert.equal(missResp.status, 404);
     assert.equal(await missResp.text(), "origin-404");
+
+    // Search crawlers get the origin's own 404, on reserved paths too, so decoys are never indexed
+    const beforeCrawler = capturedPayloads.length;
+    for (const crawlerEnv of [env, { ...env, CHICANE_RESERVED_PREFIXES: "/.env" }]) {
+      const crawlerResp = await cfWorker.fetch(
+        new Request(`${originUrl}/.env`, {
+          headers: {
+            "cf-connecting-ip": "66.249.66.1",
+            "user-agent": "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)",
+          },
+        }),
+        crawlerEnv,
+      );
+      assert.equal(crawlerResp.status, 404);
+      assert.equal(await crawlerResp.text(), "origin-404");
+    }
+    assert.equal(capturedPayloads.length, beforeCrawler);
+  });
+
+  test("fly.toml binds the admin port to the private network address that fly proxy connects to", async () => {
+    const flyConfig = await readFile(new URL("./fly.toml", import.meta.url), "utf8");
+    assert.match(flyConfig, / --admin fly-local-6pn:9090 /);
   });
 });

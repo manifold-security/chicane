@@ -642,30 +642,51 @@ func decodeBase64URLJSONObject(seg string) (map[string]any, bool) {
 	return obj, true
 }
 
-func findTellInJSONValue(v any) string {
-	switch cur := v.(type) {
-	case string:
-		if m := stealthJWTTellRe.FindStringSubmatch(cur); len(m) >= 2 {
-			return strings.ToLower(m[1])
-		}
-	case map[string]any:
-		keys := make([]string, 0, len(cur))
-		for k := range cur {
-			keys = append(keys, k)
-		}
-		slices.Sort(keys)
-		for _, k := range keys {
-			if m := stealthJWTTellRe.FindStringSubmatch(k); len(m) >= 2 {
+const (
+	maxJWTClaimWalkDepth = 32
+	maxJWTClaimWalkNodes = 1024
+)
+
+// findTellInJSONValue iteratively scans decoded JSON keys and string values with strict
+// depth and node bounds so deeply nested JWT claims cannot cause unbounded stack growth.
+func findTellInJSONValue(root any) string {
+	type frame struct {
+		val   any
+		depth int
+	}
+	stack := []frame{{val: root, depth: 0}}
+	visited := 0
+	for len(stack) > 0 && visited < maxJWTClaimWalkNodes {
+		cur := stack[len(stack)-1]
+		stack = stack[:len(stack)-1]
+		visited++
+		switch v := cur.val.(type) {
+		case string:
+			if m := stealthJWTTellRe.FindStringSubmatch(v); len(m) >= 2 {
 				return strings.ToLower(m[1])
 			}
-			if hit := findTellInJSONValue(cur[k]); hit != "" {
-				return hit
+		case map[string]any:
+			keys := make([]string, 0, len(v))
+			for k := range v {
+				keys = append(keys, k)
 			}
-		}
-	case []any:
-		for _, item := range cur {
-			if hit := findTellInJSONValue(item); hit != "" {
-				return hit
+			slices.Sort(keys)
+			for _, k := range keys {
+				if m := stealthJWTTellRe.FindStringSubmatch(k); len(m) >= 2 {
+					return strings.ToLower(m[1])
+				}
+			}
+			if cur.depth < maxJWTClaimWalkDepth {
+				// Push in reverse sorted order so LIFO traversal checks keys deterministically.
+				for _, k := range slices.Backward(keys) {
+					stack = append(stack, frame{val: v[k], depth: cur.depth + 1})
+				}
+			}
+		case []any:
+			if cur.depth < maxJWTClaimWalkDepth {
+				for _, elem := range slices.Backward(v) {
+					stack = append(stack, frame{val: elem, depth: cur.depth + 1})
+				}
 			}
 		}
 	}

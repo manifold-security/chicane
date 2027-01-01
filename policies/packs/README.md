@@ -1,6 +1,6 @@
-# Community Decoy Packs
+# Community decoy packs
 
-Every file in `policies/packs/` is a self-contained, declarative YAML pack that any Chicane site policy can import with one line:
+Each file in `policies/packs/` is a self-contained YAML pack. Any Chicane site policy can import one with a single line:
 
 ```yaml
 imports:
@@ -8,30 +8,30 @@ imports:
   - packs/kubernetes_ops_traps.yaml
 ```
 
-Adding a new domain or framework decoy pack is one of the best **good first PRs** in Chicane: no Go code required, validated automatically against [`policies/pack.schema.json`](../pack.schema.json).
+A new pack for a framework or industry you know is a good first pull request. It needs no Go code, and [`policies/pack.schema.json`](../pack.schema.json) validates it automatically.
 
-## Available Community Packs
+## Some of the packs
 
-| Pack | Targets / Traps |
+| Pack | What it fakes |
 |---|---|
-| `fintech_ledger_traps.yaml` | Treasury `.env` lures, reconciliation metadata, paginated ledger labyrinth |
-| `kubernetes_ops_traps.yaml` | Helm release values, bootstrap tokens, cluster ops labyrinth |
-| `cicd_runner_traps.yaml` | Runner registration manifests, artifact token lures, CI pipeline labyrinth |
-| `vite_dev_traps.yaml` | Vite dev server `/@vite/client`, `vite.config.js`, `.env.development` with checksum-valid `{{canary_ghp}}` / `{{canary_npm}}` / `{{canary_stripe}}` |
-| `exposed_backups_traps.yaml` | Zero-storage deterministic `bulk_export` CSV/SQL/JSONL dumps + realistic `403` `web.config`/`trace.axd` |
-| `jsonapi_rules_traps.yaml` | JSON:API directory, rules-runner manifest (`{{canary_slack}}` / `{{canary_sendgrid}}`), session-pinned `pin_uncommon_guess` login trap |
-| `model_server_decoys.yaml` | Exposed Ollama `/api/tags`, OpenAI `/v1/models` & `/v1/chat/completions`, A2A Agent Cards (`/.well-known/agent.json`), and MCP manifests (`/.well-known/mcp.json`, `/mcp`) |
-| `poc_validation_sink.yaml` | Opt-in pure-memory SSTI/SQLi/LFI arithmetic PoC verifier traps (`poc_arithmetic_echo: true`) with canary steering |
+| `fintech_ledger_traps.yaml` | Treasury `.env` files, reconciliation metadata, an endless ledger |
+| `kubernetes_ops_traps.yaml` | Helm release values, bootstrap tokens, an endless cluster-ops listing |
+| `cicd_runner_traps.yaml` | Runner registration manifests, artifact tokens, an endless CI pipeline list |
+| `vite_dev_traps.yaml` | A Vite dev server: `/@vite/client`, `vite.config.js` and `.env.development`, with checksum-valid `{{canary_ghp}}`, `{{canary_npm}}` and `{{canary_stripe}}` tokens |
+| `exposed_backups_traps.yaml` | CSV, SQL and JSONL dumps (`bulk_export`), generated on request and never stored, and realistic `403` pages for `web.config` and `trace.axd` |
+| `jsonapi_rules_traps.yaml` | A JSON:API directory, a rules-runner manifest (`{{canary_slack}}`, `{{canary_sendgrid}}`) and a login trap that gives each session the same answer (`pin_uncommon_guess`) |
+| `model_server_decoys.yaml` | Ollama `/api/tags`, OpenAI `/v1/models` and `/v1/chat/completions`, A2A Agent Cards (`/.well-known/agent.json`), and MCP endpoints (`/.well-known/mcp.json`, `/mcp`) |
+| `poc_validation_sink.yaml` | Opt-in pure-memory SSTI, SQLi, and LFI arithmetic verifier endpoints (`poc_arithmetic_echo: true`) with canary steering |
 
-## Pack Design Rules (Zero False Positives)
+## Rules for a good pack
 
-1. **Zero real-user collisions:** Only claim paths that real browsers, crawlers, and production API clients never hit (editor backups like `.bak`/`.old`, leaked `.env` variants, internal export endpoints).
-2. **Use per-session watermarks:** Embed `{{canary_token}}`, `{{canary_token_lower}}`, `{{canary_token_b62}}`, or checksum-valid provider formats (`{{canary_ghp}}`, `{{canary_npm}}`, `{{canary_stripe}}`, `{{canary_gitlab}}`, `{{canary_google}}`, `{{canary_slack}}`, `{{canary_sendgrid}}`) inside synthetic credentials so cross-session and cross-IP replays automatically correlate.
-3. **Avoid stale dates & overt tells:** Use `{{persona_domain}}`, `{{persona_db_host}}`, and `{{persona_now_rfc3339}}` instead of hardcoded hosts or old dates.
-4. **Stay read-only on static lures:** Set `read_only: true` on file/config decoys so `POST`/`PUT` probes receive realistic `405 Method Not Allowed`.
-5. **Avoid collisions with existing packs:** Check `policies/packs/*.yaml` before adding a path, or document mutually exclusive stacks in the top comment (like `wordpress_traps.yaml` vs `non_php_stack.yaml`).
+1. Only claim paths that real browsers, crawlers and production API clients never request, such as editor backups (`.bak`, `.old`), leaked `.env` variants and internal export endpoints.
+2. Put a per-session token in every fake credential, so that Chicane can link replays across sessions and IPs. Use `{{canary_token}}`, `{{canary_token_lower}}` or `{{canary_token_b62}}`, or a checksum-valid provider format (`{{canary_ghp}}`, `{{canary_npm}}`, `{{canary_stripe}}`, `{{canary_gitlab}}`, `{{canary_google}}`, `{{canary_slack}}`, `{{canary_sendgrid}}`).
+3. Use `{{persona_domain}}`, `{{persona_db_host}}` and `{{persona_now_rfc3339}}`. Fixed hosts and old dates give a decoy away.
+4. Set `read_only: true` on file and config decoys, so `POST` and `PUT` get a realistic `405 Method Not Allowed`.
+5. Check `policies/packs/*.yaml` before you add a path. If your pack can't be combined with another, say so in the comment at the top, as `wordpress_traps.yaml` does for `non_php_stack.yaml`.
 
-## 1-File Starter Template
+## Start from this file
 
 ```yaml
 # yaml-language-server: $schema=../pack.schema.json
@@ -49,12 +49,12 @@ decoys:
       INTERNAL_API_KEY=stk_live_{{canary_token}}
 ```
 
-## Validate Your Pack Before Opening a PR
+## Check your pack before you open a pull request
 
 ```bash
-# 1. Validate JSON Schema across all packs and policies:
+# 1. Validate every pack and policy against the JSON Schema:
 task validate-policies
 
-# 2. Import your pack into a test policy and run offline stealth checks:
+# 2. Import your pack into a test policy and look for signs that give it away:
 chicane audit-stealth path/to/test-policy.yaml
 ```

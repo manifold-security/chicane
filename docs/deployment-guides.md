@@ -1,6 +1,6 @@
 # Deployment guides
 
-Chicane runs as one self-contained Go binary (`chicane`) across three network modes, plus an embeddable Go package (`guardapp`). Every mode runs with in-memory bounded LRUs out of the box (`REDIS_ADDR=""`). Add Valkey or Redis only when you run multiple replicas that need shared session, canary, and entity-graph state.
+Chicane is one Go binary (`chicane`) with three network modes, and a Go package (`guardapp`) you can embed. By default, every mode keeps its state in bounded memory (`REDIS_ADDR=""`). Add Valkey or Redis only when several replicas must share session, canary and entity-graph state.
 
 ## Choosing a deployment model
 
@@ -23,11 +23,13 @@ Chicane runs as one self-contained Go binary (`chicane`) across three network mo
 
 `block` treats a planted token as evidence only: it logs the replay and refuses nothing for it. A `decoy_vhost` host has no backend, so in `block` it answers `403`.
 
-### Rollout order (`observe` -> `challenge` -> `shadow`)
+### Rollout order
 
-Start every new site in `EXTPROC_MODE=observe`. In `observe` mode, Chicane never alters status codes, headers, or bodies, requires zero secrets, and still emits structured JSON logs plus Prometheus counters on `:9090/metrics`.
+Start every new site in `EXTPROC_MODE=observe`. In this mode Chicane never changes status codes, headers or bodies, and needs no secrets. It still writes JSON logs, and Prometheus counters on `:9090/metrics`.
 
-Once `/_extproc/stats` confirms `0` unexpected triggers on real traffic, provision `EXTPROC_HASH_SALT` (`>= 32` characters) and switch to `EXTPROC_MODE=shadow` so canary hits, unverified protected writes, and labyrinth routes receive synthetic `200 OK` responses while clean browser traffic continues straight to your origin.
+When `/_extproc/stats` shows `0` unexpected triggers on real traffic, set `EXTPROC_HASH_SALT` (`>= 32` characters) and switch to `EXTPROC_MODE=shadow`. Canary hits, unverified protected writes and labyrinth routes then get fake `200 OK` responses. Normal browser traffic still goes straight to your origin.
+
+If you want a step in between, `challenge` serves decoys but probes or refuses risky writes instead of faking an answer.
 
 ### Header names that origins fold
 
@@ -45,7 +47,7 @@ Origins that map header names to CGI variables read several spellings as one hea
 
 ## 1. Standalone HTTP reverse proxy (`chicane proxy`)
 
-Use `chicane proxy` when you want the full active-defense pipeline without running Envoy.
+Use `chicane proxy` to get every feature without running Envoy.
 
 ### Single Docker container
 
@@ -64,19 +66,19 @@ docker run --rm \
 
 ### Docker Compose (with optional Valkey)
 
-The root [`docker-compose.yml`](../docker-compose.yml) boots `chicane proxy` on `127.0.0.1:8080` (admin on `127.0.0.1:9090`) in front of a demo upstream:
+The root [`docker-compose.yml`](../docker-compose.yml) starts `chicane proxy` on `127.0.0.1:8080` (admin on `127.0.0.1:9090`) in front of a demo app:
 
 ```bash
-# Single-node in-memory state (no Valkey container started):
+# One node, state in memory (no Valkey container):
 docker compose up --build -d
 
-# Multi-replica state mirroring with Valkey:
+# Several replicas that share state through Valkey:
 REDIS_ADDR=redis://valkey:6379 docker compose --profile valkey up --build -d
 ```
 
-### Bare Linux binary & systemd service
+### Linux binary and systemd service
 
-Download the signed release tarball from [GitHub Releases](https://github.com/manifold-security/chicane/releases), verify `SHA256SUMS`, and install `/usr/local/bin/chicane`:
+Download the release tarball from [GitHub Releases](https://github.com/manifold-security/chicane/releases), check it against `SHA256SUMS`, and install `/usr/local/bin/chicane`:
 
 ```ini
 # /etc/systemd/system/chicane.service
@@ -111,9 +113,9 @@ POLICY_PATH=/etc/chicane/site.yaml
 EXTPROC_HASH_SALT=replace-with-at-least-32-random-hex-chars
 ```
 
-### Multi-host routing and zero-upstream decoy subdomains
+### Several hosts, and decoy subdomains with no backend
 
-To serve multiple virtual hosts (including fake `staging-api.*` or `internal-admin.*` honeypot subdomains with `decoy_vhost.enabled: true` that never touch an upstream server), pass comma-separated secondary policies in `EXTRA_POLICY_PATHS` and enable `PROXY_PRESERVE_HOST=true`:
+To serve several hosts, list the extra policies in `EXTRA_POLICY_PATHS`, separated by commas, and set `PROXY_PRESERVE_HOST=true`. Some of those hosts can be fake, such as `staging-api.*` or `internal-admin.*`. With `decoy_vhost.enabled: true`, they never contact an upstream server:
 
 ```bash
 chicane scaffold-decoy --from-url https://app.example.com --out policies/staging_decoy.yaml
@@ -131,13 +133,13 @@ chicane proxy
 
 ## 2. NGINX, Traefik, Caddy, and HAProxy (`chicane forward-auth`)
 
-Use `chicane forward-auth` when you already terminate HTTP in NGINX, Traefik, Caddy, or HAProxy and want subrequest gating without putting another proxy hop in the data path.
+Use `chicane forward-auth` when NGINX, Traefik, Caddy or HAProxy already handles your HTTP and you don't want another proxy in the data path.
 
-### What `forward-auth` covers vs `proxy` / `serve`
+### What `forward-auth` can and can't do
 
-`forward-auth` sees only incoming request headers on an internal subrequest (`127.0.0.1:8082`). It runs CEL rules, high-confidence canary path detection, labyrinth route detection, Valkey Decision Bus lookups, and KYA v2 header verification, returning `200 OK` to allow or `403` (`FORWARD_AUTH_BLOCK_STATUS`) when a trap or policy triggers.
+`forward-auth` sees only request headers, on an internal subrequest (`127.0.0.1:8082`). It runs CEL rules, detects canary and labyrinth paths, looks up decisions in the Valkey Decision Bus and verifies KYA v2 headers. It returns `200 OK` to allow a request, or `403` (`FORWARD_AUTH_BLOCK_STATUS`) when a trap or policy matches.
 
-Because `forward-auth` never receives request bodies or origin responses, startup rejects policies that declare `routing.protected_writes`, `form_render_routes`, `cdn_form_proof`, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap`, or `synthetic_mcp_trap`. Start from [`policies/forward_auth_example.yaml`](../policies/forward_auth_example.yaml), or switch to `chicane proxy` / `chicane serve` if you want synthetic `200 OK` decoy bodies and shadow CRUD writes.
+It never receives request bodies or origin responses. So at startup it rejects policies that declare `routing.protected_writes`, `form_render_routes`, `cdn_form_proof`, `near_miss_gate`, `synthetic_auth_trap`, `synthetic_graphql_trap` or `synthetic_mcp_trap`. Start from [`policies/forward_auth_example.yaml`](../policies/forward_auth_example.yaml). If you want decoy bodies and fake writes, use `chicane proxy` or `chicane serve`.
 
 ```bash
 EXTPROC_MODE=shadow \
@@ -150,7 +152,7 @@ chicane forward-auth
 
 ### Required ingress header stripping
 
-`forward-auth` reads forwarded metadata headers rather than the loopback socket address. Your fronting proxy **must** overwrite the 5 canonical `X-Forwarded-*` headers from trusted connection state and strip the remaining 9 fallback/JA4 aliases from client requests:
+`forward-auth` trusts forwarded headers, not the socket address. Your proxy **must** set the 5 `X-Forwarded-*` headers from its own connection data, and remove the other 9 aliases that a client could send:
 
 - Overwrite: `X-Forwarded-Host`, `X-Forwarded-Method`, `X-Forwarded-Uri`, `X-Forwarded-Proto`, `X-Forwarded-For`
 - Strip from untrusted clients: `X-Original-Host`, `X-Original-Method`, `X-Original-URI`, `X-Original-Url`, `X-Real-IP`, `X-Envoy-External-Address`, `X-JA4`, `X-TLS-JA4`, `CloudFront-Viewer-JA4-Fingerprint`
@@ -288,7 +290,7 @@ backend chicane_auth
 
 ## 3. Envoy Proxy and Envoy Gateway (`chicane serve`)
 
-`chicane serve` implements Envoy's v3 External Processing (`ext_proc`) gRPC protocol on `:50051`. Static assets and normal GETs run headers-only (`request_body_mode: NONE`), while protected mutation routes dynamically request `BUFFERED` body inspection via `allow_mode_override: true`.
+`chicane serve` implements Envoy's v3 External Processing (`ext_proc`) gRPC protocol on `:50051`. Static files and normal GETs send only headers (`request_body_mode: NONE`). On protected write routes, Chicane asks Envoy for the body (`BUFFERED`) through `allow_mode_override: true`.
 
 ### Local Envoy Docker Compose
 
@@ -323,17 +325,17 @@ http_filters:
         response_trailer_mode: SKIP
 ```
 
-### Plain Kubernetes + Envoy Gateway manifest
+### Kubernetes and Envoy Gateway without Helm
 
-If you do not use Helm, apply [`deploy/envoy/kubernetes-envoy-gateway.yaml`](../deploy/envoy/kubernetes-envoy-gateway.yaml) after creating `Secret/chicane-secrets` and setting `spec.targetRefs` on the `EnvoyExtensionPolicy` to your `HTTPRoute`.
+Create `Secret/chicane-secrets`, set `spec.targetRefs` on the `EnvoyExtensionPolicy` to your `HTTPRoute`, then apply [`deploy/envoy/kubernetes-envoy-gateway.yaml`](../deploy/envoy/kubernetes-envoy-gateway.yaml).
 
 ---
 
 ## 4. Kubernetes OCI Helm chart (`charts/chicane`)
 
-The OCI Helm chart (`oci://ghcr.io/manifold-security/charts/chicane`) deploys a distroless, read-only-rootfs, non-root `Deployment` with dedicated `/healthz` + `/readyz` probes (`:8081`), `PodDisruptionBudget`, `NetworkPolicy`, optional `HorizontalPodAutoscaler`, optional `PodMonitor`, and native Kubernetes `Secret` support (no External Secrets CRDs required).
+The chart (`oci://ghcr.io/manifold-security/charts/chicane`) runs a distroless, non-root `Deployment` with a read-only root filesystem, `/healthz` and `/readyz` probes on `:8081`, a `PodDisruptionBudget` and a `NetworkPolicy`. `HorizontalPodAutoscaler` and `PodMonitor` are optional. It reads a plain Kubernetes `Secret`, so you don't need the External Secrets CRDs.
 
-Full value documentation lives in [`charts/chicane/README.md`](../charts/chicane/README.md).
+[`charts/chicane/README.md`](../charts/chicane/README.md) lists the main values.
 
 ### Mode A: Envoy Gateway / Istio `ext_proc` (`deploymentMode=extproc`)
 
@@ -374,9 +376,9 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
   --set forwardAuth.trustedXffHops=1
 ```
 
-### Multi-replica Valkey state and Prometheus scraping
+### Several replicas, and Prometheus
 
-Add `--set valkey.addr=redis://valkey.chicane.svc.cluster.local:6379` to synchronize active decisions, canary replays, 404 attack-wave taint, hourly record limits, and Cedar entity-graph counts across pods, and `--set monitoring.podMonitor.enabled=true` if you run Prometheus Operator.
+To run several replicas, add `--set valkey.addr=redis://valkey.chicane.svc.cluster.local:6379`. The pods then share active decisions, canary replays, 404 attack-wave taint, hourly record limits and Cedar entity-graph counts. If you run Prometheus Operator, add `--set monitoring.podMonitor.enabled=true`.
 
 ---
 
@@ -384,41 +386,41 @@ Add `--set valkey.addr=redis://valkey.chicane.svc.cluster.local:6379` to synchro
 
 ### Optional async scoring webhook (`EVALUATOR_PROVIDER=webhook`)
 
-Chicane never calls external networks on the request path. When you configure `EVALUATOR_PROVIDER=webhook`, ambiguous sessions send a bounded `processor.ClusterSnapshot` JSON payload asynchronously to your HTTPS scoring receiver (`EVALUATOR_BASE_URL`).
+Chicane never calls an outside service while it handles a request. With `EVALUATOR_PROVIDER=webhook`, it sends ambiguous sessions to your HTTPS endpoint (`EVALUATOR_BASE_URL`) in the background, as a size-limited `processor.ClusterSnapshot` JSON payload.
 
-- Return `200 OK` with `{"mean_risk": 0.90, "ai_attribution": 0.92, "archetype": "scanner"}` to feed a session verdict back into the Decision Bus (enforced when `EVALUATOR_MODE=enforce`, logged only when `EVALUATOR_MODE=observe`).
-- Return `202 Accepted` or `204 No Content` to treat the webhook as a pure telemetry sink.
+- Return `200 OK` with `{"mean_risk": 0.90, "ai_attribution": 0.92, "archetype": "scanner"}` to send a verdict back to the Decision Bus. Chicane acts on it when `EVALUATOR_MODE=enforce`, and only logs it when `EVALUATOR_MODE=observe`.
+- Return `202 Accepted` or `204 No Content` if you only want to receive the data.
 
 ### Confirmed attacker intel export (Cloudflare, AWS WAF, Envoy, CrowdSec, STIX)
 
-Export confirmed decoy/replay attacker IPs, CIDRs, and JA4 fingerprints (excluding observe-mode hits, private IPs, and cross-origin browser embeds) on demand or push them continuously over HMAC-signed webhooks:
+You can export the IPs, CIDRs and JA4 fingerprints of confirmed attackers on demand, or push them through HMAC-signed webhooks. Observe-mode hits, private IPs and cross-origin browser embeds are left out:
 
 ```bash
-# Pull confirmed high-confidence indicators in your WAF's native format:
+# Export high-confidence attackers in your WAF's format:
 EXTPROC_ADMIN_TOKEN="$ADMIN_TOKEN" \
   chicane export-intel --admin-url http://127.0.0.1:9090 --format cloudflare --min-confidence high
 
-# Or stream sightings automatically via EXTPROC_INTEL_WEBHOOK_URL + EXTPROC_INTEL_WEBHOOK_SECRET
-# (verify the X-Chicane-Signature-V2 HMAC header and deduplicate on X-Chicane-Delivery-ID).
+# Or push each sighting with EXTPROC_INTEL_WEBHOOK_URL and EXTPROC_INTEL_WEBHOOK_SECRET
+# (check the X-Chicane-Signature-V2 HMAC header, and deduplicate on X-Chicane-Delivery-ID).
 ```
 
-### Allowlisting customer security scanners & pentests (`scanner_allowlist`)
+### Allowlisting customer security scanners and pentests (`scanner_allowlist`)
 
-Third-party vulnerability scanners (Qualys, Tenable, Burp, Nuclei) and authorized pentest firms cannot sign per-request `X-KYA-*` headers. Configure `scanner_allowlist` in your site policy so they receive real origin responses instead of tripping decoys:
+Scanners such as Qualys, Tenable, Burp and Nuclei can't sign each request with `X-KYA-*` headers, and neither can most pentest firms. List them in `scanner_allowlist`, so they get your origin's real responses instead of decoys:
 
 ```yaml
 scanner_allowlist:
   cidrs:
     - "198.51.100.0/24"
-  allow_token_header: true   # optional: verify stripped X-Chicane-Scanner-Token via EXTPROC_SCANNER_TOKENS
-  require_both: false        # set true to require BOTH CIDR match and valid X-Chicane-Scanner-Token
+  allow_token_header: true   # optional: accept X-Chicane-Scanner-Token, checked against EXTPROC_SCANNER_TOKENS
+  require_both: false        # true: require a CIDR match and a valid X-Chicane-Scanner-Token
 ```
 
-CIDR-only allowlists work across `proxy`, `serve`, and `forward-auth`. When `allow_token_header: true` is enabled, provide `EXTPROC_SCANNER_TOKENS='{"qualys":"<>=32-char-secret>"}'` (or policy-scoped `EXTPROC_SCANNER_POLICY_TOKENS`); Chicane strips `X-Chicane-Scanner-Token` before forwarding upstream and logs `authorized_scanner_bypass` with `defense.is_decoy: false`.
+An allowlist with only CIDRs works in `proxy`, `serve` and `forward-auth`. With `allow_token_header: true`, also set `EXTPROC_SCANNER_TOKENS='{"qualys":"<>=32-char-secret>"}'`, or `EXTPROC_SCANNER_POLICY_TOKENS` for one policy. Chicane removes `X-Chicane-Scanner-Token` before it forwards the request, and logs `authorized_scanner_bypass` with `defense.is_decoy: false`.
 
-### Know-Your-Agent (`KYA` v2) cryptographic bypass
+### Signed requests for your own bots (KYA v2)
 
-Let authorized internal bots, synthetic monitors, and partner CLIs sign requests so they never trip write gates or traps:
+Internal bots, monitors and partner CLIs can sign their requests, so they never hit write checks or traps. KYA is short for Know Your Agent:
 
 ```bash
 EXTPROC_KYA_SECRET="$PARTNER_SHARED_SECRET" \
@@ -436,7 +438,7 @@ Signatures are accepted for 60 seconds on either side of the server clock. A req
 
 ### Embedding Chicane in your own Go binary (`guardapp`)
 
-If you want to run private ML/LLM session evaluators, custom providers, or internal telemetry hooks without maintaining a fork, wrap `guardapp.Execute` in a tiny `main.go`:
+To run your own ML or LLM evaluator, provider or telemetry hooks without keeping a fork, call `guardapp.Execute` from a small `main.go`:
 
 ```go
 package main

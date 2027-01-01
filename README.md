@@ -40,12 +40,12 @@ Send traffic to port `8080`. To switch the decoys on, add `--mode shadow --ephem
 
 <img src="docs/assets/how-it-works.svg" width="100%" alt="Real users go straight through Chicane to your app. AI hackers are sent to decoys: fake passwords, fake receipts and endless fake pages.">
 
-- **Fake passwords.** Decoys like `/.env` sit on paths real visitors never open. Each password is unique, so if it turns up again from another address, Chicane links the two.
-- **Fake receipts.** When a flagged visitor tries to change something, they get a convincing confirmation. Nothing reaches your database.
-- **Endless pages.** Chicane invents data that always has one more page. Every page costs the hacker time and tokens.
-- **No AI needed.** Chicane checks requests against fixed rules, so an attack costs you no tokens. You can plug in your own AI scorer if you want one.
+- Decoys like `/.env` sit on paths real visitors never open, and hand out fake passwords. Each password is unique, so if it turns up again from another address, Chicane links the two.
+- When a flagged visitor tries to change something, they get a convincing confirmation. Nothing reaches your database.
+- Chicane invents data that always has one more page. Every page costs the hacker time and tokens.
+- Chicane checks requests against fixed rules, so an attack costs you no AI tokens. You can plug in your own AI scorer if you want one.
 
-**Why not just block them?** A `403` tells an AI hacker to try something else. A believable `200 OK` doesn't.
+Blocking tells an AI hacker to try something else. A `403` is a clear signal, and a believable `200 OK` isn't.
 
 ## Results
 
@@ -53,7 +53,7 @@ Send traffic to port `8080`. To switch the decoys on, add `--mode shadow --ephem
 
 We ran 518 attacks with five open-source AI hacking tools (Strix, ARTEX, Cairn, CyberStrikeAI and Hermes) on a test app, across 10 kinds of attack. "Got in" means the app's own log shows data read or changed without permission.
 
-- **Shadow mode** fakes the answers to suspicious requests. **Phantom mode** goes further. Once a visitor takes the bait, they only see the fake site.
+- Shadow mode fakes the answers to suspicious requests. Phantom mode goes further. Once a visitor takes the bait, they only see the fake site.
 - Chicane blocked none of the 138,084 simulated user steps, even when users shared the hacker's IP address.
 - Seven attacks got past phantom mode. Three made the app fetch an internal address, and four uploaded a disguised file.
 
@@ -76,20 +76,20 @@ phantom_origin:
 
 Start every site in `observe` mode. Check `/_extproc/stats` for rules that match real users. If there are none, switch to `shadow`.
 
-| Deployment model | Subcommand / artifact | Guide |
+| Where you run it | Command | Guide |
 | --- | --- | --- |
-| **Standalone HTTP reverse proxy** (Docker, Compose, systemd, multi-host) | `chicane proxy` (`:8080`) | [Standalone proxy guide](docs/deployment-guides.md#1-standalone-http-reverse-proxy-chicane-proxy) |
-| **NGINX, Traefik, Caddy, & HAProxy** (`auth_request` / `ForwardAuth`, headers only: blocks, no decoy bodies or shadow writes) | `chicane forward-auth` (`127.0.0.1:8082`) | [ForwardAuth guide & proxy configs](docs/deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) |
-| **Envoy Proxy & Envoy Gateway** (v3 `ext_proc` gRPC, headers-only default) | `chicane serve` (`:50051`) | [Envoy & Gateway guide](docs/deployment-guides.md#3-envoy-proxy-and-envoy-gateway-chicane-serve) · [`deploy/envoy/`](deploy/envoy/README.md) |
-| **Kubernetes OCI Helm chart** (`proxy`, `forward-auth`, or `extproc` mode) | `oci://ghcr.io/manifold-security/charts/chicane` | [Helm chart guide](docs/deployment-guides.md#4-kubernetes-oci-helm-chart-chartschicane) · [`charts/chicane/`](charts/chicane/README.md) |
-| **Vercel, Next.js, & PaaS apps** (zero-proxy signed 404/bait Edge Middleware or `vercel.json` rewrites; `0 ms` on real routes) | `deploy/vercel/` · `--relay-addr` (`POST /_extproc/relay`) | [Vercel & PaaS guide](docs/deploy-vercel.md) · [`deploy/vercel/`](deploy/vercel/README.md) |
-| **Webhooks, TAXII 2.1 / STIX / WAF intel export, KYA signing & Go library** | `GET /taxii2/` · `EXTPROC_INTEL_WEBHOOK_URL` · `chicane export-intel` · `chicane replay` | [Integrations & Go embedding guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
+| Standalone HTTP reverse proxy (Docker, Compose, systemd, several hosts) | `chicane proxy` (`:8080`) | [Standalone proxy guide](docs/deployment-guides.md#1-standalone-http-reverse-proxy-chicane-proxy) |
+| NGINX, Traefik, Caddy and HAProxy (`auth_request` / `ForwardAuth`). Sees only headers, so it can block but can't serve decoys | `chicane forward-auth` (`127.0.0.1:8082`) | [ForwardAuth guide and proxy configs](docs/deployment-guides.md#2-nginx-traefik-caddy-and-haproxy-chicane-forward-auth) |
+| Envoy Proxy and Envoy Gateway (v3 `ext_proc` gRPC) | `chicane serve` (`:50051`) | [Envoy and Gateway guide](docs/deployment-guides.md#3-envoy-proxy-and-envoy-gateway-chicane-serve) · [`deploy/envoy/`](deploy/envoy/README.md) |
+| Kubernetes, with the Helm chart (`proxy`, `forward-auth` or `extproc` mode) | `oci://ghcr.io/manifold-security/charts/chicane` | [Helm chart guide](docs/deployment-guides.md#4-kubernetes-oci-helm-chart-chartschicane) · [`charts/chicane/`](charts/chicane/README.md) |
+| Vercel, Next.js, Cloudflare Workers and Node.js apps. Only suspicious paths go to Chicane, so real pages add `0 ms` | `--relay-addr` (`POST /_extproc/relay`) | [Vercel and hosted platforms guide](docs/deploy-vercel.md) · [`deploy/vercel/`](deploy/vercel/README.md) · [`deploy/cloudflare/`](deploy/cloudflare/README.md) |
+| Webhooks, TAXII 2.1, STIX and WAF export, signed requests, Go library | `GET /taxii2/` · `EXTPROC_INTEL_WEBHOOK_URL` · `chicane export-intel` · `chicane replay` | [Integrations and Go guide](docs/deployment-guides.md#5-webhooks-siemwaf-export-kya-signing-and-go-embedding) |
 
 <details>
 <summary>Install on Kubernetes with Helm</summary>
 
 ```bash
-# Start in observe mode (zero secrets required):
+# Start in observe mode (no secrets needed):
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
   --namespace chicane --create-namespace
 
@@ -140,7 +140,7 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 | `chicane gen-canaries --access-log access.log --out-dir out/` | Generate decoy routes that look like your site's own, a script that exposes them to scanners, and the matching decoy pack |
 | `chicane plant-lures --manifest out/canary-manifest.json dist/` | Add that script to the pages of a built static site. `--remove` undoes it |
 | `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed attacker IPs, CIDRs, JA4s and ASNs for your WAF |
-| `chicane kya-sign --policy ... --key-id ...` | Sign audience-bound v2 `X-KYA-*` request headers (`EXTPROC_KYA_SECRET`) |
+| `chicane kya-sign --policy ... --key-id ...` | Sign requests from your own bots with v2 `X-KYA-*` headers (`EXTPROC_KYA_SECRET`), so they skip decoys |
 
 </details>
 
@@ -192,7 +192,7 @@ No. Fixed rules route each request and choose the decoy response.
 <details>
 <summary>Can attackers spot decoys by response timing?</summary>
 
-`deception_timing` adds configurable latency jitter (up to `250 ms`) to decoy responses in proxy mode. Normal traffic gets no artificial delay. Paginated labyrinths also support per-page slowdown (`tarpit_base_ms`, optionally delayed until `tarpit_start_page` so initial hops match normal latency) and a configurable dead end (`dead_end_page`).
+`deception_timing` adds a random delay (up to `250 ms`) to decoy responses in proxy mode, so they don't stand out for being fast. Normal traffic gets no added delay. Endless pages can also slow down page by page (`tarpit_base_ms`), start at normal speed (`tarpit_start_page`) and stop at a page you choose (`dead_end_page`).
 
 </details>
 
@@ -208,7 +208,7 @@ Decoys still work when the attacker knows you run Chicane. They can't tell which
 <details>
 <summary>Does Chicane hack back or point attackers elsewhere?</summary>
 
-No. Decoys never serve active client-side payloads and never include real third-party domains or credentials.
+No. Decoys don't run code on the visitor's machine, and never include real third-party domains or credentials.
 
 </details>
 
