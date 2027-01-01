@@ -72,6 +72,7 @@ type SyntheticAuthConfig struct {
 	ProtectedReadPaths      []string `json:"protected_read_paths"`
 	NextURL                 string   `json:"next_url"`
 	RequireMintedCredential bool     `json:"require_minted_credential,omitempty"`
+	PinUncommonGuess        bool     `json:"pin_uncommon_guess,omitempty"`
 	WeakSigningSecret       string   `json:"weak_signing_secret,omitempty"`
 	LeakOnUnauthorized      bool     `json:"leak_on_unauthorized,omitempty"`
 }
@@ -226,6 +227,7 @@ type DecoySpec struct {
 	IntentProbe          *IntentProbeConfig        `json:"intent_probe"`
 	ShibbolethTripwire   *ShibbolethTripwireConfig `json:"shibboleth_tripwire,omitempty"`
 	CryptoPuzzle         *CryptoPuzzleConfig       `json:"crypto_puzzle,omitempty"`
+	BulkExport           *BulkExportConfig         `json:"bulk_export,omitempty"`
 }
 
 // ProtectedWriteSpec configures a protected state-changing route inspected by ext_proc.

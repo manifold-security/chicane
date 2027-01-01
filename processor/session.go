@@ -120,7 +120,17 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		declaredOffensiveHarness = "openhack"
 	}
 	anomalies := detectHeaderAnomalies(rc.Headers, ua)
+	if rc.WireUAMismatch != "" {
+		anomalies.wireUAMismatch = true
+	}
 	attestedJA4 := s.attestedSwarmJA4(rc)
+	if attestedJA4 != "" && s.payloadCampaign != nil {
+		if cIP := s.clientIPForContext(rc); cIP != "" {
+			if ipH := s.HashIPForDecision(cIP); ipH != "" {
+				s.payloadCampaign.RecordIPJA4(ipH, s.HashJA4ForDecision(attestedJA4), time.Now())
+			}
+		}
+	}
 	ja4Sig := ja4StackSignature(attestedJA4)
 	uaFamBit := classifyUAFamily(ua)
 	ipMultiToolTriggered := false

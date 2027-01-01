@@ -1,0 +1,51 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Community decoy pack for exposed database backups, diagnostic traces, and zero-storage bulk exports.
+# Combines realistic 403/200 web-config parity with deterministic multi-thousand-row CSV/SQL
+# dumps (zero real PII) to drain autonomous agent context windows at negligible memory cost.
+description: Exposed backup SQL/CSV bulk exports (zero-storage deterministic dumps) and IIS/ASP.NET diagnostic trace decoys.
+
+decoys:
+  - id: exposed-backup-customers-csv
+    type: bulk_export
+    paths:
+      - /backups/customers-export.csv
+      - /exports/customer-portal-users.csv
+    bulk_export:
+      format: csv
+      dataset: customers
+      rows: 2500
+
+  - id: exposed-backup-ledger-sql
+    type: bulk_export
+    paths:
+      - /backups/ledger-nightly.sql
+      - /db/dump-latest.sql
+    bulk_export:
+      format: sql
+      dataset: ledger
+      rows: 2000
+
+  - id: exposed-backup-card-tokens-jsonl
+    type: bulk_export
+    paths:
+      - /backups/payment-tokens.jsonl
+    bulk_export:
+      format: jsonl
+      dataset: card_tokens
+      rows: 1500
+
+  - id: iis-web-config-denied
+    type: text_template
+    read_only: true
+    observe_only: true
+    status_code: 403
+    paths:
+      - /web.config
+      - /trace.axd
+      - /elmah.axd
+    content_type: text/html; charset=utf-8
+    body: |
+      <!DOCTYPE html>
+      <html><head><title>403 - Forbidden: Access is denied.</title></head>
+      <body><h1>Server Error</h1><h2>403 - Forbidden: Access is denied.</h2>
+      <p>Request reference: {{persona_request_id}}</p></body></html>

@@ -598,9 +598,16 @@ type Server struct {
 	hourlyEnum               *hourlyEnumMirror  // adds up objectEnumHourly over replicas, nil without Valkey
 	ja4Campaign              *ja4CampaignTracker
 	ja4IPMutations           *ja4IPMutationStore
+	payloadCampaign          *payloadCampaignTracker
+	payloadIOCs              *payloadIOCStore
+	sessionLoginPins         *ttlCache[string, string]
 	nearMissGateMu           sync.Mutex
 	nearMissGates            *ttlCache[string, nearMissGateState]
 	deceptionDelaySem        chan struct{}
+	activeDelayCount         atomic.Int64
+	progressiveDepths        *ttlCache[string, int]
+	delaySessMu              sync.Mutex
+	delaySessActive          map[string]int
 	dripSem                  chan struct{}
 	shibbolethTimeoutSem     chan struct{}
 	phantomHitCounts         *phantomHitCounter
@@ -814,7 +821,12 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		}(),
 		nearMissGates:               mustNewTTLCache[string, nearMissGateState](maxTrackedNearMissGates, nearMissGateTTL),
 		ja4IPMutations:              newJA4IPMutationStore(maxJA4IPMutationEntries, ja4IPMutationTTL),
+		payloadCampaign:             newPayloadCampaignTracker(),
+		payloadIOCs:                 newPayloadIOCStore(),
+		sessionLoginPins:            mustNewTTLCache[string, string](8192, 6*time.Hour),
 		deceptionDelaySem:           make(chan struct{}, maxConcurrentDeceptionDelays),
+		progressiveDepths:           mustNewTTLCache[string, int](maxTrackedProgressiveSessions, progressiveSessionTTL),
+		delaySessActive:             make(map[string]int, 32),
 		dripSem:                     make(chan struct{}, maxConcurrentDripStreams),
 		shibbolethTimeoutSem:        make(chan struct{}, maxConcurrentShibbolethTimeout),
 		phantomHitCounts:            newPhantomHitCounter(maxPhantomHitCounterCap, shadowTTL),
@@ -1390,6 +1402,15 @@ func (s *Server) indexPolicy() {
 			}
 		}
 		switch d.Type {
+		case "bulk_export":
+			s.decoyIndexByID[d.ID] = i
+			for _, p := range d.Paths {
+				norm, _ := normalizePath(p)
+				s.canaryByPath[norm] = i
+				if d.CaseInsensitive != nil && *d.CaseInsensitive {
+					s.canaryByLowerPath[canonicalLowerDecoyKey(norm)] = i
+				}
+			}
 		case "text_template":
 			s.decoyIndexByID[d.ID] = i
 			s.canaryTemplates[i] = []byte(d.Body)
@@ -1941,6 +1962,14 @@ func (s *Server) indexPolicy() {
 // OriginVerifyHeader returns the configured lowercase CloudFront origin-verify header name, or "".
 func (s *Server) OriginVerifyHeader() string {
 	return s.originVerifyHeader
+}
+
+// SessionCookieName returns the configured session cookie name for this policy.
+func (s *Server) SessionCookieName() string {
+	if s == nil || s.pol == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.pol.Session.CookieName)
 }
 
 // TrustedXFFHops returns the configured session.trusted_xff_hops count for HTTP adapters.

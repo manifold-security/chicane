@@ -682,7 +682,16 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 		d.StatusCode != nil && *d.StatusCode >= http.StatusBadRequest
 
 	var bodyBytes []byte
-	if len(tmpl) > 0 {
+	if d.Type == "bulk_export" {
+		var beCfg BulkExportConfig
+		if d.BulkExport != nil {
+			beCfg = *d.BulkExport
+		}
+		bodyBytes = renderBulkExport(beCfg, s.srv.personaDomain(), s.srv.pol.Name+"|"+d.ID)
+		if strings.TrimSpace(d.ContentType) == "" {
+			ct = bulkExportContentType(beCfg.Format)
+		}
+	} else if len(tmpl) > 0 {
 		if bytes.Equal(bytes.TrimSpace(tmpl), gitIndexV2Placeholder) {
 			smapDomain := s.srv.sourceMapCanaryDomain()
 			smapTok := strings.ToLower(s.srv.resolveCanaryTokenForScope(rc, s.srv.callerPersonaSeed(rc), smapDomain, whiteboxSourceMapKeyScope, whiteboxSourceMapDecoyID, false))
@@ -728,7 +737,8 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 			hasLower := bytes.Contains(tmpl, canaryTokenLowerPlaceholder)
 			hasB62 := bytes.Contains(tmpl, canaryTokenB62Placeholder)
 			hasB62Long := bytes.Contains(tmpl, canaryTokenB62LongPlaceholder)
-			if hasUpper || hasLower || hasB62 || hasB62Long {
+			hasProvider := hasAnyProviderCanaryPlaceholder(tmpl)
+			if hasUpper || hasLower || hasB62 || hasB62Long || hasProvider {
 				registerCanary := func(domainTag string) string {
 					seed := s.srv.callerPersonaSeed(rc)
 					tokenKey := rc.Path
@@ -748,7 +758,7 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 					}
 					tok := s.srv.resolveCanaryTokenForScope(rc, seed, effDomain, tokenKey, d.ID, headOnly)
 					if !headOnly {
-						tok = s.srv.recordIssuedCanaryTokenScopedWithGate(rc, d.ID, effDomain, tok, tokenKey, originLabel, fromErrorGate)
+						tok = s.srv.recordIssuedCanaryTokenScopedWithOptions(rc, d.ID, effDomain, tok, tokenKey, originLabel, fromErrorGate, true)
 					}
 					return tok
 				}
@@ -784,6 +794,15 @@ func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestCon
 					tok := registerCanary(domainTag)
 					b62Long := s.srv.encodeOpaqueB62Canary(tok, domainTag, true)
 					bodyBytes = bytes.ReplaceAll(bodyBytes, canaryTokenB62LongPlaceholder, []byte(b62Long))
+				}
+				if hasProvider {
+					for _, pSpec := range providerCanarySpecs {
+						if bytes.Contains(bodyBytes, pSpec.placeholder) {
+							tok := registerCanary(pSpec.domainTag)
+							formatted := pSpec.format(s.srv, tok, pSpec.domainTag)
+							bodyBytes = bytes.ReplaceAll(bodyBytes, pSpec.placeholder, []byte(formatted))
+						}
+					}
 				}
 			} else {
 				bodyBytes = tmpl
@@ -1545,6 +1564,7 @@ func (s *Server) detectCanaryTokenReplay(rc *RequestContext, includeHeadersQuery
 			opaqueLimit -= reservedOpaqueQueryChecks
 		}
 		s.extractOpaqueB62Canaries(raw, src, &opaqueChecks, opaqueLimit, &opaqueMemo, handleVerifiedCandidate)
+		s.extractProviderCanaries(raw, src, &opaqueChecks, opaqueLimit, &opaqueMemo, handleVerifiedCandidate)
 		extractCanaryHexRuns(raw, src, handleCandidate)
 	}
 

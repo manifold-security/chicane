@@ -5,6 +5,7 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -61,6 +62,7 @@ type syntheticAuthRuntime struct {
 	ttlSeconds              int
 	nextURL                 string
 	requireMintedCredential bool
+	pinUncommonGuess        bool
 	weakSigningSecret       string
 	leakOnUnauthorized      bool
 }
@@ -378,9 +380,13 @@ func (s *SyntheticAuthTrapStage) handleTokenExchange(rc *RequestContext, auth sy
 			ImmediateResponse: s.srv.immediateResponse(typev3.StatusCode_BadRequest, "application/json; charset=utf-8", body, nil, s.debugHeaders(rc, auth.decoyID, "synthetic_auth_missing_credentials")),
 		}
 	}
-	if auth.requireMintedCredential {
+	if auth.requireMintedCredential || auth.pinUncommonGuess {
 		now := s.now()
-		if credential == "" || !s.srv.hasRegisteredCanaryToken(credential, now, false, auth.decoyID) {
+		allowed := credential != "" && s.srv.hasRegisteredCanaryToken(credential, now, false, auth.decoyID)
+		if !allowed && auth.pinUncommonGuess && !auth.requireMintedCredential {
+			allowed = s.srv.checkOrPinUncommonLoginGuess(rc.SessionHash, auth.decoyID, subject, credential)
+		}
+		if !allowed {
 			grantType := strings.ToLower(strings.TrimSpace(extractFirstGateField(rc.BodyMap, "grant_type")))
 			oauthErr := "invalid_grant"
 			oauthDesc := "Invalid or expired credentials."
@@ -1569,6 +1575,7 @@ func buildSyntheticAuthRuntime(decoyIdx int, d DecoySpec, defaultDomain ...strin
 			rt.nextURL = v
 		}
 		rt.requireMintedCredential = cfg.RequireMintedCredential
+		rt.pinUncommonGuess = cfg.PinUncommonGuess
 		rt.weakSigningSecret = cfg.WeakSigningSecret
 		rt.leakOnUnauthorized = cfg.LeakOnUnauthorized
 		for _, rp := range cfg.ProtectedReadPaths {
@@ -1582,4 +1589,47 @@ func buildSyntheticAuthRuntime(decoyIdx int, d DecoySpec, defaultDomain ...strin
 		rt.protectedReadPaths = []string{"/api/internal/admin/session"}
 	}
 	return rt
+}
+
+var commonWeakLoginPasswords = map[string]struct{}{
+	"admin": {}, "administrator": {}, "root": {}, "password": {}, "pass": {}, "passwd": {},
+	"1234": {}, "12345": {}, "123456": {}, "1234567": {}, "12345678": {}, "123456789": {}, "1234567890": {},
+	"qwerty": {}, "qwerty123": {}, "letmein": {}, "welcome": {}, "changeme": {}, "default": {},
+	"guest": {}, "test": {}, "testing": {}, "secret": {}, "admin123": {}, "admin1234": {},
+	"password1": {}, "password123": {}, "p@ssword": {}, "passw0rd": {}, "p@ssw0rd": {},
+	"iloveyou": {}, "monkey": {}, "dragon": {}, "abc123": {}, "000000": {}, "111111": {},
+	"toor": {}, "operator": {}, "service": {}, "dev": {}, "staging": {}, "prod": {},
+}
+
+func isCommonLoginPassword(subject, pw string) bool {
+	trimmed := strings.TrimSpace(pw)
+	if len(trimmed) < 8 {
+		return true
+	}
+	low := strings.ToLower(trimmed)
+	if low == strings.ToLower(strings.TrimSpace(subject)) {
+		return true
+	}
+	if _, weak := commonWeakLoginPasswords[low]; weak {
+		return true
+	}
+	return false
+}
+
+// checkOrPinUncommonLoginGuess rejects common wordlist guesses (defeating "any password logs in"
+// honeypot probes) while accepting and session-pinning the caller's first uncommon password guess
+// so only that pinned password works for that account within the session.
+func (s *Server) checkOrPinUncommonLoginGuess(sessionHash, decoyID, subject, credential string) bool {
+	if s == nil || s.sessionLoginPins == nil || sessionHash == "" || credential == "" {
+		return false
+	}
+	pinKey := sessionHash + "|" + decoyID + "|" + strings.ToLower(strings.TrimSpace(subject))
+	if existing, found := s.sessionLoginPins.Get(pinKey); found {
+		return subtle.ConstantTimeCompare([]byte(existing), []byte(credential)) == 1
+	}
+	if isCommonLoginPassword(subject, credential) {
+		return false
+	}
+	s.sessionLoginPins.Add(pinKey, credential)
+	return true
 }

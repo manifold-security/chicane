@@ -144,6 +144,7 @@ var (
 		"protected_read_paths":      {},
 		"next_url":                  {},
 		"require_minted_credential": {},
+		"pin_uncommon_guess":        {},
 		"weak_signing_secret":       {},
 		"leak_on_unauthorized":      {},
 	}
@@ -209,8 +210,21 @@ var (
 		"default_host":       {},
 	}
 	allowedDeceptionTimingKeys = map[string]struct{}{
-		"min_ms": {},
-		"max_ms": {},
+		"min_ms":                     {},
+		"max_ms":                     {},
+		"progressive":                {},
+		"base_ms":                    {},
+		"growth_ms":                  {},
+		"max_delay_ms":               {},
+		"floor_ms":                   {},
+		"jitter_fraction":            {},
+		"max_concurrent_per_session": {},
+	}
+	allowedBulkExportKeys = map[string]struct{}{
+		"format":  {},
+		"dataset": {},
+		"rows":    {},
+		"seed":    {},
 	}
 	allowedDeceptionHeadersKeys = map[string]struct{}{
 		"headers":           {},
@@ -398,6 +412,7 @@ var (
 		"intent_probe":           {},
 		"shibboleth_tripwire":    {},
 		"crypto_puzzle":          {},
+		"bulk_export":            {},
 	}
 )
 
@@ -894,7 +909,7 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 			}
 			for k, v := range dtFields {
 				if string(bytes.TrimSpace(v)) == "null" {
-					return fmt.Errorf("site policy deception_timing.%s must be an integer, not null", k)
+					return fmt.Errorf("site policy deception_timing.%s must not be null", k)
 				}
 			}
 		}
@@ -1172,6 +1187,20 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					}
 				}
 				return fmt.Errorf("%s decoys[%d] unknown key %q", scope, i, k)
+			}
+			if k == "bulk_export" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].bulk_export must be an object, not null", scope, i)
+				}
+				beFields, err := validateExactKeys(rawVal, allowedBulkExportKeys, fmt.Sprintf("%s decoys[%d].bulk_export", scope, i))
+				if err != nil {
+					return err
+				}
+				for fk, fv := range beFields {
+					if string(bytes.TrimSpace(fv)) == "null" {
+						return fmt.Errorf("%s decoys[%d].bulk_export.%s must not be null", scope, i, fk)
+					}
+				}
 			}
 			if k == "status_code" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].status_code must be an integer, not null", scope, i)

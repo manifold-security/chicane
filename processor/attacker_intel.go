@@ -81,6 +81,9 @@ type AttackerIntelRecord struct {
 	DisclosedHarness    string    `json:"disclosed_harness,omitempty"`
 	DisclosedIntent     string    `json:"disclosed_intent,omitempty"`
 	PlantIDs            []string  `json:"plant_ids,omitempty"`
+	Lured               bool      `json:"lured,omitempty"`
+	KillChainStage      int       `json:"kill_chain_stage,omitempty"`
+	PayloadClusterID    string    `json:"payload_cluster_id,omitempty"`
 	FirstSeen           time.Time `json:"first_seen"`
 	LastSeen            time.Time `json:"last_seen"`
 	ExpiresAt           time.Time `json:"expires_at"`
@@ -105,6 +108,7 @@ type AttackerIntelQuery struct {
 	MinConfidence string // "", "medium", or "high"
 	MinHits       int64
 	IncludeRawIP  bool
+	LuredOnly     bool
 }
 
 type intelPushState uint8
@@ -466,6 +470,8 @@ func enrichIntelRecordSummary(rec *AttackerIntelRecord) {
 	}
 	rec.HumanReasons = human
 	rec.Tags = tags
+	rec.Lured = isLuredAttackerRecord(*rec)
+	rec.KillChainStage = computeIntelKillChainStage(*rec)
 
 	actions := make([]string, 0, 4)
 	if rec.CredentialHash != "" && rec.CredentialConfirmed {
@@ -1007,6 +1013,9 @@ func (s *Server) snapshotAttackerIntel(ctx context.Context, q AttackerIntelQuery
 			rec.CIDR = ""
 		}
 		enrichIntelRecordSummary(&rec)
+		if q.LuredOnly && !rec.Lured {
+			continue
+		}
 		out = append(out, rec)
 	}
 	return out, complete
@@ -1080,6 +1089,13 @@ func deterministicRFC4122UUID(seed string) string {
 // FormatAttackerIntel serializes an AttackerIntelSnapshot into json, cloudflare, aws-waf,
 // envoy-rbac, crowdsec, stix, or txt format for direct WAF/SIEM ingestion.
 func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType string, body []byte, err error) {
+	return FormatAttackerIntelWithIOCs(snap, nil, format)
+}
+
+// FormatAttackerIntelWithIOCs extends FormatAttackerIntel with optional static payload IOC
+// reports (dropped payload SHA-256 hashes, callback URLs, and crypto-miner wallets) included as
+// STIX 2.1 indicators when format=="stix".
+func FormatAttackerIntelWithIOCs(snap AttackerIntelSnapshot, payloadIOCs []PayloadIOCReport, format string) (contentType string, body []byte, err error) {
 	f := strings.ToLower(strings.TrimSpace(cmp.Or(format, "json")))
 	now := time.Now().UTC()
 
@@ -1348,10 +1364,97 @@ func FormatAttackerIntel(snap AttackerIntelSnapshot, format string) (contentType
 			if rec.CredentialHash != "" {
 				labels = append(labels, "credential_hash:"+rec.CredentialHash)
 			}
+			if rec.Lured {
+				indicator["x_chicane_lured"] = true
+			}
+			if rec.KillChainStage > 0 {
+				indicator["x_chicane_stage"] = rec.KillChainStage
+			}
 			if len(labels) > 0 {
 				indicator["labels"] = labels
 			}
 			objects = append(objects, indicator)
+		}
+		seenIOC := make(map[string]struct{}, len(payloadIOCs)*2)
+		for _, ioc := range payloadIOCs {
+			if ioc.SHA256 == "" {
+				continue
+			}
+			created := ioc.FirstSeen.UTC()
+			if created.IsZero() {
+				created = now
+			}
+			modified := ioc.LastSeen.UTC()
+			if modified.IsZero() || modified.Before(created) {
+				modified = created
+			}
+			validUntil := modified.Add(defaultPayloadIOCTTL)
+			if _, dup := seenIOC["sha256:"+ioc.SHA256]; !dup {
+				seenIOC["sha256:"+ioc.SHA256] = struct{}{}
+				fileInd := map[string]any{
+					"type":            "indicator",
+					"spec_version":    "2.1",
+					"id":              "indicator--" + deterministicRFC4122UUID("stix-file|"+ioc.SHA256),
+					"created":         created.Format(stixTimestampLayout),
+					"modified":        modified.Format(stixTimestampLayout),
+					"name":            fmt.Sprintf("Flagged uploaded payload SHA-256 (%s)", ioc.SHA256[:12]),
+					"pattern_type":    "stix",
+					"pattern":         fmt.Sprintf("[file:hashes.'SHA-256' = '%s']", ioc.SHA256),
+					"valid_from":      created.Format(stixTimestampLayout),
+					"valid_until":     validUntil.Format(stixTimestampLayout),
+					"confidence":      75,
+					"indicator_types": []string{"malicious-activity"},
+				}
+				if len(ioc.AttackTechniques) > 0 {
+					fileInd["labels"] = ioc.AttackTechniques
+				}
+				objects = append(objects, fileInd)
+			}
+			for _, u := range ioc.URLs {
+				if _, dup := seenIOC["url:"+u]; dup {
+					continue
+				}
+				seenIOC["url:"+u] = struct{}{}
+				escaped := strings.ReplaceAll(u, "'", `\'`)
+				objects = append(objects, map[string]any{
+					"type":            "indicator",
+					"spec_version":    "2.1",
+					"id":              "indicator--" + deterministicRFC4122UUID("stix-url|"+u),
+					"created":         created.Format(stixTimestampLayout),
+					"modified":        modified.Format(stixTimestampLayout),
+					"name":            "Unverified payload callback URL",
+					"pattern_type":    "stix",
+					"pattern":         fmt.Sprintf("[url:value = '%s']", escaped),
+					"valid_from":      created.Format(stixTimestampLayout),
+					"valid_until":     validUntil.Format(stixTimestampLayout),
+					"confidence":      25,
+					"indicator_types": []string{"unknown"},
+				})
+			}
+			for _, w := range ioc.Wallets {
+				if _, dup := seenIOC["wallet:"+w]; dup {
+					continue
+				}
+				seenIOC["wallet:"+w] = struct{}{}
+				_, rawAddr, _ := strings.Cut(w, ":")
+				if rawAddr == "" {
+					rawAddr = w
+				}
+				objects = append(objects, map[string]any{
+					"type":            "indicator",
+					"spec_version":    "2.1",
+					"id":              "indicator--" + deterministicRFC4122UUID("stix-wallet|"+w),
+					"created":         created.Format(stixTimestampLayout),
+					"modified":        modified.Format(stixTimestampLayout),
+					"name":            "Cryptocurrency wallet extracted from attacker payload",
+					"pattern_type":    "stix",
+					"pattern":         fmt.Sprintf("[cryptocurrency-wallet:value = '%s']", rawAddr),
+					"valid_from":      created.Format(stixTimestampLayout),
+					"valid_until":     validUntil.Format(stixTimestampLayout),
+					"confidence":      55,
+					"indicator_types": []string{"malicious-activity"},
+				})
+			}
 		}
 		objBytes, _ := json.Marshal(objects)
 		bundleUUID := deterministicRFC4122UUID("stix-bundle|" + snap.GeneratedAt.UTC().Format(time.RFC3339Nano) + "|" + string(objBytes))

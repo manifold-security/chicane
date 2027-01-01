@@ -103,6 +103,8 @@ type HTTPRequestOptions struct {
 	CloudFrontASN               string
 	SyntheticAuthHeaderValues   []string
 	SyntheticAuthHeaderOverflow bool
+	WireHeaderFP                string
+	WireUAMismatch              string
 	// ExpectUpstreamResponse should be set true by adapters that invoke EvaluateHTTPResponse /
 	// EvaluateHTTPResponseHeaders after forwarding upstream (e.g. standalone reverse proxy).
 	// Headers-only adapters such as ForwardAuth leave it false so static .map credit is not deferred.
@@ -199,6 +201,8 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		ClientIPResolved:            opts.ClientIPResolved,
 		VerifiedClientIP:            opts.VerifiedClientIP,
 		VerifiedClientIPSet:         opts.VerifiedClientIPSet,
+		HeaderOrderFingerprint:      opts.WireHeaderFP,
+		WireUAMismatch:              opts.WireUAMismatch,
 		EndOfStream:                 endOfStream,
 		RawMethod:                   cmp.Or(method, http.MethodGet),
 		Method:                      strings.ToUpper(cmp.Or(method, http.MethodGet)),
@@ -252,6 +256,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		s.recordOriginVerifyFailure()
 	}
 	s.evaluateIPIntel(rc)
+	s.observePayloadCluster(rc)
 
 	var reqHeaderMut map[string]string
 	reqRemoveHdrs := s.baseRemoveHeaders(false)
@@ -353,10 +358,11 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 		return HTTPDecision{Action: HTTPActionContinue}
 	}
 	rc.BodyOversized = oversized
-	if oversized {
+	if rc.BodyOversized {
 		rc.RawBody = nil
 	} else {
 		rc.RawBody = body
+		s.observePayloadCluster(rc)
 	}
 
 	dec := s.evaluateBufferedBody(rc, true, true)
@@ -467,7 +473,11 @@ func (s *Server) httpImmediateForContext(rc *RequestContext, resp *extprocv3.Pro
 	s.applyDeceptionHeaders(rc, resp)
 	out := httpImmediateFromEnvoyForContext(rc, resp)
 	if out != nil && rc != nil {
-		delay := s.sampleDeceptionDelay(rc, maxDeceptionDelayMs)
+		capMs := maxDeceptionDelayMs
+		if s.pol != nil && s.pol.DeceptionTiming.Progressive {
+			capMs = maxProgressiveDelayMs
+		}
+		delay := s.sampleDeceptionDelay(rc, capMs)
 		wireMethod := cmp.Or(rc.RawMethod, rc.Method)
 		eligible := rc.DeceptionResponse && !rc.KYAVerified && !rc.IsScannerDeceptionExempt() && wireMethod != http.MethodOptions
 		if eligible && rc.TarpitDelay > delay {

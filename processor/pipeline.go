@@ -108,7 +108,10 @@ type RequestContext struct {
 	ssrfHeaderRecorded          bool   // true once header/query OOB telemetry/taint has been emitted
 	ssrfBodyDetected            bool   // true when body inspection recorded or upgraded an SSRF hit
 	ssrfMetricRecorded          bool   // ensures ssrf_probe signal counter increments at most once per request
-	HeaderOrderFingerprint      string // 8-hex SHA-256 of wire header-name arrival order (Envoy ext_proc)
+	HeaderOrderFingerprint      string // wire header-name arrival order fingerprint (Envoy ext_proc or standalone HTTP/1.x proxy)
+	WireUAMismatch              string // comma-joined spoofed-browser header invariants (host_not_first,no_accept,...)
+	PayloadClusterID            string // campaign cluster ID from high-entropy encoded blob or normalized exploit template
+	PayloadClusterRule          string // "payload_blob" or "exploit_template"
 	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool

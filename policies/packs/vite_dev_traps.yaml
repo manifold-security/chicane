@@ -1,0 +1,56 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Community decoy pack emulating an accidentally exposed Vite dev server surface.
+# Serves checksum-valid synthetic provider canary tokens (GitHub PAT, npm token, Stripe key)
+# and environment breadcrumbs with zero code execution and zero collision with production bundles.
+description: Vite dev server reconnaissance lures (/@vite/client, /@fs/, vite.config.js, .env.development) with checksum-valid provider canaries.
+
+decoys:
+  - id: vite-dev-client-shim
+    type: text_template
+    read_only: true
+    paths:
+      - /@vite/client
+    content_type: application/javascript; charset=utf-8
+    body: |
+      // Vite HMR client shim (staging dev proxy)
+      export const __HMR_CONFIG_NAME__ = "{{persona_env_id}}";
+      export const __BASE__ = "/";
+      export const __INTERNAL_API__ = "https://{{persona_domain}}/api/v2/internal/vite-debug";
+      export function createHotContext(ownerPath) {
+        return { data: { env: "{{persona_env_id}}", commit: "{{persona_commit_sha}}" }, accept() {} };
+      }
+
+  - id: vite-dev-config-source
+    type: text_template
+    read_only: true
+    paths:
+      - /vite.config.js
+      - /vite.config.ts
+    content_type: application/javascript; charset=utf-8
+    body: |
+      import { defineConfig } from 'vite';
+      export default defineConfig({
+        server: {
+          host: '0.0.0.0',
+          fs: { strict: false, allow: ['/srv/app', '/etc/app'] }
+        },
+        define: {
+          __BUILD_COMMIT__: JSON.stringify('{{persona_commit_sha}}'),
+          __NPM_REGISTRY_TOKEN__: JSON.stringify('{{canary_npm}}')
+        }
+      });
+
+  - id: vite-dev-env-leak
+    type: text_template
+    read_only: true
+    paths:
+      - /.env.development
+      - /@fs/srv/app/.env
+    content_type: text/plain; charset=utf-8
+    body: |
+      VITE_APP_ENV={{persona_env_id}}
+      VITE_GITHUB_TOKEN={{canary_ghp}}
+      VITE_NPM_TOKEN={{canary_npm}}
+      VITE_STRIPE_SECRET={{canary_stripe}}
+      VITE_GOOGLE_MAPS_KEY={{canary_google}}
+      VITE_INTERNAL_EXPORT=https://{{persona_domain}}/api/v2/internal/export

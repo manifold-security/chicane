@@ -751,7 +751,7 @@
           tr.addEventListener("click", toggle);
           [
             btn,
-            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted ? ", flagged" : ""),
+            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.stage > 0 ? " · S" + x.stage + " " + (x.stage_label || "") : (x.tainted ? ", flagged" : "")),
             fmtNum(x.origin_pass),
             fmtNum(x.decoy_hits),
             fmtNum(x.canary_replays),

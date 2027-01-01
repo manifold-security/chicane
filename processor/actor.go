@@ -65,6 +65,7 @@ var (
 	evHeaderIdentityConflict    = []string{"header_identity_conflict"}
 	evFetchMetadataConflict     = []string{"fetch_metadata_conflict"}
 	evHeadlessClientHints       = []string{"headless_client_hints"}
+	evWireUAMismatch            = []string{"wire_http1_ua_mismatch"}
 	evSpoofedAIUA               = []string{"declared_ai_crawler_ua", "spoofed_ai_ua"}
 	evInsufficient              = []string{"insufficient_session_history"}
 
@@ -346,10 +347,11 @@ type headerAnomalies struct {
 	headlessCH       bool
 	tlsNameMismatch  bool
 	severalSigns     bool
+	wireUAMismatch   bool
 }
 
 func (a headerAnomalies) any() bool {
-	return a.identityConflict || a.fetchConflict || a.headlessCH || a.tlsNameMismatch || a.severalSigns
+	return a.identityConflict || a.fetchConflict || a.headlessCH || a.tlsNameMismatch || a.severalSigns || a.wireUAMismatch
 }
 
 func (a headerAnomalies) evidence() []string {
@@ -360,6 +362,8 @@ func (a headerAnomalies) evidence() []string {
 		return evTLSNameMismatch
 	case a.severalSigns:
 		return evSeveralSigns
+	case a.wireUAMismatch:
+		return evWireUAMismatch
 	case a.identityConflict:
 		return evHeaderIdentityConflict
 	case a.fetchConflict:

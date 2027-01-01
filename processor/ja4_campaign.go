@@ -655,6 +655,11 @@ func (s *Server) recordJA4CampaignTaint(rc *RequestContext, now time.Time) {
 		return
 	}
 	ja4Hash := s.HashJA4ForDecision(ja4)
+	if s.payloadCampaign != nil && s.payloadCampaign.RecordIPJA4(ipHash, ja4Hash, now) {
+		// IP exhibits >= 6 distinct TLS JA4 clients (corporate NAT / carrier CGNAT / VPN exit);
+		// skip IP-level JA4 campaign escalation to avoid shared-NAT collateral impact.
+		return
+	}
 	res := s.ja4Campaign.RecordTainted(ja4Hash, ipHash, now)
 	s.applyJA4CampaignDecision(rc, ja4Hash, res, now)
 }

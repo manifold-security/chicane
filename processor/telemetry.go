@@ -647,6 +647,15 @@ func (s *Server) logTelemetryAtLevel(level slog.Level, rc *RequestContext, actio
 	if rc.HeaderOrderFingerprint != "" {
 		attrs = append(attrs, slog.String("http.header_order_fp", rc.HeaderOrderFingerprint))
 	}
+	if rc.WireUAMismatch != "" {
+		attrs = append(attrs, slog.String("http.ua_mismatch", rc.WireUAMismatch))
+	}
+	if rc.PayloadClusterID != "" {
+		attrs = append(attrs,
+			slog.String("defense.payload_cluster_id", rc.PayloadClusterID),
+			slog.String("defense.payload_cluster_rule", rc.PayloadClusterRule),
+		)
+	}
 	if rc.IPIntelCategory != "" {
 		attrs = append(attrs,
 			slog.String("defense.ip_intel.category", string(rc.IPIntelCategory)),

@@ -10,10 +10,21 @@ imports:
 
 Adding a new domain or framework decoy pack is one of the best **good first PRs** in Chicane: no Go code required, validated automatically against [`policies/pack.schema.json`](../pack.schema.json).
 
+## Available Community Packs
+
+| Pack | Targets / Traps |
+|---|---|
+| `fintech_ledger_traps.yaml` | Treasury `.env` lures, reconciliation metadata, paginated ledger labyrinth |
+| `kubernetes_ops_traps.yaml` | Helm release values, bootstrap tokens, cluster ops labyrinth |
+| `cicd_runner_traps.yaml` | Runner registration manifests, artifact token lures, CI pipeline labyrinth |
+| `vite_dev_traps.yaml` | Vite dev server `/@vite/client`, `vite.config.js`, `.env.development` with checksum-valid `{{canary_ghp}}` / `{{canary_npm}}` / `{{canary_stripe}}` |
+| `exposed_backups_traps.yaml` | Zero-storage deterministic `bulk_export` CSV/SQL/JSONL dumps + realistic `403` `web.config`/`trace.axd` |
+| `jsonapi_rules_traps.yaml` | JSON:API directory, rules-runner manifest (`{{canary_slack}}` / `{{canary_sendgrid}}`), session-pinned `pin_uncommon_guess` login trap |
+
 ## Pack Design Rules (Zero False Positives)
 
 1. **Zero real-user collisions:** Only claim paths that real browsers, crawlers, and production API clients never hit (editor backups like `.bak`/`.old`, leaked `.env` variants, internal export endpoints).
-2. **Use per-session watermarks:** Embed `{{canary_token}}` or `{{canary_token_lower}}` inside synthetic credentials so cross-session and cross-IP replays automatically correlate.
+2. **Use per-session watermarks:** Embed `{{canary_token}}`, `{{canary_token_lower}}`, `{{canary_token_b62}}`, or checksum-valid provider formats (`{{canary_ghp}}`, `{{canary_npm}}`, `{{canary_stripe}}`, `{{canary_gitlab}}`, `{{canary_google}}`, `{{canary_slack}}`, `{{canary_sendgrid}}`) inside synthetic credentials so cross-session and cross-IP replays automatically correlate.
 3. **Avoid stale dates & overt tells:** Use `{{persona_domain}}`, `{{persona_db_host}}`, and `{{persona_now_rfc3339}}` instead of hardcoded hosts or old dates.
 4. **Stay read-only on static lures:** Set `read_only: true` on file/config decoys so `POST`/`PUT` probes receive realistic `405 Method Not Allowed`.
 5. **Avoid collisions with existing packs:** Check `policies/packs/*.yaml` before adding a path, or document mutually exclusive stacks in the top comment (like `wordpress_traps.yaml` vs `non_php_stack.yaml`).

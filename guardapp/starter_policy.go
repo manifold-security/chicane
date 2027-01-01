@@ -1,9 +1,16 @@
 package guardapp
 
 import (
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
+	"os"
+	"path/filepath"
 	"strings"
 
 	"github.com/manifold-security/chicane/processor"
@@ -313,25 +320,130 @@ var honeypotPersonas = map[string]honeypotPersonaSpec{
 	},
 }
 
+type honeypotIdentity struct {
+	Brand      string
+	Initials   string
+	Persona    string
+	Domain     string
+	ExportPath string
+	AdminPath  string
+}
+
+var (
+	polyBrandPrefixes = [...]string{
+		"Meridian", "Northbridge", "Alder", "Harborline", "Redwood", "Kestrel",
+		"Ironwood", "Clearwater", "Beacon", "Crestview", "Vanguard", "Silverpine",
+	}
+	polyBrandSuffixes = [...]string{
+		"Systems", "Holdings", "Platform", "Cloud", "Labs", "Services",
+	}
+	polyExportPaths = [...]string{
+		"/api/v2/internal/export",
+		"/api/v2/ops/export",
+		"/api/v2/backoffice/export",
+	}
+	polyAdminPaths = [...]string{
+		"/backoffice/api/token",
+		"/internal/ops/token",
+		"/console/api/auth/token",
+	}
+)
+
+// loadOrCreateDeploymentSeed reads a 32-byte deployment seed (64 hex chars or >= 32 raw bytes)
+// from seedPath, creating it with 0600 permissions if it does not yet exist.
+func loadOrCreateDeploymentSeed(seedPath string) ([]byte, error) {
+	raw, err := os.ReadFile(seedPath) // #nosec G304 -- explicit operator CLI --seed-file path
+	if err == nil {
+		trimmed := strings.TrimSpace(string(raw))
+		if len(trimmed) == 64 {
+			if decoded, decErr := hex.DecodeString(trimmed); decErr == nil && len(decoded) == 32 {
+				return decoded, nil
+			}
+		}
+		if len(raw) >= 32 {
+			sum := sha256.Sum256(raw)
+			return sum[:], nil
+		}
+		return nil, fmt.Errorf("seed file %q must contain at least 32 bytes or 64 hex chars", seedPath)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
+	var seed [32]byte
+	if _, rErr := rand.Read(seed[:]); rErr != nil {
+		return nil, fmt.Errorf("generate deployment seed: %w", rErr)
+	}
+	if dir := filepath.Dir(seedPath); dir != "" && dir != "." {
+		if mkErr := os.MkdirAll(dir, 0o750); mkErr != nil {
+			return nil, fmt.Errorf("create seed dir: %w", mkErr)
+		}
+	}
+	if wErr := os.WriteFile(seedPath, []byte(hex.EncodeToString(seed[:])+"\n"), 0o600); wErr != nil {
+		return nil, fmt.Errorf("write deployment seed %q: %w", seedPath, wErr)
+	}
+	return seed[:], nil
+}
+
 // buildHoneypotPolicy constructs a validated zero-upstream decoy_vhost policy with optional
 // wildcard subdomain routing, interactive canaries, synthetic MCP/cloud traps, and a rotating
 // pagination labyrinth.
 func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []string, enableWildcard bool) (*processor.PolicySubset, error) {
+	pol, _, err := buildSeededHoneypotPolicy(domain, siteName, personaName, extraHosts, enableWildcard, nil, false)
+	return pol, err
+}
+
+func buildSeededHoneypotPolicy(
+	domain, siteName, personaName string,
+	extraHosts []string,
+	enableWildcard bool,
+	seed []byte,
+	progressiveTarpit bool,
+) (*processor.PolicySubset, honeypotIdentity, error) {
 	pKey := strings.ToLower(strings.TrimSpace(personaName))
 	if pKey == "" {
 		pKey = "saas"
 	}
 	spec, ok := honeypotPersonas[pKey]
 	if !ok {
-		return nil, fmt.Errorf("unknown --persona %q (supported: saas, fintech, cloud, healthcare, ci-cd)", personaName)
+		return nil, honeypotIdentity{}, fmt.Errorf("unknown --persona %q (supported: saas, fintech, cloud, healthcare, ci-cd)", personaName)
 	}
 	cleanDomain := strings.ToLower(strings.TrimSpace(strings.TrimSuffix(domain, ".")))
 	if cleanDomain == "" {
 		cleanDomain = "trap.local"
 	}
 	effSite := strings.TrimSpace(siteName)
-	if effSite == "" {
+	exportPath := "/api/v2/internal/export"
+	adminTokenPath := "/backoffice/api/token"
+	initials := spec.name[:min(3, len(spec.name))]
+	includeBulkBackup := false
+	includeViteTrap := false
+
+	if len(seed) > 0 {
+		sum := sha256.Sum256(append(append([]byte("chicane-hp-v1|"+spec.name+"|"), seed...), []byte("|"+cleanDomain)...))
+		v0 := binary.BigEndian.Uint64(sum[0:8])
+		v1 := binary.BigEndian.Uint64(sum[8:16])
+		v2 := binary.BigEndian.Uint64(sum[16:24])
+		brandPrefix := polyBrandPrefixes[v0%uint64(len(polyBrandPrefixes))]
+		brandSuffix := polyBrandSuffixes[(v0>>8)%uint64(len(polyBrandSuffixes))]
+		if effSite == "" {
+			effSite = brandPrefix + " " + brandSuffix + " Portal"
+		}
+		initials = strings.ToLower(brandPrefix[:1] + brandSuffix[:1] + spec.name[:1])
+		exportPath = polyExportPaths[v1%uint64(len(polyExportPaths))]
+		adminTokenPath = polyAdminPaths[(v1>>8)%uint64(len(polyAdminPaths))]
+		includeBulkBackup = (v2 & 1) == 0
+		includeViteTrap = (v2 & 2) == 0
+	} else if effSite == "" {
 		effSite = spec.siteName
+	}
+
+	ident := honeypotIdentity{
+		Brand:      effSite,
+		Initials:   initials,
+		Persona:    spec.name,
+		Domain:     cleanDomain,
+		ExportPath: exportPath,
+		AdminPath:  adminTokenPath,
 	}
 
 	hosts := []string{cleanDomain}
@@ -357,13 +469,34 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 	}
 	robotsDisallowAll := true
 
+	timingCfg := processor.DeceptionTimingConfig{
+		MinMs: 12,
+		MaxMs: 42,
+	}
+	if progressiveTarpit {
+		timingCfg = processor.DeceptionTimingConfig{
+			Progressive:             true,
+			BaseMs:                  250,
+			GrowthMs:                900,
+			MaxDelayMs:              18000,
+			FloorMs:                 400,
+			JitterFraction:          0.25,
+			MaxConcurrentPerSession: 2,
+		}
+	}
+
+	robotsPaths := make([]string, 0, len(spec.robotsPaths)+2)
+	robotsPaths = append(robotsPaths, exportPath, adminTokenPath)
+	for _, rp := range spec.robotsPaths {
+		if rp != exportPath && rp != adminTokenPath {
+			robotsPaths = append(robotsPaths, rp)
+		}
+	}
+
 	pol := &processor.PolicySubset{
-		Name:  "chicane-honeypot-" + spec.name,
-		Hosts: hosts,
-		DeceptionTiming: processor.DeceptionTimingConfig{
-			MinMs: 12,
-			MaxMs: 42,
-		},
+		Name:            "chicane-honeypot-" + spec.name,
+		Hosts:           hosts,
+		DeceptionTiming: timingCfg,
 		DeceptionHeaders: processor.DeceptionHeadersConfig{
 			Headers: map[string]string{
 				"x-frame-options": "DENY",
@@ -375,7 +508,7 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 			SiteName:            effSite,
 			WildcardSuffix:      wildcardSuffix,
 			RobotsDisallowAll:   &robotsDisallowAll,
-			RobotsDisallowPaths: spec.robotsPaths,
+			RobotsDisallowPaths: robotsPaths,
 		},
 		Decoys: []processor.DecoySpec{
 			{
@@ -384,8 +517,8 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 				Paths:       []string{"/.env", "/.env.local", "/.env.production", "/.env.staging"},
 				ContentType: "text/plain; charset=utf-8",
 				Body: fmt.Sprintf(
-					"APP_ENV=staging\nAPP_URL=https://%s\nSERVICE_SIGNING_KEY=%s{{canary_token}}\nDATABASE_URL=postgres://svc_ro:ro_{{canary_token_lower}}@db-replica.%s:5432/%s\nINTERNAL_EXPORT_URL=https://%s/api/v2/internal/export\n",
-					cleanDomain, spec.envPrefix, cleanDomain, spec.dbName, exportHost,
+					"APP_ENV=staging\nAPP_BRAND=%s\nAPP_URL=https://%s\nSERVICE_SIGNING_KEY=%s{{canary_token}}\nGITHUB_TOKEN={{canary_ghp}}\nSTRIPE_API_KEY={{canary_stripe}}\nDATABASE_URL=postgres://svc_ro:ro_{{canary_token_lower}}@db-replica.%s:5432/%s\nINTERNAL_EXPORT_URL=https://%s%s\n",
+					initials, cleanDomain, spec.envPrefix, cleanDomain, spec.dbName, exportHost, exportPath,
 				),
 			},
 			{
@@ -397,6 +530,20 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 					"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://ci-deploy:%sgit_{{canary_token}}@github.com/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
 					spec.envPrefix, spec.repoSlug,
 				),
+			},
+			{
+				ID:    "backoffice-pinned-login",
+				Type:  "synthetic_auth_trap",
+				Paths: []string{adminTokenPath},
+				SyntheticAuth: &processor.SyntheticAuthConfig{
+					Issuer:             "https://auth." + cleanDomain,
+					Audience:           initials + "-internal-ops",
+					TokenPrefix:        "ops_",
+					TTLSeconds:         3600,
+					PinUncommonGuess:   true,
+					ProtectedReadPaths: []string{"/internal/ops/session", "/internal/ops/shards"},
+					NextURL:            exportPath + "?page=1",
+				},
 			},
 			{
 				ID:          "openapi-internal-spec",
@@ -450,10 +597,10 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 			{
 				ID:    "export-labyrinth",
 				Type:  "paginated_labyrinth",
-				Paths: []string{"/api/v2/internal/export"},
+				Paths: []string{exportPath},
 				Labyrinth: &processor.LabyrinthConfig{
 					HopPaths: []string{
-						"/api/v2/internal/export",
+						exportPath,
 						"/api/v2/internal/audit-feed",
 						"/api/v2/internal/shard-leases",
 					},
@@ -479,12 +626,34 @@ func buildHoneypotPolicy(domain, siteName, personaName string, extraHosts []stri
 			},
 		},
 	}
+	if includeBulkBackup {
+		pol.Decoys = append(pol.Decoys, processor.DecoySpec{
+			ID:    "bulk-customer-dump",
+			Type:  "bulk_export",
+			Paths: []string{"/backups/customers-export.csv"},
+			BulkExport: &processor.BulkExportConfig{
+				Format:  "csv",
+				Dataset: "customers",
+				Rows:    2000,
+				Seed:    initials,
+			},
+		})
+	}
+	if includeViteTrap {
+		pol.Decoys = append(pol.Decoys, processor.DecoySpec{
+			ID:          "vite-dev-env",
+			Type:        "text_template",
+			Paths:       []string{"/.env.development"},
+			ContentType: "text/plain; charset=utf-8",
+			Body:        "VITE_NPM_TOKEN={{canary_npm}}\nVITE_GITHUB_TOKEN={{canary_ghp}}\n",
+		})
+	}
 	pol.Session.CookieName = "__Host-chicane-sid"
 	pol.Routing.StaticPrefixes = []string{"/static/"}
 	pol.Routing.APIPrefixes = []string{"/api/", "/internal/"}
 
 	if err := pol.Validate(); err != nil {
-		return nil, fmt.Errorf("validate generated honeypot policy: %w", err)
+		return nil, honeypotIdentity{}, fmt.Errorf("validate generated honeypot policy: %w", err)
 	}
-	return pol, nil
+	return pol, ident, nil
 }

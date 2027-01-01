@@ -10,6 +10,7 @@ import (
 	"mime/multipart"
 	"slices"
 	"strings"
+	"time"
 )
 
 const (
@@ -757,6 +758,30 @@ func (s *UploadProbeStage) evaluate(rc *RequestContext, allowImmediate bool) Dec
 		slog.Bool("defense.upload_observe_only", rc.UploadObserveOnly),
 		slog.Bool("defense.upload_record_only", !allowImmediate),
 	)
+
+	if len(rc.RawBody) > 0 && !rc.BodyOversized {
+		firstFile := ""
+		if len(rc.UploadFilenames) > 0 {
+			firstFile = rc.UploadFilenames[0]
+		}
+		iocRep := InspectPayloadIOCs(rc.RawBody, firstFile, s.srv.personaDomain())
+		iocRep.Policy = s.srv.pol.Name
+		if s.srv.payloadIOCs != nil {
+			s.srv.payloadIOCs.Record(iocRep, time.Now().UTC())
+		}
+		s.srv.logTelemetry(
+			rc,
+			"payload_ioc_extracted",
+			slog.String("defense.payload_sha256", iocRep.SHA256),
+			slog.Int("defense.payload_size", iocRep.Size),
+			slog.String("defense.payload_script_kind", iocRep.ScriptKind),
+			slog.Int("defense.payload_decoded_layers", iocRep.DecodedLayers),
+			slog.Any("defense.payload_urls", iocRep.URLs),
+			slog.Any("defense.payload_ips", iocRep.IPs),
+			slog.Any("defense.payload_wallets", iocRep.Wallets),
+			slog.Any("defense.attack_techniques", iocRep.AttackTechniques),
+		)
+	}
 
 	if !allowImmediate {
 		return Decision{Kind: DecisionContinue}

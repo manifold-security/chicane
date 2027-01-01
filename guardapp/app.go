@@ -125,6 +125,7 @@ type cli struct {
 	Proxy          proxyCmd          `cmd:"" name:"proxy" help:"Run as a standalone HTTP reverse proxy (env vars or --upstream/--mode/--policy flags, no Envoy required)."`
 	Demo           demoCmd           `cmd:"" name:"demo" help:"Launch a zero-Docker local demo app + Chicane proxy + Live Web UI + built-in attack simulator."`
 	Sim            simCmd            `cmd:"" name:"sim" help:"Run a multi-step simulated AI attack agent and benign visitor against a running Chicane proxy or honeypot."`
+	Replay         replayCmd         `cmd:"" name:"replay" help:"Run a declarative YAML attack scenario in-memory against a policy for CI/CD self-testing."`
 	Honeypot       honeypotCmd       `cmd:"" name:"honeypot" help:"Run as a standalone zero-upstream decoy honeynet with optional wildcard subdomain routing and Live Web UI."`
 	ForwardAuth    forwardAuthCmd    `cmd:"" name:"forward-auth" help:"Run as an HTTP ForwardAuth subrequest server for NGINX auth_request, Traefik, Caddy, and HAProxy."`
 	ValidatePolicy validatePolicyCmd `cmd:"" name:"validate-policy" help:"Validate declarative YAML policy files (from positional args or POLICY_PATH / EXTRA_POLICY_PATHS)."`

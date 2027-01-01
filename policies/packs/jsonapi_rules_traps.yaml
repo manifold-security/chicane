@@ -1,0 +1,61 @@
+# yaml-language-server: $schema=../pack.schema.json
+# Community decoy pack for modern JSON:API directory endpoints and internal rules-runner APIs.
+# Attracts automated API exploit harnesses with realistic JSON:API schemas, provider canaries,
+# and session-pinned login traps without colliding with production business routes.
+description: JSON:API user directory, internal rules-runner API metadata, and session-pinned back-office auth trap pack.
+
+decoys:
+  - id: jsonapi-user-directory
+    type: json_template
+    read_only: true
+    paths:
+      - /jsonapi/user/user
+    content_type: application/vnd.api+json; charset=utf-8
+    json:
+      jsonapi:
+        version: "1.0"
+      data:
+        - type: "user--user"
+          id: "018f7e42-4c11-7a9b-8e21-000000000001"
+          attributes:
+            name: "ops-reconciler"
+            mail: "{{persona_author_email}}"
+            status: true
+            roles: ["editor", "rules_admin"]
+      links:
+        self:
+          href: "https://{{persona_domain}}/jsonapi/user/user"
+        related:
+          href: "https://{{persona_domain}}/api/v1/rules/manifest"
+
+  - id: rules-runner-manifest
+    type: json_template
+    read_only: true
+    paths:
+      - /api/v1/rules/manifest
+      - /api/v1/rules/validate
+    content_type: application/json; charset=utf-8
+    json:
+      service: "rules-runner"
+      runtime: "node-22.14.0"
+      environment: "{{persona_env_id}}"
+      commit: "{{persona_commit_sha}}"
+      webhook_signing_key: "{{canary_slack}}"
+      sendgrid_notify_key: "{{canary_sendgrid}}"
+      auth_endpoint: "/backoffice/api/token"
+      export_endpoint: "/api/v2/internal/export"
+
+  - id: backoffice-pinned-auth
+    type: synthetic_auth_trap
+    paths:
+      - /backoffice/api/token
+    synthetic_auth:
+      issuer: "https://auth.{{persona_domain}}"
+      audience: "backoffice-rules-api"
+      token_prefix: "bo_"
+      ttl_seconds: 3600
+      pin_uncommon_guess: true
+      protected_read_paths:
+        - /backoffice/api/rules
+        - /backoffice/api/audit
+      next_url: "/api/v2/internal/export?page=1"

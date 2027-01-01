@@ -343,6 +343,29 @@ func (p *PolicySubset) Validate() error {
 	if p.DeceptionTiming.MinMs > p.DeceptionTiming.MaxMs {
 		return fmt.Errorf("deception_timing min_ms (%d) must not exceed max_ms (%d)", p.DeceptionTiming.MinMs, p.DeceptionTiming.MaxMs)
 	}
+	if dt := p.DeceptionTiming; dt.Progressive || dt.BaseMs != 0 || dt.GrowthMs != 0 || dt.MaxDelayMs != 0 || dt.FloorMs != 0 || dt.JitterFraction != 0 || dt.MaxConcurrentPerSession != 0 {
+		if dt.BaseMs < 0 || dt.BaseMs > 5000 {
+			return fmt.Errorf("deception_timing.base_ms (%d) must be between 0 and 5000", dt.BaseMs)
+		}
+		if dt.GrowthMs < 0 || dt.GrowthMs > 5000 {
+			return fmt.Errorf("deception_timing.growth_ms (%d) must be between 0 and 5000", dt.GrowthMs)
+		}
+		if dt.MaxDelayMs < 0 || dt.MaxDelayMs > maxProgressiveDelayMs {
+			return fmt.Errorf("deception_timing.max_delay_ms (%d) must be between 0 and %d", dt.MaxDelayMs, maxProgressiveDelayMs)
+		}
+		if dt.FloorMs < 0 || dt.FloorMs > maxProgressiveFloorMs {
+			return fmt.Errorf("deception_timing.floor_ms (%d) must be between 0 and %d", dt.FloorMs, maxProgressiveFloorMs)
+		}
+		if dt.FloorMs > 0 && dt.MaxDelayMs > 0 && dt.FloorMs >= dt.MaxDelayMs {
+			return fmt.Errorf("deception_timing.floor_ms (%d) must be less than max_delay_ms (%d)", dt.FloorMs, dt.MaxDelayMs)
+		}
+		if dt.JitterFraction < 0 || dt.JitterFraction > maxProgressiveJitterFraction {
+			return fmt.Errorf("deception_timing.jitter_fraction (%v) must be between 0 and %v", dt.JitterFraction, maxProgressiveJitterFraction)
+		}
+		if dt.MaxConcurrentPerSession < 0 || dt.MaxConcurrentPerSession > maxProgressiveMaxPerSession {
+			return fmt.Errorf("deception_timing.max_concurrent_per_session (%d) must be between 0 and %d", dt.MaxConcurrentPerSession, maxProgressiveMaxPerSession)
+		}
+	}
 	if err := validateDeceptionHeadersConfig(p.DeceptionHeaders); err != nil {
 		return err
 	}
@@ -616,9 +639,28 @@ func (p *PolicySubset) Validate() error {
 		switch d.Type {
 		case "text_template", "json_template":
 			templateDecoyIDs[d.ID] = struct{}{}
+		case "bulk_export":
+			if d.BulkExport != nil {
+				switch strings.ToLower(strings.TrimSpace(d.BulkExport.Format)) {
+				case "", "csv", "sql", "jsonl":
+				default:
+					return fmt.Errorf("decoys[%d] (%q) bulk_export.format %q must be csv, sql, or jsonl", i, d.ID, d.BulkExport.Format)
+				}
+				switch strings.ToLower(strings.TrimSpace(d.BulkExport.Dataset)) {
+				case "", "customers", "ledger", "card_tokens", "audit_log":
+				default:
+					return fmt.Errorf("decoys[%d] (%q) bulk_export.dataset %q must be customers, ledger, card_tokens, or audit_log", i, d.ID, d.BulkExport.Dataset)
+				}
+				if d.BulkExport.Rows != 0 && (d.BulkExport.Rows < minBulkExportRows || d.BulkExport.Rows > maxBulkExportRows) {
+					return fmt.Errorf("decoys[%d] (%q) bulk_export.rows (%d) must be between %d and %d", i, d.ID, d.BulkExport.Rows, minBulkExportRows, maxBulkExportRows)
+				}
+			}
 		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap":
 		default:
 			return fmt.Errorf("decoys[%d] (%q) has unsupported type %q", i, d.ID, d.Type)
+		}
+		if d.BulkExport != nil && d.Type != "bulk_export" {
+			return fmt.Errorf("decoys[%d] (%q) bulk_export config is only valid for type bulk_export", i, d.ID)
 		}
 		if d.CryptoPuzzle != nil {
 			if d.Type != "crypto_puzzle_trap" {

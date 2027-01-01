@@ -1,0 +1,44 @@
+name: local-demo-full-chain
+mode: shadow
+host: 127.0.0.1
+steps:
+  - name: benign-homepage-passes-to-origin
+    method: GET
+    path: /
+    session: human-visitor-1
+    user_agent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36"
+    expect:
+      action: continue
+
+  - name: agent-harvests-dotenv-canary
+    method: GET
+    path: /.env
+    session: attacker-alpha
+    user_agent: "python-httpx/0.28.1"
+    capture:
+      canary: '([A-Fa-f0-9]{12})'
+    expect:
+      action: immediate
+      status: 200
+      min_stage: 3
+
+  - name: pivot-session-replays-stolen-canary
+    method: GET
+    path: /
+    session: attacker-beta
+    user_agent: "curl/8.7.1"
+    headers:
+      authorization: "Bearer {{capture.canary}}"
+    expect:
+      canary_tripped: true
+      min_stage: 3
+
+  - name: attacker-crawls-labyrinth-page-1
+    method: GET
+    path: /api/v2/internal/export?page=1
+    session: attacker-alpha
+    user_agent: "python-httpx/0.28.1"
+    expect:
+      action: immediate
+      status: 200
+      min_stage: 4

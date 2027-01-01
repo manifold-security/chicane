@@ -5,18 +5,34 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"math/rand/v2"
 	"net/http"
 	"sync"
+	"syscall"
 	"time"
 )
 
 const (
-	// maxDeceptionDelayMs bounds opt-in synthetic decoy response pacing in standalone HTTP proxy mode.
+	// maxDeceptionDelayMs bounds flat opt-in synthetic decoy response pacing in standalone HTTP proxy mode.
 	// Envoy ext_proc gRPC handlers intentionally skip artificial pacing (0ms) because Envoy's
 	// per-message messageTimeout is not carried on the bidi stream context and failure_mode_allow
 	// would fail open if pacing pushed a decision past an operator-configured timeout.
 	maxDeceptionDelayMs = 250
+	// maxProgressiveDelayMs caps opt-in logarithmic progressive tarpit waits at 23s — intentionally
+	// below the ~24s–30s client timeout at which autonomous agents abandon slow HTTP requests.
+	maxProgressiveDelayMs            = 23000
+	maxProgressiveFloorMs            = 10000
+	defaultProgressiveBaseMs         = 250
+	defaultProgressiveGrowthMs       = 900
+	defaultProgressiveMaxDelayMs     = 15000
+	defaultProgressiveJitterFraction = 0.25
+	maxProgressiveJitterFraction     = 0.50
+	defaultProgressiveMaxPerSession  = 2
+	maxProgressiveMaxPerSession      = 8
+	maxTrackedProgressiveSessions    = 16384
+	progressiveSessionTTL            = time.Hour
+	peerGonePollInterval             = 250 * time.Millisecond
 	// maxConcurrentDeceptionDelays caps simultaneous delayed deception streams per Server so an
 	// attacker flood cannot tie up unbounded goroutines or file descriptors (sheds delay when saturated).
 	maxConcurrentDeceptionDelays = 256
@@ -27,13 +43,54 @@ const (
 	dripWriteHeadroom        = 250 * time.Millisecond
 )
 
-// DeceptionTimingConfig configures optional bounded response-latency jitter applied exclusively
-// to synthetic deception responses (canary decoys, near_miss_gate, paginated labyrinth, CEL
-// action:decoy, 404 labyrinth decoys, and shadow responses) to remove sub-millisecond timing tells.
-// Benign traffic, KYA-verified callers, CORS preflights, and real upstream responses incur 0ms overhead.
+// DeceptionTimingConfig configures optional bounded response-latency jitter (and opt-in
+// logarithmic depth-scaled progressive tarpitting) applied exclusively to synthetic deception
+// responses (canary decoys, near_miss_gate, paginated labyrinth, CEL action:decoy, 404 labyrinth
+// decoys, decoy vhosts, and shadow responses). Benign traffic, KYA-verified callers, CORS
+// preflights, Envoy ext_proc gRPC calls, and real upstream responses incur 0ms overhead.
 type DeceptionTimingConfig struct {
-	MinMs int `json:"min_ms"`
-	MaxMs int `json:"max_ms"`
+	MinMs                   int     `json:"min_ms"`
+	MaxMs                   int     `json:"max_ms"`
+	Progressive             bool    `json:"progressive,omitempty"`
+	BaseMs                  int     `json:"base_ms,omitempty"`
+	GrowthMs                int     `json:"growth_ms,omitempty"`
+	MaxDelayMs              int     `json:"max_delay_ms,omitempty"`
+	FloorMs                 int     `json:"floor_ms,omitempty"`
+	JitterFraction          float64 `json:"jitter_fraction,omitempty"`
+	MaxConcurrentPerSession int     `json:"max_concurrent_per_session,omitempty"`
+}
+
+func (c DeceptionTimingConfig) effectiveProgressiveCapMs() int {
+	if !c.Progressive {
+		return maxDeceptionDelayMs
+	}
+	if c.MaxDelayMs > 0 {
+		return min(c.MaxDelayMs, maxProgressiveDelayMs)
+	}
+	return defaultProgressiveMaxDelayMs
+}
+
+func (c DeceptionTimingConfig) effectiveMaxConcurrentPerSession() int {
+	if c.MaxConcurrentPerSession > 0 {
+		return min(c.MaxConcurrentPerSession, maxProgressiveMaxPerSession)
+	}
+	return defaultProgressiveMaxPerSession
+}
+
+func (s *Server) nextProgressiveDepth(sessionHash string) int {
+	if s == nil || s.progressiveDepths == nil || sessionHash == "" {
+		return 1
+	}
+	var depth int
+	s.progressiveDepths.Update(sessionHash, func(cur int, found bool, _ int64) (int, bool) {
+		if !found {
+			depth = 1
+			return 1, true
+		}
+		depth = min(cur+1, 100000)
+		return depth, true
+	})
+	return depth
 }
 
 func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Duration {
@@ -44,6 +101,38 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 		return 0
 	}
 	cfg := s.pol.DeceptionTiming
+	if cfg.Progressive {
+		capMs := min(cfg.effectiveProgressiveCapMs(), maxCapMs)
+		if capMs <= 0 {
+			return 0
+		}
+		baseMs := float64(cfg.BaseMs)
+		if baseMs <= 0 {
+			baseMs = defaultProgressiveBaseMs
+		}
+		growthMs := float64(cfg.GrowthMs)
+		if growthMs <= 0 {
+			growthMs = defaultProgressiveGrowthMs
+		}
+		jitter := cfg.JitterFraction
+		if jitter <= 0 {
+			jitter = defaultProgressiveJitterFraction
+		}
+		jitter = min(jitter, maxProgressiveJitterFraction)
+		depth := s.nextProgressiveDepth(rc.SessionHash)
+		load := 1.0 + float64(s.activeDelayCount.Load())/float64(maxConcurrentDeceptionDelays)
+		rawMs := min(float64(capMs), load*(baseMs+growthMs*math.Log1p(float64(depth))))
+		u := rand.Float64() //nolint:gosec // G404: non-cryptographic response pacing jitter
+		jitteredMs := rawMs * (1.0 - jitter*u)
+		if cfg.FloorMs > 0 && jitteredMs < float64(cfg.FloorMs) {
+			// Apply upward jitter above the floor so floored replies also vary rather than emitting a flat tell.
+			jitteredMs = min(float64(capMs), float64(cfg.FloorMs)*(1.0+jitter*u))
+		}
+		if jitteredMs <= 0 {
+			return 0
+		}
+		return time.Duration(jitteredMs) * time.Millisecond
+	}
 	if cfg.MaxMs <= 0 || maxCapMs <= 0 {
 		return 0
 	}
@@ -62,6 +151,13 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 // WaitDeceptionDelay waits for up to d before writing a synthetic deception response, aborting
 // immediately if ctx is canceled or if the per-Server concurrent delay semaphore is saturated.
 func (s *Server) WaitDeceptionDelay(ctx context.Context, d time.Duration) {
+	s.WaitDeceptionDelayWithSession(ctx, "", d, nil)
+}
+
+// WaitDeceptionDelayWithSession enforces per-session concurrency bounds (when progressive timing is
+// enabled) alongside the global delay semaphore, and periodically checks peerConn via non-blocking
+// MSG_PEEK on waits longer than 250ms so disconnected bots immediately free tarpit slots.
+func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash string, d time.Duration, peerConn any) {
 	if s == nil || d <= 0 {
 		return
 	}
@@ -71,21 +167,71 @@ func (s *Server) WaitDeceptionDelay(ctx context.Context, d time.Duration) {
 	if ctx.Err() != nil {
 		return
 	}
+	var releaseSession func()
+	if sessionHash != "" && s.pol != nil && s.pol.DeceptionTiming.Progressive {
+		limit := s.pol.DeceptionTiming.effectiveMaxConcurrentPerSession()
+		s.delaySessMu.Lock()
+		if s.delaySessActive == nil {
+			s.delaySessActive = make(map[string]int, 32)
+		}
+		if s.delaySessActive[sessionHash] >= limit {
+			s.delaySessMu.Unlock()
+			s.incDeceptionDelayShed()
+			return
+		}
+		s.delaySessActive[sessionHash]++
+		s.delaySessMu.Unlock()
+		releaseSession = func() {
+			s.delaySessMu.Lock()
+			if cur := s.delaySessActive[sessionHash] - 1; cur <= 0 {
+				delete(s.delaySessActive, sessionHash)
+			} else {
+				s.delaySessActive[sessionHash] = cur
+			}
+			s.delaySessMu.Unlock()
+		}
+		defer releaseSession()
+	}
 	if s.deceptionDelaySem != nil {
 		select {
 		case s.deceptionDelaySem <- struct{}{}:
-			defer func() { <-s.deceptionDelaySem }()
+			s.activeDelayCount.Add(1)
+			defer func() {
+				s.activeDelayCount.Add(-1)
+				<-s.deceptionDelaySem
+			}()
 		default:
 			// Shed pacing under flood rather than pinning goroutines or sockets.
 			s.incDeceptionDelayShed()
 			return
 		}
 	}
+	sysConn, _ := peerConn.(syscall.Conn)
+	if sysConn == nil || d <= peerGonePollInterval {
+		timer := time.NewTimer(d)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+		}
+		return
+	}
+	deadline := time.Now().Add(d)
+	ticker := time.NewTicker(peerGonePollInterval)
+	defer ticker.Stop()
 	timer := time.NewTimer(d)
 	defer timer.Stop()
-	select {
-	case <-timer.C:
-	case <-ctx.Done():
+	for {
+		select {
+		case <-timer.C:
+			return
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if time.Now().After(deadline) || isPeerDisconnected(sysConn) {
+				return
+			}
+		}
 	}
 }
 

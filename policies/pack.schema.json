@@ -146,7 +146,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["text_template", "json_template", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap"]
+            "enum": ["text_template", "json_template", "bulk_export", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap"]
           },
           "paths": {
             "type": "array",
@@ -329,6 +329,16 @@
               }
             }
           },
+          "bulk_export": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "format": { "type": "string", "enum": ["csv", "sql", "jsonl"] },
+              "dataset": { "type": "string", "enum": ["customers", "ledger", "card_tokens", "audit_log"] },
+              "rows": { "type": "integer", "minimum": 100, "maximum": 50000 },
+              "seed": { "type": "string", "maxLength": 128 }
+            }
+          },
           "crypto_puzzle": {
             "type": "object",
             "additionalProperties": false,
@@ -417,6 +427,7 @@
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
               },
               "require_minted_credential": { "type": "boolean", "default": false },
+              "pin_uncommon_guess": { "type": "boolean", "default": false },
               "weak_signing_secret": {
                 "type": "string",
                 "minLength": 6,

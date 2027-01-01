@@ -481,6 +481,8 @@ func NewHoneypotHandler(router *processor.Router, logger *slog.Logger, opts ...O
 // ServeHTTP evaluates incoming requests through the policy pipeline and either serves a synthetic
 // immediate response (decoy, labyrinth, 422 probe, shadow CRUD, CDN form proof, 413) or forwards to upstream.
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	wireInfo := popWireHeaderInfo(r)
+	defer rearmWireHeaderConn(r)
 	peekSrv := h.router.PeekServer(r.Host)
 	hdrs := normalizeRequestHeaders(r, h.trustedProxy)
 	dupOriginVerify := false
@@ -519,6 +521,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		CloudFrontASN:               candidateCFASN,
 		SyntheticAuthHeaderValues:   synthJWTCands,
 		SyntheticAuthHeaderOverflow: synthJWTOverflow,
+		WireHeaderFP:                wireInfo.Fingerprint,
+		WireUAMismatch:              wireInfo.UAMismatch,
 		ExpectUpstreamResponse:      true,
 	})
 	defer srv.ReleaseStreamInflight(rc)
@@ -526,7 +530,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		// Close HTTP/1 connections when responding at the header phase with an unread request body
 		// (e.g. headers_only multipart scan upload shadowing) so Go's server flushes immediately
 		// without draining a stalled or multi-MiB upload body.
-		h.writeImmediate(r.Context(), srv, w, hdrDec.Immediate, !endOfStream)
+		h.writeImmediate(r.Context(), srv, rc, w, hdrDec.Immediate, !endOfStream)
 		return
 	}
 	var removeHdrs []string
@@ -568,7 +572,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				_ = origBody.Close()
 			}
 			if bodyDec.Immediate != nil {
-				h.writeImmediate(r.Context(), srv, w, bodyDec.Immediate, oversized)
+				h.writeImmediate(r.Context(), srv, rc, w, bodyDec.Immediate, oversized)
 			}
 			return
 		case processor.HTTPActionMutateBody:
@@ -632,7 +636,7 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.proxy.ServeHTTP(outW, reqWithEval)
 }
 
-func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w http.ResponseWriter, imm *processor.HTTPImmediate, closeConn bool) {
+func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, reqCtx *processor.RequestContext, w http.ResponseWriter, imm *processor.HTTPImmediate, closeConn bool) {
 	if srv != nil && imm.TimeoutProbeDelay > 0 && !closeConn {
 		const timeoutProbeWriteHeadroom = 5 * time.Second
 		rc := http.NewResponseController(w)
@@ -641,7 +645,18 @@ func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, w h
 		}
 		srv.WaitTimeoutProbeDelay(ctx, imm.TimeoutProbeDelay)
 	} else if srv != nil && imm.DeceptionDelay > 0 {
-		srv.WaitDeceptionDelay(ctx, imm.DeceptionDelay)
+		if imm.DeceptionDelay > time.Second {
+			const delayWriteHeadroom = 5 * time.Second
+			rc := http.NewResponseController(w)
+			if err := rc.SetWriteDeadline(time.Now().Add(imm.DeceptionDelay + delayWriteHeadroom)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+				h.logger.Debug("standalone proxy set deception delay write deadline failed", "err", err)
+			}
+		}
+		sessHash := ""
+		if reqCtx != nil {
+			sessHash = reqCtx.SessionHash
+		}
+		srv.WaitDeceptionDelayWithSession(ctx, sessHash, imm.DeceptionDelay, rawConnFromContext(ctx))
 	}
 	if closeConn {
 		w.Header().Set("Connection", "close")
