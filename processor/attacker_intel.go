@@ -953,6 +953,29 @@ func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
 	return out
 }
 
+func (q AttackerIntelQuery) matches(rec *AttackerIntelRecord) bool {
+	return (q.MinHits <= 0 || rec.HitCount >= q.MinHits) &&
+		(q.MinConfidence != intelConfidenceHigh || rec.Confidence == intelConfidenceHigh)
+}
+
+// localSnapshotLocked can filter before cloning because no remote record
+// can change the hit count or confidence. Size the output to the matches,
+// keeping entry pointers only while the store lock is held.
+func (st *attackerIntelStore) localSnapshotLocked(keys []string, now time.Time, q AttackerIntelQuery) []AttackerIntelRecord {
+	selected := make([]*attackerIntelEntry, 0, len(keys))
+	for _, key := range keys {
+		entry, ok := st.entries.Peek(key)
+		if ok && entry != nil && !now.After(entry.record.ExpiresAt) && q.matches(&entry.record) {
+			selected = append(selected, entry)
+		}
+	}
+	out := make([]AttackerIntelRecord, len(selected))
+	for i, entry := range selected {
+		out[i] = cloneIntelRecord(entry.record)
+	}
+	return out
+}
+
 func (s *Server) snapshotAttackerIntel(ctx context.Context, q AttackerIntelQuery) (records []AttackerIntelRecord, complete bool) {
 	if s == nil || s.attackerIntel == nil {
 		return nil, true
@@ -968,19 +991,22 @@ func (s *Server) snapshotAttackerIntel(ctx context.Context, q AttackerIntelQuery
 
 	st.mu.Lock()
 	keys := st.entries.Keys()
-	byHash := make(map[string]AttackerIntelRecord, len(keys))
-	for _, k := range keys {
-		entry, ok := st.entries.Peek(k)
-		if !ok || entry == nil || now.After(entry.record.ExpiresAt) {
-			continue
-		}
-		byHash[k] = cloneIntelRecord(entry.record)
-	}
 	mirror := st.mirror
-	st.mu.Unlock()
-
 	complete = true
-	if mirror != nil {
+	var out []AttackerIntelRecord
+	if mirror == nil {
+		out = st.localSnapshotLocked(keys, now, q)
+		st.mu.Unlock()
+	} else {
+		byHash := make(map[string]AttackerIntelRecord, len(keys))
+		for _, k := range keys {
+			entry, ok := st.entries.Peek(k)
+			if !ok || entry == nil || now.After(entry.record.ExpiresAt) {
+				continue
+			}
+			byHash[k] = cloneIntelRecord(entry.record)
+		}
+		st.mu.Unlock()
 		remoteRecs, remoteOK := mirror.FetchActive(ctx)
 		if !remoteOK {
 			complete = false
@@ -995,28 +1021,29 @@ func (s *Server) snapshotAttackerIntel(ctx context.Context, q AttackerIntelQuery
 				byHash[remote.IPHash] = remote
 			}
 		}
+		out = make([]AttackerIntelRecord, 0, len(byHash))
+		for _, rec := range byHash {
+			if q.matches(&rec) {
+				out = append(out, rec)
+			}
+		}
 	}
 
-	out := make([]AttackerIntelRecord, 0, len(byHash))
-	for _, rec := range byHash {
-		if q.MinHits > 0 && rec.HitCount < q.MinHits {
-			continue
-		}
-		if q.MinConfidence == intelConfidenceHigh && rec.Confidence != intelConfidenceHigh {
-			continue
-		}
-		if _, _, exportable := canonicalIPAndCIDR(rec.IP); !exportable {
-			continue
-		}
+	// Both paths now own their records. Redact and enrich outside the lock.
+	out = slices.DeleteFunc(out, func(rec AttackerIntelRecord) bool {
+		_, _, exportable := canonicalIPAndCIDR(rec.IP)
+		return !exportable
+	})
+	for i := range out {
 		if !q.IncludeRawIP {
-			rec.IP = ""
-			rec.CIDR = ""
+			out[i].IP = ""
+			out[i].CIDR = ""
 		}
-		enrichIntelRecordSummary(&rec)
-		if q.LuredOnly && !rec.Lured {
-			continue
-		}
-		out = append(out, rec)
+		enrichIntelRecordSummary(&out[i])
+	}
+	if q.LuredOnly {
+		// Lured is derived during enrichment and may be stale in storage.
+		out = slices.DeleteFunc(out, func(rec AttackerIntelRecord) bool { return !rec.Lured })
 	}
 	return out, complete
 }
@@ -1048,7 +1075,13 @@ func (r *Router) AttackerIntelSnapshotContext(ctx context.Context, q AttackerInt
 		if !ok {
 			snap.Incomplete = true
 		}
-		snap.Records = append(snap.Records, recs...)
+		// Reuse a dense result, but never retain a full inventory behind
+		// a sparse filtered result or turn an empty JSON array into null.
+		if len(snap.Records) == 0 && len(recs) > 0 && len(recs) == cap(recs) {
+			snap.Records = recs
+		} else {
+			snap.Records = append(snap.Records, recs...)
+		}
 		if srv.attackerIntel != nil && srv.attackerIntel.webhook != nil {
 			if _, counted := seenHooks[srv.attackerIntel.webhook]; !counted {
 				seenHooks[srv.attackerIntel.webhook] = struct{}{}
