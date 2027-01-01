@@ -132,6 +132,18 @@ intelWebhook:
     name: ""
     key: EXTPROC_INTEL_WEBHOOK_SECRET
 
+# Optional dedicated HMAC-authenticated PaaS/Vercel/Cloudflare 404 relay listener (`POST /_extproc/relay` + `GET /healthz`).
+relay:
+  enabled: false
+  port: 8443
+  # Optional comma-separated peer CIDR allowlist (EXTPROC_RELAY_ALLOWED_CIDRS).
+  allowedCidrs: ""
+  # Allow RFC1918/loopback client_ip payloads (local testing only; keep false in production).
+  allowPrivateIp: false
+  secretRef:
+    name: ""
+    key: EXTPROC_RELAY_SECRET
+
 # Standard Kubernetes Secret support (no CRD required).
 # Either reference an existing Secret (`existingSecret: chicane-secrets`) containing keys such as
 # EXTPROC_HASH_SALT, EXTPROC_ADMIN_TOKEN, EXTPROC_KYA_KEYS, REDIS_ADDR, or set `create: true` with `data`.
@@ -210,6 +222,9 @@ networkPolicy:
     - traefik
   adminAllowedNamespaces:
     - monitoring
+  # Optional namespaces allowed to reach the dedicated relay port (:8443) when relay.enabled=true.
+  # When empty, defaults to grpcAllowedNamespaces + Release.Namespace.
+  relayAllowedNamespaces: []
   # Extra namespaces allowed for pod egress (defaults to istio-system for Ambient ztunnel return path;
   # append your upstream app namespace in proxy mode, e.g. ["istio-system", "default"]).
   egressAllowedNamespaces:

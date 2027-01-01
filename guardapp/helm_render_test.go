@@ -342,4 +342,38 @@ func TestHelmChartRenderedModesAndForwardAuthStartupSmoke(t *testing.T) {
 		defer func() { _ = resp.Body.Close() }()
 		is.Equal(http.StatusOK, resp.StatusCode)
 	})
+
+	t.Run("relay enabled wires EXTPROC_RELAY_ADDR, Service port, NetworkPolicy, and boots relay healthz", func(t *testing.T) {
+		const relaySec = "0123456789abcdef0123456789abcdef0123456789abcdef"
+		const salt = "0123456789abcdef0123456789abcdef"
+		docs := loadOrRenderHelmDocs(t, "",
+			"--set", "deploymentMode=extproc",
+			"--set", "relay.enabled=true",
+			"--set", "relay.port=8443",
+			"--set", "secret.create=true",
+			"--set", "secret.data.EXTPROC_HASH_SALT="+salt,
+			"--set", "secret.data.EXTPROC_RELAY_SECRET="+relaySec,
+		)
+
+		dep := findK8sDoc(t, docs, "Deployment")
+		must.Len(dep.Spec.Template.Spec.Containers, 1)
+		ctr := dep.Spec.Template.Spec.Containers[0]
+		env := containerEnvMap(ctr)
+		is.Equal(":8443", env["EXTPROC_RELAY_ADDR"])
+
+		sec := findK8sDoc(t, docs, "Secret")
+		grpcAddr := reserveLoopbackAddr(t)
+		relayAddr := reserveLoopbackAddr(t)
+		startRenderedContainer(t, binPath, policiesDir, ctr, sec.StringData, map[string]string{
+			"EXTPROC_GRPC_ADDR":  grpcAddr,
+			"EXTPROC_RELAY_ADDR": relayAddr,
+		})
+
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "http://"+relayAddr+"/healthz", nil)
+		must.NoError(err)
+		resp, err := http.DefaultClient.Do(req)
+		must.NoError(err)
+		defer func() { _ = resp.Body.Close() }()
+		is.Equal(http.StatusOK, resp.StatusCode)
+	})
 }

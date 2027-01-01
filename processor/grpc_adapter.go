@@ -210,6 +210,7 @@ func (s *Server) handleRequestHeaders(
 		}
 		switch dec.Kind {
 		case DecisionImmediate:
+			s.observePayloadCluster(rc)
 			err := s.sendImmediate(stream, rc, dec.ImmediateResponse)
 			if err == nil {
 				s.recordRequestDisposition(rc, true)
@@ -258,6 +259,7 @@ func (s *Server) handleRequestHeaders(
 			dec := stage.OnRequestBody(rc)
 			switch dec.Kind {
 			case DecisionImmediate:
+				s.observePayloadCluster(rc)
 				err := s.sendImmediate(stream, rc, dec.ImmediateResponse)
 				if err == nil {
 					s.recordRequestDisposition(rc, true)
@@ -301,6 +303,9 @@ func (s *Server) handleRequestHeaders(
 				RequestTrailerMode: extprocfilterv3.ProcessingMode_SEND,
 			}
 		}
+	}
+	if !willInspectBody {
+		s.observePayloadCluster(rc)
 	}
 	err := stream.Send(resp)
 	if err == nil && !willInspectBody {
@@ -346,6 +351,7 @@ func (s *Server) handleRequestBodyChunk(
 	}
 
 	dec := s.evaluateBufferedBody(rc, true, true)
+	s.observePayloadCluster(rc)
 	switch dec.Kind {
 	case DecisionImmediate:
 		err := s.sendImmediate(stream, rc, dec.ImmediateResponse)

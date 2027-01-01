@@ -331,6 +331,8 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.PageReaderAttackFlagged ||
 		rc.CorrectedRetryFlagged ||
 		rc.CredentialNewIPFlagged ||
+		rc.WireUAMismatch != "" ||
+		rc.PayloadClusterID != "" ||
 		(rc.SessionCookieBound && (rc.MultiClassWebAttackFlagged || rc.SyntheticFormEmailFlagged)) ||
 		rc.DeclaredAssessment
 }
@@ -361,6 +363,9 @@ func matchesOnlySkipVerifiedProviders(rc *RequestContext, skipSet map[string]str
 }
 
 func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
+	if rc.EndOfStream && s.srv != nil {
+		s.srv.observePayloadCluster(rc)
+	}
 	// Skip static assets and confirmed humans unless same-JA4 concurrent swarm breadth is elevated
 	// on a cookie-bound session (catching Strix-style parallel Playwright fleets sharing one
 	// Chromium JA4 while never allowing a cookie-less IP+UA fallback session to be shadowed/voided
@@ -534,6 +539,10 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 				WebAttackClassCount:        snapWebAttackCount,
 				SyntheticFormEmailFlagged:  snapSynthEmail,
 				SyntheticFormEmailCount:    snapSynthEmailCount,
+				HeaderOrderFingerprint:     sanitizeLogValue(rc.HeaderOrderFingerprint, 64),
+				WireUAMismatch:             sanitizeLogValue(rc.WireUAMismatch, 128),
+				PayloadClusterID:           sanitizeLogValue(rc.PayloadClusterID, 64),
+				PayloadClusterRule:         sanitizeLogValue(rc.PayloadClusterRule, 32),
 			},
 		}:
 			enqueued = true

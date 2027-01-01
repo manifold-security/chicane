@@ -27,5 +27,12 @@ spec:
       protocol: TCP
       appProtocol: grpc
     {{- end }}
+    {{- if and .Values.relay .Values.relay.enabled }}
+    - name: relay
+      port: {{ .Values.relay.port | default 8443 }}
+      targetPort: relay
+      protocol: TCP
+      appProtocol: http
+    {{- end }}
   selector:
     {{- include "chicane.selectorLabels" . | nindent 4 }}

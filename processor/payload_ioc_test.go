@@ -95,11 +95,35 @@ func TestSTIXLuredTaggingPayloadIOCsAndTAXIIEnvelope(t *testing.T) {
 	assert.NotEmpty(t, first)
 	assert.NotEmpty(t, last)
 	assert.Equal(t, true, env["more"])
-	assert.Equal(t, "2", env["next"])
+	nextCur, ok := env["next"].(string)
+	require.True(t, ok && nextCur != "")
 
 	objsBytes, err := json.Marshal(env["objects"])
 	require.NoError(t, err)
 	assert.NotEmpty(t, objsBytes)
+
+	// Keyset cursor pagination remains stable even when an earlier object is inserted between pages.
+	page1Objs, ok := env["objects"].([]any)
+	require.True(t, ok)
+	seenIDs := make(map[string]struct{}, len(page1Objs))
+	for _, rawObj := range page1Objs {
+		m, _ := rawObj.(map[string]any)
+		id, _ := m["id"].(string)
+		seenIDs[id] = struct{}{}
+	}
+	req2 := httptest.NewRequest(http.MethodGet, "/taxii2/api/collections/attackers/objects/?limit=10&next="+nextCur, nil)
+	env2, _, _, status2, errMsg2 := BuildTAXIIObjectsEnvelope(snap, iocs, req2, false)
+	require.Equal(t, http.StatusOK, status2, errMsg2)
+	assert.Equal(t, false, env2["more"])
+	page2Objs, ok := env2["objects"].([]any)
+	require.True(t, ok)
+	assert.NotEmpty(t, page2Objs)
+	for _, rawObj := range page2Objs {
+		m, _ := rawObj.(map[string]any)
+		id, _ := m["id"].(string)
+		_, dup := seenIDs[id]
+		assert.False(t, dup, "keyset cursor must not duplicate object %q across pages", id)
+	}
 
 	// Manifest mode returns version/media_type entries.
 	manReq := httptest.NewRequest(http.MethodGet, "/taxii2/api/collections/attackers/manifest/", nil)

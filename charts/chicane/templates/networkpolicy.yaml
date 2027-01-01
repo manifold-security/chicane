@@ -8,6 +8,7 @@
 {{- end -}}
 {{- $grpcNs := compact (.Values.networkPolicy.grpcAllowedNamespaces | default list) }}
 {{- $adminNs := compact (.Values.networkPolicy.adminAllowedNamespaces | default list) }}
+{{- $relayNs := compact (.Values.networkPolicy.relayAllowedNamespaces | default list) }}
 {{- $egressNs := compact (.Values.networkPolicy.egressAllowedNamespaces | default list) }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -47,6 +48,24 @@ spec:
       ports:
         - protocol: TCP
           port: {{ .Values.service.adminPort }}
+    {{- end }}
+    {{- if and .Values.relay .Values.relay.enabled }}
+    {{- $effRelayNs := $relayNs }}
+    {{- if not $effRelayNs }}
+    {{- $effRelayNs = $grpcNs }}
+    {{- end }}
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ .Release.Namespace }}
+        {{- range $effRelayNs }}
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ . }}
+        {{- end }}
+      ports:
+        - protocol: TCP
+          port: {{ .Values.relay.port | default 8443 }}
     {{- end }}
     # Dedicated pod-only probe port (:8081) serves only /healthz and /readyz (zero metrics/stats).
     - ports:

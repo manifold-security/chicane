@@ -911,6 +911,15 @@ func parsePolicyYAML(data []byte, dst any, isPack bool) error {
 				if string(bytes.TrimSpace(v)) == "null" {
 					return fmt.Errorf("site policy deception_timing.%s must not be null", k)
 				}
+				if k == "max_concurrent_per_session" {
+					var n int
+					if decErr := json.Unmarshal(v, &n); decErr != nil {
+						return fmt.Errorf("decode site policy deception_timing.max_concurrent_per_session: %w", decErr)
+					}
+					if n < 1 || n > maxProgressiveMaxPerSession {
+						return fmt.Errorf("site policy deception_timing.max_concurrent_per_session (%d) must be between 1 and %d", n, maxProgressiveMaxPerSession)
+					}
+				}
 			}
 		}
 		if rawDH, ok := top["deception_headers"]; ok {

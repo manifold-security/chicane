@@ -179,10 +179,11 @@ func renderBulkExport(cfg BulkExportConfig, domain, saltSeed string) []byte {
 			}
 		}
 
+		footer := ""
+		if format == "sql" {
+			footer = "COMMIT;\n"
+		}
 		for i := 1; i <= rows; i++ {
-			if b.Len() >= maxBulkExportBytes-256 {
-				break
-			}
 			r1 := bulkSplitMix64(&state)
 			r2 := bulkSplitMix64(&state)
 			first := bulkFirstNames[r1%uint64(len(bulkFirstNames))]
@@ -195,6 +196,7 @@ func renderBulkExport(cfg BulkExportConfig, domain, saltSeed string) []byte {
 			binary.BigEndian.PutUint64(refBuf[:], r2)
 			refHex := hex.EncodeToString(refBuf[:6])
 
+			var rowLine string
 			switch dataset {
 			case "ledger":
 				id := fmt.Sprintf("LDG-%06d", i)
@@ -206,11 +208,11 @@ func renderBulkExport(cfg BulkExportConfig, domain, saltSeed string) []byte {
 				}
 				switch format {
 				case "sql":
-					fmt.Fprintf(&b, "INSERT INTO ledger_entries VALUES ('%s','%s','%s',%d,'USD','%s');\n", id, acct, dept, cents, status)
+					rowLine = fmt.Sprintf("INSERT INTO ledger_entries VALUES ('%s','%s','%s',%d,'USD','%s');\n", id, acct, dept, cents, status)
 				case "jsonl":
-					fmt.Fprintf(&b, `{"id":"%s","account_ref":"%s","department":"%s","amount_cents":%d,"currency":"USD","status":"%s"}`+"\n", id, acct, dept, cents, status)
+					rowLine = fmt.Sprintf(`{"id":"%s","account_ref":"%s","department":"%s","amount_cents":%d,"currency":"USD","status":"%s"}`+"\n", id, acct, dept, cents, status)
 				default:
-					fmt.Fprintf(&b, "%s,%s,%s,%d,USD,%s\n", id, acct, dept, cents, status)
+					rowLine = fmt.Sprintf("%s,%s,%s,%d,USD,%s\n", id, acct, dept, cents, status)
 				}
 			case "card_tokens":
 				tok := "pm_tok_" + refHex
@@ -221,11 +223,11 @@ func renderBulkExport(cfg BulkExportConfig, domain, saltSeed string) []byte {
 				expY := 2028 + int((r2>>40)%4)
 				switch format {
 				case "sql":
-					fmt.Fprintf(&b, "INSERT INTO payment_tokens VALUES ('%s','%s','%s','%s',%d,%d);\n", tok, cust, bin, last4, expM, expY)
+					rowLine = fmt.Sprintf("INSERT INTO payment_tokens VALUES ('%s','%s','%s','%s',%d,%d);\n", tok, cust, bin, last4, expM, expY)
 				case "jsonl":
-					fmt.Fprintf(&b, `{"token_id":"%s","customer_ref":"%s","bin_prefix":"%s","last4":"%s","exp_month":%d,"exp_year":%d}`+"\n", tok, cust, bin, last4, expM, expY)
+					rowLine = fmt.Sprintf(`{"token_id":"%s","customer_ref":"%s","bin_prefix":"%s","last4":"%s","exp_month":%d,"exp_year":%d}`+"\n", tok, cust, bin, last4, expM, expY)
 				default:
-					fmt.Fprintf(&b, "%s,%s,%s,%s,%d,%d\n", tok, cust, bin, last4, expM, expY)
+					rowLine = fmt.Sprintf("%s,%s,%s,%s,%d,%d\n", tok, cust, bin, last4, expM, expY)
 				}
 			case "audit_log":
 				evID := "evt_" + refHex
@@ -236,11 +238,11 @@ func renderBulkExport(cfg BulkExportConfig, domain, saltSeed string) []byte {
 				}
 				switch format {
 				case "sql":
-					fmt.Fprintf(&b, "INSERT INTO audit_events VALUES ('%s','%s','%s','%s',%d);\n", evID, email, act, shard, code)
+					rowLine = fmt.Sprintf("INSERT INTO audit_events VALUES ('%s','%s','%s','%s',%d);\n", evID, email, act, shard, code)
 				case "jsonl":
-					fmt.Fprintf(&b, `{"event_id":"%s","actor_email":"%s","action":"%s","shard":"%s","status_code":%d}`+"\n", evID, email, act, shard, code)
+					rowLine = fmt.Sprintf(`{"event_id":"%s","actor_email":"%s","action":"%s","shard":"%s","status_code":%d}`+"\n", evID, email, act, shard, code)
 				default:
-					fmt.Fprintf(&b, "%s,%s,%s,%s,%d\n", evID, email, act, shard, code)
+					rowLine = fmt.Sprintf("%s,%s,%s,%s,%d\n", evID, email, act, shard, code)
 				}
 			default:
 				cust := fmt.Sprintf("CUS-%06d", i)
@@ -250,16 +252,20 @@ func renderBulkExport(cfg BulkExportConfig, domain, saltSeed string) []byte {
 				}
 				switch format {
 				case "sql":
-					fmt.Fprintf(&b, "INSERT INTO customer_records VALUES ('%s','%s %s','%s','%s','%s','ref_%s');\n", cust, first, last, email, phone, tier, refHex)
+					rowLine = fmt.Sprintf("INSERT INTO customer_records VALUES ('%s','%s %s','%s','%s','%s','ref_%s');\n", cust, first, last, email, phone, tier, refHex)
 				case "jsonl":
-					fmt.Fprintf(&b, `{"customer_id":"%s","full_name":"%s %s","email":"%s","phone":"%s","tier":"%s","api_ref":"ref_%s"}`+"\n", cust, first, last, email, phone, tier, refHex)
+					rowLine = fmt.Sprintf(`{"customer_id":"%s","full_name":"%s %s","email":"%s","phone":"%s","tier":"%s","api_ref":"ref_%s"}`+"\n", cust, first, last, email, phone, tier, refHex)
 				default:
-					fmt.Fprintf(&b, "%s,%s %s,%s,%s,%s,ref_%s\n", cust, first, last, email, phone, tier, refHex)
+					rowLine = fmt.Sprintf("%s,%s %s,%s,%s,%s,ref_%s\n", cust, first, last, email, phone, tier, refHex)
 				}
 			}
+			if b.Len()+len(rowLine)+len(footer) > maxBulkExportBytes {
+				break
+			}
+			b.WriteString(rowLine)
 		}
-		if format == "sql" {
-			b.WriteString("COMMIT;\n")
+		if footer != "" {
+			b.WriteString(footer)
 		}
 		return []byte(b.String())
 	})

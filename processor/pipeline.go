@@ -116,6 +116,7 @@ type RequestContext struct {
 	WireUAMismatch              string // comma-joined spoofed-browser header invariants (host_not_first,no_accept,...)
 	PayloadClusterID            string // campaign cluster ID from high-entropy encoded blob or normalized exploit template
 	PayloadClusterRule          string // "payload_blob" or "exploit_template"
+	payloadClusterObserved      bool   // ensures each request is recorded once across header/body paths
 	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
 	ShadowBodyPending           bool
 	ShadowRouted                bool
@@ -421,6 +422,10 @@ type ClusterSnapshot struct {
 	WebAttackClassCount        int        `json:"web_attack_class_count,omitempty"`
 	SyntheticFormEmailFlagged  bool       `json:"synthetic_form_email_flagged,omitempty"`
 	SyntheticFormEmailCount    int        `json:"synthetic_form_email_count,omitempty"`
+	HeaderOrderFingerprint     string     `json:"header_order_fingerprint,omitempty"`
+	WireUAMismatch             string     `json:"wire_ua_mismatch,omitempty"`
+	PayloadClusterID           string     `json:"payload_cluster_id,omitempty"`
+	PayloadClusterRule         string     `json:"payload_cluster_rule,omitempty"`
 }
 
 // EvaluatorVerdict is returned asynchronously by an AsyncEvaluator.

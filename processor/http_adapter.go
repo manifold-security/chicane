@@ -268,6 +268,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		}
 		switch dec.Kind {
 		case DecisionImmediate:
+			s.observePayloadCluster(rc)
 			s.recordRequestDisposition(rc, true)
 			return rc, HTTPDecision{
 				Action:    HTTPActionImmediate,
@@ -310,6 +311,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 			dec := stage.OnRequestBody(rc)
 			switch dec.Kind {
 			case DecisionImmediate:
+				s.observePayloadCluster(rc)
 				s.recordRequestDisposition(rc, true)
 				return rc, HTTPDecision{
 					Action:    HTTPActionImmediate,
@@ -367,9 +369,7 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 	}
 
 	dec := s.evaluateBufferedBody(rc, true, true)
-	if !rc.BodyOversized {
-		s.observePayloadCluster(rc)
-	}
+	s.observePayloadCluster(rc)
 	switch dec.Kind {
 	case DecisionImmediate:
 		s.recordRequestDisposition(rc, true)

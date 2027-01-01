@@ -74,4 +74,10 @@ func TestBulkExportDecoyDeterministicFormatsAndValidation(t *testing.T) {
 	require.Equal(t, HTTPActionImmediate, decJSONL.Action)
 	assert.Contains(t, decJSONL.Immediate.Headers["content-type"], "application/x-ndjson")
 	assert.Equal(t, 150, strings.Count(string(decJSONL.Immediate.Body), "\n"))
+
+	// Strict 4 MiB ceiling even with a long persona domain and maximum row count.
+	longDom := strings.Repeat("subdomain.", 18) + "example.test"
+	capped := renderBulkExport(BulkExportConfig{Format: "sql", Dataset: "customers", Rows: 50000}, longDom, "cap-salt")
+	assert.LessOrEqual(t, len(capped), maxBulkExportBytes)
+	assert.True(t, strings.HasSuffix(string(capped), "COMMIT;\n"))
 }

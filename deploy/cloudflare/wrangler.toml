@@ -1,0 +1,13 @@
+name = "chicane-cloudflare-relay"
+main = "worker.ts"
+compatibility_date = "2026-12-01"
+
+[vars]
+CHICANE_SITE_NAME = "cloudflare-app"
+# Optional: explicitly reserve trap prefixes that your origin never serves.
+# Leave empty to inspect only true origin 404 route misses.
+CHICANE_RESERVED_PREFIXES = ""
+
+# Set secrets with:
+#   wrangler secret put CHICANE_RELAY_URL
+#   wrangler secret put CHICANE_RELAY_SECRET

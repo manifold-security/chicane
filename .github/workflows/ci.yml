@@ -140,6 +140,11 @@ jobs:
           uv tool run ruff check deploy/local/
           python3 -m unittest discover -s deploy/local -p 'test_*.py' -v
 
+      - name: Smoke test Vercel, Express, and Cloudflare relay templates
+        run: |
+          node --version
+          node --experimental-strip-types --test deploy/vercel/relay_smoke.test.mjs
+
       - name: Configure Docker Hub pull-through mirror (mirror.gcr.io)
         run: |
           sudo python3 -c '

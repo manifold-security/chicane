@@ -88,6 +88,11 @@ spec:
             - name: health
               containerPort: {{ .Values.service.healthPort | default 8081 }}
               protocol: TCP
+            {{- if and .Values.relay .Values.relay.enabled }}
+            - name: relay
+              containerPort: {{ .Values.relay.port | default 8443 }}
+              protocol: TCP
+            {{- end }}
           {{- if hasKey $customEnvNames "EXTPROC_MONITOR_GATEWAY_STRIP" }}
           {{- fail "Set extproc.monitorGatewayStrip in Helm values instead of overriding EXTPROC_MONITOR_GATEWAY_STRIP in envs" }}
           {{- end }}
@@ -102,6 +107,10 @@ spec:
           {{- end }}
           {{- if and .Values.intelWebhook .Values.intelWebhook.url (not (or $hasIntelSecretRef $hasIntelExtSecret .Values.externalSecret.enabled $hasK8sSecret (hasKey $customEnvNames "EXTPROC_INTEL_WEBHOOK_SECRET"))) }}
           {{- fail "intelWebhook.url requires EXTPROC_INTEL_WEBHOOK_SECRET via intelWebhook.secretRef.name, secret, intelWebhookSecret.enabled, or externalSecret.enabled" }}
+          {{- end }}
+          {{- $hasRelaySecretRef := and .Values.relay .Values.relay.secretRef .Values.relay.secretRef.name -}}
+          {{- if and .Values.relay .Values.relay.enabled (not (or $hasRelaySecretRef .Values.externalSecret.enabled $hasK8sSecret (hasKey $customEnvNames "EXTPROC_RELAY_SECRET") (hasKey $customEnvNames "EXTPROC_RELAY_SECRET_FILE"))) }}
+          {{- fail "relay.enabled requires EXTPROC_RELAY_SECRET via relay.secretRef.name, secret, externalSecret.enabled, or envs" }}
           {{- end }}
           env:
             {{- if eq $depMode "proxy" }}
@@ -273,6 +282,27 @@ spec:
                 secretKeyRef:
                   name: {{ .Values.intelWebhook.secretRef.name | quote }}
                   key: {{ .Values.intelWebhook.secretRef.key | default "EXTPROC_INTEL_WEBHOOK_SECRET" | quote }}
+            {{- end }}
+            {{- if and .Values.relay .Values.relay.enabled }}
+            {{- if not (hasKey $customEnvNames "EXTPROC_RELAY_ADDR") }}
+            - name: EXTPROC_RELAY_ADDR
+              value: ":{{ .Values.relay.port | default 8443 }}"
+            {{- end }}
+            {{- if and .Values.relay.allowedCidrs (not (hasKey $customEnvNames "EXTPROC_RELAY_ALLOWED_CIDRS")) }}
+            - name: EXTPROC_RELAY_ALLOWED_CIDRS
+              value: {{ .Values.relay.allowedCidrs | quote }}
+            {{- end }}
+            {{- if and .Values.relay.allowPrivateIp (not (hasKey $customEnvNames "EXTPROC_RELAY_ALLOW_PRIVATE_IP")) }}
+            - name: EXTPROC_RELAY_ALLOW_PRIVATE_IP
+              value: "true"
+            {{- end }}
+            {{- if and $hasRelaySecretRef (not (hasKey $customEnvNames "EXTPROC_RELAY_SECRET")) }}
+            - name: EXTPROC_RELAY_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.relay.secretRef.name | quote }}
+                  key: {{ .Values.relay.secretRef.key | default "EXTPROC_RELAY_SECRET" | quote }}
+            {{- end }}
             {{- end }}
             {{- with .Values.envs }}
             {{- toYaml . | nindent 12 }}

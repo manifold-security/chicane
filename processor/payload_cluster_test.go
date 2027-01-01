@@ -3,10 +3,14 @@ package processor
 import (
 	"log/slog"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 
+	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,4 +117,81 @@ func TestProgressiveDeceptionTimingScalesAndRespectsCapAndSessionLimit(t *testin
 	bad := *pol
 	bad.DeceptionTiming.MaxDelayMs = 25000
 	require.Error(t, bad.Validate())
+
+	// Presence-aware YAML decoder rejects explicit max_concurrent_per_session: 0.
+	zeroPath := filepath.Join(t.TempDir(), "zero_conc.yaml")
+	require.NoError(t, os.WriteFile(zeroPath, []byte(`
+name: zero-conc
+hosts: ["app.example.test"]
+session: { cookie_name: sid }
+deception_timing:
+  progressive: true
+  max_concurrent_per_session: 0
+`), 0o600))
+	_, loadErr := LoadPolicy(zeroPath)
+	require.Error(t, loadErr)
+	assert.Contains(t, loadErr.Error(), "max_concurrent_per_session")
+}
+
+func TestEnvoyGRPCAdapterObservesPayloadCluster(t *testing.T) {
+	pol := &PolicySubset{
+		Name:  "grpc-cluster-test",
+		Hosts: []string{"app.example.test"},
+		Decoys: []DecoySpec{
+			{
+				ID:          "env",
+				Type:        "text_template",
+				Paths:       []string{"/.env"},
+				ContentType: "text/plain",
+				Body:        "K={{canary_token}}\n",
+			},
+		},
+	}
+	pol.Session.CookieName = "session_id"
+	pol.Session.HashSalt = "grpc-cluster-test-salt-0123456789ab"
+	require.NoError(t, pol.Validate())
+
+	srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srv.Close() }()
+
+	// Deterministic 560-char high-entropy encoded payload delivered across two different IPs over gRPC ext_proc.
+	const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+	var blob strings.Builder
+	for i := range 560 {
+		blob.WriteByte(alphabet[(i*37+i/7)%len(alphabet)])
+	}
+	target := "/api/search?p=" + blob.String()
+
+	sendReq := func(ip string) {
+		stream := &stubExtProcStream{
+			ctx: t.Context(),
+			reqs: []*extprocv3.ProcessingRequest{
+				{
+					Request: &extprocv3.ProcessingRequest_RequestHeaders{
+						RequestHeaders: &extprocv3.HttpHeaders{
+							EndOfStream: true,
+							Headers: &corev3.HeaderMap{
+								Headers: []*corev3.HeaderValue{
+									{Key: ":method", RawValue: []byte("GET")},
+									{Key: ":path", RawValue: []byte(target)},
+									{Key: ":authority", RawValue: []byte("app.example.test")},
+									{Key: "x-envoy-external-address", RawValue: []byte(ip)},
+									{Key: "user-agent", RawValue: []byte("python-httpx/0.28")},
+								},
+							},
+						},
+					},
+				},
+			},
+		}
+		require.NoError(t, srv.Process(stream))
+	}
+
+	sendReq("45.33.32.156")
+	sendReq("198.51.100.77")
+
+	res, ok := srv.payloadCampaign.ObserveRequest(http.MethodGet, target, nil, "probe-third", "", time.Now())
+	require.True(t, ok)
+	assert.Equal(t, "payload_blob", res.Rule)
+	assert.Equal(t, 3, res.DistinctSources, "both Envoy gRPC ext_proc requests must be recorded in payload cluster")
 }

@@ -70,9 +70,11 @@ chicane honeypot \
 
 ---
 
-## Step 2: Connect Your Vercel Project
+## Step 2: Connect Your Vercel, Express, or Cloudflare App
 
-Choose **Pattern A** (Next.js / Vercel Edge Middleware — preserves real attacker IP with HMAC signing and supports full cross-session canary correlation) or **Pattern B** (Zero-code `vercel.json` Rewrites — works for static sites, Astro, SvelteKit, and Vite SPAs).
+Choose **Pattern A** (Next.js / Vercel Edge Middleware — preserves real attacker IP with HMAC signing and supports full cross-session canary correlation), **Pattern B** (Zero-code `vercel.json` Rewrites — works for static sites, Astro, SvelteKit, and Vite SPAs), **Pattern C** (Cloudflare Workers — [`deploy/cloudflare/worker.ts`](../deploy/cloudflare/worker.ts) forwards real routes straight to origin and relays only true origin `404` route misses using authoritative `CF-Connecting-IP`), or **Node/Express/Hono 404 Route-Miss Middleware** ([`deploy/vercel/express-relay.mjs`](../deploy/vercel/express-relay.mjs)).
+
+> **Kubernetes / Helm relay option:** You can also expose Chicane's dedicated relay port directly from the bundled Helm chart by setting `relay.enabled=true`, `relay.port=8443`, and supplying `EXTPROC_RELAY_SECRET` via `relay.secretRef.name` or `secret`.
 
 ### Pattern A — Next.js / Vercel Edge Middleware (`deploy/vercel/middleware.ts`)
 
