@@ -2,7 +2,7 @@
 <html lang="en" data-replay="chicane">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-iYr/QOCnlS4PQlHNv6hkDsK4I/cEsSlTADzfirfOcyY='; style-src 'sha256-E6YqrEklHQv1Q8fXoHpfQmQq803MRhcc8faCxrOlZp8='; img-src data:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-DO8upE6uwfxNZFNe2GGL5QoO1eTG3tK9ifIHMafeR0w='; style-src 'sha256-E6YqrEklHQv1Q8fXoHpfQmQq803MRhcc8faCxrOlZp8='; img-src data:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Blocked attackers find another way in | Chicane attack replay</title>
 <meta name="description" content="Replay real AI attacks from our lab. The same attack agent ran twice: once blocked with 403 errors, once given fake answers by Chicane.">
@@ -582,6 +582,7 @@ footer p:first-child{display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:6px;
     var sig = n + (done ? 1000 : 0);
     if (sig !== side.shown) {
       var grew = side.shown >= 0 && n > side.shown % 1000;
+      var justDone = done && side.shown >= 0 && side.shown < 1000;
       var keep = done ? 1e9 : KEEP;
       var from = side.all || n <= keep + 1 ? 0 : n - keep;
       side.items.forEach(function (li, i) {
@@ -601,7 +602,7 @@ footer p:first-child{display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:6px;
         side.nowBox.className = 'now ' + f[1];
         setText(side.now, f[1] === 'q' ? '“' + f[2] + '”' : f[2]);
       } else { side.nowBox.className = 'now'; setText(side.now, t <= 0 ? 'Press Play to start both runs.' : 'The agent is starting up.'); }
-      if (done && grew && S.playing) setText($('live'), side.name + ' finished. ' + R.out[1] + '.');
+      if (justDone && S.playing) setText($('live'), side.name + ' finished. ' + R.out[1] + '.');
       side.shown = sig;
       side.idle = !n && !done;
     }
@@ -646,7 +647,7 @@ footer p:first-child{display:flex;flex-wrap:wrap;gap:6px 18px;margin-bottom:6px;
     if (S.playing) S.raf = requestAnimationFrame(frame);
   }
   function play() {
-    if (S.p >= S.end) { S.p = 0; S.sides.forEach(function (s) { s.all = false; s.shown = -1; }); }
+    if (S.p >= S.end) { S.p = 0; setText($('live'), ''); S.sides.forEach(function (s) { s.all = false; s.shown = -1; }); }
     S.playing = true; S.last = performance.now();
     cancelAnimationFrame(S.raf);
     S.raf = requestAnimationFrame(frame);
