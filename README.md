@@ -1,4 +1,4 @@
-# 🏁 Chicane
+# Chicane
 
 **AI hackers attack your site. Chicane sends them into a fake one.**
 
@@ -41,8 +41,8 @@ Send traffic to port `8080`. To switch the decoys on, add `--mode shadow --ephem
 <img src="docs/assets/how-it-works.svg" width="100%" alt="Real users go straight through Chicane to your app. AI hackers are sent to decoys: fake passwords, fake receipts and endless fake pages.">
 
 - **Fake passwords.** Decoys like `/.env` sit on paths real visitors never open. Each password is unique, so if it turns up again from another address, Chicane links the two.
-- **Fake receipts.** When a flagged visitor tries to change something, they get a convincing confirmation. Your database never hears about it.
-- **Endless pages.** Made-up data that always has a next page, to burn the hacker's time and tokens.
+- **Fake receipts.** When a flagged visitor tries to change something, they get a convincing confirmation. Nothing reaches your database.
+- **Endless pages.** Chicane invents data that always has one more page. Every page costs the hacker time and tokens.
 - **No AI needed.** Chicane checks requests against fixed rules, so an attack costs you no tokens. You can plug in your own AI scorer if you want one.
 
 **Why not just block them?** A `403` tells an AI hacker to try something else. A believable `200 OK` doesn't.
@@ -53,9 +53,9 @@ Send traffic to port `8080`. To switch the decoys on, add `--mode shadow --ephem
 
 We ran 518 attacks with five open-source AI hacking tools (Strix, ARTEX, Cairn, CyberStrikeAI and Hermes) on a test app, across 10 kinds of attack. "Got in" means the app's own log shows data read or changed without permission.
 
-- **Shadow mode** fakes the answers to suspicious requests. **Phantom mode** goes further: once a visitor takes the bait, they only see the fake site.
-- **Real users:** none of 138,084 simulated user steps was blocked, even when they shared the hacker's IP address.
-- **What got past phantom mode:** 3 attacks made the app fetch an internal address, and 4 uploaded a disguised file.
+- **Shadow mode** fakes the answers to suspicious requests. **Phantom mode** goes further. Once a visitor takes the bait, they only see the fake site.
+- Chicane blocked none of the 138,084 simulated user steps, even when users shared the hacker's IP address.
+- Seven attacks got past phantom mode. Three made the app fetch an internal address, and four uploaded a disguised file.
 
 This is a lab, so expect different numbers on your app. [See the full results and how we tested](docs/attacker-lab-benchmark.md).
 
@@ -74,7 +74,7 @@ phantom_origin:
 
 ## Deploy
 
-Start every site in `observe` mode. When `/_extproc/stats` shows no surprises, switch to `shadow`.
+Start every site in `observe` mode. Check `/_extproc/stats` for rules that match real users. If there are none, switch to `shadow`.
 
 | Deployment model | Subcommand / artifact | Guide |
 | --- | --- | --- |
@@ -92,7 +92,7 @@ Start every site in `observe` mode. When `/_extproc/stats` shows no surprises, s
 helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
   --namespace chicane --create-namespace
 
-# Graduate to shadow mode once observe counters look clean:
+# Switch to shadow mode when no rule matches real users:
 kubectl -n chicane create secret generic chicane-secrets \
   --from-literal=EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
   --from-literal=EXTPROC_CDN_ATTESTATION_SECRET="$(openssl rand -hex 32)"
@@ -108,7 +108,7 @@ helm upgrade --install chicane oci://ghcr.io/manifold-security/charts/chicane \
 <details>
 <summary>Run it as a honeypot, with no app behind it</summary>
 
-Point a spare domain at Chicane and it plays a whole fake company (`saas`, `fintech`, `cloud`, `healthcare` or `ci-cd`):
+Point a spare domain at Chicane and it pretends to be a company (`saas`, `fintech`, `cloud`, `healthcare` or `ci-cd`):
 
 ```bash
 chicane honeypot --domain trap.example.com --persona fintech --listen :8080 --admin 127.0.0.1:9090
@@ -123,22 +123,22 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 
 | Subcommand | What it does |
 | --- | --- |
-| `chicane demo` | Launch a zero-Docker local sample app + Chicane proxy + embedded Live Web UI (`:9090/ui`) + automatic attack-agent simulation |
-| `chicane sim` | Drive realistic benign + multi-step Strix-style attack waves (recon, canary replay, rotating labyrinth, shadow writes, wildcard subdomains) against any running Chicane instance |
-| `chicane proxy` | Run as a standalone HTTP reverse proxy (`--upstream http://127.0.0.1:3000`, env vars or CLI flags, embedded Live Web UI on `:9090/ui`) |
-| `chicane honeypot` | Run as a zero-upstream standalone decoy honeynet with themed personas (`saas`, `fintech`, `cloud`, `healthcare`, `ci-cd`) and optional wildcard `*.<domain>` routing |
+| `chicane demo` | Start a sample app, the proxy and the dashboard (`:9090/ui`), then attack the app. Does not need Docker |
+| `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance |
+| `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui` |
+| `chicane honeypot` | Run as a fake company with no app behind it. Can also answer for every `*.<domain>` |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
 | `chicane serve` | Run the Envoy `ext_proc` v3 gRPC server (`:50051`) |
-| `chicane validate-policy <policy.yaml> [extra.yaml...]` | Offline YAML 1.2, JSON Schema, import DAG, CEL, and Cedar compiler check |
-| `chicane audit-coverage --min-percent 100 <policy.yaml>` | Audit 7-phase kill-chain canary coverage, show which steps of an agent's loop have a trap, and suggest collision-free decoy paths |
-| `chicane audit-stealth [--target http://...] [policy.yaml]` | Run offline structural giveaway checks on a policy OR live wire-level stealth checks (timing deltas, `Server` parity, canary rotation, admin isolation) against `--target` |
-| `chicane verify-cutoff [--json] <policy.yaml>` | Run a repeatable `observe`-vs-`shadow` NIST SP 800-53 SC-26 origin-cutoff verification check (including `phantom_origin`, `ScopeCredential`, and shared-NAT benign collateral) |
-| `chicane scaffold-decoy --from-url https://...` | Generate a brand-matched, zero-upstream `decoy_vhost` honeypot policy |
-| `chicane scaffold-policy --openapi spec.yaml` | Map an OpenAPI spec or route manifest first, then scaffold a collision-free multi-step decoy policy |
-| `chicane gen-lures` | Mint repo-safe `.env.local` / `.mcp.json` lures and frontend JS bundle canary snippets (`--include-js` / `--format js`) from a policy, or standalone `.env.decoy` lures with `--standalone` |
-| `chicane gen-canaries --access-log access.log --out-dir out/` | Generate site-native canary routes, a route script static extractors harvest, and the matching decoy pack |
-| `chicane plant-lures --manifest out/canary-manifest.json dist/` | Reference that route script from the pages of a built static site (undo with `--remove`) |
-| `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed high-confidence attacker IPs, CIDRs, JA4s, and ASNs for upstream WAFs |
+| `chicane validate-policy <policy.yaml> [extra.yaml...]` | Check a policy offline: YAML, schema, imports, CEL and Cedar |
+| `chicane audit-coverage --min-percent 100 <policy.yaml>` | Show which steps of an attack have a decoy, and suggest decoy paths that don't clash with your routes |
+| `chicane audit-stealth [--target http://...] [policy.yaml]` | Look for signs that give a decoy away, either in a policy file or on a live `--target` (timing, `Server` header, repeated canaries, exposed admin paths) |
+| `chicane verify-cutoff [--json] <policy.yaml>` | Compare `observe` and `shadow` to prove that flagged visitors stop reaching your app and users on the same IP still do (NIST SP 800-53 SC-26) |
+| `chicane scaffold-decoy --from-url https://...` | Generate a honeypot policy (`decoy_vhost`) that looks like the site at that URL |
+| `chicane scaffold-policy --openapi spec.yaml` | Generate a decoy policy that doesn't clash with the routes in an OpenAPI spec or route list |
+| `chicane gen-lures` | Create fake `.env.local` and `.mcp.json` files that are safe to commit. `--include-js` adds snippets for frontend bundles, and `--standalone` creates `.env.decoy` without a policy |
+| `chicane gen-canaries --access-log access.log --out-dir out/` | Generate decoy routes that look like your site's own, a script that exposes them to scanners, and the matching decoy pack |
+| `chicane plant-lures --manifest out/canary-manifest.json dist/` | Add that script to the pages of a built static site. `--remove` undoes it |
+| `chicane export-intel --format cloudflare\|aws-waf\|envoy-rbac\|crowdsec\|stix\|txt` | Export confirmed attacker IPs, CIDRs, JA4s and ASNs for your WAF |
 | `chicane kya-sign --policy ... --key-id ...` | Sign audience-bound v2 `X-KYA-*` request headers (`EXTPROC_KYA_SECRET`) |
 
 </details>
@@ -184,7 +184,7 @@ Add their IP ranges or a shared `X-Chicane-Scanner-Token` header under `scanner_
 <details>
 <summary>Does Chicane call an LLM on incoming requests?</summary>
 
-No. Inline routing and decoy responses are rule-based.
+No. Fixed rules route each request and choose the decoy response.
 
 </details>
 
@@ -198,7 +198,9 @@ No. Inline routing and decoy responses are rule-based.
 <details>
 <summary>Isn't deception old, or security through obscurity?</summary>
 
-Deception is decades old, going back to Fred Cohen's early honeypot work long before AI. What changed is the client: agents read every response body and adjust on the fly. Decoys don't depend on keeping Chicane secret, because an attacker still can't tell which paths on a given site are fake, and every minted token is unique to the session that took it. As `Limitations` notes below, this buys time and signal; it doesn't replace patching.
+Deception is decades old and goes back to Fred Cohen's early honeypot work. What changed is the attacker. AI agents read every response and adjust to it.
+
+Decoys still work when the attacker knows you run Chicane. They can't tell which paths on your site are fake, and every fake token is unique to the session that took it. Deception slows attackers down and shows you what they want. It doesn't replace patching.
 
 </details>
 
