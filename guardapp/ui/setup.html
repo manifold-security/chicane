@@ -696,6 +696,7 @@
         schedulePreview(350);
       });
 
+      let saltNote = "";
       el("btn-approve").addEventListener("click", async () => {
         if (!previewed || approving) return;
         approving = true;
@@ -710,6 +711,10 @@
             : "Download " + approved.filename + " and run the command below from the folder you saved it in.";
           el("download-row").hidden = Boolean(approved.path);
           el("command").textContent = approved.command;
+          saltNote = approved.command.includes("EXTPROC_HASH_SALT")
+            ? "Save the value of EXTPROC_HASH_SALT and reuse it on later restarts."
+            : "Keep the EXTPROC_HASH_SALT or EXTPROC_HASH_SALT_FILE setting you already use.";
+          el("copy-status").textContent = saltNote;
           el("done").hidden = false;
           el("done").focus();
           el("done").scrollIntoView({ block: "nearest" });
@@ -742,7 +747,7 @@
       el("btn-copy").addEventListener("click", async () => {
         try {
           await navigator.clipboard.writeText(el("command").textContent);
-          el("copy-status").textContent = "Copied. Save the value of EXTPROC_HASH_SALT and reuse it on later restarts.";
+          el("copy-status").textContent = "Copied. " + saltNote;
         } catch (_) {
           const range = document.createRange();
           range.selectNodeContents(el("command"));

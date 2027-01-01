@@ -89,7 +89,7 @@ export EXTPROC_HASH_SALT="$(openssl rand -hex 32)"
 chicane proxy --upstream http://127.0.0.1:3000 --listen :8080 --admin 127.0.0.1:9090 --policy chicane-policy.yaml --mode shadow --ui-no-auth
 ```
 
-Save the value of `EXTPROC_HASH_SALT` somewhere safe and reuse it on later restarts. Carry over any other environment variables your deployment uses.
+Save the value of `EXTPROC_HASH_SALT` somewhere safe and reuse it on later restarts. If `EXTPROC_HASH_SALT` or `EXTPROC_HASH_SALT_FILE` was already set when setup started, the command leaves that line out so you keep your existing value. Carry over any other environment variables your deployment uses.
 
 Approval doesn't change the running proxy. You can approve again to replace a file that the same process wrote. Chicane won't overwrite a file it didn't write or one you edited afterwards.
 

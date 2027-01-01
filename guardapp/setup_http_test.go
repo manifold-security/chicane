@@ -266,9 +266,20 @@ func TestSetupWritesOnlyItsOwnFile(t *testing.T) {
 }
 
 func TestSetupRestartCommand(t *testing.T) {
+	t.Setenv("EXTPROC_HASH_SALT", "")
+	t.Setenv("EXTPROC_HASH_SALT_FILE", "")
 	up, _ := url.Parse("http://user:hunter2@10.0.0.5:3000")
 	cmd := setupRestartCommand(&setupConfig{out: "my dir/p.yaml"}, &config.Config{ProxyListenAddr: ":8080", AdminAddr: "127.0.0.1:9090", ProxyTrustedProxy: true}, up, "chicane", false, "")
 	assert.Equal(t, "export EXTPROC_HASH_SALT=\"$(openssl rand -hex 32)\"\n"+`PROXY_TRUSTED_PROXY=true chicane proxy --upstream http://10.0.0.5:3000 --listen :8080 --admin 127.0.0.1:9090 --policy 'my dir/p.yaml' --mode shadow`, cmd)
+
+	for _, name := range []string{"EXTPROC_HASH_SALT", "EXTPROC_HASH_SALT_FILE"} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv(name, "configured-value")
+			kept := setupRestartCommand(&setupConfig{}, &config.Config{}, up, "chicane", false, "")
+			assert.True(t, strings.HasPrefix(kept, "chicane proxy "), kept)
+			assert.NotContains(t, kept, "configured-value")
+		})
+	}
 }
 
 func startSetupProxy(t *testing.T, pol *processor.PolicySubset, mode processor.Mode, upstream string, opts proxy.Options) string {

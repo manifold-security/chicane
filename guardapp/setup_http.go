@@ -148,7 +148,12 @@ func setupRestartCommand(sc *setupConfig, cfg *config.Config, upstream *url.URL,
 	if uiNoAuth {
 		args = append(args, "--ui-no-auth")
 	}
-	return `export EXTPROC_HASH_SALT="$(openssl rand -hex 32)"` + "\n" + strings.Join(args, " ")
+	cmd := strings.Join(args, " ")
+	// Keep a salt the operator already configured. Setting both forms is an error.
+	if os.Getenv("EXTPROC_HASH_SALT") != "" || os.Getenv("EXTPROC_HASH_SALT_FILE") != "" {
+		return cmd
+	}
+	return `export EXTPROC_HASH_SALT="$(openssl rand -hex 32)"` + "\n" + cmd
 }
 
 var shellSafe = regexp.MustCompile(`^[A-Za-z0-9_./:@%+=,-]+$`)
