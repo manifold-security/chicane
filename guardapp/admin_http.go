@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/manifold-security/chicane/config"
+	"github.com/manifold-security/chicane/guardapp/ui"
 	"github.com/manifold-security/chicane/internal/secretfile"
 	"github.com/manifold-security/chicane/processor"
 )
@@ -120,6 +121,27 @@ func newAdminAndHealthServers(
 		}
 		return true
 	}
+	uiHandler := ui.Handler()
+	mux.Handle("GET /ui", uiHandler)
+	mux.Handle("GET /ui/", uiHandler)
+	mux.HandleFunc("GET /_extproc/activity", func(w http.ResponseWriter, r *http.Request) {
+		if adminToken != "" && !authorizeAdmin(w, r, "activity_disabled", "/_extproc/activity") {
+			return
+		}
+		payload, err := json.Marshal(router.LiveActivitySnapshot())
+		if err != nil {
+			logger.Error("marshal extproc activity failed", "err", err)
+			http.Error(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if _, err := w.Write(payload); err != nil {
+			logger.Warn("write extproc activity response failed", "err", err)
+		}
+	})
 	mux.HandleFunc("GET /_extproc/canaries", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeAdmin(w, r, "canary_inventory_disabled", "/_extproc/canaries") {
 			return
