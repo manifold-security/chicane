@@ -190,9 +190,37 @@ No. Fixed rules route each request and choose the decoy response.
 </details>
 
 <details>
-<summary>Can attackers spot decoys by response timing?</summary>
+<summary>Can an attacker spot decoys by response timing?</summary>
 
-`deception_timing` adds a random delay (up to `250 ms`) to decoy responses in proxy mode, so they don't stand out for being fast. Normal traffic gets no added delay. Endless pages can also slow down page by page (`tarpit_base_ms`), start at normal speed (`tarpit_start_page`) and stop at a page you choose (`dead_end_page`).
+`deception_timing` adds bounded latency to decoy responses in proxy mode, while normal traffic gets `0 ms`. You can use flat jitter (`min_ms`/`max_ms`, up to `250 ms`), realistic per-endpoint classes (`endpoint_aware: true` — fast for `/.env`, slower for auth and LLM routes), or depth-scaled progressive pacing (`progressive: true`, capped below `24 s` so agents wait rather than disconnect). Endless pages can also slow down page by page (`tarpit_base_ms`), start at normal speed (`tarpit_start_page`) and stop at a page you choose (`dead_end_page`).
+
+</details>
+
+<details>
+<summary>Can an attacker expose Chicane by submitting a write and reading it back?</summary>
+
+Not on routes backed by `stateful_shadow_crud`. When a flagged session creates or edits a record, Chicane stores that change per session in Valkey/Redis and serves it back on subsequent `GET` readbacks. The attacker sees their own change persist while your real database stays untouched.
+
+</details>
+
+<details>
+<summary>Does a decoy hit actually alert someone and protect my real app?</summary>
+
+Yes. Every confirmed hit logs structured OpenTelemetry JSON (`defense.is_decoy=true`, `defense.rule_id`), increments Prometheus counters, serves TAXII 2.1 feeds (`/taxii2/`), and pushes HMAC-signed alerts to `EXTPROC_INTEL_WEBHOOK_URL` for Slack, PagerDuty or your SIEM. With `cross_policy_taint`, a hit on a standalone decoy subdomain immediately shadows or blocks that visitor on your real production policies too.
+
+</details>
+
+<details>
+<summary>Can an AI agent with a real built-in browser bypass Chicane?</summary>
+
+Using a real Chromium browser removes naive User-Agent and JavaScript tells, but Chicane does not depend on them alone. `protected_writes`, `entity_graph` Cedar invariants (e.g. account-history and shared-destination rules), `stateful_shadow_crud`, `canary_replay` tokens, wire header-order fingerprints and `ja4_campaign` all apply to real-browser sessions without blocking normal users.
+
+</details>
+
+<details>
+<summary>Can an attacker flood the decoys and take down the proxy?</summary>
+
+No. Every expensive path has a hard cap and sheds load cleanly: at most `256` delayed responses and `64` slow-drip streams per policy, per-session concurrency limits (`max_concurrent_per_session`), bounded LRU session tables, a `4 MiB` cap on generated `bulk_export` responses, and `failure_mode_allow: true` in Envoy `ext_proc` mode so real users keep flowing even under flood.
 
 </details>
 
