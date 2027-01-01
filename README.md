@@ -8,18 +8,18 @@ Chicane is an open-source proxy for your web app. Real users go straight through
 
 <img src="docs/assets/banner.svg" width="100%" alt="Animation: real users drive straight to your app. Chicane steers AI hackers into a maze, where every password, receipt and page they grab is fake.">
 
-**In the news:** [Risky Business](https://risky.biz/risky-bulletin-your-fancy-keyboard-may-get-you-pwned/) · [silicon.de](https://www.silicon.de/41724665/ki-hacker-gefangen-in-gefaelschten-websites) · [CTO at NCSC](https://ctoatncsc.substack.com/p/cto-at-ncsc-summary-week-ending-december-f88)<br>
+**In the news:** [Help Net Security](https://www.helpnetsecurity.com/2026/12/31/chicane-open-source-deception-proxy-ai-attackers/) · [Risky Business](https://risky.biz/risky-bulletin-your-fancy-keyboard-may-get-you-pwned/) · [silicon.de](https://www.silicon.de/41724665/ki-hacker-gefangen-in-gefaelschten-websites) · [CTO at NCSC](https://ctoatncsc.substack.com/p/cto-at-ncsc-summary-week-ending-december-f88)<br>
 **Discussed on:** [Hacker News](https://news.ycombinator.com/item?id=50967788) · [r/cybersecurity](https://www.reddit.com/r/cybersecurity/comments/1yoqr78/we_stopped_returning_403s_to_ai_agents_attacking/)
 
 ## Try it
 
 ```bash
-go run github.com/manifold-security/chicane/cmd/chicane@main demo --open
+go run github.com/manifold-security/chicane/cmd/chicane@main demo --open --loop
 ```
 
-This starts a sample app, attacks it, and opens the live dashboard. Everything runs on your machine. You need [Go](https://go.dev/dl/) 1.27 or newer.
+This starts a sample app, keeps attacking it, and opens the live dashboard. Everything runs on your machine. You need [Go](https://go.dev/dl/) 1.27 or newer.
 
-<img src="docs/assets/live-ui.png" width="100%" alt="The Chicane dashboard: real visitors reach the app, while attackers are sent to decoys, fake writes and endless pages, next to a live list of requests.">
+<img src="docs/assets/live-ui.png" width="100%" alt="The Chicane dashboard. It says 18 of 24 requests were trapped. Two visitors go straight to the app. Four flagged scripts go around a bend into decoys, endless pages and fake receipts.">
 
 **Now put it in front of your own app.** It starts by only watching, so nothing changes for your users:
 
