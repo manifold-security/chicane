@@ -116,11 +116,14 @@ func DefaultEvaluatorBuilder(cfg *config.Config) (processor.AsyncEvaluator, erro
 
 type cli struct {
 	Serve          serveCmd          `cmd:"" default:"1" help:"Run the Envoy ext_proc defense gRPC server (configured via env vars)."`
-	Proxy          proxyCmd          `cmd:"" name:"proxy" help:"Run as a standalone HTTP reverse proxy (configured via env vars, no Envoy required)."`
+	Proxy          proxyCmd          `cmd:"" name:"proxy" help:"Run as a standalone HTTP reverse proxy (env vars or --upstream/--mode/--policy flags, no Envoy required)."`
+	Demo           demoCmd           `cmd:"" name:"demo" help:"Launch a zero-Docker local demo app + Chicane proxy + Live Web UI + built-in attack simulator."`
+	Sim            simCmd            `cmd:"" name:"sim" help:"Run a multi-step simulated AI attack agent and benign visitor against a running Chicane proxy or honeypot."`
+	Honeypot       honeypotCmd       `cmd:"" name:"honeypot" help:"Run as a standalone zero-upstream decoy honeynet with optional wildcard subdomain routing and Live Web UI."`
 	ForwardAuth    forwardAuthCmd    `cmd:"" name:"forward-auth" help:"Run as an HTTP ForwardAuth subrequest server for NGINX auth_request, Traefik, Caddy, and HAProxy."`
 	ValidatePolicy validatePolicyCmd `cmd:"" name:"validate-policy" help:"Validate declarative YAML policy files (from positional args or POLICY_PATH / EXTRA_POLICY_PATHS)."`
 	AuditCoverage  auditCoverageCmd  `cmd:"" name:"audit-coverage" help:"Audit kill-chain canary coverage and suggest collision-free decoys for a policy."`
-	AuditStealth   auditStealthCmd   `cmd:"" name:"audit-stealth" help:"Run offline deterministic structural stealth/giveaway checks across sampled decoy surfaces for a policy."`
+	AuditStealth   auditStealthCmd   `cmd:"" name:"audit-stealth" help:"Run offline structural stealth checks on a YAML policy or live wire-level giveaway checks against --target."`
 	VerifyCutoff   verifyCutoffCmd   `cmd:"" name:"verify-cutoff" help:"Run a repeatable observe-vs-shadow NIST SP 800-53 SC-26 origin-cutoff verification check against a policy."`
 	GenLures       genLuresCmd       `cmd:"" name:"gen-lures" help:"Generate self-hosted developer-laptop/repo canary lure files (.mcp.json, .env.local)."`
 	GenCanaries    genCanariesCmd    `cmd:"" name:"gen-canaries" help:"Generate log-derived site-native canary routes, fake webpack lazy-chunk lures, and a Chicane YAML pack."`
@@ -198,17 +201,38 @@ func LoadPolicies(primaryPath string, extraPaths []string, entityHoldActionOverr
 
 // InitRouter initializes a multi-policy Router from cfg and opts.
 func InitRouter(cfg *config.Config, logger *slog.Logger, opts Options) (*processor.Router, processor.Mode, error) {
+	return initRouterWithOptions(cfg, logger, opts, processor.SecretOptions{}, nil)
+}
+
+func initRouterWithOptions(
+	cfg *config.Config,
+	logger *slog.Logger,
+	opts Options,
+	secretOpts processor.SecretOptions,
+	fallbackPolicy []*processor.PolicySubset,
+) (*processor.Router, processor.Mode, error) {
 	opts = opts.withDefaults()
 	mode, err := processor.ParseMode(cfg.Mode)
 	if err != nil {
 		return nil, "", fmt.Errorf("parse mode: %w", err)
 	}
-	policies, err := LoadPolicies(cfg.PolicyPath, cfg.ExtraPolicyPaths, cfg.EntityHoldAction, cfg.RequireFormRender, opts.resolveDefaultPolicyPath())
-	if err != nil {
-		return nil, "", err
+	var policies []*processor.PolicySubset
+	if len(fallbackPolicy) > 0 && strings.TrimSpace(cfg.PolicyPath) == "" && len(cfg.ExtraPolicyPaths) == 0 {
+		if _, statErr := os.Stat(opts.resolveDefaultPolicyPath()); statErr != nil {
+			policies = fallbackPolicy
+			if logger != nil {
+				logger.Info("no POLICY_PATH file found on disk; loaded embedded starter policy", "policy", policies[0].Name)
+			}
+		}
+	}
+	if len(policies) == 0 {
+		policies, err = LoadPolicies(cfg.PolicyPath, cfg.ExtraPolicyPaths, cfg.EntityHoldAction, cfg.RequireFormRender, opts.resolveDefaultPolicyPath())
+		if err != nil {
+			return nil, "", err
+		}
 	}
 	for _, pol := range policies {
-		if err = processor.ApplyEnvSecrets(pol, mode, logger); err != nil {
+		if err = processor.ApplyEnvSecretsWithOptions(pol, mode, logger, secretOpts); err != nil {
 			return nil, "", fmt.Errorf("validate runtime secrets for %q: %w", pol.Name, err)
 		}
 	}

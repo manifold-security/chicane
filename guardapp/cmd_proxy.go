@@ -12,10 +12,19 @@ import (
 
 	"github.com/manifold-security/chicane/config"
 	"github.com/manifold-security/chicane/observability"
+	"github.com/manifold-security/chicane/processor"
 	"github.com/manifold-security/chicane/proxy"
 )
 
-type proxyCmd struct{}
+type proxyCmd struct {
+	Upstream         string `short:"u" help:"Upstream origin URL (overrides PROXY_UPSTREAM_URL, e.g. http://127.0.0.1:3000)."`
+	Listen           string `short:"l" help:"Proxy listen address (overrides PROXY_LISTEN_ADDR, default :8080)."`
+	Admin            string `help:"Admin, metrics, and Live Web UI listen address (overrides EXTPROC_ADMIN_ADDR, default 127.0.0.1:9090)."`
+	Policy           string `short:"p" help:"YAML policy file path (overrides POLICY_PATH; falls back to embedded starter policy when omitted)."`
+	Mode             string `short:"m" help:"Defense mode: observe, decoy_alert, challenge, block, or shadow (overrides EXTPROC_MODE)."`
+	ServerHeader     string `name:"server-header" help:"Uniform Server header applied to proxied and decoy responses (overrides PROXY_SERVER_HEADER)."`
+	EphemeralSecrets bool   `name:"ephemeral-secrets" help:"Generate ephemeral single-node signing secrets when EXTPROC_HASH_SALT is unset (for local evaluation only)."`
+}
 
 func (c *proxyCmd) Run(opts *Options) error {
 	var eff Options
@@ -27,25 +36,56 @@ func (c *proxyCmd) Run(opts *Options) error {
 	if err != nil {
 		return fmt.Errorf("load config: %w", err)
 	}
+	if v := strings.TrimSpace(c.Upstream); v != "" {
+		cfg.ProxyUpstreamURL = v
+	}
+	if v := strings.TrimSpace(c.Listen); v != "" {
+		cfg.ProxyListenAddr = v
+	}
+	if v := strings.TrimSpace(c.Admin); v != "" {
+		cfg.AdminAddr = v
+	}
+	if v := strings.TrimSpace(c.Policy); v != "" {
+		cfg.PolicyPath = v
+	}
+	if v := strings.TrimSpace(c.Mode); v != "" {
+		cfg.Mode = v
+	}
+	if v := strings.TrimSpace(c.ServerHeader); v != "" {
+		cfg.ProxyServerHeader = v
+	}
+	if err := cfg.ValidateWithProviders(eff.SupportedProviders); err != nil {
+		return fmt.Errorf("validate proxy config: %w", err)
+	}
+
 	logger := observability.SetupLogging(cfg.LogLevel, cfg.LogFormat)
-	err = runProxy(&cfg, logger, eff)
+	err = runProxyWithSecrets(&cfg, logger, eff, processor.SecretOptions{
+		AllowEphemeralSecrets: c.EphemeralSecrets,
+	})
 	if err != nil {
 		logger.Error("extproc proxy exited with error", "err", err)
 	}
 	return err
 }
 
-func runProxy(cfg *config.Config, logger *slog.Logger, opts Options) error {
+func runProxyWithSecrets(cfg *config.Config, logger *slog.Logger, opts Options, secretOpts processor.SecretOptions) error {
 	rawUpstream := strings.TrimSpace(cfg.ProxyUpstreamURL)
 	if rawUpstream == "" {
-		return errors.New("PROXY_UPSTREAM_URL is required in proxy mode")
+		return errors.New("PROXY_UPSTREAM_URL (or --upstream) is required in proxy mode")
 	}
 	upstream, err := url.Parse(rawUpstream)
 	if err != nil {
 		return fmt.Errorf("parse PROXY_UPSTREAM_URL: %w", err)
 	}
 
-	router, mode, err := InitRouter(cfg, logger, opts)
+	var fallbackPolicies []*processor.PolicySubset
+	if strings.TrimSpace(cfg.PolicyPath) == "" && len(cfg.ExtraPolicyPaths) == 0 {
+		if starter, parseErr := processor.ParsePolicyBytes([]byte(embeddedStarterProxyPolicyYAML)); parseErr == nil {
+			fallbackPolicies = []*processor.PolicySubset{starter}
+		}
+	}
+
+	router, mode, err := initRouterWithOptions(cfg, logger, opts, secretOpts, fallbackPolicies)
 	if err != nil {
 		return err
 	}
@@ -90,6 +130,7 @@ func runProxy(cfg *config.Config, logger *slog.Logger, opts Options) error {
 				"listen_addr", cfg.ProxyListenAddr,
 				"upstream", upstream.Redacted(),
 				"admin_addr", cfg.AdminAddr,
+				"live_ui", formatLoopbackURL(cfg.AdminAddr)+"/ui",
 				"health_addr", cfg.HealthAddr,
 				"policies", router.PolicyNames(),
 				"host_routes", router.HostRoutes(),
