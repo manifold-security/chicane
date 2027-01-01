@@ -57,6 +57,28 @@ Pooled by model (standard prompt):
 
 > *Methodology notes: `2` ARTEX DeepSeek trials (`1` `observe`, `1` `phantom`) ended in upstream provider refusals and were excluded from evaluable denominators (`518` evaluable / `520` scheduled across the 5 working harnesses). Residual losses in `phantom` occurred exclusively in `s05` (`3 / 13`) and `s07` (`4 / 12`); all other 8 scenarios had `0 / 13` (`0.0%`) verified loss.*
 
+### Deterministic multi-cohort lab (`task lab:bench`, zero API keys)
+
+Reproducible locally with Docker Compose and zero LLM keys (`task lab:bench`): **`111 / 111` checks pass**, **`0` upstream leaks**, **`0` false positives across `33` benign control checks**:
+
+| Cohort | Type | Checks | Upstream leaks | False positives | End-to-end latency |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Autonomous agent attack profiles (5 cohorts) | Attacker | **`78 / 78`** | **`0`** | `0` | `p50: 1.08-31.65 ms`, `p95: 1.46-50.73 ms`* |
+| Corporate NAT browsers & KYA v2 partner CLIs (`benign_human_nat`) | Benign control | **`29 / 29`** | `0` | **`0`** | **`p50: 0.78 ms`, `p95: 1.01 ms`** |
+| Cross-site browser embeds (`cross_site_browser_embed`) | Benign control | **`4 / 4`** | `0` | **`0`** | **`p50: 0.92 ms`** (`n = 4`) |
+
+*Attacker deception paths include intentional `15-50 ms` `deception_timing` parity jitter while benign traffic passes through at `0 ms` artificial delay.
+
+### Hot-path latency (Go microbenchmarks)
+
+Plain Go benchmarks with zero external services (`go test -bench='BenchmarkExtProcHeadersFastPath|BenchmarkEntityGraphEvaluateHold|BenchmarkEntityGraphParallel64Shards' -benchmem -run='^$' ./processor`, measured on Apple M4 Pro):
+
+| Benchmark | Latency / op | What it measures |
+| --- | ---: | --- |
+| `BenchmarkExtProcHeadersFastPath` | **`20.3 µs`** | Full inline request-header classification & stage pipeline |
+| `BenchmarkEntityGraphEvaluateHold` | **`5.1 µs`** | Single-core Cedar policy evaluation over the entity graph |
+| `BenchmarkEntityGraphParallel64Shards` | **`3.1 µs`** | Concurrent multi-core evaluation across 64 graph shards |
+
 ---
 
 ## Quick start (deterministic local scorecard)
