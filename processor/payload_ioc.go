@@ -23,17 +23,19 @@ import (
 )
 
 const (
-	maxPayloadIOCScanBytes  = 64 << 10
-	maxPayloadIOCLayerBytes = 64 << 10
-	maxPayloadIOCLayers     = 3
-	maxPayloadIOCsPerKind   = 16
-	maxTrackedPayloadIOCs   = 2048
-	defaultPayloadIOCTTL    = 24 * time.Hour
-	walletMiningContextSpan = 160
+	maxPayloadIOCScanBytes         = 64 << 10
+	maxPayloadIOCLayerBytes        = 64 << 10
+	maxPayloadIOCTotalDecodedBytes = 128 << 10
+	maxPayloadIOCDecodeOps         = 24
+	maxPayloadIOCLayers            = 3
+	maxPayloadIOCsPerKind          = 16
+	maxTrackedPayloadIOCs          = 2048
+	defaultPayloadIOCTTL           = 24 * time.Hour
+	walletMiningContextSpan        = 160
 )
 
 var (
-	rePayloadURL        = regexp.MustCompile(`(?i)\b(?:https?|ftp|stratum\+tcp|stratum\+ssl)://[^\s"'<>\\)\]}]{4,256}`)
+	rePayloadURL        = regexp.MustCompile(`(?i)\b(?:https?|ftp|stratum\+tcp|stratum\+ssl)://(?:\[[0-9a-fA-F:]+\]|[^\s"'<>\\)\]}]{2,256})(?::\d{1,5})?(?:/[^\s"'<>\\)\]}]{0,256})?`)
 	rePayloadIPPort     = regexp.MustCompile(`\b((?:\d{1,3}\.){3}\d{1,3})(?::(\d{1,5}))?\b`)
 	rePayloadBase64Run  = regexp.MustCompile(`[A-Za-z0-9+/]{32,}={0,2}`)
 	rePayloadPSEncCmd   = regexp.MustCompile(`(?i)(?:-e(?:nc(?:odedcommand)?)?)\s+["']?([A-Za-z0-9+/]{24,}={0,2})["']?`)
@@ -188,7 +190,10 @@ func InspectPayloadIOCs(raw []byte, filename, personaDomain string) PayloadIOCRe
 	normPersona := strings.ToLower(strings.TrimSpace(personaDomain))
 
 	// Extract callback URLs (origin + path only; strip credentials, query, fragment).
-	for _, rawU := range rePayloadURL.FindAllString(combined, maxPayloadIOCsPerKind*2) {
+	for _, rawU := range rePayloadURL.FindAllString(combined, -1) {
+		if len(rep.URLs) >= maxPayloadIOCsPerKind {
+			break
+		}
 		cleaned, ok := sanitizeExtractedCallbackURL(rawU, normPersona)
 		if ok {
 			rep.URLs = appendBoundedUnique(rep.URLs, cleaned, maxPayloadIOCsPerKind)
@@ -196,7 +201,10 @@ func InspectPayloadIOCs(raw []byte, filename, personaDomain string) PayloadIOCRe
 	}
 
 	// Extract external IPv4 addresses (optionally with port), skipping private/reserved ranges.
-	for _, m := range rePayloadIPPort.FindAllStringSubmatch(combined, maxPayloadIOCsPerKind*2) {
+	for _, m := range rePayloadIPPort.FindAllStringSubmatch(combined, -1) {
+		if len(rep.IPs) >= maxPayloadIOCsPerKind {
+			break
+		}
 		addr, err := netip.ParseAddr(m[1])
 		if err != nil || !isPublicRoutableAddr(addr) {
 			continue
@@ -208,21 +216,27 @@ func InspectPayloadIOCs(raw []byte, filename, personaDomain string) PayloadIOCRe
 		rep.IPs = appendBoundedUnique(rep.IPs, entry, maxPayloadIOCsPerKind)
 	}
 
-	// Extract crypto-miner wallet addresses.
+	// Extract crypto-miner wallet addresses (checking context around each match span).
 	for _, w := range reWalletMonero.FindAllString(combined, maxPayloadIOCsPerKind) {
 		rep.Wallets = appendBoundedUnique(rep.Wallets, "xmr:"+w, maxPayloadIOCsPerKind)
 	}
 	for _, w := range reWalletBTCBech32.FindAllString(combined, maxPayloadIOCsPerKind) {
 		rep.Wallets = appendBoundedUnique(rep.Wallets, "btc:"+w, maxPayloadIOCsPerKind)
 	}
-	for _, w := range reWalletBTCLegacy.FindAllString(combined, maxPayloadIOCsPerKind) {
-		if hasMiningContextNear(combined, w) {
-			rep.Wallets = appendBoundedUnique(rep.Wallets, "btc:"+w, maxPayloadIOCsPerKind)
+	for _, loc := range reWalletBTCLegacy.FindAllStringIndex(combined, -1) {
+		if len(rep.Wallets) >= maxPayloadIOCsPerKind {
+			break
+		}
+		if hasMiningContextAtSpan(combined, loc[0], loc[1]) {
+			rep.Wallets = appendBoundedUnique(rep.Wallets, "btc:"+combined[loc[0]:loc[1]], maxPayloadIOCsPerKind)
 		}
 	}
-	for _, w := range reWalletETH.FindAllString(combined, maxPayloadIOCsPerKind) {
-		if hasMiningContextNear(combined, w) {
-			rep.Wallets = appendBoundedUnique(rep.Wallets, "eth:"+w, maxPayloadIOCsPerKind)
+	for _, loc := range reWalletETH.FindAllStringIndex(combined, -1) {
+		if len(rep.Wallets) >= maxPayloadIOCsPerKind {
+			break
+		}
+		if hasMiningContextAtSpan(combined, loc[0], loc[1]) {
+			rep.Wallets = appendBoundedUnique(rep.Wallets, "eth:"+combined[loc[0]:loc[1]], maxPayloadIOCsPerKind)
 		}
 	}
 
@@ -287,41 +301,65 @@ func decodePayloadLayers(initial string, maxLayers int) []string {
 	var out []string
 	seen := map[string]struct{}{initial: {}}
 	frontier := []string{initial}
+	decodeOps := 0
+	totalDecodedBytes := 0
 
-	for layer := 0; layer < maxLayers && len(frontier) > 0; layer++ {
+	tryAdd := func(candidate string, next *[]string) bool {
+		if candidate == "" || totalDecodedBytes >= maxPayloadIOCTotalDecodedBytes {
+			return false
+		}
+		rem := maxPayloadIOCTotalDecodedBytes - totalDecodedBytes
+		if len(candidate) > rem {
+			candidate = candidate[:rem]
+		}
+		if _, dup := seen[candidate]; dup {
+			return false
+		}
+		seen[candidate] = struct{}{}
+		totalDecodedBytes += len(candidate)
+		out = append(out, candidate)
+		*next = append(*next, candidate)
+		return true
+	}
+
+	for layer := 0; layer < maxLayers && len(frontier) > 0 && decodeOps < maxPayloadIOCDecodeOps && totalDecodedBytes < maxPayloadIOCTotalDecodedBytes; layer++ {
 		var next []string
 		for _, src := range frontier {
+			if decodeOps >= maxPayloadIOCDecodeOps || totalDecodedBytes >= maxPayloadIOCTotalDecodedBytes {
+				break
+			}
 			// 1. Percent-decoded layer when dense escapes exist.
 			if strings.Count(src, "%") >= 6 {
+				decodeOps++
 				if dec, err := url.QueryUnescape(src); err == nil && dec != src && isMostlyPrintableText(dec) {
 					if len(dec) > maxPayloadIOCLayerBytes {
 						dec = dec[:maxPayloadIOCLayerBytes]
 					}
-					if _, dup := seen[dec]; !dup {
-						seen[dec] = struct{}{}
-						out = append(out, dec)
-						next = append(next, dec)
-					}
+					tryAdd(dec, &next)
 				}
 			}
 			// 2. PowerShell -EncodedCommand (UTF-16LE base64).
 			for _, m := range rePayloadPSEncCmd.FindAllStringSubmatch(src, 4) {
+				if decodeOps >= maxPayloadIOCDecodeOps || totalDecodedBytes >= maxPayloadIOCTotalDecodedBytes {
+					break
+				}
 				if len(m[1]) > 4096 {
 					continue
 				}
+				decodeOps++
 				if dec, ok := decodeUTF16LEBase64(m[1]); ok {
-					if _, dup := seen[dec]; !dup {
-						seen[dec] = struct{}{}
-						out = append(out, dec)
-						next = append(next, dec)
-					}
+					tryAdd(dec, &next)
 				}
 			}
 			// 3. Base64 text or zlib/deflate-compressed stages.
 			for _, b64 := range rePayloadBase64Run.FindAllString(src, 8) {
+				if decodeOps >= maxPayloadIOCDecodeOps || totalDecodedBytes >= maxPayloadIOCTotalDecodedBytes {
+					break
+				}
 				if len(b64) > 4096 {
 					continue
 				}
+				decodeOps++
 				decoded, err := base64.StdEncoding.DecodeString(b64)
 				if err != nil || len(decoded) < 12 {
 					continue
@@ -334,16 +372,10 @@ func decodePayloadLayers(initial string, maxLayers int) []string {
 					candidate = string(decoded)
 				} else if u16, ok := decodeUTF16LEBytes(decoded); ok {
 					candidate = u16
-				} else if inf, ok := inflateBounded(decoded, maxPayloadIOCLayerBytes); ok && isMostlyPrintableText(inf) {
+				} else if inf, ok := inflateBounded(decoded, min(maxPayloadIOCLayerBytes, maxPayloadIOCTotalDecodedBytes-totalDecodedBytes)); ok && isMostlyPrintableText(inf) {
 					candidate = inf
 				}
-				if candidate != "" {
-					if _, dup := seen[candidate]; !dup {
-						seen[candidate] = struct{}{}
-						out = append(out, candidate)
-						next = append(next, candidate)
-					}
-				}
+				tryAdd(candidate, &next)
 			}
 		}
 		frontier = next
@@ -462,13 +494,9 @@ func isPublicRoutableAddr(addr netip.Addr) bool {
 	return true
 }
 
-func hasMiningContextNear(text, token string) bool {
-	idx := strings.Index(text, token)
-	if idx < 0 {
-		return false
-	}
-	lo := max(0, idx-walletMiningContextSpan)
-	hi := min(len(text), idx+len(token)+walletMiningContextSpan)
+func hasMiningContextAtSpan(text string, start, end int) bool {
+	lo := max(0, start-walletMiningContextSpan)
+	hi := min(len(text), end+walletMiningContextSpan)
 	return reMiningContextHint.MatchString(text[lo:hi])
 }
 

@@ -110,5 +110,24 @@ func TestRelayEndpointHMACAuthHitMissAndSessionIsolation(t *testing.T) {
 	missRec := httptest.NewRecorder()
 	handler.ServeHTTP(missRec, missReq)
 	require.Equal(t, http.StatusOK, missRec.Code)
-	assert.Equal(t, "miss", missRec.Header().Get(relayResultHeader))
+	var respMiss relayResponse
+	require.NoError(t, json.Unmarshal(missRec.Body.Bytes(), &respMiss))
+	assert.Equal(t, "miss", respMiss.Result)
+
+	// 5. Direct request carrying a forged cookie "relay|acme-vercel|45.33.32.156" must NOT share
+	// the relay session hash (isolated "sess:relay" HMAC domain).
+	_, rcDirect, _ := router.EvaluateHTTPHeaders("myapp.vercel.app", http.MethodGet, "/ok", map[string]string{
+		"host":   "myapp.vercel.app",
+		"cookie": "session_id=relay|acme-vercel|45.33.32.156",
+	}, true)
+	snap := router.LiveActivitySnapshot()
+	shortDirect := rcDirect.SessionHash
+	if len(shortDirect) > 12 {
+		shortDirect = shortDirect[:12]
+	}
+	for _, s := range snap.Sessions {
+		if s.Session == shortDirect {
+			assert.Zero(t, s.DecoyHits, "forged direct cookie must not inherit relay session decoy hits")
+		}
+	}
 }

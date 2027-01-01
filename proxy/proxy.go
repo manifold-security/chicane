@@ -331,7 +331,11 @@ func NewHandler(router *processor.Router, upstream *url.URL, logger *slog.Logger
 								delay = rem
 							}
 						}
-						st.srv.WaitDeceptionDelay(resp.Request.Context(), delay)
+						sessHash := ""
+						if st.rc != nil {
+							sessHash = st.rc.SessionHash
+						}
+						st.srv.WaitDeceptionDelayWithSession(resp.Request.Context(), sessHash, delay)
 						resp.Header = make(http.Header, len(imm.Headers)+1)
 						for k, v := range imm.Headers {
 							if strings.EqualFold(k, "set-cookie") {
@@ -645,10 +649,11 @@ func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, req
 		}
 		srv.WaitTimeoutProbeDelay(ctx, imm.TimeoutProbeDelay)
 	} else if srv != nil && imm.DeceptionDelay > 0 {
-		if imm.DeceptionDelay > time.Second {
+		totalWait := imm.DeceptionDelay + imm.DripMaxDuration
+		if totalWait > time.Second {
 			const delayWriteHeadroom = 5 * time.Second
 			rc := http.NewResponseController(w)
-			if err := rc.SetWriteDeadline(time.Now().Add(imm.DeceptionDelay + delayWriteHeadroom)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+			if err := rc.SetWriteDeadline(time.Now().Add(totalWait + delayWriteHeadroom)); err != nil && !errors.Is(err, http.ErrNotSupported) {
 				h.logger.Debug("standalone proxy set deception delay write deadline failed", "err", err)
 			}
 		}
@@ -656,7 +661,7 @@ func (h *Handler) writeImmediate(ctx context.Context, srv *processor.Server, req
 		if reqCtx != nil {
 			sessHash = reqCtx.SessionHash
 		}
-		srv.WaitDeceptionDelayWithSession(ctx, sessHash, imm.DeceptionDelay, rawConnFromContext(ctx))
+		srv.WaitDeceptionDelayWithSession(ctx, sessHash, imm.DeceptionDelay)
 	}
 	if closeConn {
 		w.Header().Set("Connection", "close")

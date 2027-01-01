@@ -32,9 +32,10 @@ type WireHeaderInfo struct {
 }
 
 type wireHeaderSnapshot struct {
-	method string
-	proto  string
-	names  []string
+	method    string
+	proto     string
+	names     []string
+	truncated bool
 }
 
 type wireHeaderConn struct {
@@ -133,8 +134,10 @@ func parseHTTP1WireHeaderBlock(head []byte) (wireHeaderSnapshot, bool) {
 		return wireHeaderSnapshot{}, false
 	}
 	names := make([]string, 0, min(len(lines)-1, maxWireHeaderNames))
+	truncated := false
 	for _, rawLine := range lines[1:] {
 		if len(names) >= maxWireHeaderNames {
+			truncated = true
 			break
 		}
 		colon := bytes.IndexByte(rawLine, ':')
@@ -154,9 +157,10 @@ func parseHTTP1WireHeaderBlock(head []byte) (wireHeaderSnapshot, bool) {
 		return wireHeaderSnapshot{}, false
 	}
 	return wireHeaderSnapshot{
-		method: strings.ToLower(parts[0]),
-		proto:  parts[2],
-		names:  names,
+		method:    strings.ToLower(parts[0]),
+		proto:     parts[2],
+		names:     names,
+		truncated: truncated,
 	}, true
 }
 
@@ -184,21 +188,10 @@ func (l *wireHeaderListener) Accept() (net.Conn, error) {
 
 type wireConnCtxKey struct{}
 
-// ConnContextWithWireHeaderFP attaches the wrapped wireHeaderConn (and raw net.Conn for peer-gone
-// checks) onto each connection's context when passed as http.Server.ConnContext.
+// ConnContextWithWireHeaderFP attaches the wrapped wireHeaderConn onto each connection's context
+// when passed as http.Server.ConnContext.
 func ConnContextWithWireHeaderFP(ctx context.Context, c net.Conn) context.Context {
 	return context.WithValue(ctx, wireConnCtxKey{}, c)
-}
-
-func rawConnFromContext(ctx context.Context) net.Conn {
-	if ctx == nil {
-		return nil
-	}
-	c, _ := ctx.Value(wireConnCtxKey{}).(net.Conn)
-	if wc, ok := c.(*wireHeaderConn); ok {
-		return wc.Conn
-	}
-	return c
 }
 
 func popWireHeaderInfo(r *http.Request) WireHeaderInfo {
@@ -261,13 +254,15 @@ func computeWireHeaderInfo(snap wireHeaderSnapshot, ua string) WireHeaderInfo {
 		if snap.proto == "HTTP/1.1" && snap.names[0] != "host" {
 			reasons = append(reasons, "host_not_first")
 		}
-		for _, reqHdr := range [][2]string{
-			{"accept", "no_accept"},
-			{"accept-encoding", "no_accept_encoding"},
-			{"accept-language", "no_accept_language"},
-		} {
-			if !has(reqHdr[0]) {
-				reasons = append(reasons, reqHdr[1])
+		if !snap.truncated {
+			for _, reqHdr := range [][2]string{
+				{"accept", "no_accept"},
+				{"accept-encoding", "no_accept_encoding"},
+				{"accept-language", "no_accept_language"},
+			} {
+				if !has(reqHdr[0]) {
+					reasons = append(reasons, reqHdr[1])
+				}
 			}
 		}
 		mismatch = strings.Join(reasons, ",")

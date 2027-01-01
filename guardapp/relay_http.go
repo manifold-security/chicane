@@ -197,16 +197,10 @@ func newRelayHandler(router *processor.Router, cfg relayConfig, logger *slog.Log
 		if ua := strings.TrimSpace(req.UserAgent); ua != "" {
 			hdrs["user-agent"] = ua
 		}
-		// Isolate relayed callers into a dedicated session namespace so a relayed visitor can never
-		// collide with or take over a direct proxy session.
-		peekSrv := router.PeekServer(host)
-		cookieName := "session_id"
-		if peekSrv != nil {
-			if cn := peekSrv.SessionCookieName(); cn != "" {
-				cookieName = cn
-			}
-		}
-		hdrs["cookie"] = fmt.Sprintf("%s=relay|%s|%s", cookieName, site, clientAddr.String())
+		// Isolate relayed callers into a dedicated adapter-only session hash domain ("sess:relay")
+		// so a relayed visitor can never collide with or take over a direct proxy cookie session.
+		// Leave VerifiedClientIP empty (with VerifiedClientIPSet=true) so an app-relayed client_ip
+		// can never claim CIDR-based scanner-allowlist exemptions.
 		hdrs["x-envoy-external-address"] = clientAddr.String()
 
 		endOfStream := len(req.Body) == 0
@@ -214,15 +208,16 @@ func newRelayHandler(router *processor.Router, cfg relayConfig, logger *slog.Log
 			Context:             r.Context(),
 			ClientIP:            clientAddr.String(),
 			ClientIPResolved:    true,
-			VerifiedClientIP:    clientAddr.String(),
+			VerifiedClientIP:    "",
 			VerifiedClientIPSet: true,
+			RelaySessionKey:     site + "|" + clientAddr.String(),
 		})
 		if decRes.BufferBody && !endOfStream {
 			decRes = srv.EvaluateHTTPBody(rc, []byte(req.Body), false)
 		}
 		srv.ReleaseStreamInflight(rc)
 
-		if decRes.Action == processor.HTTPActionImmediate && decRes.Immediate != nil {
+		if decRes.Action == processor.HTTPActionImmediate && decRes.Immediate != nil && decRes.Immediate.StatusCode != http.StatusMisdirectedRequest {
 			outHdrs := make(map[string]string, len(decRes.Immediate.Headers))
 			for hk, hv := range decRes.Immediate.Headers {
 				lhk := strings.ToLower(hk)

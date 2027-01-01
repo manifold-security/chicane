@@ -4,6 +4,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"math"
+	"net/netip"
 	"regexp"
 	"strings"
 	"sync"
@@ -101,7 +102,7 @@ func (t *payloadCampaignTracker) RecordIPJA4(ipHash, ja4Hash string, now time.Ti
 			delete(ent.ja4s, k)
 		}
 	}
-	if len(ent.ja4s) < maxSharedNATJA4PerIP+4 {
+	if _, exists := ent.ja4s[ja4Hash]; exists || len(ent.ja4s) < maxSharedNATJA4PerIP+4 {
 		ent.ja4s[ja4Hash] = now
 	}
 	return len(ent.ja4s) >= maxSharedNATJA4PerIP
@@ -143,23 +144,20 @@ func (t *payloadCampaignTracker) ObserveRequest(method, rawTarget string, body [
 		bodyScan = bodyScan[:payloadClusterScanLimitBytes]
 	}
 
-	// Rule 1 (global cross-network): exact SHA-256 of requests containing a >= 512-char
-	// high-entropy encoded run (base64 / base64url / hex / percent-encoded).
-	if hasHighEntropyEncodedRun(targetScan) || hasHighEntropyEncodedRunBytes(bodyScan) {
-		h := sha256.New()
-		_, _ = h.Write([]byte(strings.ToUpper(method)))
-		_, _ = h.Write([]byte{'\n'})
-		_, _ = h.Write([]byte(targetScan))
-		_, _ = h.Write([]byte{'\n'})
-		_, _ = h.Write(bodyScan)
-		digest := hex.EncodeToString(h.Sum(nil))[:16]
+	// Rule 1 (global cross-network): hash the matched >= 512-char high-entropy encoded run itself
+	// so identical encoded exploit payloads correlate even when wrapper JSON/query params differ.
+	if blobRun, okBlob := findHighEntropyEncodedRun(targetScan, bodyScan); okBlob {
+		sum := sha256.Sum256(blobRun)
+		digest := hex.EncodeToString(sum[:8])
 		sigKey := "payload:" + digest
 		return t.recordSignal(sigKey, "payload_blob", "cl_p_"+digest[:12], sourceKey, true, now), true
 	}
 
-	// Rule 2 (network/ASN scoped): normalized exploit template for longer non-trivial probes.
+	// Rule 2 (network/ASN scoped): normalized exploit template for non-trivial probes where
+	// normalization stripped at least one dynamic parameter (IP/UUID/hex/numeric token),
+	// binding the cluster ID to networkScope so unrelated ASNs never collide.
 	if networkScope != "" {
-		if tplDigest, ok := normalizedExploitTemplateDigest(method, targetScan, bodyScan); ok {
+		if tplDigest, ok := normalizedExploitTemplateDigest(method, targetScan, bodyScan, networkScope); ok {
 			sigKey := "tpl:" + networkScope + ":" + tplDigest
 			return t.recordSignal(sigKey, "exploit_template", "cl_t_"+tplDigest[:12], sourceKey, false, now), true
 		}
@@ -223,16 +221,21 @@ func shannonEntropyBits(data []byte) float64 {
 	return ent
 }
 
-func hasHighEntropyEncodedRun(s string) bool {
-	if len(s) < payloadHighEntropyRunMin {
-		return false
+func findHighEntropyEncodedRun(target string, body []byte) ([]byte, bool) {
+	if run, ok := firstHighEntropyEncodedRunBytes([]byte(target)); ok {
+		return run, true
 	}
-	return hasHighEntropyEncodedRunBytes([]byte(s))
+	return firstHighEntropyEncodedRunBytes(body)
 }
 
 func hasHighEntropyEncodedRunBytes(data []byte) bool {
+	_, ok := firstHighEntropyEncodedRunBytes(data)
+	return ok
+}
+
+func firstHighEntropyEncodedRunBytes(data []byte) ([]byte, bool) {
 	if len(data) < payloadHighEntropyRunMin {
-		return false
+		return nil, false
 	}
 	i := 0
 	for i < len(data) {
@@ -245,15 +248,16 @@ func hasHighEntropyEncodedRunBytes(data []byte) bool {
 			i++
 		}
 		if i-start >= payloadHighEntropyRunMin {
-			if shannonEntropyBits(data[start:i]) >= payloadEntropyThresholdBits {
-				return true
+			seg := data[start:i]
+			if shannonEntropyBits(seg) >= payloadEntropyThresholdBits {
+				return seg, true
 			}
 		}
 	}
-	return false
+	return nil, false
 }
 
-func normalizedExploitTemplateDigest(method, rawTarget string, body []byte) (string, bool) {
+func normalizedExploitTemplateDigest(method, rawTarget string, body []byte, networkScope string) (string, bool) {
 	if len(rawTarget) > payloadTemplateMaxTarget {
 		rawTarget = rawTarget[:payloadTemplateMaxTarget]
 	}
@@ -271,10 +275,10 @@ func normalizedExploitTemplateDigest(method, rawTarget string, body []byte) (str
 	norm = reNormIPv4.ReplaceAllString(norm, "<IP>")
 	norm = reNormHexRun.ReplaceAllString(norm, "<HEX>")
 	norm = reNormDigits.ReplaceAllString(norm, "<NUM>")
-	if len(norm) < payloadTemplateMinBytes {
+	if norm == combined || len(norm) < payloadTemplateMinBytes {
 		return "", false
 	}
-	sum := sha256.Sum256([]byte(norm))
+	sum := sha256.Sum256([]byte(networkScope + "\n" + norm))
 	return hex.EncodeToString(sum[:8]), true
 }
 
@@ -292,7 +296,6 @@ func (s *Server) observePayloadCluster(rc *RequestContext) {
 				sourceKey = ipHash
 			}
 			if netScope == "" {
-				// Bucket by /16 or IPv6 /48-like prefix hash when ASN is unavailable.
 				netScope = ipNetworkScopeKey(ip)
 			}
 		}
@@ -301,21 +304,21 @@ func (s *Server) observePayloadCluster(rc *RequestContext) {
 	if !ok {
 		return
 	}
+	if res.Rule == "exploit_template" && res.DistinctSources < 2 {
+		return
+	}
 	rc.PayloadClusterID = res.ClusterID
 	rc.PayloadClusterRule = res.Rule
 }
 
 func ipNetworkScopeKey(ip string) string {
-	if idx := strings.LastIndexByte(ip, '.'); idx > 0 {
-		if idx2 := strings.LastIndexByte(ip[:idx], '.'); idx2 > 0 {
-			return "v4:" + ip[:idx2]
-		}
+	addr, err := netip.ParseAddr(strings.TrimSpace(ip))
+	if err != nil {
+		return ""
 	}
-	if strings.ContainsRune(ip, ':') {
-		parts := strings.Split(ip, ":")
-		if len(parts) >= 3 {
-			return "v6:" + strings.Join(parts[:3], ":")
-		}
+	addr = addr.WithZone("").Unmap()
+	if addr.Is4() {
+		return netip.PrefixFrom(addr, 16).Masked().String()
 	}
-	return ""
+	return netip.PrefixFrom(addr, 48).Masked().String()
 }

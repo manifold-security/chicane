@@ -24,6 +24,8 @@ Your Vercel app never runs Go and never proxies real traffic through Chicane. In
 
 ### Option 1A — Fly.io (Recommended for Vercel users)
 
+First edit `deploy/vercel/fly.toml` and replace `your-app.vercel.app` in `--domain` with your actual Vercel hostname (add `--extra-host yourdomain.com` for any custom domains routed through `middleware.ts`), then deploy from the repository root:
+
 ```bash
 # From the root of this repository:
 fly launch --no-deploy --config deploy/vercel/fly.toml

@@ -186,7 +186,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		{"/_extproc/activity", "replay_edges", []string{"activity_disabled", "EXTPROC_ADMIN_TOKEN"}},
 		{"/_extproc/canaries", "canaries", []string{"canary_inventory_disabled", "EXTPROC_ADMIN_TOKEN"}},
 		{"/_extproc/intel", "attackers", []string{"intel_export_disabled", "EXTPROC_ADMIN_TOKEN"}},
-		{"/taxii2/", "api_roots", []string{"taxii_disabled", "EXTPROC_ADMIN_TOKEN"}},
+		{"/taxii2/", "Chicane Threat Intelligence TAXII 2.1 Server", []string{"taxii_disabled", "EXTPROC_ADMIN_TOKEN"}},
 		{"/metrics", "extproc_", nil},
 		{"/ui", "Chicane Live Defense Topology", nil},
 	} {

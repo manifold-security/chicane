@@ -1,23 +1,25 @@
 # Companion Chicane Relay & Honeypot backend for Vercel / PaaS deployments on Fly.io.
 #
 # Quick deploy (under 2 minutes):
-#   1. fly launch --no-deploy --config deploy/vercel/fly.toml
-#   2. fly secrets set \
+#   1. Replace `your-app.vercel.app` below with your actual Vercel hostname (and add
+#      `--extra-host yourdomain.com` for any custom domains routed through middleware.ts).
+#   2. fly launch --no-deploy --config deploy/vercel/fly.toml
+#   3. fly secrets set \
 #        EXTPROC_HASH_SALT="$(openssl rand -hex 32)" \
 #        EXTPROC_ADMIN_TOKEN="$(openssl rand -hex 24)" \
 #        EXTPROC_RELAY_SECRET="$(openssl rand -hex 32)"
-#   3. fly deploy --config deploy/vercel/fly.toml
-#   4. Set CHICANE_RELAY_URL=https://<your-fly-app>.fly.dev/_extproc/relay and
+#   4. fly deploy --config deploy/vercel/fly.toml
+#   5. Set CHICANE_RELAY_URL=https://<your-fly-app>.fly.dev/_extproc/relay and
 #      CHICANE_RELAY_SECRET=<same secret> in your Vercel project Environment Variables.
 
 app = "chicane-vercel-relay"
 primary_region = "iad"
 
 [build]
-  dockerfile = "../../Dockerfile"
+  dockerfile = "Dockerfile"
 
 [processes]
-  app = "honeypot --domain trap.example.com --persona saas --listen 127.0.0.1:8080 --admin 127.0.0.1:9090 --relay-addr 0.0.0.0:8443 --progressive-tarpit --mode shadow"
+  app = "honeypot --domain your-app.vercel.app --persona saas --listen 127.0.0.1:8080 --admin 127.0.0.1:9090 --relay-addr 0.0.0.0:8443 --progressive-tarpit --mode shadow"
 
 [http_service]
   internal_port = 8443

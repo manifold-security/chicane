@@ -105,6 +105,7 @@ type HTTPRequestOptions struct {
 	SyntheticAuthHeaderOverflow bool
 	WireHeaderFP                string
 	WireUAMismatch              string
+	RelaySessionKey             string
 	// ExpectUpstreamResponse should be set true by adapters that invoke EvaluateHTTPResponse /
 	// EvaluateHTTPResponseHeaders after forwarding upstream (e.g. standalone reverse proxy).
 	// Headers-only adapters such as ForwardAuth leave it false so static .map credit is not deferred.
@@ -203,6 +204,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		VerifiedClientIPSet:         opts.VerifiedClientIPSet,
 		HeaderOrderFingerprint:      opts.WireHeaderFP,
 		WireUAMismatch:              opts.WireUAMismatch,
+		RelaySessionKey:             opts.RelaySessionKey,
 		EndOfStream:                 endOfStream,
 		RawMethod:                   cmp.Or(method, http.MethodGet),
 		Method:                      strings.ToUpper(cmp.Or(method, http.MethodGet)),
@@ -256,7 +258,6 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 		s.recordOriginVerifyFailure()
 	}
 	s.evaluateIPIntel(rc)
-	s.observePayloadCluster(rc)
 
 	var reqHeaderMut map[string]string
 	reqRemoveHdrs := s.baseRemoveHeaders(false)
@@ -335,6 +336,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 
 	bufferBody := (rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.EndOfStream
 	if !bufferBody {
+		s.observePayloadCluster(rc)
 		s.recordRequestDisposition(rc, false)
 	}
 	return rc, HTTPDecision{
@@ -362,10 +364,12 @@ func (s *Server) EvaluateHTTPBody(rc *RequestContext, body []byte, oversized boo
 		rc.RawBody = nil
 	} else {
 		rc.RawBody = body
-		s.observePayloadCluster(rc)
 	}
 
 	dec := s.evaluateBufferedBody(rc, true, true)
+	if !rc.BodyOversized {
+		s.observePayloadCluster(rc)
+	}
 	switch dec.Kind {
 	case DecisionImmediate:
 		s.recordRequestDisposition(rc, true)

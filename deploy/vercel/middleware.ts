@@ -117,8 +117,14 @@ export async function middleware(request: Request): Promise<Response | undefined
     }
   }
 
+  // Never forward application credentials by default; opt in via CHICANE_FORWARD_AUTH_HEADERS=true
+  // only when all matched paths are dedicated decoy routes that never receive real user tokens.
+  const forwardAuth = process.env.CHICANE_FORWARD_AUTH_HEADERS === "true";
+  const headerAllowlist = forwardAuth
+    ? ["accept", "content-type", "authorization", "x-api-key", "x-auth-token"]
+    : ["accept", "content-type"];
   const forwardHeaders: Record<string, string> = {};
-  for (const name of ["accept", "content-type", "authorization", "x-api-key", "x-auth-token"]) {
+  for (const name of headerAllowlist) {
     const val = request.headers.get(name);
     if (val) forwardHeaders[name] = val;
   }

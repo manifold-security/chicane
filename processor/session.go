@@ -848,6 +848,9 @@ func (s *Server) sessionHashFromCookieOrIP(hdrs map[string]string, resolvedIP st
 }
 
 func (s *Server) sessionHashForContext(rc *RequestContext) (string, bool) {
+	if rc != nil && rc.RelaySessionKey != "" {
+		return s.hmacTag("sess:relay", rc.RelaySessionKey), true
+	}
 	return s.sessionHashFromCookieOrIP(rc.Headers, rc.ClientIP, rc.ClientIPResolved)
 }
 

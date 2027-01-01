@@ -69,6 +69,7 @@ type RequestContext struct {
 	EndOfStream                 bool
 	SessionHash                 string
 	SessionCookieBound          bool   // true when SessionHash came from the configured session cookie (not IP+UA fallback)
+	RelaySessionKey             string // adapter-only signed relay identity hashed under isolated "sess:relay" domain
 	CredentialHash              string // policy-salted HMAC pseudonym of session.credential_header when configured and present
 	CredentialPrefix            string // safe non-secret key prefix (e.g. "ghp_") derived without revealing token entropy
 	CredentialHeaderAmbiguous   bool   // true when session.credential_header was supplied more than once with ambiguous values

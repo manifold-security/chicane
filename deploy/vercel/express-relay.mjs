@@ -39,12 +39,12 @@ function isBaitPath(pathname) {
   return BAIT_PREFIXES.some((p) => lower === p || lower.startsWith(p));
 }
 
-function readClientIP(req) {
-  const xff = req.headers["x-forwarded-for"];
-  if (typeof xff === "string" && xff.trim() !== "") {
-    return xff.split(",")[0].trim();
+function readClientIP(req, trustProxy) {
+  if (trustProxy && typeof req.ip === "string" && req.ip.trim() !== "") {
+    const ip = req.ip.trim();
+    return ip.startsWith("::ffff:") ? ip.slice(7) : ip;
   }
-  const ra = req.socket?.remoteAddress || req.ip || "";
+  const ra = req.socket?.remoteAddress || "";
   return ra.startsWith("::ffff:") ? ra.slice(7) : ra;
 }
 
@@ -53,6 +53,8 @@ export function chicaneRouteMissRelay(options = {}) {
   const relaySecret = (options.relaySecret || process.env.CHICANE_RELAY_SECRET || "").trim();
   const site = (options.site || process.env.CHICANE_SITE_NAME || "node-app").trim().toLowerCase();
   const timeoutMs = Number(options.timeoutMs || 800);
+  const trustProxy = Boolean(options.trustProxy);
+  const forwardAuthHeaders = Boolean(options.forwardAuthHeaders);
   const excludePaths = new Set(options.excludePaths || []);
   const isRealUser = typeof options.isRealUser === "function" ? options.isRealUser : (req) => Boolean(req.user || req.isAuthenticated?.());
 
@@ -90,13 +92,18 @@ export function chicaneRouteMissRelay(options = {}) {
       }
     }
 
-    const clientIP = readClientIP(req);
+    const clientIP = readClientIP(req, trustProxy);
     if (!clientIP) {
       return next();
     }
 
+    // Never forward application credentials by default; opt in via forwardAuthHeaders only
+    // for isolated decoy routes that never carry legitimate user bearer tokens.
+    const allowedHeaders = forwardAuthHeaders
+      ? ["accept", "content-type", "authorization", "x-api-key", "x-auth-token"]
+      : ["accept", "content-type"];
     const forwardHeaders = {};
-    for (const h of ["accept", "content-type", "authorization", "x-api-key", "x-auth-token"]) {
+    for (const h of allowedHeaders) {
       const v = req.headers[h];
       if (typeof v === "string" && v !== "") {
         forwardHeaders[h] = v;

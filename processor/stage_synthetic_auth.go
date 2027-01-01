@@ -1624,12 +1624,18 @@ func (s *Server) checkOrPinUncommonLoginGuess(sessionHash, decoyID, subject, cre
 		return false
 	}
 	pinKey := sessionHash + "|" + decoyID + "|" + strings.ToLower(strings.TrimSpace(subject))
-	if existing, found := s.sessionLoginPins.Get(pinKey); found {
-		return subtle.ConstantTimeCompare([]byte(existing), []byte(credential)) == 1
-	}
-	if isCommonLoginPassword(subject, credential) {
-		return false
-	}
-	s.sessionLoginPins.Add(pinKey, credential)
-	return true
+	var accepted bool
+	s.sessionLoginPins.Update(pinKey, func(existing string, found bool, _ int64) (string, bool) {
+		if found {
+			accepted = subtle.ConstantTimeCompare([]byte(existing), []byte(credential)) == 1
+			return existing, true
+		}
+		if isCommonLoginPassword(subject, credential) {
+			accepted = false
+			return "", false
+		}
+		accepted = true
+		return credential, true
+	})
+	return accepted
 }

@@ -9,7 +9,6 @@ import (
 	"math/rand/v2"
 	"net/http"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -32,7 +31,6 @@ const (
 	maxProgressiveMaxPerSession      = 8
 	maxTrackedProgressiveSessions    = 16384
 	progressiveSessionTTL            = time.Hour
-	peerGonePollInterval             = 250 * time.Millisecond
 	// maxConcurrentDeceptionDelays caps simultaneous delayed deception streams per Server so an
 	// attacker flood cannot tie up unbounded goroutines or file descriptors (sheds delay when saturated).
 	maxConcurrentDeceptionDelays = 256
@@ -151,13 +149,13 @@ func (s *Server) sampleDeceptionDelay(rc *RequestContext, maxCapMs int) time.Dur
 // WaitDeceptionDelay waits for up to d before writing a synthetic deception response, aborting
 // immediately if ctx is canceled or if the per-Server concurrent delay semaphore is saturated.
 func (s *Server) WaitDeceptionDelay(ctx context.Context, d time.Duration) {
-	s.WaitDeceptionDelayWithSession(ctx, "", d, nil)
+	s.WaitDeceptionDelayWithSession(ctx, "", d)
 }
 
 // WaitDeceptionDelayWithSession enforces per-session concurrency bounds (when progressive timing is
-// enabled) alongside the global delay semaphore, and periodically checks peerConn via non-blocking
-// MSG_PEEK on waits longer than 250ms so disconnected bots immediately free tarpit slots.
-func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash string, d time.Duration, peerConn any) {
+// enabled) alongside the global delay semaphore and aborts immediately when ctx is canceled
+// (including client TCP disconnects surfaced by net/http's background reader).
+func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash string, d time.Duration) {
 	if s == nil || d <= 0 {
 		return
 	}
@@ -167,7 +165,6 @@ func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash 
 	if ctx.Err() != nil {
 		return
 	}
-	var releaseSession func()
 	if sessionHash != "" && s.pol != nil && s.pol.DeceptionTiming.Progressive {
 		limit := s.pol.DeceptionTiming.effectiveMaxConcurrentPerSession()
 		s.delaySessMu.Lock()
@@ -181,7 +178,7 @@ func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash 
 		}
 		s.delaySessActive[sessionHash]++
 		s.delaySessMu.Unlock()
-		releaseSession = func() {
+		defer func() {
 			s.delaySessMu.Lock()
 			if cur := s.delaySessActive[sessionHash] - 1; cur <= 0 {
 				delete(s.delaySessActive, sessionHash)
@@ -189,8 +186,7 @@ func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash 
 				s.delaySessActive[sessionHash] = cur
 			}
 			s.delaySessMu.Unlock()
-		}
-		defer releaseSession()
+		}()
 	}
 	if s.deceptionDelaySem != nil {
 		select {
@@ -206,32 +202,11 @@ func (s *Server) WaitDeceptionDelayWithSession(ctx context.Context, sessionHash 
 			return
 		}
 	}
-	sysConn, _ := peerConn.(syscall.Conn)
-	if sysConn == nil || d <= peerGonePollInterval {
-		timer := time.NewTimer(d)
-		defer timer.Stop()
-		select {
-		case <-timer.C:
-		case <-ctx.Done():
-		}
-		return
-	}
-	deadline := time.Now().Add(d)
-	ticker := time.NewTicker(peerGonePollInterval)
-	defer ticker.Stop()
 	timer := time.NewTimer(d)
 	defer timer.Stop()
-	for {
-		select {
-		case <-timer.C:
-			return
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			if time.Now().After(deadline) || isPeerDisconnected(sysConn) {
-				return
-			}
-		}
+	select {
+	case <-timer.C:
+	case <-ctx.Done():
 	}
 }
 
