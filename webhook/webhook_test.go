@@ -122,6 +122,10 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 		WebAttackClassCount:        3,
 		SyntheticFormEmailFlagged:  true,
 		SyntheticFormEmailCount:    4,
+		HeaderOrderFingerprint:     "hf1_abc123<tag>",
+		WireUAMismatch:             "host_not_first,no_accept\n",
+		PayloadClusterID:           "cl_p_deadbeef0123",
+		PayloadClusterRule:         "payload_blob",
 	})
 	assert.True(t, got.SessionSawWrite)
 	assert.Equal(t, "known_swarmx", got.IPIntelCategory)
@@ -143,4 +147,8 @@ func TestSanitizeSnapshotPreservesIPIntelAndHeaderAnomalies(t *testing.T) {
 	assert.Equal(t, 4, got.SyntheticFormEmailCount)
 	assert.Equal(t, 3, got.ErrorExplorationRetries)
 	assert.Equal(t, 2, got.ErrorExplorationRoutes)
+	assert.Equal(t, "hf1_abc123tag", got.HeaderOrderFingerprint)
+	assert.Equal(t, "host_not_first,no_accept", got.WireUAMismatch)
+	assert.Equal(t, "cl_p_deadbeef0123", got.PayloadClusterID)
+	assert.Equal(t, "payload_blob", got.PayloadClusterRule)
 }

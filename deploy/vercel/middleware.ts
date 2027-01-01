@@ -237,14 +237,15 @@ export async function middleware(request: Request): Promise<Response | undefined
     if (data.result !== "hit") {
       return undefined;
     }
+    const status = data.status || 200;
     const outHeaders = new Headers(data.headers || {});
     outHeaders.set("cache-control", "no-store");
     let outBody: BodyInit | null = null;
-    if (method !== "HEAD") {
+    if (method !== "HEAD" && status !== 204 && status !== 205 && status !== 304) {
       outBody = data.body_base64 ? decodeBase64Bytes(data.body_base64) : data.body || "";
     }
     return new Response(outBody, {
-      status: data.status || 200,
+      status,
       headers: outHeaders,
     });
   } catch {

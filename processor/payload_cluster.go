@@ -324,6 +324,7 @@ func (s *Server) observePayloadCluster(rc *RequestContext) {
 	}
 	rc.PayloadClusterID = res.ClusterID
 	rc.PayloadClusterRule = res.Rule
+	rc.PayloadClusterDistinctSources = res.DistinctSources
 }
 
 func ipNetworkScopeKey(ip string) string {

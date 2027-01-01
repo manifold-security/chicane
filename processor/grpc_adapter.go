@@ -96,6 +96,7 @@ func (s *Server) processStream(
 			if !rc.BypassFurther && (rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.BodyEvaluated {
 				start := time.Now()
 				dec := s.evaluateBufferedBody(rc, false, false)
+				s.observePayloadCluster(rc)
 				s.metrics.durBody.Observe(time.Since(start).Seconds())
 				if dec.Kind == DecisionImmediate {
 					if err := s.sendImmediate(stream, rc, dec.ImmediateResponse); err != nil {
@@ -285,6 +286,7 @@ func (s *Server) handleRequestHeaders(
 
 	resp := continueHeadersMutation(reqHeaderMut, reqRemoveHdrs)
 	willInspectBody := false
+	willStreamBody := false
 	if !rc.EndOfStream {
 		if rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
 			willInspectBody = true
@@ -298,13 +300,14 @@ func (s *Server) handleRequestHeaders(
 			// accumulates up to maxInspectBodyBytes and fails open if oversized. Envoy forwards
 			// streamed headers to upstream immediately, so leave willInspectBody=false to record
 			// origin_pass even if upstream replies early before final body/trailers arrive.
+			willStreamBody = true
 			resp.ModeOverride = &extprocfilterv3.ProcessingMode{
 				RequestBodyMode:    extprocfilterv3.ProcessingMode_STREAMED,
 				RequestTrailerMode: extprocfilterv3.ProcessingMode_SEND,
 			}
 		}
 	}
-	if !willInspectBody {
+	if !willInspectBody && !willStreamBody {
 		s.observePayloadCluster(rc)
 	}
 	err := stream.Send(resp)

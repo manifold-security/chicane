@@ -332,7 +332,7 @@ func hasAsyncEvalSignal(rc *RequestContext, nowMs int64) bool {
 		rc.CorrectedRetryFlagged ||
 		rc.CredentialNewIPFlagged ||
 		rc.WireUAMismatch != "" ||
-		rc.PayloadClusterID != "" ||
+		(rc.PayloadClusterID != "" && rc.PayloadClusterDistinctSources >= 2) ||
 		(rc.SessionCookieBound && (rc.MultiClassWebAttackFlagged || rc.SyntheticFormEmailFlagged)) ||
 		rc.DeclaredAssessment
 }

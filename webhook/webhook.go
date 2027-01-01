@@ -503,6 +503,10 @@ func SanitizeSnapshot(snap processor.ClusterSnapshot) processor.ClusterSnapshot 
 		WebAttackClassCount:        snap.WebAttackClassCount,
 		SyntheticFormEmailFlagged:  snap.SyntheticFormEmailFlagged,
 		SyntheticFormEmailCount:    snap.SyntheticFormEmailCount,
+		HeaderOrderFingerprint:     SanitizePromptString(snap.HeaderOrderFingerprint, 64),
+		WireUAMismatch:             SanitizePromptString(snap.WireUAMismatch, 128),
+		PayloadClusterID:           SanitizePromptString(snap.PayloadClusterID, 64),
+		PayloadClusterRule:         SanitizePromptString(snap.PayloadClusterRule, 32),
 	}
 	clean.Trajectory.Score = snap.Trajectory.Score
 	clean.Trajectory.FormOnly = snap.Trajectory.FormOnly

@@ -40,229 +40,230 @@ const (
 
 // RequestContext carries per-stream parsed metadata and shared telemetry across pipeline stages.
 type RequestContext struct {
-	writeSpec                   *ProtectedWriteSpec
-	Trajectory                  Trajectory
-	Ctx                         context.Context
-	Mode                        Mode
-	RawMethod                   string // raw wire HTTP method before uppercase normalization
-	Method                      string
-	Path                        string // normalized clean path (query stripped, dot-segments collapsed)
-	RawPath                     string // raw :path including query string (for KYA HMAC binding)
-	PathTrailingSlash           bool   // true when the clean non-root request path before '?' ended with '/'
-	SuspiciousPath              bool   // true if raw path contained traversal/dot-segment/double-slash anomalies
-	Headers                     map[string]string
-	SyntheticAuthHeaderValues   []string            // bounded unique compact JWT candidates across duplicate Authorization/X-Auth-Token/X-Admin-Token headers
-	SyntheticAuthHeaderOverflow bool                // true when distinct compact JWT candidates exceeded maxSyntheticAuthHeaderCandidates (fail-closed signal)
-	DuplicateUserAgent          bool                // true when the request supplied multiple User-Agent headers
-	DuplicateOriginVerify       bool                // true when the request supplied multiple origin-verify headers
-	DuplicateHeaders            map[string]struct{} // lowercase tracked shadow required_headers supplied more than once
-	ConnectionHeaders           map[string]struct{} // lowercase tracked shadow headers nominated as hop-by-hop via Connection
-	RepeatedHeaderLines         map[string][]string // lowercase header -> every line in arrival order, for headers sent more than once (read by CEL rules)
-	OriginVerified              bool                // true when cloudfront_origin_verify_header matched in constant time (header deleted from Headers)
-	CloudFrontJA4               string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
-	CloudFrontASN               string              // optional out-of-band CloudFront ASN candidate (used only after OriginVerified succeeds)
-	ClientIP                    string              // canonical client IP when resolved at the adapter boundary
-	ClientIPResolved            bool                // true when ClientIP was authoritatively resolved by the adapter
-	ClientASN                   string              // canonical attested ASN (e.g. "AS13335") when session.asn_header is configured
-	VerifiedClientIP            string              // verified client IP eligible for CIDR authorization (excludes front-proxy socket fallback and unverified 0-hop XFF)
-	VerifiedClientIPSet         bool                // true when the adapter explicitly evaluated VerifiedClientIP
-	EndOfStream                 bool
-	SessionHash                 string
-	SessionCookieBound          bool   // true when SessionHash came from the configured session cookie (not IP+UA fallback)
-	RelaySessionKey             string // adapter-only signed relay identity hashed under isolated "sess:relay" domain
-	CredentialHash              string // policy-salted HMAC pseudonym of session.credential_header when configured and present
-	CredentialPrefix            string // safe non-secret key prefix (e.g. "ghp_") derived without revealing token entropy
-	CredentialHeaderAmbiguous   bool   // true when session.credential_header was supplied more than once with ambiguous values
-	DisclosedIntent             string // opted-in sanitized intent string captured by IntentProbeStage when log_intent_text is true
-	IsStatic                    bool
-	StaticFastPath              bool // true when RequestHeaders exited early via the static fast path
-	DeferStaticCredit           bool // true for static-prefixed .map requests whose StaticCount credit waits for upstream 2xx/304
-	SkipStaticHumanCredit       bool // true for crawler-metadata static paths (/robots.txt, /sitemap*) that never prove human rendering
-	IsProtected                 bool
-	ProtectedRoute              string // configured protected route template (bounded cardinality for metrics)
-	RequireFormRender           bool
-	GraphQLMutationsOnly        bool
-	IsFormRoute                 bool
-	RawBody                     []byte
-	BodyMap                     map[string]any
-	BodyFormat                  BodyFormat
-	BodyParsed                  bool
-	BodyOversized               bool
-	BodyTooManyKeys             bool
-	BodyDuplicateKey            bool
-	BodyTooDeep                 bool
-	BodyMalformedForm           bool
-	BodyEvaluated               bool
-	UploadFilenames             []string
-	UploadSuspicious            bool
-	UploadObserveOnly           bool
-	UploadReason                string
-	UploadFlaggedBytes          []byte // extracted bytes of the flagged uploaded file part (never the MIME envelope)
-	UploadFlaggedFilename       string // sanitized filename of the flagged uploaded file part
-	UploadFlaggedIsFilePart     bool   // true when UploadFlaggedBytes came from a multipart file part
-	SSRFSuspicious              bool
-	SSRFObserveOnly             bool
-	SSRFScanTruncated           bool
-	SSRFReason                  string
-	SSRFTarget                  string
-	ssrfRawTarget               string // untruncated normalized target host for dedup before 96-char log truncation
-	SSRFCampaign                string // normalized OOB callback campaign prefix (e.g. Interactsh <20-char>*.oast.pro)
-	SSRFSurface                 string // detection surface ("body", "query", or "header")
-	ssrfHeaderDeferred          bool   // true when header/query OOB scan awaits KYA body verification
-	ssrfHeaderRecorded          bool   // true once header/query OOB telemetry/taint has been emitted
-	ssrfBodyDetected            bool   // true when body inspection recorded or upgraded an SSRF hit
-	ssrfMetricRecorded          bool   // ensures ssrf_probe signal counter increments at most once per request
-	HeaderOrderFingerprint      string // wire header-name arrival order fingerprint (Envoy ext_proc or standalone HTTP/1.x proxy)
-	WireUAMismatch              string // comma-joined spoofed-browser header invariants (host_not_first,no_accept,...)
-	PayloadClusterID            string // campaign cluster ID from high-entropy encoded blob or normalized exploit template
-	PayloadClusterRule          string // "payload_blob" or "exploit_template"
-	payloadClusterObserved      bool   // ensures each request is recorded once across header/body paths
-	DisallowBodyHeaderMutation  bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
-	ShadowBodyPending           bool
-	ShadowRouted                bool
-	RouteShieldPending          bool
-	RouteShieldMatched          *RouteShield
-	PhantomRouted               bool // true when a confirmed session/credential decision cuts this caller off from real origin via local phantom responses
-	BlockRouted                 bool // true when ModeBlock returned a 403 via blockDecision
-	dispositionRecorded         bool // ensures extproc_request_dispositions_total increments at most once per request
-	EntityShadowAudited         bool
-	DeceptionResponse           bool
-	PersonaRequestID            string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
-	NearMissGatePending         bool
-	NearMissGateDecoyIdx        int
-	SyntheticAuthPending        bool
-	SyntheticGraphQLPending     bool
-	SyntheticMCPPending         bool
-	SyntheticMCPHandled         bool
-	SyntheticCloudPending       bool
-	SyntheticCloudHandled       bool
-	SyntheticRegistryHandled    bool
-	VerifiedPlantID             string // verified HMAC-authenticated plant ID from lure token replay or trap header
-	KYAKeyID                    string // verified KYA key ID (populated only after signature + freshness + body/nonce verification)
-	KYAPrincipal                string // optional verified KYA initiating principal (never logged raw)
-	KYAPrincipalHash            string // policy-salted HMAC pseudonym of verified KYAPrincipal for zero-PII audit logs
-	KYAScope                    string // optional verified KYA delegated scope
-	kyaPendingKeyID             string // deferred until protected write body SHA-256 + nonce verification succeeds
-	kyaPendingPrincipal         string
-	kyaPendingScope             string
-	KYABodySHA256               string
-	KYANonce                    string
-	KYATimestamp                int64
-	KYAStaleBodySHA256          string // signed body hash of a valid KYA signature outside the time window
-	KYAVerified                 bool
-	MonitorVerified             bool
-	MonitorBypassed             bool
-	ScannerTokenVerified        bool
-	ScannerAllowlisted          bool
-	HasHTMLBreadcrumbs          bool
-	HTMLBreadcrumbsSupported    bool
-	ResponseStatusCode          int
-	ResponseContentLength       int64
-	ResponseContentType         string
-	ResponseCacheControl        []string
-	ResponseSurrogateControl    []string
-	ResponseNoTransform         bool
-	ResponseHeadersPresent      bool
-	UpstreamResponseHeaderSet   map[string]struct{}
-	TarpitDelay                 time.Duration
-	TimeoutProbeDelay           time.Duration
-	DripBytesPerSec             int
-	DripMaxDuration             time.Duration
-	JA4Mutations                int
-	Shard                       *sessionShard
-	Telemetry                   *SessionTelemetry
-	samplePathSnap              [maxSessionSamplePaths]string
-	SamplePaths                 []string
-	StaticCount                 int
-	DynamicCount                int
-	SessionSawWrite             bool
-	FormRendered                bool
-	FormExpiresAt               time.Time
-	CDNProofChecked             bool
-	CanaryTripped               bool
-	ReconConfirmed              bool // origin-verified decoy/labyrinth hit or enforced canary token replay (Cedar reconTainted eligible)
-	CanaryReplayObserved        bool
-	TrapDepth                   int      // max labyrinth page or autoindex directory depth observed on this request
-	LurePlacement               string   // optional sanitized lure placement provenance marker (e.g. "v=1")
-	LurePlacements              []string // bounded set of placement provenance markers carried from token issuance or request query
-	CanaryReplayEnforced        bool     // session telemetry/taint enforced on replay (shadow markers are only written in ModeShadow)
-	CanaryIPTainted             bool
-	CanaryIPTaintReason         string
-	CanaryIPTaintEnforced       bool
-	AttackWaveTainted           bool // cookie-bound session previously crossed the 404 attack-wave threshold
-	AttackWaveFlagged           bool
-	ErrorExplorationFlagged     bool
-	ErrorExplorationRetries     int
-	ErrorExplorationRoutes      int
-	ObjectEnumerationFlagged    bool
-	ObjectEnumerationCount      int
-	SwarmSessionCount           int
-	SwarmScope                  string
-	SwarmBucketKey              string
-	SwarmElevated               bool
-	SwarmLocalElevated          bool
-	SwarmRemoteElevatedUntilMs  int64
-	IdentityBreadthCount        int
-	IdentityBreadthElevated     bool
-	ASNBreadthCount             int
-	ASNBreadthElevated          bool
-	HeaderReceivedAt            time.Time
-	RequestArrivedAt            time.Time
-	Matched4xxAt                time.Time
-	SchemaRepair                bool
-	SchemaRepairCandidate       bool
-	UpstreamMutationStaged      bool
-	ActiveDecision              *ActiveDecision
-	MatchedCELRuleID            string
-	MatchedCELAction            CELRuleAction
-	CELSpentCost                uint64
-	Actor                       ActorVerdict
-	claimedAIProviderFamily     string
-	HeaderIdentityConflict      bool
-	FetchMetadataConflict       bool
-	HeadlessClientHints         bool
-	AttestedGoJA4               bool
-	TLSNameMismatch             bool
-	HandmadeMozillaUA           bool
-	SeveralSignsFlagged         bool
-	MediumSignalCount           int
-	WriteReadbackFlagged        bool
-	SpecThenAPIFlagged          bool
-	MultiToolBurstFlagged       bool
-	TLSManyUAsFlagged           bool
-	PageReaderAttackFlagged     bool
-	LinkNoRefererFlagged        bool
-	CorrectedRetryFlagged       bool
-	CredentialNewIPFlagged      bool
-	CredentialIPCount           int
-	MultiClassWebAttackFlagged  bool
-	WebAttackClassCount         int
-	webAttackHeaderDeferred     bool
-	SyntheticFormEmailFlagged   bool
-	SyntheticFormEmailCount     int
-	syntheticFormEmailChecked   bool
-	syntheticFormEmailChanged   bool
-	UAFamilyCount               int
-	DeclaredAssessment          bool
-	IPIntelMatches              []IPIntelMatch
-	IPIntelCategory             IPIntelCategory
-	IPIntelGroup                string
-	IPIntelProvider             string
-	IPIntelNonSwarmCategory     IPIntelCategory
-	IPIntelNonSwarmGroup        string
-	IPIntelTags                 []string
-	IPIntelKnownSwarm           bool
-	IPIntelVerifiedAIProvider   bool
-	IPIntelSpoofedAIUA          bool
-	BypassFurther               bool
-	EntityRoute                 *entityRouteConfig
-	MatchedPathSegments         []string
-	TrackedActionNeedsBody      bool
-	EntityEvent                 *EntityEvent
-	EntityHold                  bool
-	EntityHoldAction            EntityHoldAction
-	EntityHoldReason            string
-	EntityHoldBlocked           bool
+	writeSpec                     *ProtectedWriteSpec
+	Trajectory                    Trajectory
+	Ctx                           context.Context
+	Mode                          Mode
+	RawMethod                     string // raw wire HTTP method before uppercase normalization
+	Method                        string
+	Path                          string // normalized clean path (query stripped, dot-segments collapsed)
+	RawPath                       string // raw :path including query string (for KYA HMAC binding)
+	PathTrailingSlash             bool   // true when the clean non-root request path before '?' ended with '/'
+	SuspiciousPath                bool   // true if raw path contained traversal/dot-segment/double-slash anomalies
+	Headers                       map[string]string
+	SyntheticAuthHeaderValues     []string            // bounded unique compact JWT candidates across duplicate Authorization/X-Auth-Token/X-Admin-Token headers
+	SyntheticAuthHeaderOverflow   bool                // true when distinct compact JWT candidates exceeded maxSyntheticAuthHeaderCandidates (fail-closed signal)
+	DuplicateUserAgent            bool                // true when the request supplied multiple User-Agent headers
+	DuplicateOriginVerify         bool                // true when the request supplied multiple origin-verify headers
+	DuplicateHeaders              map[string]struct{} // lowercase tracked shadow required_headers supplied more than once
+	ConnectionHeaders             map[string]struct{} // lowercase tracked shadow headers nominated as hop-by-hop via Connection
+	RepeatedHeaderLines           map[string][]string // lowercase header -> every line in arrival order, for headers sent more than once (read by CEL rules)
+	OriginVerified                bool                // true when cloudfront_origin_verify_header matched in constant time (header deleted from Headers)
+	CloudFrontJA4                 string              // optional out-of-band CloudFront JA4 candidate (used only after OriginVerified succeeds)
+	CloudFrontASN                 string              // optional out-of-band CloudFront ASN candidate (used only after OriginVerified succeeds)
+	ClientIP                      string              // canonical client IP when resolved at the adapter boundary
+	ClientIPResolved              bool                // true when ClientIP was authoritatively resolved by the adapter
+	ClientASN                     string              // canonical attested ASN (e.g. "AS13335") when session.asn_header is configured
+	VerifiedClientIP              string              // verified client IP eligible for CIDR authorization (excludes front-proxy socket fallback and unverified 0-hop XFF)
+	VerifiedClientIPSet           bool                // true when the adapter explicitly evaluated VerifiedClientIP
+	EndOfStream                   bool
+	SessionHash                   string
+	SessionCookieBound            bool   // true when SessionHash came from the configured session cookie (not IP+UA fallback)
+	RelaySessionKey               string // adapter-only signed relay identity hashed under isolated "sess:relay" domain
+	CredentialHash                string // policy-salted HMAC pseudonym of session.credential_header when configured and present
+	CredentialPrefix              string // safe non-secret key prefix (e.g. "ghp_") derived without revealing token entropy
+	CredentialHeaderAmbiguous     bool   // true when session.credential_header was supplied more than once with ambiguous values
+	DisclosedIntent               string // opted-in sanitized intent string captured by IntentProbeStage when log_intent_text is true
+	IsStatic                      bool
+	StaticFastPath                bool // true when RequestHeaders exited early via the static fast path
+	DeferStaticCredit             bool // true for static-prefixed .map requests whose StaticCount credit waits for upstream 2xx/304
+	SkipStaticHumanCredit         bool // true for crawler-metadata static paths (/robots.txt, /sitemap*) that never prove human rendering
+	IsProtected                   bool
+	ProtectedRoute                string // configured protected route template (bounded cardinality for metrics)
+	RequireFormRender             bool
+	GraphQLMutationsOnly          bool
+	IsFormRoute                   bool
+	RawBody                       []byte
+	BodyMap                       map[string]any
+	BodyFormat                    BodyFormat
+	BodyParsed                    bool
+	BodyOversized                 bool
+	BodyTooManyKeys               bool
+	BodyDuplicateKey              bool
+	BodyTooDeep                   bool
+	BodyMalformedForm             bool
+	BodyEvaluated                 bool
+	UploadFilenames               []string
+	UploadSuspicious              bool
+	UploadObserveOnly             bool
+	UploadReason                  string
+	UploadFlaggedBytes            []byte // extracted bytes of the flagged uploaded file part (never the MIME envelope)
+	UploadFlaggedFilename         string // sanitized filename of the flagged uploaded file part
+	UploadFlaggedIsFilePart       bool   // true when UploadFlaggedBytes came from a multipart file part
+	SSRFSuspicious                bool
+	SSRFObserveOnly               bool
+	SSRFScanTruncated             bool
+	SSRFReason                    string
+	SSRFTarget                    string
+	ssrfRawTarget                 string // untruncated normalized target host for dedup before 96-char log truncation
+	SSRFCampaign                  string // normalized OOB callback campaign prefix (e.g. Interactsh <20-char>*.oast.pro)
+	SSRFSurface                   string // detection surface ("body", "query", or "header")
+	ssrfHeaderDeferred            bool   // true when header/query OOB scan awaits KYA body verification
+	ssrfHeaderRecorded            bool   // true once header/query OOB telemetry/taint has been emitted
+	ssrfBodyDetected              bool   // true when body inspection recorded or upgraded an SSRF hit
+	ssrfMetricRecorded            bool   // ensures ssrf_probe signal counter increments at most once per request
+	HeaderOrderFingerprint        string // wire header-name arrival order fingerprint (Envoy ext_proc or standalone HTTP/1.x proxy)
+	WireUAMismatch                string // comma-joined spoofed-browser header invariants (host_not_first,no_accept,...)
+	PayloadClusterID              string // campaign cluster ID from high-entropy encoded blob or normalized exploit template
+	PayloadClusterRule            string // "payload_blob" or "exploit_template"
+	PayloadClusterDistinctSources int    // distinct sources observed for this cluster within the rolling window
+	payloadClusterObserved        bool   // ensures each request is recorded once across header/body paths
+	DisallowBodyHeaderMutation    bool   // true when finalizing body on HTTP/2 RequestTrailers (Envoy TrailersResponse cannot mutate request headers)
+	ShadowBodyPending             bool
+	ShadowRouted                  bool
+	RouteShieldPending            bool
+	RouteShieldMatched            *RouteShield
+	PhantomRouted                 bool // true when a confirmed session/credential decision cuts this caller off from real origin via local phantom responses
+	BlockRouted                   bool // true when ModeBlock returned a 403 via blockDecision
+	dispositionRecorded           bool // ensures extproc_request_dispositions_total increments at most once per request
+	EntityShadowAudited           bool
+	DeceptionResponse             bool
+	PersonaRequestID              string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
+	NearMissGatePending           bool
+	NearMissGateDecoyIdx          int
+	SyntheticAuthPending          bool
+	SyntheticGraphQLPending       bool
+	SyntheticMCPPending           bool
+	SyntheticMCPHandled           bool
+	SyntheticCloudPending         bool
+	SyntheticCloudHandled         bool
+	SyntheticRegistryHandled      bool
+	VerifiedPlantID               string // verified HMAC-authenticated plant ID from lure token replay or trap header
+	KYAKeyID                      string // verified KYA key ID (populated only after signature + freshness + body/nonce verification)
+	KYAPrincipal                  string // optional verified KYA initiating principal (never logged raw)
+	KYAPrincipalHash              string // policy-salted HMAC pseudonym of verified KYAPrincipal for zero-PII audit logs
+	KYAScope                      string // optional verified KYA delegated scope
+	kyaPendingKeyID               string // deferred until protected write body SHA-256 + nonce verification succeeds
+	kyaPendingPrincipal           string
+	kyaPendingScope               string
+	KYABodySHA256                 string
+	KYANonce                      string
+	KYATimestamp                  int64
+	KYAStaleBodySHA256            string // signed body hash of a valid KYA signature outside the time window
+	KYAVerified                   bool
+	MonitorVerified               bool
+	MonitorBypassed               bool
+	ScannerTokenVerified          bool
+	ScannerAllowlisted            bool
+	HasHTMLBreadcrumbs            bool
+	HTMLBreadcrumbsSupported      bool
+	ResponseStatusCode            int
+	ResponseContentLength         int64
+	ResponseContentType           string
+	ResponseCacheControl          []string
+	ResponseSurrogateControl      []string
+	ResponseNoTransform           bool
+	ResponseHeadersPresent        bool
+	UpstreamResponseHeaderSet     map[string]struct{}
+	TarpitDelay                   time.Duration
+	TimeoutProbeDelay             time.Duration
+	DripBytesPerSec               int
+	DripMaxDuration               time.Duration
+	JA4Mutations                  int
+	Shard                         *sessionShard
+	Telemetry                     *SessionTelemetry
+	samplePathSnap                [maxSessionSamplePaths]string
+	SamplePaths                   []string
+	StaticCount                   int
+	DynamicCount                  int
+	SessionSawWrite               bool
+	FormRendered                  bool
+	FormExpiresAt                 time.Time
+	CDNProofChecked               bool
+	CanaryTripped                 bool
+	ReconConfirmed                bool // origin-verified decoy/labyrinth hit or enforced canary token replay (Cedar reconTainted eligible)
+	CanaryReplayObserved          bool
+	TrapDepth                     int      // max labyrinth page or autoindex directory depth observed on this request
+	LurePlacement                 string   // optional sanitized lure placement provenance marker (e.g. "v=1")
+	LurePlacements                []string // bounded set of placement provenance markers carried from token issuance or request query
+	CanaryReplayEnforced          bool     // session telemetry/taint enforced on replay (shadow markers are only written in ModeShadow)
+	CanaryIPTainted               bool
+	CanaryIPTaintReason           string
+	CanaryIPTaintEnforced         bool
+	AttackWaveTainted             bool // cookie-bound session previously crossed the 404 attack-wave threshold
+	AttackWaveFlagged             bool
+	ErrorExplorationFlagged       bool
+	ErrorExplorationRetries       int
+	ErrorExplorationRoutes        int
+	ObjectEnumerationFlagged      bool
+	ObjectEnumerationCount        int
+	SwarmSessionCount             int
+	SwarmScope                    string
+	SwarmBucketKey                string
+	SwarmElevated                 bool
+	SwarmLocalElevated            bool
+	SwarmRemoteElevatedUntilMs    int64
+	IdentityBreadthCount          int
+	IdentityBreadthElevated       bool
+	ASNBreadthCount               int
+	ASNBreadthElevated            bool
+	HeaderReceivedAt              time.Time
+	RequestArrivedAt              time.Time
+	Matched4xxAt                  time.Time
+	SchemaRepair                  bool
+	SchemaRepairCandidate         bool
+	UpstreamMutationStaged        bool
+	ActiveDecision                *ActiveDecision
+	MatchedCELRuleID              string
+	MatchedCELAction              CELRuleAction
+	CELSpentCost                  uint64
+	Actor                         ActorVerdict
+	claimedAIProviderFamily       string
+	HeaderIdentityConflict        bool
+	FetchMetadataConflict         bool
+	HeadlessClientHints           bool
+	AttestedGoJA4                 bool
+	TLSNameMismatch               bool
+	HandmadeMozillaUA             bool
+	SeveralSignsFlagged           bool
+	MediumSignalCount             int
+	WriteReadbackFlagged          bool
+	SpecThenAPIFlagged            bool
+	MultiToolBurstFlagged         bool
+	TLSManyUAsFlagged             bool
+	PageReaderAttackFlagged       bool
+	LinkNoRefererFlagged          bool
+	CorrectedRetryFlagged         bool
+	CredentialNewIPFlagged        bool
+	CredentialIPCount             int
+	MultiClassWebAttackFlagged    bool
+	WebAttackClassCount           int
+	webAttackHeaderDeferred       bool
+	SyntheticFormEmailFlagged     bool
+	SyntheticFormEmailCount       int
+	syntheticFormEmailChecked     bool
+	syntheticFormEmailChanged     bool
+	UAFamilyCount                 int
+	DeclaredAssessment            bool
+	IPIntelMatches                []IPIntelMatch
+	IPIntelCategory               IPIntelCategory
+	IPIntelGroup                  string
+	IPIntelProvider               string
+	IPIntelNonSwarmCategory       IPIntelCategory
+	IPIntelNonSwarmGroup          string
+	IPIntelTags                   []string
+	IPIntelKnownSwarm             bool
+	IPIntelVerifiedAIProvider     bool
+	IPIntelSpoofedAIUA            bool
+	BypassFurther                 bool
+	EntityRoute                   *entityRouteConfig
+	MatchedPathSegments           []string
+	TrackedActionNeedsBody        bool
+	EntityEvent                   *EntityEvent
+	EntityHold                    bool
+	EntityHoldAction              EntityHoldAction
+	EntityHoldReason              string
+	EntityHoldBlocked             bool
 	// urlOverLimit marks a request whose URL is over max_url_length in shadow or block mode: no rule
 	// read it, and urlLimitStage refuses it unless a trap stage answers first.
 	urlOverLimit bool

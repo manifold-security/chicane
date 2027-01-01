@@ -18,10 +18,11 @@ const TEST_SECRET = "0123456789abcdef0123456789abcdef0123456789abcdef";
 
 function verifyRelayAuthHeader(authHeader, secret, rawBody) {
   if (!authHeader) return false;
+  const tokens = authHeader.split(";").map((s) => s.trim());
+  if (tokens[0] !== "v1") return false;
   const parts = Object.fromEntries(
-    authHeader
-      .split(";")
-      .map((kv) => kv.trim())
+    tokens
+      .slice(1)
       .filter((kv) => kv.includes("="))
       .map((kv) => {
         const idx = kv.indexOf("=");
@@ -94,6 +95,18 @@ describe("Chicane PaaS relay templates (Vercel, Express, Cloudflare)", () => {
                 bodyLen: body.body.length,
                 hasAuth: Boolean(body.headers?.authorization),
               }),
+            }),
+          );
+          return;
+        }
+        if (body.path === "/options-204") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              result: "hit",
+              status: 204,
+              headers: { allow: "GET, HEAD, OPTIONS" },
+              body: "",
             }),
           );
           return;
@@ -254,20 +267,44 @@ describe("Chicane PaaS relay templates (Vercel, Express, Cloudflare)", () => {
     assert.equal(await realResp.text(), "real-origin-ok");
     assert.equal(capturedPayloads.length, beforeCount, "real 200 must never invoke relay");
 
-    // Origin 404 on /.env relays with CF-Connecting-IP and returns canary hit
+    // Origin 404 on /.env?token=secret relays metadata-only (strips query string & body!)
     const decoyResp = await cfWorker.fetch(
-      new Request(`${originUrl}/.env`, {
+      new Request(`${originUrl}/.env?token=should-not-leak`, {
+        method: "POST",
         headers: {
           "cf-connecting-ip": "45.33.32.156",
           "x-forwarded-for": "1.2.3.4",
           "user-agent": "python-httpx/0.28",
         },
+        body: "sensitive-user-payload",
       }),
       env,
     );
     assert.equal(decoyResp.status, 200);
     assert.match(await decoyResp.text(), /GITHUB_TOKEN=ghp_/);
     assert.equal(capturedPayloads.at(-1).client_ip, "45.33.32.156");
+    assert.equal(capturedPayloads.at(-1).path, "/.env");
+    assert.equal(capturedPayloads.at(-1).body, "");
+
+    // 204 No Content relay hit constructs a valid null-body Response
+    const noContentResp = await cfWorker.fetch(
+      new Request(`${originUrl}/options-204`, {
+        headers: { "cf-connecting-ip": "45.33.32.156", "user-agent": "curl/8.7" },
+      }),
+      env,
+    );
+    assert.equal(noContentResp.status, 204);
+
+    // Missing CF-Connecting-IP refuses to trust spoofed X-Forwarded-For
+    const beforeSpoof = capturedPayloads.length;
+    const spoofResp = await cfWorker.fetch(
+      new Request(`${originUrl}/.env`, {
+        headers: { "x-forwarded-for": "45.33.32.156", "user-agent": "curl/8.7" },
+      }),
+      env,
+    );
+    assert.equal(spoofResp.status, 404);
+    assert.equal(capturedPayloads.length, beforeSpoof);
 
     // Origin 404 miss returns native origin 404
     const missResp = await cfWorker.fetch(

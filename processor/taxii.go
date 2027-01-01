@@ -108,14 +108,18 @@ func BuildTAXIIObjectsEnvelope(
 	var hasCursor bool
 	var cursorAdded time.Time
 	var cursorID string
+	legacyOffset := 0
 	if rawNext := strings.TrimSpace(q.Get("next")); rawNext != "" {
-		decTS, decID, ok := decodeTAXIICursor(rawNext)
-		if !ok {
+		if decTS, decID, ok := decodeTAXIICursor(rawNext); ok {
+			hasCursor = true
+			cursorAdded = decTS
+			cursorID = decID
+		} else if n, intErr := strconv.Atoi(rawNext); intErr == nil && n >= 0 {
+			// Accept legacy non-negative integer cursors during rolling upgrades.
+			legacyOffset = n
+		} else {
 			return nil, "", "", http.StatusBadRequest, "next cursor is invalid"
 		}
-		hasCursor = true
-		cursorAdded = decTS
-		cursorID = decID
 	}
 	matchType := strings.TrimSpace(q.Get("match[type]"))
 
@@ -136,7 +140,9 @@ func BuildTAXIIObjectsEnvelope(
 		objType, _ := obj["type"].(string)
 		modStr, _ := obj["modified"].(string)
 		createdStr, _ := obj["created"].(string)
-		tsStr := cmp.Or(modStr, createdStr)
+		// Prefer immutable created timestamp as date_added so repeat hits updating STIX modified
+		// do not move already-paged indicators forward and cause pagination loops.
+		tsStr := cmp.Or(createdStr, modStr)
 		ts, parseErr := time.Parse(time.RFC3339Nano, tsStr)
 		if parseErr != nil {
 			ts = snap.GeneratedAt.UTC()
@@ -169,9 +175,10 @@ func BuildTAXIIObjectsEnvelope(
 		return strings.Compare(a.id, b.id)
 	})
 
-	if len(records) == 0 {
+	if legacyOffset >= len(records) {
 		return map[string]any{"more": false}, "", "", http.StatusOK, ""
 	}
+	records = records[legacyOffset:]
 	end := min(limit, len(records))
 	page := records[:end]
 	more := end < len(records)
@@ -207,7 +214,7 @@ func TAXIIMediaType() string {
 }
 
 func encodeTAXIICursor(added time.Time, id string) string {
-	raw := strconv.FormatInt(added.UTC().UnixNano(), 10) + "|" + id
+	raw := added.UTC().Format(time.RFC3339Nano) + "|" + id
 	return base64.RawURLEncoding.EncodeToString([]byte(raw))
 }
 
@@ -223,11 +230,11 @@ func decodeTAXIICursor(cur string) (time.Time, string, bool) {
 	if !ok || idPart == "" {
 		return time.Time{}, "", false
 	}
-	nanos, err := strconv.ParseInt(tsPart, 10, 64)
+	ts, err := time.Parse(time.RFC3339Nano, tsPart)
 	if err != nil {
 		return time.Time{}, "", false
 	}
-	return time.Unix(0, nanos).UTC(), idPart, true
+	return ts.UTC(), idPart, true
 }
 
 // WriteTAXIIError writes a TAXII 2.1 JSON error object.
