@@ -267,7 +267,7 @@ func (s *Server) canonicalActivityHost(rc *RequestContext) string {
 		}
 	}
 	if ws := normalizeHost(s.pol.DecoyVHost.WildcardSuffix); ws != "" && isValidLiteralHostname(norm) && strings.HasSuffix(norm, "."+ws) {
-		return sanitizeLogValue(norm, 128)
+		return "*." + ws
 	}
 	return "unmatched"
 }

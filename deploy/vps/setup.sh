@@ -118,7 +118,6 @@ else
   echo "  gh attestation verify ${ARCHIVE} --repo ${REPO} --signer-workflow ${REPO}/.github/workflows/release.yml"
 fi
 tar -xzf "${TMP_DIR}/${ARCHIVE}" -C "$TMP_DIR" chicane
-install -m 0755 "${TMP_DIR}/chicane" "$INSTALL_BIN"
 
 # Create dedicated unprivileged user and root-owned secret directory (read-only for chicane group).
 if ! id -u chicane >/dev/null 2>&1; then
@@ -128,7 +127,9 @@ install -d -m 0750 -o root -g chicane "$CONFIG_DIR"
 
 SALT_FILE="${CONFIG_DIR}/hash_salt"
 if [[ -f "$SALT_FILE" ]]; then
-  if grep -q $'[\r\n]' "$SALT_FILE" || [[ "$(wc -c < "$SALT_FILE")" -lt 32 ]]; then
+  SALT_RAW_BYTES="$(wc -c < "$SALT_FILE" | tr -d '[:space:]')"
+  SALT_CLEAN_BYTES="$(tr -d '\r\n' < "$SALT_FILE" | wc -c | tr -d '[:space:]')"
+  if [[ "$SALT_RAW_BYTES" -ne "$SALT_CLEAN_BYTES" ]] || [[ "$SALT_CLEAN_BYTES" -lt 32 ]]; then
     echo "Error: existing ${SALT_FILE} contains CR/LF or is shorter than 32 bytes." >&2
     echo "Repair it with: printf '%s' \"\$(openssl rand -hex 32 | tr -d '\\r\\n')\" > ${SALT_FILE} && chown root:chicane ${SALT_FILE} && chmod 0640 ${SALT_FILE}" >&2
     exit 1
@@ -143,7 +144,14 @@ else
 fi
 
 ADMIN_TOKEN_FILE="${CONFIG_DIR}/admin_token"
-if [[ ! -f "$ADMIN_TOKEN_FILE" ]]; then
+if [[ -f "$ADMIN_TOKEN_FILE" ]]; then
+  TOK_CLEAN_BYTES="$(tr -d '[:space:]' < "$ADMIN_TOKEN_FILE" | wc -c | tr -d '[:space:]')"
+  if [[ "$TOK_CLEAN_BYTES" -lt 16 ]]; then
+    echo "Error: existing ${ADMIN_TOKEN_FILE} is empty or shorter than 16 non-whitespace bytes." >&2
+    echo "Repair it with: printf '%s' \"\$(openssl rand -hex 24 | tr -d '\\r\\n')\" > ${ADMIN_TOKEN_FILE} && chown root:chicane ${ADMIN_TOKEN_FILE} && chmod 0640 ${ADMIN_TOKEN_FILE}" >&2
+    exit 1
+  fi
+else
   TOK_VALUE="$(openssl rand -hex 24 | tr -d '\r\n')"
   TOK_TMP="$(mktemp "${TMP_DIR}/admin_token.XXXXXX")"
   chmod 0640 "$TOK_TMP"
@@ -183,7 +191,8 @@ done
 CADDY_MANAGED_MARKER="# Managed by chicane deploy/vps/setup.sh"
 CANDIDATE_CADDY="${TMP_DIR}/chicane-${DOMAIN}.caddy"
 CADDY_PENDING_IMPORT="no"
-SNIPPET_PATH="/etc/caddy/conf.d/chicane-${DOMAIN}.caddy"
+SNIPPET_DIR="/etc/caddy/conf.d"
+SNIPPET_PATH="${SNIPPET_DIR}/chicane-${DOMAIN}.caddy"
 
 if [[ "$USE_CADDY" == "yes" ]]; then
   cat > "$CANDIDATE_CADDY" <<EOF
@@ -217,9 +226,12 @@ http://*.${DOMAIN} {
 }
 EOF
   fi
-  # Validate candidate Caddy configuration BEFORE modifying or restarting the running service.
+  # Validate candidate Caddy configuration BEFORE modifying binary or restarting the running service.
   caddy validate --adapter caddyfile --config "$CANDIDATE_CADDY"
 fi
+
+# Install binary only after secrets and candidate Caddy configuration pass validation.
+install -m 0755 "${TMP_DIR}/chicane" "$INSTALL_BIN"
 
 cat > "/etc/systemd/system/${SERVICE_NAME}.service" <<EOF
 [Unit]
@@ -256,7 +268,7 @@ systemctl restart "${SERVICE_NAME}.service"
 # Bounded readiness check so startup failures (e.g. port already bound) are never masked as success.
 READY=0
 for _ in $(seq 1 20); do
-  if systemctl is-active --quiet "${SERVICE_NAME}.service" && curl -fsS http://127.0.0.1:9090/readyz >/dev/null 2>&1; then
+  if systemctl is-active --quiet "${SERVICE_NAME}.service" && curl -fsS --noproxy '*' --connect-timeout 2 --max-time 2 http://127.0.0.1:9090/readyz >/dev/null 2>&1; then
     READY=1
     break
   fi
@@ -269,15 +281,22 @@ if [[ "$READY" -ne 1 ]]; then
 fi
 
 if [[ "$USE_CADDY" == "yes" ]]; then
-  if [[ -f /etc/caddy/Caddyfile ]] && ! grep -qF "$CADDY_MANAGED_MARKER" /etc/caddy/Caddyfile; then
-    install -d -m 0755 -o root -g root /etc/caddy/conf.d
-    install -m 0644 -o root -g root "$CANDIDATE_CADDY" "$SNIPPET_PATH"
-    CADDY_PENDING_IMPORT="yes"
-  else
-    install -d -m 0755 /etc/caddy
-    install -m 0644 -o root -g root "$CANDIDATE_CADDY" /etc/caddy/Caddyfile
+  install -d -m 0755 -o root -g root /etc/caddy "$SNIPPET_DIR"
+  install -m 0644 -o root -g root "$CANDIDATE_CADDY" "$SNIPPET_PATH"
+  if [[ ! -f /etc/caddy/Caddyfile ]]; then
+    cat > /etc/caddy/Caddyfile <<EOF
+${CADDY_MANAGED_MARKER}
+import ${SNIPPET_DIR}/*.caddy
+EOF
+    chmod 0644 /etc/caddy/Caddyfile
+    chown root:root /etc/caddy/Caddyfile
     caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
     systemctl reload caddy || systemctl restart caddy
+  elif grep -Eq "^[[:space:]]*import[[:space:]]+(${SNIPPET_PATH}|${SNIPPET_DIR}/\*\.caddy|conf\.d/\*\.caddy)[[:space:]]*$" /etc/caddy/Caddyfile; then
+    caddy validate --adapter caddyfile --config /etc/caddy/Caddyfile
+    systemctl reload caddy || systemctl restart caddy
+  else
+    CADDY_PENDING_IMPORT="yes"
   fi
 fi
 

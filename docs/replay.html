@@ -364,7 +364,7 @@
         <button type="button" id="btn-reset">Reset</button>
       </div>
       <div class="scrubber" id="scrubber" aria-label="Timeline steps"></div>
-      <div class="step-counter" id="step-counter">Step 1 / 10</div>
+      <div class="step-counter" id="step-counter" role="status" aria-live="polite" aria-atomic="true">Step 1 / 10</div>
     </section>
 
     <section class="scoreboard" aria-label="Replay counters">
@@ -413,7 +413,7 @@
         <strong>Reproduce the Strix labyrinth demo locally in 10 seconds</strong> (single Go binary, zero Docker, Live Web UI on <code>:9090/ui</code>): <code>chicane demo --open</code>
       </div>
       <div>
-        Observe-only inline proxy for your own app: <code>chicane proxy --upstream http://127.0.0.1:3000 --ui-no-auth</code>
+        Observe-only local inline proxy for your own app: <code>chicane proxy --upstream http://127.0.0.1:3000 --listen 127.0.0.1:8080 --mode observe --ui-no-auth</code>
       </div>
     </footer>
   </div>

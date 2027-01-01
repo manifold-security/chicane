@@ -184,4 +184,73 @@ func TestAuditLiveStealthCleanAndGiveaways(t *testing.T) {
 		assert.Contains(t, adminSurfaces, "/_extproc/canaries")
 		assert.Contains(t, checks, "static_canary_across_sessions")
 	})
+
+	t.Run("ignores OpenAPI tokenUrl metadata, catches partial static credential and /_extproc/intel, rejects bad cookie name", func(t *testing.T) {
+		_, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL:         "http://127.0.0.1:8080",
+			SessionCookieName: "bad/cookie",
+		})
+		require.Error(t, err)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Server", "nginx")
+			switch r.URL.Path {
+			case "/_extproc/intel":
+				w.WriteHeader(http.StatusForbidden)
+				_, _ = w.Write([]byte(`{"error":"intel_export_disabled","message":"Set EXTPROC_ADMIN_TOKEN"}`))
+			case "/contact":
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("ok"))
+			case "/openapi.json":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(`{"components":{"securitySchemes":{"oauth":{"flows":{"clientCredentials":{"tokenUrl":"https://auth.example.com/oauth/token"}}}}}}`))
+			case "/.env":
+				sess := "anon"
+				if c, cErr := r.Cookie("session_id"); cErr == nil && c.Value != "" {
+					sess = c.Value
+				}
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte("API_TOKEN=rot_" + sess + "\nDB_PASSWORD=hardcoded-static-pass-999\n"))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		// OpenAPI tokenUrl alone must NOT trigger static_canary_across_sessions.
+		repSpec, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL:     srv.URL,
+			BenignPath:    "/contact",
+			DecoyPaths:    []string{"/openapi.json"},
+			TimingSamples: 2,
+			Client:        srv.Client(),
+		})
+		require.NoError(t, err)
+		specChecks := make([]string, 0, len(repSpec.Findings))
+		var adminSurfaces []string
+		for _, f := range repSpec.Findings {
+			specChecks = append(specChecks, f.Check)
+			if f.Check == "public_admin_surface_exposed" {
+				adminSurfaces = append(adminSurfaces, f.Surfaces...)
+			}
+		}
+		assert.NotContains(t, specChecks, "static_canary_across_sessions")
+		assert.Contains(t, adminSurfaces, "/_extproc/intel")
+
+		// Partial rotation (rotating API_TOKEN + static DB_PASSWORD) MUST trigger static_canary_across_sessions.
+		repEnv, err := AuditLiveStealth(context.Background(), LiveStealthAuditOptions{
+			TargetURL:     srv.URL,
+			BenignPath:    "/contact",
+			DecoyPaths:    []string{"/.env"},
+			TimingSamples: 2,
+			Client:        srv.Client(),
+		})
+		require.NoError(t, err)
+		envChecks := make([]string, 0, len(repEnv.Findings))
+		for _, f := range repEnv.Findings {
+			envChecks = append(envChecks, f.Check)
+		}
+		assert.Contains(t, envChecks, "static_canary_across_sessions")
+	})
 }

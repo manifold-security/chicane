@@ -136,7 +136,12 @@ func (c *auditStealthCmd) Run(opts *Options) error {
 			return fmt.Errorf("--timing-samples %d must be in range 1..20", c.TimingSamples)
 		}
 		modeLabel = "Live Wire-Level Stealth Audit"
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		decoyCount := len(c.DecoyPath)
+		if decoyCount == 0 {
+			decoyCount = 3
+		}
+		auditTimeout := min(max(30*time.Second, time.Duration(c.TimingSamples*(decoyCount+1)*2)*time.Second), 180*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), auditTimeout)
 		defer cancel()
 		rep, err = processor.AuditLiveStealth(ctx, processor.LiveStealthAuditOptions{
 			TargetURL:         target,

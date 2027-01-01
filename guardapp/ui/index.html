@@ -757,7 +757,6 @@
       el("btn-export-svg").addEventListener("click", () => {
         const svgNode = el("topology-svg");
         const clone = svgNode.cloneNode(true);
-        clone.setAttribute("xmlns", SVG_NS);
         clone.setAttribute("width", "840");
         clone.setAttribute("height", "450");
         const xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(clone);
@@ -977,7 +976,7 @@
           {
             id: "labyrinth", y: 300, h: 62,
             title: "Pagination Labyrinth",
-            sub: "depth p" + fmtNum(s.max_depth) + " · " + fmtNum(s.labyrinth_hops) + " hops · " + fmtNum(s.estimated_tokens_burned) + " est. tok",
+            sub: "depth p" + fmtNum(s.max_depth) + " · " + fmtNum(s.labyrinth_hops) + " hops · " + fmtNum(s.labyrinth_tokens_burned) + " est. tok",
             count: Number(s.labyrinth_hops || 0),
             stroke: p.indigo, fill: p.indigoSoft, text: p.indigo
           },
@@ -1374,9 +1373,19 @@
           const resp = await fetch("/_extproc/activity", { headers, cache: "no-store", signal: controller.signal });
           if (myGen !== fetchGen || (paused && !forceOnce)) return;
           if (resp.status === 401 || resp.status === 403) {
-            el("auth-banner").setAttribute("data-visible", "true");
+            const authBanner = el("auth-banner");
+            const authMsg = el("auth-msg");
+            const authForm = el("auth-form");
+            if (resp.status === 403) {
+              authMsg.textContent = "Activity endpoint is disabled: set EXTPROC_ADMIN_TOKEN on the Chicane server (or pass --ui-no-auth on loopback for local testing).";
+              authForm.hidden = true;
+            } else {
+              authMsg.textContent = "This admin listener enforces Bearer EXTPROC_ADMIN_TOKEN on /_extproc/activity.";
+              authForm.hidden = false;
+            }
+            authBanner.setAttribute("data-visible", "true");
             el("live-dot").setAttribute("data-state", "error");
-            el("live-label").textContent = "Locked";
+            el("live-label").textContent = resp.status === 403 ? "Disabled" : "Locked";
             return;
           }
           if (!resp.ok) throw new Error("HTTP " + resp.status);
@@ -1395,7 +1404,7 @@
         } finally {
           clearTimeout(reqTimeout);
           if (activeController === controller) activeController = null;
-          scheduleNextPoll();
+          if (myGen === fetchGen) scheduleNextPoll();
         }
       }
 

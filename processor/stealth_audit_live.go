@@ -24,7 +24,7 @@ const (
 )
 
 var (
-	liveSecretAssignRe = regexp.MustCompile(`(?i)["']?[A-Z0-9_]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN)[A-Z0-9_]*["']?\s*[:=]\s*["']?([A-Za-z0-9_./:@+=-]{8,160})["']?`)
+	liveSecretAssignRe = regexp.MustCompile(`(?i)["']?([A-Z0-9_-]*(?:KEY|SECRET|TOKEN|PASSWORD|PASSWD|DSN)[A-Z0-9_-]*)["']?\s*[:=]\s*["']?([A-Za-z0-9_./:@+=-]{8,160})["']?`)
 	liveURLCredRe      = regexp.MustCompile(`(?i)[a-z][a-z0-9+.-]*://[^\s:@/"']+:([^\s@/"']{6,128})@`)
 )
 
@@ -77,7 +77,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		decoyPaths = []string{"/.env", "/.git/config", "/openapi.json"}
 	}
 	cookieName := cmp.Or(strings.TrimSpace(opts.SessionCookieName), "session_id")
-	if strings.ContainsAny(cookieName, ";=\r\n \t") {
+	if !isValidCookieName(cookieName) {
 		return nil, fmt.Errorf("invalid session cookie name %q", cookieName)
 	}
 	samples := opts.TimingSamples
@@ -185,6 +185,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		{"/_extproc/stats", "streams_processed", nil},
 		{"/_extproc/activity", "replay_edges", []string{"activity_disabled", "EXTPROC_ADMIN_TOKEN"}},
 		{"/_extproc/canaries", "canaries", []string{"canary_inventory_disabled", "EXTPROC_ADMIN_TOKEN"}},
+		{"/_extproc/intel", "attackers", []string{"intel_export_disabled", "EXTPROC_ADMIN_TOKEN"}},
 		{"/metrics", "extproc_", nil},
 		{"/ui", "Chicane Live Defense Topology", nil},
 	} {
@@ -352,7 +353,7 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		staticCanaries  []string
 	)
 	for _, d := range liveDecoys {
-		credsA := extractCredentialValues(d.resp.body)
+		credsA := extractCredentialMap(d.resp.body)
 		if len(credsA) == 0 {
 			continue
 		}
@@ -363,13 +364,15 @@ func AuditLiveStealth(ctx context.Context, opts LiveStealthAuditOptions) (*Steal
 		if secondResp.statusCode != d.resp.statusCode {
 			continue
 		}
-		credsB := extractCredentialValues(secondResp.body)
+		credsB := extractCredentialMap(secondResp.body)
 		if len(credsB) == 0 {
 			continue
 		}
 		checkedRotation = true
-		if slices.Equal(credsA, credsB) {
-			staticCanaries = append(staticCanaries, d.path)
+		for k, vA := range credsA {
+			if vB, ok := credsB[k]; ok && vA == vB {
+				staticCanaries = append(staticCanaries, fmt.Sprintf("%s (%s)", d.path, k))
+			}
 		}
 	}
 	if checkedRotation {
@@ -417,30 +420,60 @@ func medianDuration(durs []time.Duration) time.Duration {
 	return cp[len(cp)/2]
 }
 
-// extractCredentialValues extracts sorted unique credential values from KEY=VALUE, JSON secret
-// assignments, and embedded URL credentials so rotation checks compare actual secrets rather than
-// whole response bodies or non-secret prose mentioning the word "password".
-func extractCredentialValues(body string) []string {
-	seen := make(map[string]struct{}, 4)
-	for _, m := range liveSecretAssignRe.FindAllStringSubmatch(body, 16) {
-		val := strings.TrimSpace(m[1])
-		if val != "" {
-			seen[val] = struct{}{}
+func isValidCookieName(name string) bool {
+	if name == "" {
+		return false
+	}
+	for i := range len(name) {
+		b := name[i]
+		if b <= 0x20 || b >= 0x7f {
+			return false
+		}
+		if strings.IndexByte(`()<>@,;:\"/[]?={}`, b) >= 0 {
+			return false
 		}
 	}
-	for _, m := range liveURLCredRe.FindAllStringSubmatch(body, 8) {
-		val := strings.TrimSpace(m[1])
-		if val != "" {
-			seen[val] = struct{}{}
+	return true
+}
+
+func isNonSecretMetadataKey(key string) bool {
+	low := strings.ToLower(strings.TrimSpace(key))
+	for _, suffix := range []string{
+		"url", "uri", "endpoint", "path", "header", "name", "type",
+		"issuer", "scope", "prefix", "hint", "label", "description",
+		"field", "param", "cookie", "format", "scheme", "alg", "algorithm",
+	} {
+		if strings.HasSuffix(low, suffix) {
+			return true
 		}
 	}
-	if len(seen) == 0 {
-		return nil
+	return false
+}
+
+// extractCredentialMap extracts keyed credential values from KEY=VALUE, JSON secret
+// assignments, and embedded URL credentials while ignoring endpoint metadata fields
+// (such as OpenAPI OAuth tokenUrl) and plain HTTP(S) URLs without embedded credentials.
+func extractCredentialMap(body string) map[string]string {
+	out := make(map[string]string, 4)
+	for _, m := range liveSecretAssignRe.FindAllStringSubmatch(body, 24) {
+		key := strings.ToLower(strings.TrimSpace(m[1]))
+		val := strings.TrimSpace(m[2])
+		if key == "" || val == "" || isNonSecretMetadataKey(key) {
+			continue
+		}
+		valLow := strings.ToLower(val)
+		if (strings.HasPrefix(valLow, "http://") || strings.HasPrefix(valLow, "https://")) && !strings.ContainsRune(val, '@') {
+			continue
+		}
+		if _, exists := out[key]; !exists {
+			out[key] = val
+		}
 	}
-	out := make([]string, 0, len(seen))
-	for v := range seen {
-		out = append(out, v)
+	for i, m := range liveURLCredRe.FindAllStringSubmatch(body, 8) {
+		val := strings.TrimSpace(m[1])
+		if val != "" {
+			out[fmt.Sprintf("url_cred_%d", i)] = val
+		}
 	}
-	slices.Sort(out)
 	return out
 }

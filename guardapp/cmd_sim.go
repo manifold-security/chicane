@@ -68,6 +68,7 @@ type simConfig struct {
 	Scenario       string
 	LabyrinthPages int
 	Repeat         int
+	StartWave      int
 	Pause          time.Duration
 	Quiet          bool
 	Out            io.Writer
@@ -78,9 +79,12 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 	rawTarget := strings.TrimSpace(cfg.TargetURL)
 	parsed, err := url.Parse(rawTarget)
 	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil {
-		return simSummary{}, errors.New("invalid --target: must be an http:// or https:// URL with a host and no userinfo")
+		return simSummary{}, errors.New("invalid --target: must be an origin-only http:// or https:// URL with a host and no userinfo")
 	}
-	baseURL := strings.TrimRight(parsed.Scheme+"://"+parsed.Host, "/")
+	if (parsed.Path != "" && parsed.Path != "/") || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return simSummary{}, errors.New("invalid --target: must be an origin-only URL without a path prefix, query, or fragment")
+	}
+	baseURL := parsed.Scheme + "://" + parsed.Host
 
 	scenario := strings.ToLower(strings.TrimSpace(cmp.Or(cfg.Scenario, "all")))
 	switch scenario {
@@ -170,9 +174,11 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 		_, _ = fmt.Fprintf(out, "  [%-12s] %-42s -> %d  %s\n", actor, step, status, note)
 	}
 
-	for wave := 1; wave <= repeat; wave++ {
+	startWave := max(cfg.StartWave, 1)
+	for i := range repeat {
+		wave := startWave + i
 		if !cfg.Quiet {
-			_, _ = fmt.Fprintf(out, "Simulating wave %d/%d against %s (scenario=%s)\n", wave, repeat, baseURL, scenario)
+			_, _ = fmt.Fprintf(out, "Simulating wave %d/%d against %s (scenario=%s)\n", i+1, repeat, baseURL, scenario)
 		}
 		humanCookie := fmt.Sprintf("session_id=human-visitor-%d", wave)
 		agentACookie := fmt.Sprintf("session_id=strix-agent-%d", wave)
@@ -291,11 +297,13 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				}
 				logStep("agent-maze", fmt.Sprintf("GET %s (p%d)", shortPath, page),
 					fmt.Sprintf("%d items, ~%d est. tok", len(parsedLab.Items), len(labBody)/3), stLab)
-				if parsedLab.NextURL != "" && isAllowedSimLabyrinthURL(parsedLab.NextURL) {
-					nextPath = parsedLab.NextURL
-				} else {
-					nextPath = fmt.Sprintf("/api/v2/internal/export?page=%d", page+1)
+				if parsedLab.NextURL == "" {
+					break
 				}
+				if !isAllowedSimLabyrinthURL(parsedLab.NextURL) {
+					break
+				}
+				nextPath = parsedLab.NextURL
 			}
 		}
 
@@ -335,23 +343,21 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 		}
 	}
 
-	if !cfg.Quiet {
-		_, _ = fmt.Fprintf(
-			out,
-			"Simulation complete: %d requests | benign_2xx=%d decoy_2xx=%d canary_replayed=%t labyrinth_pages=%d write_2xx=%d subdomains=%d (~%d est. tok)\n",
-			sum.Steps, sum.BenignHTTP2xx, sum.DecoyHTTP2xx, sum.CanaryReplayed, sum.LabyrinthPages, sum.WriteHTTP2xx, sum.SubdomainsProbed, sum.BytesRead/3,
-		)
-	}
+	_, _ = fmt.Fprintf(
+		out,
+		"Simulation complete: %d requests | benign_2xx=%d decoy_2xx=%d canary_replayed=%t labyrinth_pages=%d write_2xx=%d subdomains=%d (~%d est. tok)\n",
+		sum.Steps, sum.BenignHTTP2xx, sum.DecoyHTTP2xx, sum.CanaryReplayed, sum.LabyrinthPages, sum.WriteHTTP2xx, sum.SubdomainsProbed, sum.BytesRead/3,
+	)
 	return sum, nil
 }
 
 // isAllowedSimLabyrinthURL restricts dynamic pagination redirects strictly to the built-in
-// synthetic labyrinth path prefix so an arbitrary target cannot redirect the simulator onto
-// unrelated application routes.
+// synthetic labyrinth endpoints so an arbitrary target cannot redirect the simulator onto
+// unrelated application routes or path-traversal targets.
 func isAllowedSimLabyrinthURL(raw string) bool {
 	u, err := url.Parse(raw)
 	if err != nil || u.Scheme != "" || u.Host != "" {
 		return false
 	}
-	return strings.HasPrefix(u.Path, "/api/v2/internal/")
+	return u.Path == "/api/v2/internal/export" || u.Path == "/api/v2/internal/audit-feed"
 }

@@ -223,8 +223,12 @@ func TestDecoyVHostWildcardSuffixRoutingAndValidation(t *testing.T) {
 	require.NoError(t, ApplyEnvSecretsWithOptions(ephemeralPol, ModeShadow, slog.New(slog.DiscardHandler), SecretOptions{AllowEphemeralSecrets: true}))
 	assert.GreaterOrEqual(t, len(ephemeralPol.Session.HashSalt), minActiveSaltLen)
 
-	// IPv4 literal must be rejected as wildcard_suffix.
+	// IPv4 literal and numeric-TLD shorthands (e.g. 127.1) must be rejected as wildcard_suffix.
 	badIP := *honeypotPol
 	badIP.DecoyVHost.WildcardSuffix = "192.168.1.10"
 	require.Error(t, badIP.Validate())
+
+	badNumericTLD := *honeypotPol
+	badNumericTLD.DecoyVHost.WildcardSuffix = "127.1"
+	require.Error(t, badNumericTLD.Validate())
 }

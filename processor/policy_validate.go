@@ -364,6 +364,17 @@ func (p *PolicySubset) Validate() error {
 			if _, ipErr := netip.ParseAddr(normSuffix); ipErr == nil {
 				return fmt.Errorf("decoy_vhost.wildcard_suffix %q must be a DNS domain name, not an IP address", vh.WildcardSuffix)
 			}
+			lastLabel := normSuffix[strings.LastIndexByte(normSuffix, '.')+1:]
+			allDigits := lastLabel != ""
+			for i := range len(lastLabel) {
+				if lastLabel[i] < '0' || lastLabel[i] > '9' {
+					allDigits = false
+					break
+				}
+			}
+			if allDigits {
+				return fmt.Errorf("decoy_vhost.wildcard_suffix %q must not end with an all-numeric label", vh.WildcardSuffix)
+			}
 		}
 		if len(vh.RobotsDisallowPaths) > 0 && !vh.Enabled {
 			return errors.New("decoy_vhost.robots_disallow_paths requires decoy_vhost.enabled: true")

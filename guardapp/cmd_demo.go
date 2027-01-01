@@ -206,13 +206,23 @@ func (c *demoCmd) Run(opts *Options) error {
 				}
 				if !c.NoSim {
 					go func() {
-						time.Sleep(350 * time.Millisecond)
+						select {
+						case <-simCtx.Done():
+							return
+						case <-time.After(350 * time.Millisecond):
+						}
+						wave := 0
 						runWave := func() {
+							if simCtx.Err() != nil {
+								return
+							}
+							wave++
 							_, simErr := runSimulation(simCtx, simConfig{
 								TargetURL:      proxyDisplay,
 								Scenario:       "strix",
 								LabyrinthPages: 8,
 								Repeat:         1,
+								StartWave:      wave,
 								Pause:          80 * time.Millisecond,
 								Out:            eff.Stdout,
 							})
