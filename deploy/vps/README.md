@@ -1,8 +1,8 @@
-# Standalone VPS Honeypot Deployment (`chicane honeypot`)
+# Run a honeypot on a VPS (`chicane honeypot`)
 
-Deploy Chicane on a spare subdomain or $5 VPS with **zero upstream application** and **zero risk to production**. Watch automated scanners and autonomous AI agents harvest watermarked credentials, spider cross-linked fake subdomains, and drain context windows in the pagination labyrinth before graduating Chicane inline in front of your real app.
+Chicane can run on a spare subdomain or a $5 VPS with no app behind it, so nothing in production is at risk. Scanners and AI agents collect its fake credentials, move between its fake subdomains, and spend tokens in its endless pages. It's a way to see what they do before you put Chicane in front of your real app.
 
-## 1-Command Interactive Setup (Ubuntu / Debian)
+## Set it up (Ubuntu or Debian)
 
 ```bash
 curl -fsSLO https://raw.githubusercontent.com/manifold-security/chicane/main/deploy/vps/setup.sh
@@ -10,23 +10,24 @@ chmod +x setup.sh
 sudo ./setup.sh
 ```
 
-What `setup.sh` does:
-1. Prompts for your spare domain (e.g. `trap.example.com`), organization persona (`saas`, `fintech`, `cloud`, `healthcare`, or `ci-cd`), optional portal title, wildcard subdomain support (`*.trap.example.com`), and Caddy HTTPS setup.
-2. Downloads the latest GitHub Release binary (`chicane_linux_<arch>.tar.gz`) and verifies its SHA-256 digest against `SHA256SUMS`.
-3. Generates a persistent 256-bit `EXTPROC_HASH_SALT` in `/etc/chicane/hash_salt` and `EXTPROC_ADMIN_TOKEN` in `/etc/chicane/admin_token` (`0640`, owned by `root:chicane`).
-4. Installs, restarts, and verifies readiness of a hardened `systemd` unit (`chicane-honeypot.service`) with the Live Web UI and Prometheus metrics bound strictly to `127.0.0.1:9090` (protected by `EXTPROC_ADMIN_TOKEN`).
+`setup.sh` does the following:
 
-## Viewing the Live Web UI Safely
+1. It asks for your spare domain (such as `trap.example.com`), a type of company to imitate (`saas`, `fintech`, `cloud`, `healthcare` or `ci-cd`), an optional portal title, and whether to set up wildcard subdomains (`*.trap.example.com`) and Caddy HTTPS.
+2. It downloads the latest release (`chicane_linux_<arch>.tar.gz`) and checks it against `SHA256SUMS`.
+3. It creates a 256-bit `EXTPROC_HASH_SALT` in `/etc/chicane/hash_salt` and an `EXTPROC_ADMIN_TOKEN` in `/etc/chicane/admin_token` (mode `0640`, owned by `root:chicane`). Both persist.
+4. It installs and starts a hardened `systemd` service (`chicane-honeypot.service`) and checks that it is ready. The dashboard and Prometheus metrics listen only on `127.0.0.1:9090`, behind `EXTPROC_ADMIN_TOKEN`.
 
-Keep port `9090` bound to loopback and forward it over SSH:
+## Open the dashboard
+
+Keep port `9090` on loopback and forward it over SSH:
 
 ```bash
 ssh -L 9090:127.0.0.1:9090 user@your-vps
 ```
 
-Then open [`http://127.0.0.1:9090/ui`](http://127.0.0.1:9090/ui) locally to inspect the live attack topology, cross-session HMAC canary replay links, labyrinth depth, and estimated attacker token burn.
+Then open [`http://127.0.0.1:9090/ui`](http://127.0.0.1:9090/ui). It shows the live attack map, canaries replayed from another session, how deep each visitor is in the endless pages, and an estimate of the tokens they have spent.
 
-## Manual Run (No Script Required)
+## Run it without the script
 
 ```bash
 chicane honeypot \
@@ -37,7 +38,7 @@ chicane honeypot \
   --trusted-proxy
 ```
 
-To verify wire-level stealth after deployment:
+After you deploy, check for signs that give the honeypot away:
 
 ```bash
 chicane audit-stealth --target https://trap.example.com --session-cookie __Host-chicane-sid --allow-catch-all

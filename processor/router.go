@@ -501,66 +501,66 @@ func (r *Router) PolicyNames() []string {
 func (r *Router) ValidateForwardAuthCompatibility() error {
 	for _, srv := range r.servers {
 		if srv.pol.Session.CDNFormProof.Enabled {
-			return fmt.Errorf("policy %q enables session.cdn_form_proof, which requires returning 200 OK with Set-Cookie and is incompatible with forward-auth (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q enables session.cdn_form_proof, which requires returning 200 OK with Set-Cookie and is incompatible with forward-auth (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.pol.Routing.ProtectedWrites) > 0 {
-			return fmt.Errorf("policy %q declares routing.protected_writes, which require request-body and upstream-response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares routing.protected_writes, which require request-body and upstream-response inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.pol.Routing.FormRenderRoutes) > 0 || len(srv.pol.Routing.FormRenderPrefixes) > 0 {
-			return fmt.Errorf("policy %q declares routing.form_render_routes/form_render_prefixes, which require upstream response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares routing.form_render_routes/form_render_prefixes, which require upstream response inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if srv.pol.EntityGraph.Enabled {
-			return fmt.Errorf("policy %q enables entity_graph, which requires upstream 2xx response confirmation and optional request-body extraction unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q enables entity_graph, which requires upstream 2xx response confirmation and optional request-body extraction unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if srv.celStage != nil && srv.celStage.usesFormRendered {
-			return fmt.Errorf("policy %q has CEL rules referencing form_rendered, which requires upstream response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q has CEL rules referencing form_rendered, which requires upstream response inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.nearMissGateByPath) > 0 {
-			return fmt.Errorf("policy %q declares near_miss_gate decoys, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares near_miss_gate decoys, which require request-body inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.syntheticAuthByPath) > 0 {
-			return fmt.Errorf("policy %q declares synthetic_auth_trap decoys, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares synthetic_auth_trap decoys, which require request-body inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.syntheticGraphQLByPath) > 0 {
-			return fmt.Errorf("policy %q declares synthetic_graphql_trap decoys, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares synthetic_graphql_trap decoys, which require request-body inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.syntheticMCPByPath) > 0 {
-			return fmt.Errorf("policy %q declares synthetic_mcp_trap decoys, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares synthetic_mcp_trap decoys, which require request-body inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.syntheticCloudByPath) > 0 {
-			return fmt.Errorf("policy %q declares synthetic_cloud_trap decoys, which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares synthetic_cloud_trap decoys, which require request-body inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.syntheticRegistries) > 0 {
-			return fmt.Errorf("policy %q declares synthetic_registry_trap decoys, which require serving multi-hop error and archive bodies unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares synthetic_registry_trap decoys, which require serving multi-hop error and archive bodies unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if len(srv.intentProbeByPath) > 0 || len(srv.intentProbeCallbackByPath) > 0 {
-			return fmt.Errorf("policy %q declares intent_probe decoys, which require returning 200 OK bait and disruption bodies unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares intent_probe decoys, which require returning 200 OK bait and disruption bodies unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		for _, d := range srv.pol.Decoys {
 			if d.ObserveOnly != nil && *d.ObserveOnly {
-				return fmt.Errorf("policy %q declares observe_only decoy %q, which requires serving error-body responses unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name, d.ID)
+				return fmt.Errorf("policy %q declares observe_only decoy %q, which requires serving error-body responses unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name, d.ID)
 			}
 		}
 		if srv.pol.DecoyVHost.Enabled {
-			return fmt.Errorf("policy %q enables decoy_vhost zero-upstream serving, which is incompatible with forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q enables decoy_vhost zero-upstream serving, which is incompatible with forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if srv.pol.PhantomOrigin.Enabled {
-			return fmt.Errorf("policy %q enables phantom_origin same-host cutoff serving, which is incompatible with forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q enables phantom_origin same-host cutoff serving, which is incompatible with forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if srv.originVerifyHeader != "" {
-			return fmt.Errorf("policy %q configures session.cloudfront_origin_verify_header (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use extproc serve or extproc proxy)", srv.pol.Name, srv.originVerifyHeader)
+			return fmt.Errorf("policy %q configures session.cloudfront_origin_verify_header (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use chicane serve or chicane proxy)", srv.pol.Name, srv.originVerifyHeader)
 		}
 		if len(srv.monitorTokenSecrets) > 0 || srv.stripMonitorHeader {
-			return fmt.Errorf("policy %q configures EXTPROC_MONITOR_TOKENS / EXTPROC_MONITOR_POLICY_TOKENS (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use extproc serve or extproc proxy)", srv.pol.Name, MonitorTokenHeader)
+			return fmt.Errorf("policy %q configures EXTPROC_MONITOR_TOKENS / EXTPROC_MONITOR_POLICY_TOKENS (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use chicane serve or chicane proxy)", srv.pol.Name, MonitorTokenHeader)
 		}
 		if len(srv.scannerTokenSecrets) > 0 || srv.stripScannerHeader || srv.pol.ScannerAllowlist.AllowTokenHeader {
-			return fmt.Errorf("policy %q configures scanner_allowlist token authentication (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use CIDR-only scanner_allowlist or extproc serve / extproc proxy)", srv.pol.Name, ScannerTokenHeader)
+			return fmt.Errorf("policy %q configures scanner_allowlist token authentication (%q), which requires stripping the secret header before forwarding upstream (unavailable in forward-auth mode; use CIDR-only scanner_allowlist or chicane serve / chicane proxy)", srv.pol.Name, ScannerTokenHeader)
 		}
 		if len(srv.breadcrumbs) > 0 {
-			return fmt.Errorf("policy %q configures response_breadcrumbs, which require upstream response inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q configures response_breadcrumbs, which require upstream response inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 		if srv.celStage != nil && (len(srv.celStage.bodyRules) > 0 || srv.celStage.hasBodySignals) {
-			return fmt.Errorf("policy %q declares CEL rules referencing body_fields or body-derived signals (synthetic_form_email), which require request-body inspection unavailable in forward-auth mode (use extproc serve or extproc proxy)", srv.pol.Name)
+			return fmt.Errorf("policy %q declares CEL rules referencing body_fields or body-derived signals (synthetic_form_email), which require request-body inspection unavailable in forward-auth mode (use chicane serve or chicane proxy)", srv.pol.Name)
 		}
 	}
 	return nil
@@ -573,7 +573,7 @@ func (r *Router) ValidateForwardAuthCompatibility() error {
 func (r *Router) ValidateExtProcServeCompatibility(monitorGatewayStrip bool) error {
 	for _, srv := range r.servers {
 		if (len(srv.monitorTokenSecrets) > 0 || srv.stripMonitorHeader) && !monitorGatewayStrip {
-			return fmt.Errorf("policy %q configures monitor header %q in extproc serve mode without EXTPROC_MONITOR_GATEWAY_STRIP=true: configure HTTPRoute RequestHeaderModifier.remove: [%q] (or EnvoyExtensionPolicy failOpen: false) so fail-open timeouts never leak the token upstream", srv.pol.Name, MonitorTokenHeader, MonitorTokenHeader)
+			return fmt.Errorf("policy %q configures monitor header %q in chicane serve mode without EXTPROC_MONITOR_GATEWAY_STRIP=true: configure HTTPRoute RequestHeaderModifier.remove: [%q] (or EnvoyExtensionPolicy failOpen: false) so fail-open timeouts never leak the token upstream", srv.pol.Name, MonitorTokenHeader, MonitorTokenHeader)
 		}
 	}
 	return nil
@@ -585,7 +585,7 @@ func (r *Router) ValidateExtProcServeCompatibility(monitorGatewayStrip bool) err
 func (r *Router) ValidateScannerServeCompatibility(scannerGatewayStrip bool) error {
 	for _, srv := range r.servers {
 		if (len(srv.scannerTokenSecrets) > 0 || srv.stripScannerHeader || srv.pol.ScannerAllowlist.AllowTokenHeader) && !scannerGatewayStrip {
-			return fmt.Errorf("policy %q configures scanner allowlist header %q in extproc serve mode without EXTPROC_SCANNER_GATEWAY_STRIP=true: configure HTTPRoute RequestHeaderModifier.remove: [%q] (or EnvoyExtensionPolicy failOpen: false) so fail-open timeouts never leak the token upstream", srv.pol.Name, ScannerTokenHeader, ScannerTokenHeader)
+			return fmt.Errorf("policy %q configures scanner allowlist header %q in chicane serve mode without EXTPROC_SCANNER_GATEWAY_STRIP=true: configure HTTPRoute RequestHeaderModifier.remove: [%q] (or EnvoyExtensionPolicy failOpen: false) so fail-open timeouts never leak the token upstream", srv.pol.Name, ScannerTokenHeader, ScannerTokenHeader)
 		}
 	}
 	return nil

@@ -1,11 +1,11 @@
-# Chicane Cloudflare Worker 404 Route-Miss Relay
+# Cloudflare Worker for Chicane
 
-Zero-dependency Cloudflare Worker that forwards normal requests straight to your origin and relays **only true origin `404` route misses** (plus any paths you explicitly reserve in `CHICANE_RESERVED_PREFIXES`) to Chicane's HMAC-authenticated `POST /_extproc/relay` listener (`--relay-addr`).
+This Worker sends normal requests straight to your origin. It relays only your origin's real `404`s to Chicane (`POST /_extproc/relay` on `--relay-addr`, signed with HMAC), plus any paths you list in `CHICANE_RESERVED_PREFIXES`. It has no dependencies.
 
-## Quick Start
+## Set it up
 
-1. Run a companion Chicane relay (Fly.io, Cloud Run, Kubernetes via Helm `relay.enabled=true`, or a $5 VPS) with `EXTPROC_RELAY_SECRET` (>= 32 chars).
-2. Configure Worker secrets and deploy:
+1. Run a Chicane relay with an `EXTPROC_RELAY_SECRET` of at least 32 characters. It can run on Fly.io, Cloud Run, a $5 VPS, or Kubernetes (Helm `relay.enabled=true`).
+2. Set the Worker's secrets and deploy it:
    ```bash
    cd deploy/cloudflare
    wrangler secret put CHICANE_RELAY_URL     # https://relay.yourdomain.com/_extproc/relay
@@ -14,10 +14,12 @@ Zero-dependency Cloudflare Worker that forwards normal requests straight to your
    ```
 3. Attach the Worker route to your Cloudflare zone (`yourdomain.com/*`).
 
-## Safety Guarantees
+## What to expect
 
-- Uses Cloudflare's authoritative `CF-Connecting-IP` header (cannot be spoofed by client `X-Forwarded-For`).
-- Real origin routes (200/301/302/401/403/etc.) never invoke the relay unless explicitly listed in `CHICANE_RESERVED_PREFIXES`.
-- Verified search crawlers (`Googlebot`/`Bingbot`/`Applebot`/`DuckDuckBot`) and same-origin human navigations on non-reserved 404s bypass automatically.
-- `800 ms` end-to-end budget (non-blocking `16 KiB` body cap + `64 KiB` UTF-8 envelope fallback) fails open cleanly to your origin's native `404`.
-- Supports binary decoy responses (such as compressed `/.git/objects/` loose objects) via `body_base64`.
+- The visitor's IP comes from Cloudflare's `CF-Connecting-IP` header. A client can't fake it with `X-Forwarded-For`.
+- Responses other than `404` (`200`, `301`, `302`, `401`, `403` and so on) never reach the relay, unless you list the path in `CHICANE_RESERVED_PREFIXES`.
+- Requests whose User-Agent names `Googlebot`, `Bingbot`, `Applebot` or `DuckDuckBot` skip the relay on every path. This is only a name check, so a scanner can claim it too.
+- Same-origin requests that get a `404` also skip the relay, except on reserved paths.
+- The relay has 800 ms to answer. After that, or on any error, visitors get your origin's own response.
+- For a `404`, the relay gets the path without its query string, and no body. For paths in `CHICANE_RESERVED_PREFIXES` it also gets the query and a `POST`, `PUT` or `PATCH` body of up to 16 KiB. The Worker leaves out larger bodies.
+- Binary decoys, such as compressed `/.git/objects/` files, arrive through `body_base64`.
