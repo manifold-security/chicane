@@ -162,9 +162,10 @@
     tr { background: var(--panel); }
     tbody tr { cursor: pointer; }
     tbody tr:hover, tbody tr.selected { background: var(--raised); }
-    td button { padding: 0; font-family: var(--mono); font-size: 13px; color: var(--user); }
+    td button { padding: 0; text-align: left; font-family: var(--mono); font-size: 13px; color: var(--user); }
     td button:hover, td button[aria-pressed="true"] { background: transparent; color: inherit; }
     .flagged td button { color: var(--threat); }
+    td .site { display: block; font-family: var(--sans); white-space: normal; overflow-wrap: anywhere; }
     td button.allow { padding: 4px 10px; border: 1px solid var(--border); font-family: inherit; color: var(--ink); }
 
     .visitor-facts { margin-top: 8px; color: var(--muted); }
@@ -211,6 +212,16 @@
       .workspace { grid-template-columns: minmax(0, 1fr); }
       .event-list { flex: none; max-height: 440px; }
       .wide { order: 1; }
+    }
+
+    /* On a phone, each visitor is a card: ID and button, then type and story. The counts need more room. */
+    @media (max-width: 720px) {
+      thead, td:nth-child(n+4):not(:last-child) { display: none; }
+      table, tbody { display: block; }
+      tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 0; border-bottom: 1px solid var(--border); }
+      td { padding: 4px 8px; }
+      td:last-child:not(:first-child) { grid-area: 1 / 2; }
+      td:nth-child(2), td:nth-child(3) { grid-column: 1 / -1; min-width: 0; }
     }
 
     /* A finished log has nothing to pause and no fake replies, endless pages or reused passwords. */
@@ -844,7 +855,13 @@
           btn.type = "button";
           btn.setAttribute("data-sess-btn", key);
           btn.setAttribute("aria-pressed", String(chosen));
-          btn.textContent = multiPolicy ? x.session + " (" + x.policy + ")" : x.session;
+          btn.textContent = x.session;
+          if (multiPolicy) {
+            const site = document.createElement("span");
+            site.className = "site muted";
+            site.textContent = x.policy;
+            btn.appendChild(site);
+          }
           btn.addEventListener("click", (e) => {
             e.stopPropagation();
             toggle();
