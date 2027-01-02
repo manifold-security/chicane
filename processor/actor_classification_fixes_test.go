@@ -2,7 +2,6 @@ package processor
 
 import (
 	"bufio"
-	"bytes"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -261,7 +260,7 @@ func TestCrossReplicaShadowedSessionOverridesHumanAndPreservesNATCoTenant(t *tes
 		Body:        "K=V\n",
 	}}
 
-	var logBuf bytes.Buffer
+	var logBuf syncBuffer
 	loggerB := slog.New(slog.NewJSONHandler(&logBuf, nil))
 	srvA := NewServer(pol, nil, Options{Mode: ModeShadow, RedisAddr: stub.addr})
 	t.Cleanup(func() { _ = srvA.Close() })

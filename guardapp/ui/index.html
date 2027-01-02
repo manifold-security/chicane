@@ -154,12 +154,18 @@
     table { width: 100%; border-collapse: collapse; }
     th, td { padding: 8px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     th { font-size: 13px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--border); }
-    th:nth-child(-n+2), td:nth-child(-n+2) { text-align: left; }
+    th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+    td:nth-child(2), td:nth-child(3) { white-space: normal; }
+    td:nth-child(3) { min-width: 260px; }
+    /* Keeps the Allow button in view while the table scrolls sideways. */
+    tr > :last-child { position: sticky; right: 0; background: inherit; }
+    tr { background: var(--panel); }
     tbody tr { cursor: pointer; }
     tbody tr:hover, tbody tr.selected { background: var(--raised); }
     td button { padding: 0; font-family: var(--mono); font-size: 13px; color: var(--user); }
     td button:hover, td button[aria-pressed="true"] { background: transparent; color: inherit; }
     .flagged td button { color: var(--threat); }
+    td button.allow { padding: 4px 10px; border: 1px solid var(--border); font-family: inherit; color: var(--ink); }
 
     .visitor-facts { margin-top: 8px; color: var(--muted); }
 
@@ -208,7 +214,7 @@
     }
 
     /* A finished log has nothing to pause and no fake replies, endless pages or reused passwords. */
-    [data-source="log"] :is(#btn-pause, .filter-tab:nth-child(n+4), th:nth-child(n+5), td:nth-child(n+5)) { display: none; }
+    [data-source="log"] :is(#btn-pause, .filter-tab:nth-child(n+4), th:nth-child(n+6), td:nth-child(n+6)) { display: none; }
 
     @media (prefers-reduced-motion: reduce) {
       .moving { display: none; }
@@ -225,6 +231,7 @@
       <strong>Chicane</strong>
       <span><span class="status-dot" id="live-dot" data-state="live"></span><span id="live-label">Live</span></span>
       <span class="muted" id="mode-label"></span>
+      <button type="button" id="btn-watch" hidden></button>
     </div>
     <div class="controls">
       <button type="button" id="btn-pause" aria-pressed="false">Pause</button>
@@ -287,18 +294,21 @@
         <button type="button" id="btn-clear-session" hidden>Show all visitors</button>
       </div>
       <p class="visitor-facts" id="session-detail" hidden></p>
+      <p class="visitor-facts" id="view-only" hidden>View only. To allow a visitor or stop trapping from here, start Chicane with EXTPROC_ADMIN_TOKEN set.</p>
       <div class="table-wrap">
         <table>
           <thead>
             <tr>
               <th>Visitor</th>
               <th>Type</th>
+              <th>What they did</th>
               <th>Reached app</th>
               <th>Decoys</th>
               <th>Reused fakes</th>
               <th>Fake receipts</th>
               <th>Deepest page</th>
               <th>Est. tokens</th>
+              <th aria-label="Allow"></th>
             </tr>
           </thead>
           <tbody id="session-tbody"></tbody>
@@ -378,6 +388,14 @@
           abortInFlight();
         } else {
           fetchSnapshot(false);
+        }
+      });
+
+      el("btn-watch").addEventListener("click", () => {
+        const watching = Boolean(lastSnapshot.watch_only);
+        const question = "Stop trapping?\n\nChicane will keep recording, but every request will reach your app, attacks included.";
+        if (watching || confirm(question)) {
+          act(watching ? "DELETE" : "PUT", "/_extproc/watch-only");
         }
       });
 
@@ -470,6 +488,30 @@
         block: { label: "Blocked", tone: "threat" },
         signal: { label: "Suspicious", tone: "threat" }
       };
+
+      const STEP = {
+        secrets: "looked for passwords",
+        decoy: "asked for a decoy page",
+        endless: "followed endless pages",
+        fake_site: "opened a fake site",
+        replay: "used a fake password",
+        write: "tried to change data",
+        fake_page: "got a fake page",
+        origin_write: "sent data to your app",
+        blocked: "was blocked"
+      };
+
+      // Steps come in the order they first happened: "Looked for passwords, then tried to change data".
+      function storyOf(sess) {
+        const did = (sess.steps || []).map((step) => STEP[step]).filter(Boolean);
+        if (did.length === 0) {
+          return sess.tainted ? "Flagged" : sess.last_seen ? "Hasn't asked for a decoy" : "No recent requests";
+        }
+        const last = did.pop();
+        const line = did.length > 0 ? did.join(", ") + ", then " + last : last;
+        return line[0].toUpperCase() + line.slice(1);
+      }
+
       const outcomeOf = (category) => OUTCOME[category] || OUTCOME.signal;
       const shortId = (id) => isLog() ? id : (id || "anon").slice(0, 6);
       const plural = (n, one, many) => fmtNum(n) + " " + (Number(n) === 1 ? one : many);
@@ -495,6 +537,9 @@
           return ["Waiting for traffic", "Requests show up here as they arrive."];
         }
 
+        if (snap.watch_only) {
+          return ["Watching " + plural(total, "request", "requests"), "Protection is off. Every request reaches your app, attacks included."];
+        }
         if (snap.mode === "observe") {
           return ["Watching " + plural(total, "request", "requests"), "Observe mode only records. Every request still reaches your app."];
         }
@@ -512,7 +557,11 @@
         const [headline, subline] = headlineFor(snap);
         el("headline").textContent = headline;
         el("subline").textContent = subline;
-        el("mode-label").textContent = (snap.mode || "unknown") + " mode · " + ((snap.policies || []).join(", ") || "no policy");
+        el("mode-label").textContent = (snap.watch_only ? "watch only" : (snap.mode || "unknown") + " mode") + " · " + ((snap.policies || []).join(", ") || "no policy");
+        const traps = snap.mode !== "observe" || Boolean(snap.watch_only);
+        el("btn-watch").hidden = !canAct() || !traps;
+        el("btn-watch").textContent = snap.watch_only ? "Turn protection on" : "Watch only";
+        el("view-only").hidden = canAct() || isLog() || !traps;
 
         el("m-flagged").textContent = fmtNum(s.tainted_sessions);
         el("m-flagged-sub").textContent = "of " + fmtNum(s.tracked_sessions);
@@ -569,7 +618,7 @@
         g.appendChild(svgEl("circle", { r: 14, fill: color }));
         g.appendChild(svgEl("circle", { cx: -4.5, cy: -3, r: 2, fill: paper }));
         g.appendChild(svgEl("circle", { cx: 4.5, cy: -3, r: 2, fill: paper }));
-        g.appendChild(svgEl("path", { d: sess.tainted ? "M-6 7Q0 1 6 7" : "M-6 4Q0 10 6 4", fill: "none", stroke: paper, "stroke-width": 2.2, "stroke-linecap": "round" }));
+        g.appendChild(svgEl("path", { d: isHeld(sess) ? "M-6 7Q0 1 6 7" : "M-6 4Q0 10 6 4", fill: "none", stroke: paper, "stroke-width": 2.2, "stroke-linecap": "round" }));
         return g;
       }
 
@@ -621,8 +670,8 @@
 
         const trapped = Number(s.contained_local || 0);
         svg.appendChild(svgEl("rect", { x: boxX, y: trapY, width: boxW, height: height - trapY, rx: 12, fill: p.raised }));
-        const watching = snap.mode === "observe";
-        write(svg, boxX + 20, trapY + 32, watching ? "Would be trapped" : "Trapped by Chicane", { size: 17, weight: 500 });
+        const watching = snap.mode === "observe" || Boolean(snap.watch_only);
+        write(svg, boxX + 20, trapY + 32, snap.watch_only ? "Trapped before, or would be" : watching ? "Would be trapped" : "Trapped by Chicane", { size: 17, weight: 500 });
         if (!watching) {
           write(svg, GRAPH_W - 20, trapY + 33, fmtNum(trapped), { size: 24, weight: 500, anchor: "end" });
         }
@@ -634,16 +683,16 @@
           write(svg, GRAPH_W - 20, row.mid + 5, fmtNum(row.count), { size: 17, weight: 500, anchor: "end", fill: on ? p.ink : p.muted });
         });
 
-        const all = snap.sessions || [];
-        const calm = all.filter((x) => !x.tainted).slice(0, 2);
-        const shown = calm.concat(all.filter((x) => x.tainted).slice(0, MAX_VISITORS - calm.length));
+        const all = (snap.sessions || []).filter((x) => x.last_seen);
+        const calm = all.filter((x) => !isHeld(x)).slice(0, 2);
+        const shown = calm.concat(all.filter(isHeld).slice(0, MAX_VISITORS - calm.length));
         if (shown.length === 0) {
           write(svg, 20, height / 2, "Visitors appear here", { fill: p.muted });
           return;
         }
 
         // The bend: flagged visitors merge, swerve through the kerbs and fan out to the decoys
-        const diverts = trapped > 0;
+        const diverts = trapped > 0 && !watching;
         const lineX = 196, bendX = 300, exitX = 408;
         const trapMid = trapY + headH + rows.length * rowH / 2;
         const inY = trapMid - 52, outY = trapMid + 30;
@@ -668,14 +717,14 @@
         shown.forEach((sess, i) => {
           const y = calm.length > 0 && i < calm.length && shown.length > calm.length ? appMid - (calm.length - 1) * step / 2 + i * step : top + i * step + (calm.length > 0 ? 14 : 0);
           const key = sessKeyOf(sess.policy, sess.session);
-          const color = sess.tainted ? p.threat : p.user;
+          const color = isHeld(sess) ? p.threat : p.user;
           const chosen = selectedSessionKey === key;
           const dim = selectedSessionKey && !chosen ? 0.25 : 1;
           spots[key] = y;
 
           const toApp = "M " + lineX + " " + y + " C " + (lineX + 110) + " " + y + " " + (boxX - 170) + " " + appMid + " " + boxX + " " + appMid;
           const toBend = "M " + lineX + " " + y + " C " + (lineX + 56) + " " + y + " " + (bendX - 56) + " " + inY + " " + bendX + " " + inY;
-          const swerves = sess.tainted && diverts;
+          const swerves = isHeld(sess) && diverts;
           svg.appendChild(svgEl("path", {
             d: swerves ? toBend + " " + bend : toApp, fill: "none", stroke: color,
             "stroke-width": chosen ? 3.5 : 2, "stroke-opacity": 0.7 * dim
@@ -715,6 +764,37 @@
         });
       }
 
+      // An allowed visitor goes to the app, so they are drawn on that road.
+      const isHeld = (sess) => sess.tainted && !sess.allowed_until;
+
+      function statusOf(sess) {
+        if (sess.allowed_until) {
+          return ", allowed for " + plural(Math.ceil((new Date(sess.allowed_until) - Date.now()) / 3600000), "hour", "hours");
+        }
+        return sess.tainted && !isLog() ? ", flagged" : "";
+      }
+
+      // Rows move while you look at them, so the question names the visitor and what they did.
+      function allowButton(sess, key) {
+        const allowed = Boolean(sess.allowed_until);
+        if (!canAct() || (!allowed && (!sess.tainted || (lastSnapshot.mode === "observe" && !lastSnapshot.watch_only)))) {
+          return "";
+        }
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "allow";
+        btn.setAttribute("data-sess-btn", key + "|allow");
+        btn.textContent = allowed ? "Stop allowing" : "Allow";
+        btn.addEventListener("click", (e) => {
+          e.stopPropagation();
+          const question = "Allow visitor " + sess.session + " for 24 hours?\n\n" + storyOf(sess) + ".\n\nTheir requests will reach your app.";
+          if (allowed || confirm(question)) {
+            act(allowed ? "DELETE" : "PUT", "/_extproc/allowed/" + sess.session + "?policy=" + encodeURIComponent(sess.policy));
+          }
+        });
+        return btn;
+      }
+
       function renderSessions(snap) {
         const focusedKey = document.activeElement && document.activeElement.getAttribute
           ? document.activeElement.getAttribute("data-sess-btn")
@@ -743,7 +823,7 @@
 
         if (sessions.length === 0) {
           const td = document.createElement("td");
-          td.colSpan = 8;
+          td.colSpan = 10;
           td.className = "muted";
           td.textContent = "No visitors yet.";
           const tr = document.createElement("tr");
@@ -752,7 +832,7 @@
           return;
         }
 
-        sessions.slice(0, isLog() ? sessions.length : 20).forEach((x) => {
+        sessions.filter((x, i) => i < 20 || isLog() || x.allowed_until).forEach((x) => {
           const key = sessKeyOf(x.policy, x.session);
           const chosen = selectedSessionKey === key;
           const toggle = () => {
@@ -771,27 +851,30 @@
           });
 
           const tr = document.createElement("tr");
-          tr.className = (x.tainted ? "flagged" : "") + (chosen ? " selected" : "");
+          tr.className = (isHeld(x) ? "flagged" : "") + (chosen ? " selected" : "");
           tr.addEventListener("click", toggle);
           [
             btn,
-            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted && !isLog() ? ", flagged" : "") + (x.stage > 0 ? " (S" + x.stage + " " + (x.stage_label || "") + ")" : ""),
+            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + statusOf(x),
+            storyOf(x),
             fmtNum(x.origin_pass),
             fmtNum(x.decoy_hits),
             fmtNum(x.canary_replays),
             fmtNum(x.shadow_writes),
             fmtNum(x.max_depth),
-            fmtNum(x.est_tokens_burned)
+            fmtNum(x.est_tokens_burned),
+            allowButton(x, key)
           ].forEach((cell) => {
             const td = document.createElement("td");
             td.append(cell);
             tr.appendChild(td);
           });
           tbody.appendChild(tr);
-          if (focusedKey === key) {
-            btn.focus({ preventScroll: true });
-          }
         });
+        const focused = [...tbody.querySelectorAll("[data-sess-btn]")].find((b) => b.getAttribute("data-sess-btn") === focusedKey);
+        if (focused) {
+          focused.focus({ preventScroll: true });
+        }
       }
 
       function matchesFilter(ev) {
@@ -881,6 +964,29 @@
         renderEvents(snap);
       }
 
+      function adminToken() {
+        if (memToken) return memToken;
+        try { return sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) { return ""; }
+      }
+
+      const canAct = () => !isLog() && adminToken() !== "";
+
+      async function act(method, path) {
+        let problem = "";
+        try {
+          const resp = await fetch(path, { method, headers: { "Authorization": "Bearer " + adminToken() }, cache: "no-store" });
+          const result = await resp.json();
+          if (!resp.ok) problem = "Nothing changed. " + result.message;
+          else if (result.mirror_dropped > 0) problem = method === "DELETE"
+            ? "Changed on this replica. Valkey did not answer, so the others follow when it does."
+            : "Changed on this replica only, until Valkey answers again. Then repeat the change.";
+        } catch (_) {
+          problem = "Chicane did not answer, so the change may not have been made.";
+        }
+        if (problem) alert(problem);
+        fetchSnapshot(true);
+      }
+
       async function fetchSnapshot(forceOnce) {
         if (paused && !forceOnce) return;
         clearPollTimer();
@@ -895,10 +1001,7 @@
         }, 5000);
 
         const headers = { "Accept": "application/json" };
-        let tok = memToken;
-        if (!tok) {
-          try { tok = sessionStorage.getItem(TOKEN_KEY) || ""; } catch (_) {}
-        }
+        const tok = adminToken();
         if (tok) headers["Authorization"] = "Bearer " + tok;
 
         try {

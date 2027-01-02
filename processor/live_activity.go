@@ -72,6 +72,9 @@ type LiveSessionSummary struct {
 	DecoysHit       []string `json:"decoys_hit,omitempty"`
 	Hosts           []string `json:"hosts,omitempty"`
 	VHostHosts      []string `json:"vhost_hosts,omitempty"`
+
+	Steps        []VisitorStep `json:"steps,omitempty"`
+	AllowedUntil string        `json:"allowed_until,omitempty"` // an operator lets this visitor through
 }
 
 // LiveReplayEdge captures a cross-session canary or watermark correlation link between the
@@ -112,6 +115,7 @@ type LiveActivitySummary struct {
 type LiveActivitySnapshot struct {
 	GeneratedAt string               `json:"generated_at"`
 	Mode        string               `json:"mode"`
+	WatchOnly   bool                 `json:"watch_only,omitempty"` // an operator switched Mode to observe
 	Policies    []string             `json:"policies"`
 	Summary     LiveActivitySummary  `json:"summary"`
 	Sessions    []LiveSessionSummary `json:"sessions"`
@@ -482,6 +486,8 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		rec.summary.Tainted = true
 	}
 
+	rec.summary.AddStep(ev)
+
 	if ev.Category == "replay" && ev.CrossSession && issuerSession != "" && ev.Session != "" && issuerSession != "anon" && ev.Session != "anon" && issuerSession != ev.Session {
 		edgeKey := ev.Policy + "|" + issuerSession + "->" + ev.Session + "|" + ev.RuleID
 		edgeRec, exists := t.replayEdges[edgeKey]
@@ -565,7 +571,8 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 	now := time.Now().UTC()
 	snap := LiveActivitySnapshot{
 		GeneratedAt: now.Format(liveTimestampFormat),
-		Mode:        string(s.mode),
+		Mode:        string(s.currentMode()),
+		WatchOnly:   s.watchingOnly(now),
 		Policies:    []string{s.pol.Name},
 		Sessions:    []LiveSessionSummary{},
 		ReplayEdges: []LiveReplayEdge{},
@@ -584,11 +591,15 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 	}
 	sessions := make([]LiveSessionSummary, 0, len(t.sessions))
 	taintedCount := 0
+	allowed := s.allowedVisitors(now)
 	for _, rec := range t.sessions {
 		sum := rec.summary
 		sum.DecoysHit = slices.Clone(sum.DecoysHit)
 		sum.Hosts = slices.Clone(sum.Hosts)
 		sum.VHostHosts = slices.Clone(sum.VHostHosts)
+		sum.Steps = slices.Clone(sum.Steps)
+		sum.AllowedUntil = allowed[sum.Session]
+		delete(allowed, sum.Session)
 		if sum.Tainted {
 			taintedCount++
 		}
@@ -601,6 +612,13 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 	maxDepth := t.maxDepth
 	t.mu.Unlock()
 
+	tracked := len(sessions)
+	// Keep quiet allowed visitors listed, so an operator can still stop allowing them.
+	for visitor, until := range allowed {
+		sessions = append(sessions, LiveSessionSummary{
+			Session: visitor, Policy: s.pol.Name, ActorClass: string(ActorUnknown), AllowedUntil: until,
+		})
+	}
 	sortLiveSessions(sessions)
 	slices.SortFunc(edges, func(a, b LiveReplayEdge) int {
 		if a.LastSeen != b.LastSeen {
@@ -625,7 +643,7 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 		DecoyVHostHits:           s.stats.DecoyVHostHits.Load() + s.stats.PhantomOriginHits.Load(),
 		BlockedResponses:         s.stats.BlockedResponses.Load(),
 		MaxDepth:                 maxDepth,
-		TrackedSessions:          len(sessions),
+		TrackedSessions:          tracked,
 		TaintedSessions:          taintedCount,
 		LabyrinthTokensBurned:    labyrinthTokens,
 		EstimatedTokensBurned:    totalEstTokens,
@@ -641,6 +659,9 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 
 func sortLiveSessions(sessions []LiveSessionSummary) {
 	slices.SortFunc(sessions, func(a, b LiveSessionSummary) int {
+		if (a.AllowedUntil == "") != (b.AllowedUntil == "") {
+			return cmp.Compare(b.AllowedUntil, a.AllowedUntil)
+		}
 		if a.Tainted != b.Tainted {
 			if a.Tainted {
 				return -1
@@ -665,7 +686,8 @@ func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 	now := time.Now().UTC()
 	out := LiveActivitySnapshot{
 		GeneratedAt: now.Format(liveTimestampFormat),
-		Mode:        string(r.defaultSrv.mode),
+		Mode:        string(r.defaultSrv.currentMode()),
+		WatchOnly:   r.defaultSrv.watchingOnly(now),
 		Policies:    r.PolicyNames(),
 		Summary: LiveActivitySummary{
 			TokenRateUSDPerMillion: defaultTokenUSDPerMillion,

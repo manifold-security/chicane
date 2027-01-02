@@ -328,6 +328,7 @@ The [deployment guides](deployment-guides.md#1-standalone-http-reverse-proxy-chi
 | Chicane exits mentioning `EXTPROC_HASH_SALT` | Set a secret of at least 32 characters |
 | The dashboard asks for a token | Pass `--ui-no-auth` locally, or paste your `EXTPROC_ADMIN_TOKEN` |
 | A flagged visitor's writes still reach the app | The route or method isn't in `protected_writes`, or `session.cookie_name` is wrong |
+| A real user was trapped | They opened a decoy path. [Allow them from the dashboard](deployment-guides.md#stop-trapping-or-allow-a-visitor), then remove that path from the policy |
 | Real users get `422` with `idempotency_key_required` | A protected route is missing `require_form_render: false` |
 | Uploads fail with `413` | Remove that route from `protected_writes` |
 | A rule on `body_fields` never matches | The route isn't in `protected_writes`, or the body isn't JSON or a URL-encoded form |

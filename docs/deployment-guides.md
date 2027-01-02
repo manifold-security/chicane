@@ -23,6 +23,29 @@ Chicane is one Go binary (`chicane`) with three network modes, and a Go package 
 
 `block` treats a planted token as evidence only: it logs the replay and refuses nothing for it. A `decoy_vhost` host has no backend, so in `block` it answers `403`.
 
+### Stop trapping, or allow a visitor
+
+With `EXTPROC_ADMIN_TOKEN` set, the dashboard has two buttons. Both handle requests as `observe` does: Chicane records them and they reach your app.
+
+| Button | Applies to | Ends |
+| --- | --- | --- |
+| Watch only | Every visitor, attackers included | When you press "Turn protection on" |
+| Allow | One flagged visitor | After 24 hours, or when you press "Stop allowing" |
+
+```bash
+AUTH="Authorization: Bearer $EXTPROC_ADMIN_TOKEN"
+curl -X PUT -H "$AUTH" http://127.0.0.1:9090/_extproc/watch-only
+curl -X PUT -H "$AUTH" "http://127.0.0.1:9090/_extproc/allowed/1443a96af52d?policy=my-app"
+```
+
+Send `DELETE` to the same address to undo either one.
+
+- With `REDIS_ADDR` set, other replicas follow within a few seconds and the change survives a restart. They need the same `EXTPROC_HASH_SALT` to recognise an allowed visitor. Without `REDIS_ADDR`, the change applies to one replica until that replica restarts.
+- If Valkey is down when you press "Watch only" or "Allow", the change applies to one replica and ends when Valkey is back. Chicane tells you to repeat it, so that an old change can never switch protection off again later.
+- Neither button changes a `decoy_vhost` host, because it has no app behind it.
+- A visitor without your session cookie is recognised by address and `User-Agent`. Allowing them also allows anyone who shares both. Through the [Vercel relay](deploy-vercel.md), every visitor is recognised by address alone.
+- Allowing a visitor does not take back an address you already [exported to a WAF or SIEM](configuration-and-integrations.md#attacker-intel-_extprocintel-chicane-export-intel).
+
 ### Check your logs first (`chicane check-log`)
 
 `check-log` runs the requests in an access log through Chicane's rules on your machine. It prints the visitors who asked for a decoy and what they did next, then opens the same report in the dashboard on `127.0.0.1:9090/ui`.

@@ -4,6 +4,7 @@ import (
 	"log/slog"
 	"net/http"
 	"regexp"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -125,10 +126,108 @@ func TestLiveActivitySnapshotTracksOriginDecoysReplaysLabyrinthAndShadow(t *test
 	assert.NotEqual(t, snap.ReplayEdges[0].FromSession, snap.ReplayEdges[0].ToSession)
 	assert.Equal(t, "dotenv-canary", snap.ReplayEdges[0].DecoyID)
 
+	// Each visitor's steps are listed once, in the order they first happened.
+	stepsByRequests := map[int64][]VisitorStep{}
+	for _, sess := range snap.Sessions {
+		stepsByRequests[sess.Requests] = append(stepsByRequests[sess.Requests], sess.Steps...)
+	}
+	assert.Equal(t, []VisitorStep{StepSecrets, StepEndless, StepWrite}, stepsByRequests[3], "attacker A")
+	assert.Empty(t, findUnflagged(t, snap).Steps, "human visitor")
+
 	// Verify zero-PII path canonicalization: arbitrary user email path must never appear in events.
 	for _, ev := range snap.Events {
 		assert.NotContains(t, ev.Path, "alice@secret.example", "raw unmatched path leaked into live event")
 		assert.LessOrEqual(t, len(ev.Session), liveSessionHashLen)
+	}
+}
+
+func findUnflagged(t *testing.T, snap LiveActivitySnapshot) LiveSessionSummary {
+	t.Helper()
+	i := slices.IndexFunc(snap.Sessions, func(s LiveSessionSummary) bool { return !s.Tainted })
+	require.GreaterOrEqual(t, i, 0)
+	return snap.Sessions[i]
+}
+
+func TestAddStep(t *testing.T) {
+	tests := []struct {
+		name   string
+		events []LiveActivityEvent
+		want   []VisitorStep
+	}{
+		{
+			name: "only flagged visitors get a write step",
+			events: []LiveActivityEvent{
+				{Category: "origin_pass", Method: http.MethodPost, Path: "/contact"},
+			},
+		},
+		{
+			name: "write that reached the app after a decoy",
+			events: []LiveActivityEvent{
+				{Category: "decoy", Method: http.MethodGet, Path: "/.git/config"},
+				{Category: "origin_pass", Method: http.MethodGet, Path: "/"},
+				{Category: "origin_pass", Method: http.MethodPost, Path: "/contact"},
+			},
+			want: []VisitorStep{StepSecrets, StepOriginWrite},
+		},
+		{
+			name: "repeats are listed once",
+			events: []LiveActivityEvent{
+				{Category: "decoy", Path: "/openapi.json"},
+				{Category: "decoy", Path: "/.env"},
+				{Category: "decoy", Path: "/swagger.json"},
+			},
+			want: []VisitorStep{StepDecoy, StepSecrets},
+		},
+		{
+			name: "a padded body is a write, not a reused password",
+			events: []LiveActivityEvent{
+				{Category: "replay", Action: "watermark_alias_padding_flood", Method: http.MethodPost, Path: "/contact"},
+			},
+			want: []VisitorStep{StepWrite},
+		},
+		{
+			name: "a copied body that reached the app is one write",
+			events: []LiveActivityEvent{
+				{Category: "decoy", Method: http.MethodGet, Path: "/.env"},
+				{Category: "replay", Action: "watermark_collision", Mode: "observe", Method: http.MethodPost, Path: "/contact"},
+				{Category: "origin_pass", Mode: "observe", Method: http.MethodPost, Path: "/contact"},
+			},
+			want: []VisitorStep{StepSecrets, StepOriginWrite},
+		},
+		{
+			name: "observed labyrinth served no page",
+			events: []LiveActivityEvent{
+				{Category: "labyrinth", Action: "labyrinth_observed", Path: "/api/v2/internal/export"},
+			},
+			want: []VisitorStep{StepDecoy},
+		},
+		{
+			name: "reused password, then a fake page",
+			events: []LiveActivityEvent{
+				{Category: "replay", Action: "canary_token_replay", Method: http.MethodGet, Path: "/contact"},
+				{Category: "shadow", Action: "shadow_get_readback", Method: http.MethodGet, Path: "/contact"},
+			},
+			want: []VisitorStep{StepReplay, StepFakePage},
+		},
+		{
+			name: "fake site, then blocked",
+			events: []LiveActivityEvent{
+				{Category: "vhost", Path: "/login"},
+				{Category: "signal", Path: "/login"},
+				{Category: "block", Path: "/login"},
+			},
+			want: []VisitorStep{StepFakeSite, StepBlocked},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var sess LiveSessionSummary
+			for _, ev := range tt.events {
+				sess.AddStep(ev)
+				sess.Tainted = sess.Tainted || ev.Category != "origin_pass"
+			}
+			assert.Equal(t, tt.want, sess.Steps)
+		})
 	}
 }
 

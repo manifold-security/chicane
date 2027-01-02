@@ -446,6 +446,7 @@ type Options struct {
 	IntelWebhookSecret          string               // HMAC-SHA256 secret signing X-Chicane-Signature on intel webhook deliveries (required when IntelWebhookURL is set)
 	IPClassifiers               []IPClassifier       // optional hot-path read-only IP intelligence classifiers evaluated in registration order
 	sharedIntelWebhook          *intelWebhookPusher  // internal router-shared webhook pusher
+	sharedOverrides             *observeOverrides    // the first policy's, so that one change covers all of them
 	routerOwnedIPClassifiers    bool                 // true when Router owns closing any io.Closer IPClassifiers
 }
 
@@ -572,6 +573,7 @@ type Server struct {
 	asyncStage             *AsyncDecisionStage
 	decisions              *DecisionStore
 	routeShields           *RouteShieldStore
+	overrides              *observeOverrides
 
 	// O(1) bounded LRU+TTL state tables backed by hashicorp/golang-lru/v2/simplelru (zero background goroutines).
 	shards                   *[numSessionShards]sessionShard
@@ -939,6 +941,11 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		shieldPrefix = "p:" + pol.Name + ":"
 	}
 	s.routeShields = newRouteShieldStore(s.redis, shieldPrefix, pol.Name)
+	s.overrides = cfg.sharedOverrides
+	if s.overrides == nil {
+		s.overrides = newObserveOverrides(s.redis, shieldPrefix)
+		s.overrides.start()
+	}
 	s.hmacPool = sync.Pool{
 		New: func() any { return hmac.New(sha256.New, s.hashSaltBytes) },
 	}
@@ -1203,6 +1210,7 @@ func (s *Server) Close() error {
 	if s.attackerIntel != nil {
 		s.attackerIntel.Close()
 	}
+	s.overrides.Close()
 	var closeErr error
 	if !s.routerOwnedIPClassifiers {
 		if s.metrics != nil && s.metrics.registry != nil {
@@ -2179,7 +2187,7 @@ func extractSafeCredentialPrefix(secret string) string {
 // ActionPhantom decision for the caller's session or configured credential so static-asset fast
 // paths do not leak traffic from phantom-quarantined callers to the real origin.
 func (s *Server) hasActivePhantomDecision(rc *RequestContext) bool {
-	if s == nil || rc == nil || s.decisions == nil || !s.mode.keepsFromOrigin() {
+	if s == nil || rc == nil || s.decisions == nil || !rc.Mode.keepsFromOrigin() {
 		return false
 	}
 	if rc.CredentialHeaderAmbiguous {
@@ -2458,7 +2466,7 @@ func (s *Server) StatsSnapshot() map[string]any {
 	s.mu.RUnlock()
 	return map[string]any{
 		"policy":                       s.pol.Name,
-		"mode":                         string(s.mode),
+		"mode":                         string(s.currentMode()),
 		"evaluator_mode":               string(s.evaluatorMode),
 		"redis_enabled":                s.redis.Enabled(),
 		"tracked_sessions":             s.trackedSessionCount(),

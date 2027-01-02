@@ -633,11 +633,11 @@ func (s *Server) applyJA4CampaignDecision(rc *RequestContext, ja4Hash string, re
 		return
 	}
 	action := res.action
-	if s.mode == ModeObserve {
-		action = ActionObserve
-	}
 	s.incJA4CampaignEscalation()
 	if rc != nil {
+		if rc.Mode == ModeObserve {
+			action = ActionObserve
+		}
 		s.logTelemetry(
 			rc,
 			"ja4_campaign_escalated",
