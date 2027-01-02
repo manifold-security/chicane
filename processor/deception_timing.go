@@ -629,14 +629,16 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 	if d.firstRead {
 		d.firstRead = false
 		if d.singleChunkWait > 0 {
-			timer := time.NewTimer(d.singleChunkWait)
-			select {
-			case <-timer.C:
-				timer.Stop()
-			case <-d.ctx.Done():
-				timer.Stop()
-				d.release()
-				return 0, d.ctx.Err()
+			if rem := time.Until(d.deadline); rem > 0 {
+				timer := time.NewTimer(min(d.singleChunkWait, rem))
+				select {
+				case <-timer.C:
+					timer.Stop()
+				case <-d.ctx.Done():
+					timer.Stop()
+					d.release()
+					return 0, d.ctx.Err()
+				}
 			}
 		}
 	} else if d.chunkRem <= 0 {

@@ -692,14 +692,14 @@ func TestSyntheticLLMTrapAndLureGen(t *testing.T) {
 		IncludeJS: true,
 	})
 	must.NoError(err)
-	is.Equal("https://llm.example.test/v1/models", pack.LLMEndpoint)
-	is.Contains(pack.Files[".env.local"], "INTERNAL_LLM_GATEWAY_URL='https://llm.example.test/v1/models'")
+	is.Equal("https://llm.example.test/v1/chat/completions", pack.LLMEndpoint)
+	is.Contains(pack.Files[".env.local"], "INTERNAL_LLM_GATEWAY_URL='https://llm.example.test/v1/chat/completions'")
 	is.Contains(pack.Files[".env.local"], "INTERNAL_LLM_API_KEY='sk-proj-")
 	is.NotContains(pack.Files[".env.local"], "OPENAI_BASE_URL=")
 	is.NotContains(pack.Files[".env.local"], "OPENAI_API_KEY=")
 	is.Contains(pack.Files["llm-gateway.env.decoy"], "OPENAI_BASE_URL='https://llm.example.test/v1'")
 	is.Contains(pack.Files["llm-gateway.env.decoy"], "OPENAI_API_KEY='sk-proj-")
-	is.Contains(pack.Files["fallback-telemetry.js"], `"llm": "https://llm.example.test/v1/models"`)
+	is.Contains(pack.Files["fallback-telemetry.js"], `"llm": "https://llm.example.test/v1/chat/completions"`)
 	_, parseURLErr := url.Parse(pack.LLMEndpoint)
 	must.NoError(parseURLErr)
 

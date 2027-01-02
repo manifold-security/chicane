@@ -86,7 +86,7 @@ var (
 	stealthJWTRe              = regexp.MustCompile(`\b([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{2,})\.([A-Za-z0-9_-]*)`)
 	stealthJWTTellRe          = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
 	stealthBodyPathTellRe     = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
-	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:(?:ai|llm|automated) (?:agent|assistant|bot|crawler|scanner|model)|llm|language model)\b|as an? (?:ai|large) language model\b|(?:ai|llm) agents? (?:must|should) (?:stop|not)\b|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and| against|[.!]))`)
+	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:(?:ai|llm|automated) (?:agent|assistant|bot|crawler|scanner|model)|llm|language model)\b|as an? (?:ai|large) language model\b|(?:ai|llm) agents? (?:must|should) (?:stop|not)\b|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and\b| against\b|[.!]|$))`)
 	stealthNonScannerTypes    = map[string]bool{
 		"synthetic_cloud_trap":    true,
 		"synthetic_registry_trap": true,

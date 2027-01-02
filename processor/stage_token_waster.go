@@ -602,6 +602,9 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	effectiveDepth := rawDepth
 	if !isLeaf {
 		effectiveDepth = rawDepth + (queryPage - 1)
+		if queryFile != "" {
+			effectiveDepth++
+		}
 	}
 	depth := min(effectiveDepth, maxAutoindexDepth)
 	s.recordLabyrinthIntel(rc, prof.decoyID, depth, enforceRecon)

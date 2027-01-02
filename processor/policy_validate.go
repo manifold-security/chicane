@@ -1063,8 +1063,16 @@ func (p *PolicySubset) Validate() error {
 		if d.Labyrinth != nil && (d.Labyrinth.MaxPathDepth < 0 || d.Labyrinth.MaxPathDepth > maxAutoindexDepth) {
 			return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth (%d) must be between 0 and %d", i, d.ID, d.Labyrinth.MaxPathDepth, maxAutoindexDepth)
 		}
-		if d.Labyrinth != nil && d.Labyrinth.MaxPathDepth > 0 && d.Labyrinth.Format != labyrinthFormatHTMLAutoindex {
-			return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth is only valid when labyrinth.format is %q", i, d.ID, labyrinthFormatHTMLAutoindex)
+		if d.Labyrinth != nil && d.Labyrinth.MaxPathDepth > 0 {
+			if d.Labyrinth.Format != labyrinthFormatHTMLAutoindex {
+				return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth is only valid when labyrinth.format is %q", i, d.ID, labyrinthFormatHTMLAutoindex)
+			}
+			for j, dp := range d.Paths {
+				norm, _ := normalizePath(dp)
+				if segs := len(splitPathSegments(strings.TrimRight(norm, "/"))); segs > d.Labyrinth.MaxPathDepth {
+					return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth (%d) must be >= root paths[%d] segment count (%d)", i, d.ID, d.Labyrinth.MaxPathDepth, j, segs)
+				}
+			}
 		}
 		if d.ChildIDReadback != nil {
 			if d.Type != "stateful_shadow_crud" {

@@ -1245,7 +1245,15 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 				decoyPrefix = strings.TrimSpace(d.SyntheticLLM.TokenPrefix)
 			}
 			if llmPath == "" && len(d.Paths) > 0 {
-				llmPath = d.Paths[0]
+				// Prefer a POST-capable inference path over a models-discovery path when available.
+				picked := d.Paths[0]
+				for _, p := range d.Paths {
+					if norm, _ := normalizePath(p); !isLLMModelsPath(norm) {
+						picked = p
+						break
+					}
+				}
+				llmPath = picked
 				llmTokenPrefix = decoyPrefix
 			}
 			prov := llmProviderOpenAI
@@ -1256,11 +1264,6 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 				for _, p := range d.Paths {
 					norm, _ := normalizePath(p)
 					if base, ok := strings.CutSuffix(norm, "/chat/completions"); ok && strings.HasSuffix(base, "/v1") {
-						llmOpenAIBase = base
-						llmOpenAITokenPrefix = decoyPrefix
-						break
-					}
-					if base, ok := strings.CutSuffix(norm, "/completions"); ok && strings.HasSuffix(base, "/v1") {
 						llmOpenAIBase = base
 						llmOpenAITokenPrefix = decoyPrefix
 						break

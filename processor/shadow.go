@@ -836,9 +836,30 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 
 	accountScope := shadowAccountScope(headers, cfg.requiredHeaders)
 
-	// Handle bodyless child DELETE immediately after auth/cookie checks so collection-level
-	// allowed_content_types and required_fields validation never reject a valid DELETE /items/<id>.
+	// Handle child DELETE after auth/cookie checks so collection-level required_fields never reject
+	// DELETE /items/<id>, while still enforcing allowed_content_types when a request carries a body.
 	if childID != "" && cfg.childIDReadback && method == http.MethodDelete {
+		if len(rawBody) > 0 && hasCfg && len(cfg.allowedContentTypes) > 0 {
+			mt := "application/json"
+			if !isShadowHeaderStripped(connHeaders, "content-type") {
+				if isShadowHeaderDuplicate(dupHeaders, "content-type") {
+					if dbgHdrs != nil {
+						dbgHdrs["x-defense-action"] = "shadow_duplicate_header"
+					}
+					return s.immediateResponse(typev3.StatusCode_BadRequest, "application/json; charset=utf-8", shadowDuplicateHeaderBody("content-type"), nil, dbgHdrs)
+				}
+				if rawCT := shadowHeaderValue(headers, "content-type"); rawCT != "" {
+					mediaType, _, _ := strings.Cut(rawCT, ";")
+					mt = strings.ToLower(strings.Trim(mediaType, " \t"))
+				}
+			}
+			if _, allowed := cfg.allowedContentTypes[mt]; !allowed {
+				if dbgHdrs != nil {
+					dbgHdrs["x-defense-action"] = "shadow_unsupported_media_type"
+				}
+				return s.immediateResponse(typev3.StatusCode_UnsupportedMediaType, "application/json; charset=utf-8", staticShadowUnsupportedMedia, nil, dbgHdrs)
+			}
+		}
 		childKey := s.shadowChildStateKey(sessionHash, accountScope, parentPath, childID, cfg)
 		delIdemKey := headerIdemKey
 		if (hasCfg && cfg.headersOnly) || (sessionHash == "" && accountScope == "") {

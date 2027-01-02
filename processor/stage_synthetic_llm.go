@@ -235,7 +235,7 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 
 	reqMeta, valid := parseLLMInferenceRequest(rc.RawBody)
-	if !valid {
+	if !valid || (!reqMeta.hasPrompt && reqMeta.messageCount == 0) {
 		rc.SyntheticLLMHandled = true
 		rc.DeceptionResponse = true
 		s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", "synthetic_llm_discovery", nil)
@@ -641,7 +641,7 @@ func (s *SyntheticLLMTrapStage) recordTrapHit(rc *RequestContext, llm syntheticL
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
 	enforceRecon := !crossOrigin && !ambiguousBrowser && !llm.observeOnly
-	if enforceRecon {
+	if enforceRecon && rc.Mode != ModeObserve {
 		if rc.Telemetry != nil {
 			sh := rc.Shard
 			if sh == nil {
@@ -845,10 +845,15 @@ func extractLLMAuthToken(rc *RequestContext) string {
 		return ""
 	}
 	if auth := strings.TrimSpace(rc.Headers["authorization"]); auth != "" {
-		if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
-			return strings.TrimSpace(auth[7:])
+		if strings.EqualFold(auth, "bearer") {
+			// Bare scheme without credential is not a valid token; fall through to x-api-key.
+		} else if len(auth) > 7 && strings.EqualFold(auth[:7], "bearer ") {
+			if tok := strings.TrimSpace(auth[7:]); tok != "" {
+				return tok
+			}
+		} else {
+			return auth
 		}
-		return auth
 	}
 	if key := strings.TrimSpace(rc.Headers["x-api-key"]); key != "" {
 		return key

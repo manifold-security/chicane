@@ -123,9 +123,6 @@ func (m *originHeaderMirror) mirrorForHost(hostKey string, create bool) *hostOri
 	}
 	m.mu.RLock()
 	hm := m.hosts[hostKey]
-	if hm == nil && !create {
-		hm = m.hosts["_default"]
-	}
 	m.mu.RUnlock()
 	if hm != nil || !create {
 		return hm
@@ -136,12 +133,7 @@ func (m *originHeaderMirror) mirrorForHost(hostKey string, create bool) *hostOri
 		return hm
 	}
 	if len(m.hosts) >= originMirrorMaxHosts {
-		if def := m.hosts["_default"]; def != nil {
-			return def
-		}
-		def := newHostOriginHeaderMirror()
-		m.hosts["_default"] = def
-		return def
+		return nil
 	}
 	hm = newHostOriginHeaderMirror()
 	m.hosts[hostKey] = hm
@@ -483,7 +475,8 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 			etagVal = immediateHeaderValue(imm.Headers.SetHeaders, "etag")
 		}
 		if !hasImmediateHeader(imm.Headers.SetHeaders, "last-modified") {
-			tag := s.hmacTag("file_mtime", s.pol.Name+"|"+rc.Path)
+			sum := sha256.Sum256([]byte("file_mtime|" + s.pol.Name + "|" + rc.Path))
+			tag := hex.EncodeToString(sum[:8])
 			daysBack := 2 + (parseHex16(tag[0:4]) % 28)
 			hour := parseHex16(tag[4:8]) % 24
 			minute := parseHex16(tag[8:12]) % 60
@@ -507,6 +500,10 @@ func isValidMirroredHeaderValue(lowerKey, v string) bool {
 	maxLen := maxDeceptionHeaderValueLen
 	if lowerKey == "content-security-policy" {
 		maxLen = maxMirroredCSPValueLen
+		// Never mirror CSP policies carrying per-response cryptographic nonces.
+		if strings.Contains(strings.ToLower(v), "'nonce-") {
+			return false
+		}
 	}
 	if v == "" || len(v) > maxLen || strings.TrimSpace(v) != v {
 		return false
@@ -546,15 +543,28 @@ func removeImmediateHeader(hdrs []*corev3.HeaderValueOption, lowerKey string) []
 }
 
 func matchesIfNoneMatch(headerVal, etag string) bool {
+	trimmed := strings.TrimSpace(headerVal)
+	if trimmed == "*" {
+		return true
+	}
 	normTarget := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
-	for part := range strings.SplitSeq(headerVal, ",") {
-		cand := strings.TrimSpace(part)
-		if cand == "*" {
+	inQuote := false
+	start := 0
+	for i := 0; i <= len(trimmed); i++ {
+		if i < len(trimmed) {
+			if trimmed[i] == '"' {
+				inQuote = !inQuote
+				continue
+			}
+			if trimmed[i] != ',' || inQuote {
+				continue
+			}
+		}
+		cand := strings.TrimSpace(trimmed[start:i])
+		if cand != "" && strings.TrimPrefix(cand, "W/") == normTarget {
 			return true
 		}
-		if strings.TrimPrefix(cand, "W/") == normTarget {
-			return true
-		}
+		start = i + 1
 	}
 	return false
 }
