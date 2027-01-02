@@ -754,12 +754,12 @@ func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool
 	return s.evalFirstMatchRules(rc, s.rules, nil, s.usesDecodedQuery, reserve)
 }
 
-func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64) (compiledCELRule, bool) {
+func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...map[string]any) (compiledCELRule, bool) {
 	if s == nil || len(rules) == 0 || rc == nil {
 		return compiledCELRule{}, false
 	}
 	current := rc.Actor.Class
-	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery, reserveForBody)
+	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery, reserveForBody, otherBodies...)
 	baseIdx, best := matches[0], s.strictest(rules, matches, current)
 
 	if best == len(rules) {
@@ -774,7 +774,7 @@ func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledC
 // matchReadings returns the index of the first rule that matches each reading of the request,
 // the adapters' reading first. len(rules) stands for no match, also for a reading the budget
 // does not reach: a lenient verdict that could not be confirmed on every reading does not stand.
-func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64) []int {
+func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...map[string]any) []int {
 	vars := s.buildVarsWithBody(rc, bodyFields, decodeQuery)
 	headerReadings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
 	readings := headerReadings
@@ -785,6 +785,16 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 			alt := maps.Clone(hr)
 			alt[celVarBodyFields] = lastBody
 			readings = append(readings, alt)
+		}
+	}
+	// Other bodies are read with the adapters' headers only, to spare the shared budget.
+	for _, other := range otherBodies {
+		for _, body := range []map[string]any{other, repeatedBodyFieldsLast(other)} {
+			if body != nil {
+				alt := maps.Clone(vars)
+				alt[celVarBodyFields] = body
+				readings = append(readings, alt)
+			}
 		}
 	}
 	current, noMatch := rc.Actor.Class, len(rules)
@@ -1132,6 +1142,8 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	var bodyFields map[string]any
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyFields = rc.BodyMap
+	} else if !rc.BodyParsed {
+		bodyFields = rc.bodyReadings.primary
 	}
 	// Evaluate body_fields rules unconditionally; only re-evaluate dual-phase body-signal rules
 	// when the buffered body actually changed synthetic_form_email / synthetic_form_email_count.
@@ -1150,8 +1162,12 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if len(candidates) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
-	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0)
+	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0, rc.bodyReadings.others...)
 	if !matched || r.spec.ID == rc.MatchedCELRuleID {
+		return Decision{Kind: DecisionContinue}
+	}
+	// A body only a tolerant parser accepts cannot vouch for its sender.
+	if rc.bodyReadings.primary != nil && r.vouches(rc.Actor.Class) {
 		return Decision{Kind: DecisionContinue}
 	}
 	return s.applyMatch(rc, r, true)

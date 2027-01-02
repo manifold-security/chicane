@@ -434,6 +434,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.BodyDuplicateKey = false
 	rc.BodyTooDeep = false
 	rc.BodyMalformedForm = false
+	rc.bodyReadings = bodyReadings{}
 	rc.UploadFilenames = nil
 	rc.UploadSuspicious = false
 	rc.UploadObserveOnly = false
@@ -462,6 +463,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		rc.BodyDuplicateKey = parsed.duplicateKey
 		rc.BodyTooDeep = parsed.tooDeep
 		rc.BodyMalformedForm = parsed.malformedForm
+		if rc.IsProtected && (rc.GraphQLMutationsOnly || s.celStage != nil && len(s.celStage.bodyRules) > 0) {
+			rc.bodyReadings = otherBodyReadings(rc.Headers["content-type"], rc.RepeatedHeaderLines["content-type"], rc.RawBody, parsed)
+		}
 		if up := inspectMultipartUpload(rc.Headers["content-type"], rc.RawBody); len(up.filenames) > 0 || up.suspicious {
 			rc.UploadFilenames = up.filenames
 			rc.UploadSuspicious = up.suspicious
@@ -547,7 +551,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	// classified as a read-only GraphQL query/subscription; unparseable, >256-key, or oversized bodies
 	// fail closed and remain protected.
 	if rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed {
-		if classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly {
+		if classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly && rc.bodyReadings.allReadOnly() {
 			// Resolve deferred KYA verification first, enforce any KYA-deferred ModeBlock phantom
 			// decision if verification did not grant bypass, then run canary-token replay (covers
 			// both KYA-deferred headers/query and GraphQL variable body replays).
