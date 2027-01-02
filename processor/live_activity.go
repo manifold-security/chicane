@@ -47,7 +47,7 @@ type LiveActivityEvent struct {
 	OriginProtected bool   `json:"origin_protected,omitempty"`
 	Stage           int    `json:"stage"`
 	StageLabel      string `json:"stage_label,omitempty"`
-	Repeat          bool   `json:"repeat,omitempty"` // an earlier event already covers this request
+	RepeatOf        uint64 `json:"repeat_of,omitempty"` // Seq of the event before this one in the same request
 
 	tier liveTier
 }
@@ -104,6 +104,7 @@ type LiveReplayEdge struct {
 	OriginPath  string `json:"origin_path,omitempty"`
 	Count       int64  `json:"count"`
 	LastSeen    string `json:"last_seen"`
+	Trapped     bool   `json:"trapped,omitempty"` // false while every replay was only recorded
 }
 
 // LiveActivitySummary contains high-level counters displayed in the Live UI telemetry bar.
@@ -201,7 +202,9 @@ func newLiveActivityTracker() *liveActivityTracker {
 // liveTally is what the dashboard has counted for one request so far. Observe mode gives
 // GET /.env two events, a decoy hit and an origin pass, and it is still one request.
 type liveTally struct {
-	events        int
+	lastSeq       uint64             // the request's latest event
+	countedIn     *liveSessionRecord // the visitor record that counted the request
+	link          *liveReplayRecord  // the pair of visitors its replay linked
 	decoyHits     int64
 	canaryReplays int64
 	reachedApp    bool
@@ -375,17 +378,21 @@ func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 		Category:   "origin_pass",
 		Action:     "origin_pass",
 		ActorClass: cmp.Or(string(rc.Actor.Class), string(ActorUnknown)),
-		Repeat:     rc.live.events > 0,
 	}
-	rc.live.events++
-	s.liveActivity.record(ev, now, "", "")
+	s.liveActivity.record(ev, now, &rc.live, "", "")
 }
 
-func (s *Server) recordLiveContainedLocal() {
+func (s *Server) recordLiveContainedLocal(rc *RequestContext) {
 	if s == nil || s.liveActivity == nil {
 		return
 	}
 	s.liveActivity.containedLocalTotal.Add(1)
+	if rc == nil || rc.live.link == nil {
+		return
+	}
+	s.liveActivity.mu.Lock()
+	defer s.liveActivity.mu.Unlock()
+	rc.live.link.edge.Trapped = true
 }
 
 func (s *Server) recordLiveMutationPrevented() {
@@ -460,16 +467,14 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 		SourceSession:   issuerSession,
 		CrossSession:    crossSession,
 		OriginProtected: rc.ShadowRouted || rc.DeceptionResponse || rc.BlockRouted || rc.PhantomRouted || (rc.Mode != ModeObserve && (category == "decoy" || category == "labyrinth" || category == "shadow" || category == "vhost" || category == "block")),
-		Repeat:          rc.live.events > 0,
 	}
-	rc.live.events++
 	if category == "signal" {
 		ev.tier = liveTierForSignal(action, extra)
 	}
-	s.liveActivity.record(ev, now, issuerSession, originPath)
+	s.liveActivity.record(ev, now, &rc.live, issuerSession, originPath)
 }
 
-func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuerSession, originPath string) {
+func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, live *liveTally, issuerSession, originPath string) {
 	evStage := killChainStageForLiveEvent(ev)
 	ev.Stage = evStage
 	ev.StageLabel = killChainStageLabel(evStage)
@@ -483,6 +488,7 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 
 	// Assign Seq under the lock so it matches insertion order across tiers.
 	ev.Seq = t.seq.Add(1)
+	ev.RepeatOf, live.lastSeq = live.lastSeq, ev.Seq
 	t.events[ev.tier].add(ev)
 	if ev.Depth > t.maxDepth {
 		t.maxDepth = ev.Depth
@@ -500,7 +506,9 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		rec.summary.LastPath = ev.Path
 	}
 	rec.summary.ActorClass = preferStrongerActorClass(rec.summary.ActorClass, ev.ActorClass)
-	if !ev.Repeat || rec.summary.Requests == 0 { // zero when the record was evicted in between
+	// A record evicted in between is replaced by a new one, which has not counted this request.
+	if live.countedIn != rec {
+		live.countedIn = rec
 		rec.summary.Requests++
 	}
 	if ev.EstTokens > 0 {
@@ -575,6 +583,7 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 			t.replayEdges[edgeKey] = edgeRec
 		}
 		edgeRec.edge.Count++
+		live.link = edgeRec
 		if !now.Before(edgeRec.lastSeen) {
 			edgeRec.edge.LastSeen = ev.Timestamp
 			edgeRec.lastSeen = now

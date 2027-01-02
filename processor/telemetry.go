@@ -365,7 +365,7 @@ func (s *Server) recordRequestDisposition(rc *RequestContext, immediate bool) {
 		s.recordLiveOriginPass(rc)
 		return
 	}
-	s.recordLiveContainedLocal()
+	s.recordLiveContainedLocal(rc)
 	switch {
 	case rc.BlockRouted:
 		s.metrics.incDisposition("contained_block")

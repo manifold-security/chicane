@@ -422,7 +422,7 @@ func TestLiveActivityFlaggedStorageIsBounded(t *testing.T) {
 			Category:  category,
 			Action:    category,
 			tier:      liveTierSuspicious,
-		}, at, "", "")
+		}, at, &liveTally{}, "", "")
 	}
 	total := maxLiveEvents + 50
 	for i := range total {

@@ -353,13 +353,17 @@ func TestPassedOnRequestsCountOnce(t *testing.T) {
 	assert.EqualValues(t, 1, snap.Summary.CanaryReplays)
 	assert.EqualValues(t, 1, snap.Summary.CanaryReplaysPassed)
 
+	bySeq := map[uint64]LiveActivityEvent{}
+	for _, ev := range snap.Events {
+		bySeq[ev.Seq] = ev
+	}
 	repeats := []string{}
 	for _, ev := range snap.Events {
-		if ev.Repeat {
-			repeats = append(repeats, ev.Category+" "+ev.Path)
+		if ev.RepeatOf != 0 {
+			repeats = append(repeats, bySeq[ev.RepeatOf].Category+" then "+ev.Category+" "+ev.Path)
 		}
 	}
-	assert.Equal(t, []string{"origin_pass /*", "origin_pass /.env"}, repeats)
+	assert.Equal(t, []string{"replay then origin_pass /*", "decoy then origin_pass /.env"}, repeats)
 }
 
 func TestObserveModeCountsRequestsOnce(t *testing.T) {
@@ -404,4 +408,45 @@ func TestReplayFoundAfterThePassCounts(t *testing.T) {
 	summary := srv.LiveActivitySnapshot().Summary
 	assert.EqualValues(t, 1, summary.CanaryReplays)
 	assert.EqualValues(t, 1, summary.CanaryReplaysPassed)
+}
+
+// Request A is still open when its visitor's record is evicted, and request B starts a new record.
+// When A reaches the app, the new record must count it too.
+func TestEvictedVisitorCountsBoth(t *testing.T) {
+	srv := newLiveRetentionServer(t)
+	a, b := liveTestContext("visitor"), liveTestContext("visitor")
+
+	srv.recordLiveTelemetryEvent(a, "deception_decoy", "env", nil)
+	for _, store := range srv.liveActivity.sessions {
+		clear(store)
+	}
+	srv.recordLiveOriginPass(b)
+	srv.recordLiveOriginPass(a)
+
+	sessions := srv.LiveActivitySnapshot().Sessions
+	require.Len(t, sessions, 1)
+	assert.EqualValues(t, 2, sessions[0].OriginPass)
+	assert.EqualValues(t, 2, sessions[0].Requests)
+}
+
+// A fake password reused on a real page is recorded and reaches the app, even while trapping is on.
+// The dashboard lists the pair under "Trapped by Chicane" only once such a request was trapped.
+func TestLinkFollowsTheOutcome(t *testing.T) {
+	r := newOverrideRouter(t, ModeShadow)
+	_, _, decoy := r.EvaluateHTTPHeaders("app.example.test", http.MethodGet, "/.env", visitorHeaders("harvester"), true)
+	require.Equal(t, HTTPActionImmediate, decoy.Action)
+	headers := visitorHeaders("replayer")
+	headers["authorization"] = "Bearer " + strings.TrimSpace(strings.TrimPrefix(string(decoy.Immediate.Body), "API_KEY="))
+
+	for _, tc := range []struct {
+		path    string
+		trapped bool
+	}{{"/account", false}, {"/.env", true}} {
+		_, _, dec := r.EvaluateHTTPHeaders("app.example.test", http.MethodGet, tc.path, headers, true)
+		require.Equal(t, tc.trapped, dec.Action == HTTPActionImmediate, tc.path)
+
+		edges := r.LiveActivitySnapshot().ReplayEdges
+		require.Len(t, edges, 1)
+		assert.Equal(t, tc.trapped, edges[0].Trapped, tc.path)
+	}
 }
