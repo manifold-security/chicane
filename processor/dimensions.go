@@ -152,7 +152,7 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 		rc.EntityEvent.ProvenanceTrusted &&
 		rc.EntityEvent.SLSAVerified &&
 		rc.EntityEvent.CITrusted
-	shadowContained := rc.ShadowRouted || rc.DecisionRequiresShadow() || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticMCPHandled || rc.SyntheticCloudPending || rc.SyntheticCloudHandled || rc.SyntheticRegistryHandled
+	shadowContained := rc.ShadowRouted || rc.DecisionRequiresShadow() || rc.ShadowBodyPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticMCPHandled || rc.SyntheticCloudPending || rc.SyntheticCloudHandled || rc.SyntheticRegistryHandled || rc.SyntheticLLMPending || rc.SyntheticLLMHandled
 	compromisedSignal := rc.EntityHold || rc.CanaryTripped || rc.ReconConfirmed || rc.CanaryReplayObserved || watermarkBleed
 	missingFormProof := rc.IsProtected && rc.RequireFormRender && !rc.FormRendered
 	monitorTrusted := rc.MonitorBypassed && !shadowContained && !compromisedSignal && !rc.CanaryReplayEnforced && rc.ActiveDecision == nil
@@ -194,7 +194,7 @@ func AssessRequestDimensionsAt(rc *RequestContext, holdAction EntityHoldAction, 
 	}
 
 	// 6. Recommended action (driven by authorization, impact, and behavioral/campaign abuse — never AI attribution alone)
-	labyrinthEligible := !rc.IsProtected && !rc.SyntheticCloudHandled && !rc.SyntheticMCPHandled && !rc.SyntheticRegistryHandled && (rc.Method == http.MethodGet || rc.Method == http.MethodHead)
+	labyrinthEligible := !rc.IsProtected && !rc.SyntheticCloudHandled && !rc.SyntheticMCPHandled && !rc.SyntheticRegistryHandled && !rc.SyntheticLLMHandled && (rc.Method == http.MethodGet || rc.Method == http.MethodHead)
 	recAction := RecActionAllow
 	switch {
 	case (rc.KYAVerified || monitorTrusted) && !rc.EntityHold:

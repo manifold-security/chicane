@@ -263,6 +263,9 @@ type SessionTelemetry struct {
 	correctedRetrySlots        *[correctedRetryMaxSlots]correctedRetrySlot
 	correctedRetryCount        int
 	specSeenAt                 float64
+	LastDecoyGETPath           string
+	LastDecoyGETRepeat         int
+	CounterDeceptionProbes     int
 	discoveryMask              uint8
 	discoveryFirstAt           float64
 	pageReadSlots              *[linkFollowMaxSlots]linkPageSlot

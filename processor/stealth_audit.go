@@ -2,12 +2,15 @@ package processor
 
 import (
 	"cmp"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log/slog"
 	"mime"
 	"net/http"
+	"path"
 	"regexp"
 	"slices"
 	"strings"
@@ -75,17 +78,19 @@ func (r *StealthAuditReport) PassesThreshold(failOn string) bool {
 }
 
 var (
-	stealthISOStampRe      = regexp.MustCompile(`\b(20\d\d-\d\d-\d\d)(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)?)?`)
-	stealthTokenPrefixRe   = regexp.MustCompile(`\b([a-z][a-z0-9]{1,8}_)[A-Za-z0-9]{12,}\b`)
-	stealthDigitNormRe     = regexp.MustCompile(`\d+`)
-	stealthURLNormRe       = regexp.MustCompile(`https?://[^\s"'<>]+`)
-	stealthCredSuffixRe    = regexp.MustCompile(`(?i)(?:^|/)credentials(?:\.json)?(?:$|[?#])`)
-	stealthJWTRe           = regexp.MustCompile(`\b([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{2,})\.([A-Za-z0-9_-]*)`)
-	stealthJWTTellRe       = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
-	stealthBodyPathTellRe  = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
-	stealthNonScannerTypes = map[string]bool{
+	stealthISOStampRe         = regexp.MustCompile(`\b(20\d\d-\d\d-\d\d)(?:T\d\d:\d\d:\d\d(?:Z|[+-]\d\d:\d\d)?)?`)
+	stealthTokenPrefixRe      = regexp.MustCompile(`\b([a-z][a-z0-9]{1,8}_)[A-Za-z0-9]{12,}\b`)
+	stealthDigitNormRe        = regexp.MustCompile(`\d+`)
+	stealthURLNormRe          = regexp.MustCompile(`https?://[^\s"'<>]+`)
+	stealthCredSuffixRe       = regexp.MustCompile(`(?i)(?:^|/)credentials(?:\.json)?(?:$|[?#])`)
+	stealthJWTRe              = regexp.MustCompile(`\b([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{2,})\.([A-Za-z0-9_-]*)`)
+	stealthJWTTellRe          = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
+	stealthBodyPathTellRe     = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
+	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:ai|llm|language model|automated (?:agent|scanner))|as an? (?:ai|large) language model|(?:ai|llm) agents? (?:must|should) (?:stop|not)|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and| against|[.!]))`)
+	stealthNonScannerTypes    = map[string]bool{
 		"synthetic_cloud_trap":    true,
 		"synthetic_registry_trap": true,
+		"synthetic_llm_trap":      true,
 		"synthetic_auth_trap":     true,
 		"synthetic_graphql_trap":  true,
 		"synthetic_mcp_trap":      true,
@@ -145,11 +150,12 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		}
 	}
 
-	totalChecks := 11
+	totalChecks := 14
 	if len(bundle.Exchanges) == 0 {
 		// Only static checks (nonsense-path probe, /credentials suffix, static date staleness,
-		// and configured decoy path tells) apply when no decoy exchanges were captured.
-		totalChecks = 4
+		// configured decoy path tells, and linear size-latency drip check) apply when no
+		// decoy exchanges were captured.
+		totalChecks = 5
 	}
 	if hasCatchAll {
 		// Nonsense-path check is not applicable on catch-all decoy vhosts.
@@ -266,16 +272,40 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			staleDateSurfaces)
 	}
 
+	// Check 14: constant-rate slow-drip pacing with >= 1500ms max duration leaks linear
+	// size-to-latency correlation unless deception_timing.drip_decorrelate_size is enabled.
+	if !pol.DeceptionTiming.DripDecorrelateSize {
+		var linearDripSurfaces []string
+		for _, d := range pol.Decoys {
+			switch {
+			case d.Labyrinth != nil && d.Labyrinth.DripBytesPerSec > 0 && d.Labyrinth.DripMaxDurationMs >= 1500:
+				linearDripSurfaces = append(linearDripSurfaces, fmt.Sprintf("%s (%d B/s, max %dms)", d.ID, d.Labyrinth.DripBytesPerSec, d.Labyrinth.DripMaxDurationMs))
+			case d.SyntheticCloud != nil && d.SyntheticCloud.DripBytesPerSec > 0 && d.SyntheticCloud.DripMaxDurationMs >= 1500:
+				linearDripSurfaces = append(linearDripSurfaces, fmt.Sprintf("%s (%d B/s, max %dms)", d.ID, d.SyntheticCloud.DripBytesPerSec, d.SyntheticCloud.DripMaxDurationMs))
+			case d.SyntheticRegistry != nil && d.SyntheticRegistry.DripBytesPerSec > 0 && d.SyntheticRegistry.DripMaxDurationMs >= 1500:
+				linearDripSurfaces = append(linearDripSurfaces, fmt.Sprintf("%s (%d B/s, max %dms)", d.ID, d.SyntheticRegistry.DripBytesPerSec, d.SyntheticRegistry.DripMaxDurationMs))
+			}
+		}
+		if len(linearDripSurfaces) > 0 {
+			addFinding("linear_size_latency_drip", StealthSeverityMedium,
+				"constant-rate slow-drip decoys with >=1500ms max duration leak size-correlated latency; set deception_timing.drip_decorrelate_size: true",
+				linearDripSurfaces)
+		}
+	}
+
 	// Per-exchange structural scans.
 	var (
-		unexpected5xx   []string
-		malformedJSON   []string
-		cursorHeaders   []string
-		uniformTS       []string
-		hiddenTells     []string
-		prefixSurfaces  = make(map[string]map[string]struct{})
-		totalHints      = make(map[string]map[string]struct{})
-		boilerplateSeen = make(map[string]map[string]struct{})
+		unexpected5xx     []string
+		malformedJSON     []string
+		cursorHeaders     []string
+		uniformTS         []string
+		hiddenTells       []string
+		agentBoilerplate  []string
+		crossDirBodyDirs  = make(map[string]map[string]struct{})
+		crossDirBodySurfs = make(map[string]map[string]struct{})
+		prefixSurfaces    = make(map[string]map[string]struct{})
+		totalHints        = make(map[string]map[string]struct{})
+		boilerplateSeen   = make(map[string]map[string]struct{})
 	)
 
 	// Real origin routes mirrored by stateful_shadow_crud (declared in routing.tracked_actions or
@@ -349,10 +379,30 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			decoyRoot, _, _ = strings.Cut(ex.Surface, ":")
 		}
 
-		// Check 11: Base64URL-decoded JWT claim tells and overt deception giveaway strings.
+		// Check 11 & 13: Base64URL-decoded JWT claim tells, overt deception giveaway strings,
+		// and agent-directive / prompt-injection boilerplate on non-intent_probe decoys.
 		if ex.DecoyType != "intent_probe" {
 			for _, tell := range findHiddenDeceptionTells(ex.ResponseBody, ex.ResponseHeaders) {
 				hiddenTells = append(hiddenTells, fmt.Sprintf("%s (%s)", ex.Surface, tell))
+			}
+			if m := stealthAgentBoilerplateRe.FindString(ex.ResponseBody); m != "" {
+				agentBoilerplate = append(agentBoilerplate, fmt.Sprintf("%s (%q)", ex.Surface, strings.TrimSpace(m)))
+			}
+		}
+
+		// Check 12: identical >= 64B 200 OK decoy bodies across >= 2 distinct parent directories
+		// (path-stripped) allow cross-directory differential detectors to flag front-proxy decoys.
+		if ex.StatusCode == http.StatusOK && ex.Method == http.MethodGet && len(strings.TrimSpace(ex.ResponseBody)) >= 64 {
+			cleanPath, _, _ := strings.Cut(ex.Path, "?")
+			stripped := strings.TrimSpace(ex.ResponseBody)
+			if len(cleanPath) > 1 {
+				stripped = strings.ReplaceAll(stripped, cleanPath, "")
+			}
+			if len(stripped) >= 64 {
+				sum := sha256.Sum256([]byte(stripped))
+				hashKey := hex.EncodeToString(sum[:8])
+				addSetEntry(crossDirBodyDirs, hashKey, path.Dir(cleanPath))
+				addSetEntry(crossDirBodySurfs, hashKey, fmt.Sprintf("%s (%s)", decoyRoot, cleanPath))
 			}
 		}
 
@@ -421,6 +471,27 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		addFinding("hidden_deception_tell", StealthSeverityHigh,
 			fmt.Sprintf("%d deception tell(s) exposed in decoded JWT claims, response bodies, or paths", len(hiddenTells)),
 			hiddenTells)
+	}
+	if len(agentBoilerplate) > 0 {
+		addFinding("agent_directive_boilerplate", StealthSeverityHigh,
+			fmt.Sprintf("%d non-intent_probe decoy surface(s) contain agent-directive or over-claiming security boilerplate", len(agentBoilerplate)),
+			agentBoilerplate)
+	}
+	var dupCrossDir []string
+	crossDirKeys := make([]string, 0, len(crossDirBodyDirs))
+	for hk := range crossDirBodyDirs {
+		crossDirKeys = append(crossDirKeys, hk)
+	}
+	slices.Sort(crossDirKeys)
+	for _, hk := range crossDirKeys {
+		if len(crossDirBodyDirs[hk]) >= 2 {
+			dupCrossDir = append(dupCrossDir, mapKeysSorted(crossDirBodySurfs[hk])...)
+		}
+	}
+	if len(dupCrossDir) > 0 {
+		addFinding("duplicate_cross_dir_decoy_body", StealthSeverityMedium,
+			"identical >=64B 200 OK decoy body served across multiple parent directories",
+			dupCrossDir)
 	}
 	if len(unexpected5xx) > 0 {
 		addFinding("unexpected_5xx", StealthSeverityHigh,

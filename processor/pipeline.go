@@ -134,6 +134,7 @@ type RequestContext struct {
 	dispositionRecorded           bool // ensures extproc_request_dispositions_total increments at most once per request
 	EntityShadowAudited           bool
 	DeceptionResponse             bool
+	StaticFileDecoy               bool   // true on read-only/static decoy hits eligible for deterministic ETag/Last-Modified validators
 	PersonaRequestID              string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
 	NearMissGatePending           bool
 	NearMissGateDecoyIdx          int
@@ -145,6 +146,8 @@ type RequestContext struct {
 	SyntheticCloudPending         bool
 	SyntheticCloudHandled         bool
 	SyntheticRegistryHandled      bool
+	SyntheticLLMPending           bool
+	SyntheticLLMHandled           bool
 	VerifiedPlantID               string // verified HMAC-authenticated plant ID from lure token replay or trap header
 	VerifiedLurePlacement         string // verified placement bound into the HMAC lure token (e.g. "src=memory")
 	KYAKeyID                      string // verified KYA key ID (populated only after signature + freshness + body/nonce verification)
@@ -351,6 +354,7 @@ func (rc *RequestContext) HasPendingBodyTrap() bool {
 		rc.SyntheticGraphQLPending ||
 		rc.SyntheticMCPPending ||
 		rc.SyntheticCloudPending ||
+		rc.SyntheticLLMPending ||
 		rc.ShadowBodyPending ||
 		rc.KYABodySHA256 != ""
 }

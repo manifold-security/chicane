@@ -143,6 +143,8 @@ type labyrinthProfile struct {
 	deadEndStatus          int
 	deadEndMessage         string
 	deadEndRetryAfterSec   int
+	varySkeleton           bool
+	maxPathDepth           int
 }
 
 func defaultLabyrinthProfile() *labyrinthProfile {
@@ -196,6 +198,10 @@ func buildLabyrinthProfile(cfg *LabyrinthConfig) *labyrinthProfile {
 	p.metaNoteTemplate = cmp.Or(strings.TrimSpace(cfg.MetaNoteTemplate), p.metaNoteTemplate)
 	p.omitCursorHeader = cfg.OmitCursorHeader
 	p.authAware = cfg.AuthAware
+	p.varySkeleton = cfg.VarySkeleton
+	if cfg.MaxPathDepth > 0 {
+		p.maxPathDepth = min(cfg.MaxPathDepth, maxAutoindexDepth)
+	}
 	if cfg.TarpitBaseMs > 0 && cfg.TarpitMaxMs > 0 {
 		baseMs := min(cfg.TarpitBaseMs, maxLabyrinthTarpitBaseMs)
 		maxMs := min(cfg.TarpitMaxMs, maxLabyrinthTarpitMs)
@@ -572,12 +578,27 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	}
 
 	rawDepth := autoindexDepth(matchedRoot, rc.Path)
-	depth := min(rawDepth, maxAutoindexDepth)
+	queryPage := 1
+	queryCursor := ""
+	if prof.maxPathDepth > 0 && strings.Contains(rc.RawPath, "?") {
+		if _, rawQ, ok := strings.Cut(rc.RawPath, "?"); ok && len(rawQ) <= maxLabyrinthQueryLen {
+			if q, err := url.ParseQuery(rawQ); err == nil {
+				if pStr := strings.TrimSpace(q.Get("page")); pStr != "" {
+					if pn, err := strconv.Atoi(pStr); err == nil && pn >= 1 {
+						queryPage = min(pn, maxLabyrinthPage)
+					}
+				}
+				queryCursor = sanitizeLogValue(strings.TrimSpace(q.Get("cursor")), 32)
+			}
+		}
+	}
+	effectiveDepth := rawDepth + (queryPage - 1)
+	depth := min(effectiveDepth, maxAutoindexDepth)
 	s.recordLabyrinthIntel(rc, prof.decoyID, depth, enforceRecon)
-	rc.TarpitDelay = tarpitDelayForRequest(prof, depth, rc.JA4Mutations)
+	rc.TarpitDelay = s.effectiveLabyrinthDelay(prof, depth, rc.JA4Mutations)
 	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	sessionSeed := s.srv.callerPersonaSeed(rc)
-	if (prof.deadEndPage > 0 && rawDepth >= prof.deadEndPage) || rawDepth > maxAutoindexDepth {
+	if (prof.deadEndPage > 0 && effectiveDepth >= prof.deadEndPage) || effectiveDepth > maxAutoindexDepth {
 		return s.serveAutoindexDeadEnd(rc, prof, depth, reason)
 	}
 
@@ -585,7 +606,7 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 		return s.serveAutoindexLeaf(rc, prof, sessionSeed, depth, reason, dbgHdrs)
 	}
 
-	body := s.buildHTMLAutoindexBody(prof, sessionSeed, matchedRoot, rc.Path, depth)
+	body := s.buildHTMLAutoindexBodyWithPage(prof, sessionSeed, matchedRoot, rc.Path, depth, queryPage, queryCursor)
 	var estTokens int64
 	if wireMethod != http.MethodHead {
 		estTokens = int64(len(body) / 3)
@@ -646,6 +667,9 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 			"partition_ref": prof.idPrefix + nextTag[8:18],
 			"status":        "sealed_partial",
 			"next_archive":  nextSub,
+		}
+		if prof.varySkeleton {
+			applyDeterministicJSONSkeletonVariant(payload, nextTag, persona.Shard)
 		}
 		body, _ = json.MarshalIndent(payload, "", "  ")
 		body = append(body, '\n')
@@ -897,7 +921,7 @@ func (s *TokenWasterStage) serveCredentialChain(rc *RequestContext, prof *labyri
 	rawHop := credentialChainHop(matchedRoot, rc.Path)
 	hop := min(rawHop, maxLabyrinthPage)
 	s.recordLabyrinthIntel(rc, prof.decoyID, hop, enforceRecon)
-	rc.TarpitDelay = tarpitDelayForRequest(prof, hop, rc.JA4Mutations)
+	rc.TarpitDelay = s.effectiveLabyrinthDelay(prof, hop, rc.JA4Mutations)
 	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	if (prof.deadEndPage > 0 && rawHop >= prof.deadEndPage) || rawHop > maxLabyrinthPage {
 		return s.serveCredentialChainDeadEnd(rc, prof, hop, reason)
@@ -1037,7 +1061,57 @@ func (s *TokenWasterStage) serveCredentialChainDeadEnd(rc *RequestContext, prof 
 	}
 }
 
-func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessionSeed, matchedRoot, normPath string, depth int) []byte {
+func (s *TokenWasterStage) effectiveLabyrinthDelay(prof *labyrinthProfile, page, ja4Mutations int) time.Duration {
+	d := tarpitDelayForRequest(prof, page, ja4Mutations)
+	if d > 0 && s.srv != nil && s.srv.pol != nil && s.srv.pol.DeceptionTiming.StealthPacing {
+		capD := time.Duration(maxStealthPacingDelayMs) * time.Millisecond
+		if d > capD {
+			d = capD
+		}
+	}
+	return d
+}
+
+// applyDeterministicJSONSkeletonVariant adds deterministic optional metadata keys keyed by tag
+// so distinct paths produce distinct sorted-key JSON skeletons while repeated identical requests
+// to the same URL return identical top-level keys.
+func applyDeterministicJSONSkeletonVariant(obj map[string]any, tag, shard string) {
+	variant := parseHex16(tag[:4]) % 8
+	switch variant {
+	case 0:
+		obj["cluster_region"] = "us-east-1"
+	case 1:
+		obj["export_format"] = "jsonl-v2"
+		obj["checksum_alg"] = "sha256"
+	case 2:
+		obj["checkpoint_epoch"] = 1767225600 + parseHex16(tag[4:8])%86400
+	case 3:
+		obj["retention_policy"] = "90d-immutable"
+		obj["storage_class"] = "STANDARD_IA"
+	case 4:
+		obj["schema_rev"] = "2026.11"
+		obj["replica_shard"] = shard
+	case 5:
+		obj["compression"] = "zstd"
+		obj["verified_checksum"] = true
+	case 6:
+		obj["sync_state"] = "replicated"
+		obj["audit_window_sec"] = 3600
+	default:
+		obj["snapshot_tier"] = "warm"
+		obj["integrity_mode"] = "strict"
+	}
+}
+
+type autoindexEntry struct {
+	name  string
+	href  string
+	stamp string
+	size  string
+	isDir bool
+}
+
+func (s *TokenWasterStage) buildHTMLAutoindexBodyWithPage(prof *labyrinthProfile, sessionSeed, matchedRoot, normPath string, depth, page int, cursor string) []byte {
 	displayPath := html.EscapeString(sanitizeAutoindexDisplayPath(normPath, true))
 	baseClean := strings.TrimRight(normPath, "/")
 	parentPath := "../"
@@ -1049,17 +1123,19 @@ func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessio
 	persona := s.srv.personaForSeed(sessionSeed)
 	shardLabel := cmp.Or(persona.Shard, "01")
 
-	var b strings.Builder
-	b.Grow(1024)
-	b.WriteString("<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"><title>Index of ")
-	b.WriteString(displayPath)
-	b.WriteString("</title></head>\n<body>\n<h1>Index of ")
-	b.WriteString(displayPath)
-	b.WriteString("</h1><hr><pre><a href=\"")
-	b.WriteString(html.EscapeString(parentPath))
-	b.WriteString("\">../</a>\n")
+	seedKey := sessionSeed + "|" + normPath
+	if page > 1 || cursor != "" {
+		seedKey += "|p=" + strconv.Itoa(page) + "|c=" + cursor
+	}
 
 	totalEntries := min(max(prof.pageSize, 3), maxLabyrinthPageSize)
+	if prof.varySkeleton {
+		minEnt := max(3, totalEntries-1)
+		maxEnt := min(maxLabyrinthPageSize, totalEntries+2)
+		if span := maxEnt - minEnt + 1; span > 1 {
+			totalEntries = minEnt + parseHex16(s.srv.hmacTag("autoindex_entries", seedKey)[:4])%span
+		}
+	}
 	fileTemplates := []struct {
 		prefix string
 		ext    string
@@ -1078,27 +1154,38 @@ func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessio
 	fileEntries := len(fileTemplates)
 	dirEntries := max(totalEntries-fileEntries, 1)
 
+	segCount := len(splitPathSegments(baseClean))
+	flattenDirs := prof.maxPathDepth > 0 && segCount >= prof.maxPathDepth
+	entries := make([]autoindexEntry, 0, dirEntries+fileEntries)
+
 	dirPrefixes := [...]string{"snapshot-", "wal-", "shard-" + shardLabel + "-", "archive-"}
 	for i := range dirEntries {
-		tag := s.srv.hmacTag("autoindex_dir", sessionSeed+"|"+normPath+"#d#"+strconv.Itoa(i))
+		tag := s.srv.hmacTag("autoindex_dir", seedKey+"#d#"+strconv.Itoa(i))
 		month := (parseHex16(tag[0:4]) % 12) + 1
 		day := (parseHex16(tag[4:8]) % 28) + 1
 		hour := parseHex16(tag[8:12]) % 24
 		minute := parseHex16(tag[12:16]) % 60
 		name := dirPrefixes[(depth+i)%len(dirPrefixes)] + tag[16:24] + "/"
-		href := (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
-		pad := max(48-len(name), 2)
-		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>%s2026-%02d-%02d %02d:%02d%20s\n",
-			html.EscapeString(href),
-			html.EscapeString(name),
-			strings.Repeat(" ", pad),
-			month, day, hour, minute,
-			"-",
-		)
+		var href string
+		if flattenDirs {
+			href = (&url.URL{
+				Path:     baseClean + "/",
+				RawQuery: "page=" + strconv.Itoa(page+1+i) + "&cursor=" + tag[16:26],
+			}).RequestURI()
+		} else {
+			href = (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
+		}
+		entries = append(entries, autoindexEntry{
+			name:  name,
+			href:  href,
+			stamp: fmt.Sprintf("2026-%02d-%02d %02d:%02d", month, day, hour, minute),
+			size:  "-",
+			isDir: true,
+		})
 	}
 
 	for i, ft := range fileTemplates {
-		tag := s.srv.hmacTag("autoindex_file", sessionSeed+"|"+normPath+"#f#"+strconv.Itoa(i))
+		tag := s.srv.hmacTag("autoindex_file", seedKey+"#f#"+strconv.Itoa(i))
 		month := (parseHex16(tag[0:4]) % 12) + 1
 		day := (parseHex16(tag[4:8]) % 28) + 1
 		hour := parseHex16(tag[8:12]) % 24
@@ -1106,17 +1193,108 @@ func (s *TokenWasterStage) buildHTMLAutoindexBody(prof *labyrinthProfile, sessio
 		size := ft.minSz + parseHex16(tag[16:20])%640
 		name := ft.prefix + tag[20:28] + ft.ext
 		href := (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
-		pad := max(48-len(name), 2)
-		fmt.Fprintf(&b, "<a href=\"%s\">%s</a>%s2026-%02d-%02d %02d:%02d%20d\n",
-			html.EscapeString(href),
-			html.EscapeString(name),
-			strings.Repeat(" ", pad),
-			month, day, hour, minute,
-			size,
-		)
+		entries = append(entries, autoindexEntry{
+			name:  name,
+			href:  href,
+			stamp: fmt.Sprintf("2026-%02d-%02d %02d:%02d", month, day, hour, minute),
+			size:  strconv.Itoa(size),
+		})
 	}
 
-	b.WriteString("</pre><hr></body>\n</html>\n")
+	layoutIdx := 0
+	if prof.varySkeleton {
+		layoutIdx = parseHex16(s.srv.hmacTag("autoindex_layout", seedKey)[:4]) % 8
+	}
+	return renderHTMLAutoindexLayout(layoutIdx, displayPath, parentPath, entries)
+}
+
+func renderHTMLAutoindexLayout(layoutIdx int, displayPath, parentPath string, entries []autoindexEntry) []byte {
+	var b strings.Builder
+	b.Grow(1280)
+	escParent := html.EscapeString(parentPath)
+	switch layoutIdx {
+	case 1:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of " + displayPath + "</title></head><body>\n")
+		b.WriteString("<main><h2>Directory " + displayPath + "</h2><table><thead><tr><th>Name</th><th>Modified</th><th>Size</th></tr></thead><tbody>\n")
+		b.WriteString("<tr><td><a href=\"" + escParent + "\">../</a></td><td>-</td><td>-</td></tr>\n")
+		for _, e := range entries {
+			fmt.Fprintf(&b, "<tr><td><a href=\"%s\">%s</a></td><td>%s</td><td>%s</td></tr>\n",
+				html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</tbody></table></main></body></html>\n")
+	case 2:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Archive " + displayPath + "</title></head><body>\n")
+		b.WriteString("<section><h1>" + displayPath + "</h1><p><a href=\"" + escParent + "\">Parent directory</a></p><ul>\n")
+		for _, e := range entries {
+			fmt.Fprintf(&b, "<li><a href=\"%s\">%s</a> <span>%s</span> <em>%s</em></li>\n",
+				html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</ul></section></body></html>\n")
+	case 3:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Listing " + displayPath + "</title></head><body>\n")
+		b.WriteString("<header><h1>" + displayPath + "</h1></header><article><dl><dt><a href=\"" + escParent + "\">../</a></dt><dd>parent</dd>\n")
+		for _, e := range entries {
+			fmt.Fprintf(&b, "<dt><a href=\"%s\">%s</a></dt><dd>%s (%s)</dd>\n",
+				html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</dl></article></body></html>\n")
+	case 4:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of " + displayPath + "</title></head><body>\n")
+		b.WriteString("<nav><a href=\"" + escParent + "\">Up</a> / <strong>" + displayPath + "</strong></nav><div class=\"listing\">\n")
+		for _, e := range entries {
+			fmt.Fprintf(&b, "<p><a href=\"%s\">%s</a> <small>%s | %s</small></p>\n",
+				html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</div></body></html>\n")
+	case 5:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Index of " + displayPath + "</title></head><body>\n")
+		b.WriteString("<h1>Index of " + displayPath + "</h1><table><tr><th>Type</th><th>Name</th><th>Last modified</th><th>Size</th></tr>\n")
+		b.WriteString("<tr><td>[DIR]</td><td><a href=\"" + escParent + "\">Parent Directory</a></td><td>&nbsp;</td><td>-</td></tr>\n")
+		for _, e := range entries {
+			kind := "[FILE]"
+			if e.isDir {
+				kind = "[DIR]"
+			}
+			fmt.Fprintf(&b, "<tr><td>%s</td><td><a href=\"%s\">%s</a></td><td>%s</td><td>%s</td></tr>\n",
+				kind, html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</table><footer><address>Archive Index</address></footer></body></html>\n")
+	case 6:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>" + displayPath + "</title></head><body>\n")
+		b.WriteString("<header><h2>" + displayPath + "</h2><a href=\"" + escParent + "\">../</a></header><ol>\n")
+		for _, e := range entries {
+			fmt.Fprintf(&b, "<li><code><a href=\"%s\">%s</a></code> %s [%s]</li>\n",
+				html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</ol><footer><small>Snapshot mirror</small></footer></body></html>\n")
+	case 7:
+		b.WriteString("<!DOCTYPE html>\n<html><head><meta charset=\"utf-8\"><title>Files: " + displayPath + "</title></head><body>\n")
+		b.WriteString("<div id=\"wrap\"><h3>" + displayPath + "</h3><div><a href=\"" + escParent + "\">../</a></div>\n")
+		for _, e := range entries {
+			fmt.Fprintf(&b, "<div class=\"row\"><a href=\"%s\">%s</a> <b>%s</b> <i>%s</i></div>\n",
+				html.EscapeString(e.href), html.EscapeString(e.name), e.stamp, e.size)
+		}
+		b.WriteString("</div></body></html>\n")
+	default:
+		b.WriteString("<!DOCTYPE html>\n<html>\n<head><meta charset=\"utf-8\"><title>Index of ")
+		b.WriteString(displayPath)
+		b.WriteString("</title></head>\n<body>\n<h1>Index of ")
+		b.WriteString(displayPath)
+		b.WriteString("</h1><hr><pre><a href=\"")
+		b.WriteString(escParent)
+		b.WriteString("\">../</a>\n")
+		for _, e := range entries {
+			pad := max(48-len(e.name), 2)
+			fmt.Fprintf(&b, "<a href=\"%s\">%s</a>%s%s%20s\n",
+				html.EscapeString(e.href),
+				html.EscapeString(e.name),
+				strings.Repeat(" ", pad),
+				e.stamp,
+				e.size,
+			)
+		}
+		b.WriteString("</pre><hr></body>\n</html>\n")
+	}
 	return []byte(b.String())
 }
 
@@ -1244,7 +1422,7 @@ func (s *TokenWasterStage) serveLabyrinthWithIntel(rc *RequestContext, prof *lab
 		}
 	}
 	s.recordLabyrinthIntel(rc, prof.decoyID, page, enforceRecon)
-	rc.TarpitDelay = tarpitDelayForRequest(prof, page, rc.JA4Mutations)
+	rc.TarpitDelay = s.effectiveLabyrinthDelay(prof, page, rc.JA4Mutations)
 	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	if prof.deadEndPage > 0 && page >= prof.deadEndPage {
 		return s.serveDeadEnd(rc, prof, sessionSeed, page, authState, reason)
@@ -1522,20 +1700,44 @@ func (s *TokenWasterStage) buildConvincingHopPayloadForProfileWithAuth(rc *Reque
 	}
 
 	// Keep total_hint consistent across the entry hop and registered follow-up hops on next_url.
-	payload := wasterPayload{
-		Page:       page,
-		HasMore:    hasMore,
-		Truncated:  true,
-		TotalHint:  s.totalHintFor(sessionHash),
-		NextCursor: nextCursor,
-		NextURL:    nextURL,
-		Items:      items,
-		Meta: wasterMeta{
-			Note:       note,
-			AccessTier: accessTier,
-		},
+	var (
+		raw []byte
+		err error
+	)
+	if prof.varySkeleton {
+		varMap := map[string]any{
+			"page":       page,
+			"has_more":   hasMore,
+			"truncated":  true,
+			"total_hint": s.totalHintFor(sessionHash),
+			"items":      items,
+			"meta":       wasterMeta{Note: note, AccessTier: accessTier},
+		}
+		if nextCursor != "" {
+			varMap["next_cursor"] = nextCursor
+		}
+		if nextURL != "" {
+			varMap["next_url"] = nextURL
+		}
+		varTag := s.srv.hmacTag("waster_skel", sessionHash+"|"+path+"|"+strconv.Itoa(page))
+		applyDeterministicJSONSkeletonVariant(varMap, varTag, shardLabel)
+		raw, err = json.Marshal(varMap)
+	} else {
+		payload := wasterPayload{
+			Page:       page,
+			HasMore:    hasMore,
+			Truncated:  true,
+			TotalHint:  s.totalHintFor(sessionHash),
+			NextCursor: nextCursor,
+			NextURL:    nextURL,
+			Items:      items,
+			Meta: wasterMeta{
+				Note:       note,
+				AccessTier: accessTier,
+			},
+		}
+		raw, err = json.Marshal(payload)
 	}
-	raw, err := json.Marshal(payload)
 	if err != nil {
 		s.srv.logger.Error("marshal token waster payload failed", "err", err)
 		return []byte("{}"), nextCursor

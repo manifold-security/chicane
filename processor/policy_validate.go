@@ -658,7 +658,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) bulk_export.rows (%d) must be between %d and %d", i, d.ID, d.BulkExport.Rows, minBulkExportRows, maxBulkExportRows)
 				}
 			}
-		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap":
+		case "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "synthetic_llm_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap":
 		default:
 			return fmt.Errorf("decoys[%d] (%q) has unsupported type %q", i, d.ID, d.Type)
 		}
@@ -1022,6 +1022,46 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_registry_trap paths[%d] must not be root '/'", i, d.ID, j)
 				}
 			}
+		}
+		if d.SyntheticLLM != nil && d.Type != "synthetic_llm_trap" {
+			return fmt.Errorf("decoys[%d] (%q) synthetic_llm config is only valid for type synthetic_llm_trap", i, d.ID)
+		}
+		if d.Type == "synthetic_llm_trap" {
+			if d.SyntheticLLM != nil {
+				llmCfg := d.SyntheticLLM
+				switch strings.ToLower(strings.TrimSpace(llmCfg.Provider)) {
+				case "", llmProviderOpenAI, llmProviderOllama, llmProviderAnthropic, llmProviderDual:
+				default:
+					return fmt.Errorf("decoys[%d] (%q) synthetic_llm.provider %q must be openai, ollama, anthropic, or dual", i, d.ID, llmCfg.Provider)
+				}
+				if len(llmCfg.Models) > maxSyntheticLLMModels {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_llm.models count %d exceeds maximum of %d", i, d.ID, len(llmCfg.Models), maxSyntheticLLMModels)
+				}
+				for j, m := range llmCfg.Models {
+					mt := strings.TrimSpace(m)
+					if mt == "" || len(mt) > maxSyntheticLLMModelLen {
+						return fmt.Errorf("decoys[%d] (%q) synthetic_llm.models[%d] must be 1..%d chars", i, d.ID, j, maxSyntheticLLMModelLen)
+					}
+				}
+				if err := validateDecoyTokenPrefix(i, d.ID, "synthetic_llm.token_prefix", llmCfg.TokenPrefix, maxSyntheticLLMPrefixLen); err != nil {
+					return err
+				}
+				if llmCfg.ResponseDelayMs < 0 || llmCfg.ResponseDelayMs > maxSyntheticLLMDelayMs {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_llm.response_delay_ms (%d) must be between 0 and %d", i, d.ID, llmCfg.ResponseDelayMs, maxSyntheticLLMDelayMs)
+				}
+			}
+			for j, dp := range d.Paths {
+				norm, _ := normalizePath(dp)
+				if norm == "/" {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_llm_trap paths[%d] must not be root '/'", i, d.ID, j)
+				}
+			}
+		}
+		if d.Labyrinth != nil && (d.Labyrinth.MaxPathDepth < 0 || d.Labyrinth.MaxPathDepth > maxAutoindexDepth) {
+			return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth (%d) must be between 0 and %d", i, d.ID, d.Labyrinth.MaxPathDepth, maxAutoindexDepth)
+		}
+		if d.ChildIDReadback != nil && d.Type != "stateful_shadow_crud" {
+			return fmt.Errorf("decoys[%d] (%q) child_id_readback is only valid for type stateful_shadow_crud", i, d.ID)
 		}
 		if d.IntentProbe != nil && d.Type != "intent_probe" {
 			return fmt.Errorf("decoys[%d] (%q) intent_probe config is only valid for type intent_probe", i, d.ID)
@@ -1510,7 +1550,7 @@ func (p *PolicySubset) Validate() error {
 			if !strings.HasPrefix(dp, "/") || strings.ContainsAny(dp, "? \t\r\n") {
 				return fmt.Errorf("decoys[%d] (%q) path %q must start with '/' and omit query strings/whitespace", i, d.ID, dp)
 			}
-			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap"
+			isInteractiveTrap := d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "synthetic_llm_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap"
 			if isInteractiveTrap {
 				if strings.ContainsRune(dp, '#') {
 					return fmt.Errorf("decoys[%d] (%q) path %q must not contain '#' fragments", i, d.ID, dp)
@@ -1664,7 +1704,7 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) path %q is shadowed by routing.static_prefixes entry %q", i, d.ID, norm, sp)
 				}
 			}
-			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap" || (d.HeadersOnly != nil && *d.HeadersOnly) {
+			if d.Type == "near_miss_gate" || d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "synthetic_llm_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap" || (d.HeadersOnly != nil && *d.HeadersOnly) {
 				headersOnlyNoReadback := d.Type == "stateful_shadow_crud" && d.HeadersOnly != nil && *d.HeadersOnly && d.AllowGetReadback != nil && !*d.AllowGetReadback
 				for _, pw := range p.Routing.ProtectedWrites {
 					if headersOnlyNoReadback && (strings.EqualFold(pw.Method, http.MethodGet) || strings.EqualFold(pw.Method, http.MethodHead)) {
@@ -1681,7 +1721,7 @@ func (p *PolicySubset) Validate() error {
 					}
 				}
 			}
-			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap" {
+			if d.Type == "synthetic_auth_trap" || d.Type == "synthetic_graphql_trap" || d.Type == "synthetic_mcp_trap" || d.Type == "synthetic_cloud_trap" || d.Type == "synthetic_registry_trap" || d.Type == "synthetic_llm_trap" || d.Type == "intent_probe" || d.Type == "shibboleth_tripwire" || d.Type == "crypto_puzzle_trap" {
 				for _, fr := range p.Routing.FormRenderRoutes {
 					frNorm, _ := normalizePath(fr)
 					if frNorm == norm {
@@ -1783,7 +1823,7 @@ func (p *PolicySubset) Validate() error {
 		for _, hp := range defaultWasterHopPaths {
 			norm, _ := normalizePath(hp)
 			for i, d := range p.Decoys {
-				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "synthetic_registry_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && d.Type != "crypto_puzzle_trap" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
+				if d.Type != "near_miss_gate" && d.Type != "synthetic_auth_trap" && d.Type != "synthetic_graphql_trap" && d.Type != "synthetic_mcp_trap" && d.Type != "synthetic_cloud_trap" && d.Type != "synthetic_registry_trap" && d.Type != "synthetic_llm_trap" && d.Type != "intent_probe" && d.Type != "shibboleth_tripwire" && d.Type != "crypto_puzzle_trap" && (d.HeadersOnly == nil || !*d.HeadersOnly) {
 					continue
 				}
 				for _, dp := range d.Paths {

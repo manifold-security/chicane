@@ -236,6 +236,20 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 				return nil, err
 			}
 
+		case "synthetic_llm_trap":
+			for _, p := range d.Paths {
+				norm, _ := normalizePath(p)
+				if isLLMModelsPath(norm) {
+					if _, err := mustRun(d.ID+":models", d.Type, http.MethodGet, norm, map[string]string{"authorization": "Bearer sk-proj-audit0000000000000000"}, ""); err != nil {
+						return nil, err
+					}
+				} else {
+					if _, err := mustRun(d.ID+":completion", d.Type, http.MethodPost, norm, map[string]string{"authorization": "Bearer sk-proj-audit0000000000000000", "content-type": "application/json"}, `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"status check"}]}`); err != nil {
+						return nil, err
+					}
+				}
+			}
+
 		case "synthetic_auth_trap":
 			p := d.Paths[0]
 			if _, err := mustRun(d.ID+":discovery", d.Type, http.MethodGet, p, nil, ""); err != nil {

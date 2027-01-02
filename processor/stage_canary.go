@@ -658,6 +658,9 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.DeceptionResponse = true
+	if !isNotFound && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
+		rc.StaticFileDecoy = true
+	}
 	s.srv.incShadowResponse()
 	return Decision{
 		Kind:              DecisionImmediate,

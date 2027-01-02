@@ -25,6 +25,7 @@ const (
 	// maxProgressiveDelayMs caps opt-in logarithmic progressive tarpit waits at 23s — intentionally
 	// below the ~24s–30s client timeout at which autonomous agents abandon slow HTTP requests.
 	maxProgressiveDelayMs            = 23000
+	maxStealthPacingDelayMs          = 1650
 	maxProgressiveFloorMs            = 10000
 	defaultProgressiveBaseMs         = 250
 	defaultProgressiveGrowthMs       = 900
@@ -69,6 +70,8 @@ type DeceptionTimingConfig struct {
 	FloorMs                 int     `json:"floor_ms,omitempty"`
 	JitterFraction          float64 `json:"jitter_fraction,omitempty"`
 	MaxConcurrentPerSession int     `json:"max_concurrent_per_session,omitempty"`
+	DripDecorrelateSize     bool    `json:"drip_decorrelate_size,omitempty"`
+	StealthPacing           bool    `json:"stealth_pacing,omitempty"`
 }
 
 func isValidTimingClass(class string) bool {
@@ -92,7 +95,7 @@ func inferDecoyTimingClass(decoyType, path string) string {
 	switch decoyType {
 	case "synthetic_auth_trap":
 		return timingClassAuthHash
-	case "synthetic_mcp_trap":
+	case "synthetic_mcp_trap", "synthetic_llm_trap":
 		return timingClassLLMInference
 	}
 	if strings.Contains(low, "/auth/") || strings.Contains(low, "/login") ||
@@ -130,10 +133,14 @@ func (c DeceptionTimingConfig) effectiveProgressiveCapMs() int {
 	if !c.Progressive {
 		return maxDeceptionDelayMs
 	}
+	capMs := defaultProgressiveMaxDelayMs
 	if c.MaxDelayMs > 0 {
-		return min(c.MaxDelayMs, maxProgressiveDelayMs)
+		capMs = min(c.MaxDelayMs, maxProgressiveDelayMs)
 	}
-	return defaultProgressiveMaxDelayMs
+	if c.StealthPacing && capMs > maxStealthPacingDelayMs {
+		capMs = maxStealthPacingDelayMs
+	}
+	return capMs
 }
 
 func (c DeceptionTimingConfig) effectiveMaxConcurrentPerSession() int {
@@ -428,6 +435,9 @@ func (s *Server) WriteDrippedBody(
 	}
 
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
+		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), effDur)
+	}
 	deadline := time.Now().Add(effDur)
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
@@ -518,6 +528,9 @@ func (s *Server) NewDrippedReader(
 		}
 	}
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
+		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), effDur)
+	}
 	deadline := time.Now().Add(effDur)
 	return &drippedReadCloser{
 		ctx:       ctx,
@@ -528,6 +541,26 @@ func (s *Server) NewDrippedReader(
 		firstRead: true,
 		sem:       sem,
 	}, true
+}
+
+// decorrelatedDripSchedule picks a body-size-independent target total duration inside
+// [max(180ms, effDur/4), effDur] so small and large synthetic responses share the same latency
+// distribution rather than leaking a linear bytes-to-milliseconds slope.
+func decorrelatedDripSchedule(bodyLen int, effDur time.Duration) (chunkSize int, interval time.Duration, targetDur time.Duration) {
+	minDur := min(max(180*time.Millisecond, effDur/4), effDur)
+	span := effDur - minDur
+	targetDur = minDur
+	if span > 0 {
+		targetDur = minDur + time.Duration(rand.Int64N(int64(span)+1)) //nolint:gosec // G404: non-cryptographic response pacing jitter
+	}
+	chunks := min(max(bodyLen/256, 3), 24)
+	if bodyLen < chunks {
+		chunks = max(bodyLen, 1)
+	}
+	chunkSize = max(1, (bodyLen+chunks-1)/chunks)
+	steps := max((bodyLen+chunkSize-1)/chunkSize-1, 1)
+	interval = max(time.Millisecond, targetDur/time.Duration(steps))
+	return chunkSize, interval, targetDur
 }
 
 func bytesReaderCopy(b []byte) io.Reader {

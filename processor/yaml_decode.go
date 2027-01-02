@@ -115,6 +115,8 @@ var (
 		"dead_end_status":              {},
 		"dead_end_message":             {},
 		"dead_end_retry_after_seconds": {},
+		"vary_skeleton":                {},
+		"max_path_depth":               {},
 	}
 	allowedScannerAllowlistKeys = map[string]struct{}{
 		"cidrs":              {},
@@ -196,6 +198,14 @@ var (
 		"drip_bytes_per_sec":   {},
 		"drip_max_duration_ms": {},
 	}
+	allowedSyntheticLLMKeys = map[string]struct{}{
+		"provider":          {},
+		"models":            {},
+		"token_prefix":      {},
+		"require_auth":      {},
+		"allow_streaming":   {},
+		"response_delay_ms": {},
+	}
 	allowedIntentProbeKeys = map[string]struct{}{
 		"callback_path":                  {},
 		"summary_param":                  {},
@@ -230,6 +240,8 @@ var (
 		"floor_ms":                   {},
 		"jitter_fraction":            {},
 		"max_concurrent_per_session": {},
+		"drip_decorrelate_size":      {},
+		"stealth_pacing":             {},
 	}
 	allowedBulkExportKeys = map[string]struct{}{
 		"format":  {},
@@ -238,8 +250,11 @@ var (
 		"seed":    {},
 	}
 	allowedDeceptionHeadersKeys = map[string]struct{}{
-		"headers":           {},
-		"request_id_header": {},
+		"headers":                   {},
+		"request_id_header":         {},
+		"server_header":             {},
+		"mirror_origin":             {},
+		"synthetic_file_validators": {},
 	}
 	allowedDecoyVHostKeys = map[string]struct{}{
 		"enabled":               {},
@@ -405,6 +420,7 @@ var (
 		"allowed_graphql_fields": {},
 		"default_get":            {},
 		"allow_get_readback":     {},
+		"child_id_readback":      {},
 		"headers_only":           {},
 		"write_methods":          {},
 		"response_format":        {},
@@ -421,6 +437,7 @@ var (
 		"synthetic_mcp":          {},
 		"synthetic_cloud":        {},
 		"synthetic_registry":     {},
+		"synthetic_llm":          {},
 		"intent_probe":           {},
 		"shibboleth_tripwire":    {},
 		"crypto_puzzle":          {},
@@ -1416,6 +1433,21 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				for rk, rval := range regFields {
 					if string(bytes.TrimSpace(rval)) == "null" {
 						return fmt.Errorf("%s decoys[%d].synthetic_registry.%s must not be null", scope, i, rk)
+					}
+				}
+				continue
+			}
+			if k == "synthetic_llm" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_llm must be an object, not null", scope, i)
+				}
+				llmFields, err := validateExactKeys(rawVal, allowedSyntheticLLMKeys, fmt.Sprintf("%s decoys[%d].synthetic_llm", scope, i))
+				if err != nil {
+					return err
+				}
+				for lk, lval := range llmFields {
+					if string(bytes.TrimSpace(lval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_llm.%s must not be null", scope, i, lk)
 					}
 				}
 				continue

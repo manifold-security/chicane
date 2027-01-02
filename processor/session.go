@@ -288,6 +288,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 		}
 		if rc.Method != "" && rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions {
 			tel.SawWrite = true
+			tel.LastDecoyGETPath = ""
+			tel.LastDecoyGETRepeat = 0
 		}
 		rc.StaticCount = tel.StaticCount
 		rc.DynamicCount = tel.DynamicCount
@@ -456,6 +458,8 @@ func (s *Server) updateSessionTelemetry(rc *RequestContext) {
 	}
 	if rc.Method != "" && rc.Method != http.MethodGet && rc.Method != http.MethodHead && rc.Method != http.MethodOptions {
 		tel.SawWrite = true
+		tel.LastDecoyGETPath = ""
+		tel.LastDecoyGETRepeat = 0
 	}
 	rc.StaticCount = tel.StaticCount
 	rc.DynamicCount = tel.DynamicCount

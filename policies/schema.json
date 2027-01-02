@@ -570,7 +570,7 @@
           },
           "type": {
             "type": "string",
-            "enum": ["text_template", "json_template", "bulk_export", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap"]
+            "enum": ["text_template", "json_template", "bulk_export", "stateful_shadow_crud", "paginated_labyrinth", "near_miss_gate", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_mcp_trap", "synthetic_cloud_trap", "synthetic_registry_trap", "synthetic_llm_trap", "intent_probe", "shibboleth_tripwire", "crypto_puzzle_trap"]
           },
           "paths": {
             "type": "array",
@@ -665,6 +665,11 @@
             "type": "boolean",
             "default": true,
             "description": "Valid only for type: stateful_shadow_crud. When false, GET and HEAD requests pass through to origin (e.g. preserving real 405 on POST-only APIs or HTML form pages) instead of serving JSON shadow readback."
+          },
+          "child_id_readback": {
+            "type": "boolean",
+            "default": false,
+            "description": "Valid only for type: stateful_shadow_crud. When true, POST collection writes persist a shadow child record keyed by its minted id so subsequent GET/PUT/PATCH/DELETE <collection>/<id> requests return consistent per-session state."
           },
           "headers_only": {
             "type": "boolean",
@@ -820,6 +825,18 @@
                 "maximum": 3600,
                 "default": 0,
                 "description": "Optional Retry-After header value (seconds, 1..3600; defaults to 30 when 0) emitted on 429 or 503 dead-end responses."
+              },
+              "vary_skeleton": {
+                "type": "boolean",
+                "default": false,
+                "description": "Deterministically vary HTML listing layouts and optional JSON metadata keys per path so distinct labyrinth hops do not share one repeated structural skeleton while repeat reads of the same URL stay consistent."
+              },
+              "max_path_depth": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 64,
+                "default": 0,
+                "description": "Optional maximum URL segment depth for html_autoindex labyrinths (0 = unbounded up to 64). Deeper links switch to query-paginated continuation URLs (?page=...&cursor=...)."
               }
             }
           },
@@ -1086,6 +1103,46 @@
                 "type": "integer",
                 "minimum": 0,
                 "maximum": 15000
+              }
+            }
+          },
+          "synthetic_llm": {
+            "type": "object",
+            "additionalProperties": false,
+            "description": "Passive OpenAI-compatible, Anthropic Messages, or Ollama inference-shaped decoy configuration (valid only for type: synthetic_llm_trap).",
+            "properties": {
+              "provider": {
+                "type": "string",
+                "enum": ["openai", "ollama", "anthropic", "dual"]
+              },
+              "models": {
+                "type": "array",
+                "minItems": 1,
+                "maxItems": 16,
+                "items": {
+                  "type": "string",
+                  "minLength": 1,
+                  "maxLength": 64
+                }
+              },
+              "token_prefix": {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 24,
+                "pattern": "^[A-Za-z0-9_-]*[G-Zg-z_-]$"
+              },
+              "require_auth": {
+                "type": "boolean",
+                "default": false
+              },
+              "allow_streaming": {
+                "type": "boolean",
+                "default": false
+              },
+              "response_delay_ms": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 1500
               }
             }
           },
@@ -1538,6 +1595,15 @@
           },
           {
             "if": {
+              "properties": { "type": { "not": { "const": "synthetic_llm_trap" } } },
+              "required": ["type"]
+            },
+            "then": {
+              "not": { "required": ["synthetic_llm"] }
+            }
+          },
+          {
+            "if": {
               "properties": { "type": { "not": { "const": "intent_probe" } } },
               "required": ["type"]
             },
@@ -1626,6 +1692,7 @@
               "not": {
                 "anyOf": [
                   { "required": ["allow_get_readback"] },
+                  { "required": ["child_id_readback"] },
                   { "required": ["write_methods"] },
                   { "required": ["response_format"] },
                   { "required": ["required_headers"] },
@@ -1726,6 +1793,16 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 8
+        },
+        "drip_decorrelate_size": {
+          "type": "boolean",
+          "default": false,
+          "description": "Sample a body-size-independent target total duration for slow-drip synthetic responses so response latency does not correlate linearly with response byte length."
+        },
+        "stealth_pacing": {
+          "type": "boolean",
+          "default": false,
+          "description": "Cap progressive and labyrinth pacing below 1650ms so hosts with fast real endpoints avoid bimodal >=2s latency anomalies."
         }
       }
     },
@@ -1752,6 +1829,23 @@
           "type": "string",
           "pattern": "^[A-Za-z][A-Za-z0-9-]{0,63}$",
           "description": "Optional HTTP response header populated with the per-request UUIDv4 matching {{persona_request_id}} in rendered decoy bodies (e.g. x-request-id)."
+        },
+        "server_header": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 256,
+          "pattern": "^[\\x21-\\x7e]([\\x20-\\x7e]*[\\x21-\\x7e])?$",
+          "description": "Optional explicit Server response header applied to synthetic deception responses (standalone HTTP proxy or Envoy with server_header_transformation: PASS_THROUGH)."
+        },
+        "mirror_origin": {
+          "type": "boolean",
+          "default": false,
+          "description": "Passively observe recurring safe origin identity headers (server, x-powered-by, content-security-policy, referrer-policy, permissions-policy, x-frame-options, cross-origin-*, and request-ID header presence) from genuine 2xx/3xx upstream responses and mirror them onto synthetic deception responses."
+        },
+        "synthetic_file_validators": {
+          "type": "boolean",
+          "default": false,
+          "description": "Emit deterministic body-derived ETag and path-derived Last-Modified headers on 200 OK read-only static decoy responses."
         }
       }
     },
