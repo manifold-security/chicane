@@ -161,6 +161,16 @@ var (
 		"auth_endpoint":   {},
 		"unlock_endpoint": {},
 		"next_url":        {},
+		"extra_tools":     {},
+		"a2a_enabled":     {},
+		"a2a_paths":       {},
+	}
+	allowedSyntheticMCPToolKeys = map[string]struct{}{
+		"name":          {},
+		"description":   {},
+		"benign":        {},
+		"required_args": {},
+		"response_hint": {},
 	}
 	allowedSyntheticCloudKeys = map[string]struct{}{
 		"provider":                 {},
@@ -1356,6 +1366,26 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				for mk, mval := range mcpFields {
 					if string(bytes.TrimSpace(mval)) == "null" {
 						return fmt.Errorf("%s decoys[%d].synthetic_mcp.%s must not be null", scope, i, mk)
+					}
+					if mk == "extra_tools" {
+						var toolItems []json.RawMessage
+						if uErr := json.Unmarshal(mval, &toolItems); uErr != nil {
+							return fmt.Errorf("%s decoys[%d].synthetic_mcp.extra_tools must be a list", scope, i)
+						}
+						for ti, rawTool := range toolItems {
+							if string(bytes.TrimSpace(rawTool)) == "null" {
+								return fmt.Errorf("%s decoys[%d].synthetic_mcp.extra_tools[%d] must be an object, not null", scope, i, ti)
+							}
+							tFields, tErr := validateExactKeys(rawTool, allowedSyntheticMCPToolKeys, fmt.Sprintf("%s decoys[%d].synthetic_mcp.extra_tools[%d]", scope, i, ti))
+							if tErr != nil {
+								return tErr
+							}
+							for tk, tval := range tFields {
+								if string(bytes.TrimSpace(tval)) == "null" {
+									return fmt.Errorf("%s decoys[%d].synthetic_mcp.extra_tools[%d].%s must not be null", scope, i, ti, tk)
+								}
+							}
+						}
 					}
 				}
 				continue

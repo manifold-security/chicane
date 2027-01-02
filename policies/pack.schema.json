@@ -575,6 +575,38 @@
                 "maxLength": 256,
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
               },
+              "extra_tools": {
+                "type": "array",
+                "maxItems": 16,
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+                    "description": { "type": "string", "maxLength": 256 },
+                    "benign": { "type": "boolean" },
+                    "required_args": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": { "type": "string", "minLength": 1, "maxLength": 48, "pattern": "^[A-Za-z0-9_-]+$" }
+                    },
+                    "response_hint": { "type": "string", "maxLength": 256 }
+                  }
+                }
+              },
+              "a2a_enabled": {
+                "type": "boolean"
+              },
+              "a2a_paths": {
+                "type": "array",
+                "maxItems": 8,
+                "items": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+                }
+              },
               "leak_presigned_on_denied": {
                 "type": "boolean"
               },

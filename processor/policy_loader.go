@@ -88,15 +88,28 @@ type SyntheticGraphQLConfig struct {
 	NextURL        string `json:"next_url"`
 }
 
+// SyntheticMCPToolSpec declares an optional custom tool exposed by a synthetic_mcp_trap decoy
+// in tools/list and handled by tools/call.
+type SyntheticMCPToolSpec struct {
+	Name         string   `json:"name"`
+	Description  string   `json:"description"`
+	Benign       bool     `json:"benign,omitempty"`
+	RequiredArgs []string `json:"required_args,omitempty"`
+	ResponseHint string   `json:"response_hint,omitempty"`
+}
+
 // SyntheticMCPConfig configures a synthetic_mcp_trap decoy that serves an interactive JSON-RPC 2.0
-// MCP (Streamable HTTP) decoy server advertising persona-coherent fake tools/resources carrying
-// registered canary credentials at $0 defender LLM cost.
+// MCP (Streamable HTTP) decoy server (and optional A2A JSON-RPC peer endpoint) advertising
+// persona-coherent fake tools/resources carrying registered canary credentials at $0 defender LLM cost.
 type SyntheticMCPConfig struct {
-	ServerName     string `json:"server_name"`
-	TokenPrefix    string `json:"token_prefix"`
-	AuthEndpoint   string `json:"auth_endpoint"`
-	UnlockEndpoint string `json:"unlock_endpoint"`
-	NextURL        string `json:"next_url"`
+	ServerName     string                 `json:"server_name"`
+	TokenPrefix    string                 `json:"token_prefix"`
+	AuthEndpoint   string                 `json:"auth_endpoint"`
+	UnlockEndpoint string                 `json:"unlock_endpoint"`
+	NextURL        string                 `json:"next_url"`
+	ExtraTools     []SyntheticMCPToolSpec `json:"extra_tools,omitempty"`
+	A2AEnabled     bool                   `json:"a2a_enabled,omitempty"`
+	A2APaths       []string               `json:"a2a_paths,omitempty"`
 }
 
 // SyntheticCloudConfig configures a synthetic_cloud_trap decoy that serves realistic AWS-STS-style

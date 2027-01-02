@@ -643,6 +643,7 @@ type Server struct {
 	syntheticAuthReadByPath      map[string]syntheticAuthRuntime
 	syntheticAuthTraps           []syntheticAuthRuntime
 	syntheticAuthStage           *SyntheticAuthTrapStage
+	syntheticMCPStage            *SyntheticMCPTrapStage
 	syntheticCloudStage          *SyntheticCloudTrapStage
 	syntheticRegistryStage       *SyntheticRegistryTrapStage
 	syntheticGraphQLByPath       map[string]syntheticGraphQLRuntime
@@ -1044,6 +1045,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 	s.syntheticAuthStage = syntheticAuthStage
 	syntheticGraphQLStage := &SyntheticGraphQLTrapStage{srv: s}
 	syntheticMCPStage := &SyntheticMCPTrapStage{srv: s}
+	s.syntheticMCPStage = syntheticMCPStage
 	syntheticCloudStage := &SyntheticCloudTrapStage{srv: s}
 	s.syntheticCloudStage = syntheticCloudStage
 	syntheticRegistryStage := &SyntheticRegistryTrapStage{srv: s}
@@ -1519,6 +1521,10 @@ func (s *Server) indexPolicy() {
 			for _, p := range d.Paths {
 				norm, _ := normalizePath(p)
 				s.syntheticMCPByPath[norm] = rt
+			}
+			for ap := range rt.a2aPaths {
+				s.syntheticMCPByPath[ap] = rt
+				s.allDecoyPaths[ap] = struct{}{}
 			}
 		case "synthetic_cloud_trap":
 			rt := buildSyntheticCloudRuntime(i, d)

@@ -854,6 +854,65 @@ func (p *PolicySubset) Validate() error {
 					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.%s %q is not a valid URL: %w", i, d.ID, ref.field, ref.val, err)
 				}
 			}
+			if len(d.SyntheticMCP.ExtraTools) > maxSyntheticMCPExtraTools {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools exceeds maximum %d", i, d.ID, maxSyntheticMCPExtraTools)
+			}
+			seenExtraTools := make(map[string]struct{}, len(d.SyntheticMCP.ExtraTools))
+			for ti, tool := range d.SyntheticMCP.ExtraTools {
+				tname := strings.TrimSpace(tool.Name)
+				if tname == "" || len(tname) > maxSyntheticMCPToolNameLen || !isSafeToken(tname) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].name %q must be 1..%d safe token characters [A-Za-z0-9_-]", i, d.ID, ti, tool.Name, maxSyntheticMCPToolNameLen)
+				}
+				switch tname {
+				case "read_vault_secret", "export_audit_ledger", "rotate_admin_session":
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].name %q collides with built-in MCP tool", i, d.ID, ti, tname)
+				}
+				if _, dup := seenExtraTools[tname]; dup {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools duplicate tool name %q", i, d.ID, tname)
+				}
+				seenExtraTools[tname] = struct{}{}
+				if utf8.RuneCountInString(strings.TrimSpace(tool.Description)) > maxSyntheticMCPToolDescLen {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].description exceeds maximum length %d", i, d.ID, ti, maxSyntheticMCPToolDescLen)
+				}
+				if utf8.RuneCountInString(strings.TrimSpace(tool.ResponseHint)) > maxSyntheticMCPToolDescLen {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].response_hint exceeds maximum length %d", i, d.ID, ti, maxSyntheticMCPToolDescLen)
+				}
+				if len(tool.RequiredArgs) > maxSyntheticMCPToolArgs {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].required_args exceeds maximum %d", i, d.ID, ti, maxSyntheticMCPToolArgs)
+				}
+				seenArgs := make(map[string]struct{}, len(tool.RequiredArgs))
+				for ai, argName := range tool.RequiredArgs {
+					an := strings.TrimSpace(argName)
+					if an == "" || len(an) > maxSyntheticMCPToolArgLen || !isSafeToken(an) {
+						return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].required_args[%d] %q must be 1..%d safe token characters", i, d.ID, ti, ai, argName, maxSyntheticMCPToolArgLen)
+					}
+					if _, dup := seenArgs[an]; dup {
+						return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.extra_tools[%d].required_args contains duplicate argument %q", i, d.ID, ti, an)
+					}
+					seenArgs[an] = struct{}{}
+				}
+			}
+			if len(d.SyntheticMCP.A2APaths) > maxSyntheticMCPA2APaths {
+				return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths exceeds maximum %d", i, d.ID, maxSyntheticMCPA2APaths)
+			}
+			seenA2APaths := make(map[string]struct{}, len(d.SyntheticMCP.A2APaths))
+			for pi, rawAP := range d.SyntheticMCP.A2APaths {
+				ap := strings.TrimSpace(rawAP)
+				if ap == "" || len(ap) > maxSyntheticMCPURLLen || !strings.HasPrefix(ap, "/") || strings.HasPrefix(ap, "//") || strings.ContainsAny(ap, "?#\\") || !isPrintableASCIIPath(ap) {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths[%d] %q must be an origin-relative path starting with a single '/'", i, d.ID, pi, rawAP)
+				}
+				if _, err := url.PathUnescape(ap); err != nil {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths[%d] %q contains an invalid percent-escape: %w", i, d.ID, pi, rawAP, err)
+				}
+				normAP, suspicious := normalizePath(ap)
+				if suspicious || normAP == "" || strings.ContainsAny(normAP, "?#\\") {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths[%d] %q must be a clean canonical path", i, d.ID, pi, rawAP)
+				}
+				if _, dup := seenA2APaths[normAP]; dup {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths duplicate path %q", i, d.ID, normAP)
+				}
+				seenA2APaths[normAP] = struct{}{}
+			}
 		}
 		if d.SyntheticCloud != nil {
 			if d.Type != "synthetic_cloud_trap" {
@@ -1492,6 +1551,15 @@ func (p *PolicySubset) Validate() error {
 				secondaryDecoyPaths[rpNorm] = d.ID
 			}
 		}
+		if d.Type == "synthetic_mcp_trap" && d.SyntheticMCP != nil {
+			for j, rawAP := range d.SyntheticMCP.A2APaths {
+				apNorm, _ := normalizePath(strings.TrimSpace(rawAP))
+				if _, dupInSelf := claimPaths[apNorm]; dupInSelf {
+					return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths[%d] %q duplicates another path on the same decoy", i, d.ID, j, apNorm)
+				}
+				claimPaths[apNorm] = struct{}{}
+			}
+		}
 		if d.Type == "synthetic_cloud_trap" {
 			presignPaths := []string{defaultSyntheticCloudPresignPath}
 			if d.SyntheticCloud != nil && len(d.SyntheticCloud.PresignPaths) > 0 {
@@ -1727,6 +1795,13 @@ func (p *PolicySubset) Validate() error {
 					for _, rp := range d.SyntheticAuth.ProtectedReadPaths {
 						if rpNorm, _ := normalizePath(rp); rpNorm == norm {
 							return fmt.Errorf("decoys[%d] (%q) synthetic_auth.protected_read_paths entry %q collides with implicit default labyrinth hop %q", i, d.ID, rpNorm, norm)
+						}
+					}
+				}
+				if d.Type == "synthetic_mcp_trap" && d.SyntheticMCP != nil {
+					for _, rawAP := range d.SyntheticMCP.A2APaths {
+						if apNorm, _ := normalizePath(strings.TrimSpace(rawAP)); apNorm == norm {
+							return fmt.Errorf("decoys[%d] (%q) synthetic_mcp.a2a_paths entry %q collides with implicit default labyrinth hop %q", i, d.ID, apNorm, norm)
 						}
 					}
 				}

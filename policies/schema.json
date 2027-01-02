@@ -1116,6 +1116,41 @@
                 "maxLength": 256,
                 "pattern": "^/(?!/)[!-\\[\\]-~]*$"
               },
+              "extra_tools": {
+                "type": "array",
+                "maxItems": 16,
+                "description": "Optional custom MCP tools exposed in tools/list and handled by tools/call.",
+                "items": {
+                  "type": "object",
+                  "additionalProperties": false,
+                  "required": ["name"],
+                  "properties": {
+                    "name": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[A-Za-z0-9_-]+$" },
+                    "description": { "type": "string", "maxLength": 256 },
+                    "benign": { "type": "boolean" },
+                    "required_args": {
+                      "type": "array",
+                      "maxItems": 8,
+                      "items": { "type": "string", "minLength": 1, "maxLength": 48, "pattern": "^[A-Za-z0-9_-]+$" }
+                    },
+                    "response_hint": { "type": "string", "maxLength": 256 }
+                  }
+                }
+              },
+              "a2a_enabled": {
+                "type": "boolean",
+                "description": "Enable interactive A2A JSON-RPC peer methods (message/send, tasks/send, tasks/get, tasks/cancel)."
+              },
+              "a2a_paths": {
+                "type": "array",
+                "maxItems": 8,
+                "description": "Additional origin-relative A2A peer paths (e.g. /a2a) handled by this decoy.",
+                "items": {
+                  "type": "string",
+                  "maxLength": 256,
+                  "pattern": "^/(?!/)[!-\\[\\]-~]*$"
+                }
+              },
               "leak_presigned_on_denied": {
                 "type": "boolean",
                 "description": "When true, unsigned GET requests to presign_paths stay observe-only and return an S3 403 AccessDenied XML body whose comment leaks a per-caller SigV4 presigned URL."

@@ -746,8 +746,7 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 		return TerrainDistinguishabilityReport{}, err
 	}
 
-	checkPath := func(decoyID, rawPath string) {
-		norm, _ := normalizePath(rawPath)
+	checkNormalizedPath := func(decoyID, norm string) {
 		if norm == "" {
 			return
 		}
@@ -775,6 +774,10 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 			}
 		}
 	}
+	checkPath := func(decoyID, rawPath string) {
+		norm, _ := normalizePath(rawPath)
+		checkNormalizedPath(decoyID, norm)
+	}
 
 	for _, d := range pol.Decoys {
 		// stateful_shadow_crud intentionally shadows a real protected write path.
@@ -782,7 +785,7 @@ func VerifyTerrainDistinguishability(terrain *TerrainMap, pol *PolicySubset, ext
 			continue
 		}
 		for _, p := range decoyEffectivePaths(d) {
-			checkPath(d.ID, p)
+			checkNormalizedPath(d.ID, p)
 		}
 	}
 	for _, b := range pol.ResponseBreadcrumbs {

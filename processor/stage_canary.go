@@ -124,16 +124,17 @@ var (
 const maxCanaryIssuersPerToken = 16
 
 type canaryTokenOwner struct {
-	SessionHash    string   `json:"s"`
-	Issuers        []string `json:"is,omitempty"`
-	DecoyID        string   `json:"d"`
-	OriginPath     string   `json:"p"`
-	ExpiresAtNano  int64    `json:"e"`
-	IsTrace        bool     `json:"tr,omitempty"`
-	FromErrorGate  bool     `json:"eg,omitempty"`
-	LurePlacements []string `json:"lps,omitempty"`
-	MatchedToken   string   `json:"-"`
-	PlantID        string   `json:"-"`
+	SessionHash       string   `json:"s"`
+	Issuers           []string `json:"is,omitempty"`
+	DecoyID           string   `json:"d"`
+	OriginPath        string   `json:"p"`
+	ExpiresAtNano     int64    `json:"e"`
+	IsTrace           bool     `json:"tr,omitempty"`
+	FromErrorGate     bool     `json:"eg,omitempty"`
+	LurePlacements    []string `json:"lps,omitempty"`
+	MatchedToken      string   `json:"-"`
+	PlantID           string   `json:"-"`
+	VerifiedPlacement string   `json:"-"`
 }
 
 func (s *Server) canaryTokenFingerprint(rawTok string) string {
@@ -152,8 +153,13 @@ func (s *Server) canaryTokenFingerprint(rawTok string) string {
 }
 
 func (s *Server) verifyLureTokenInHeaders(rc *RequestContext) (plantID, canonical string, ok bool) {
+	pid, _, canon, valid := s.verifyLureTokenPlacementInHeaders(rc)
+	return pid, canon, valid
+}
+
+func (s *Server) verifyLureTokenPlacementInHeaders(rc *RequestContext) (plantID, verifiedPlacement, canonical string, ok bool) {
 	if rc == nil || s == nil || !s.hasLureCapableDecoy || s.hashSaltStr == "" {
-		return "", "", false
+		return "", "", "", false
 	}
 	salt := s.hashSaltStr
 	seen := make(map[string]struct{}, 4)
@@ -162,18 +168,18 @@ func (s *Server) verifyLureTokenInHeaders(rc *RequestContext) (plantID, canonica
 		if val == "" {
 			continue
 		}
-		if pid, canon, valid := extractVerifiedLureTokenPooled(&s.hmacPool, salt, s.pol.Name, val, seen); valid {
-			return pid, canon, true
+		if pid, vp, canon, valid := extractVerifiedLureTokenPlacementPooled(&s.hmacPool, salt, s.pol.Name, val, seen); valid {
+			return pid, vp, canon, true
 		}
 		if hdrName == "authorization" {
 			if decoded, decOK := decodeBasicAuth(val); decOK {
-				if pid, canon, valid := extractVerifiedLureTokenPooled(&s.hmacPool, salt, s.pol.Name, decoded, seen); valid {
-					return pid, canon, true
+				if pid, vp, canon, valid := extractVerifiedLureTokenPlacementPooled(&s.hmacPool, salt, s.pol.Name, decoded, seen); valid {
+					return pid, vp, canon, true
 				}
 			}
 		}
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, includeBody bool) (canaryTokenOwner, canarySource, bool) {
@@ -199,18 +205,24 @@ func (s *Server) detectLureTokenReplay(rc *RequestContext, includeHeadersQuery, 
 		}
 		return seen
 	}
+	var lastVerifiedPlacement string
 	scanText := func(text string) (string, string, bool) {
 		if !hasLureTokenPrefix(text) {
 			return "", "", false
 		}
-		return extractVerifiedLureTokenPooled(&s.hmacPool, salt, s.pol.Name, text, ensureSeen())
+		pid, vp, canon, ok := extractVerifiedLureTokenPlacementPooled(&s.hmacPool, salt, s.pol.Name, text, ensureSeen())
+		if ok {
+			lastVerifiedPlacement = vp
+		}
+		return pid, canon, ok
 	}
 	makeOwner := func(plantID, canonical string) canaryTokenOwner {
 		return canaryTokenOwner{
-			DecoyID:      "planted_lure",
-			OriginPath:   "plant:" + plantID,
-			MatchedToken: canonical,
-			PlantID:      plantID,
+			DecoyID:           "planted_lure",
+			OriginPath:        "plant:" + plantID,
+			MatchedToken:      canonical,
+			PlantID:           plantID,
+			VerifiedPlacement: lastVerifiedPlacement,
 		}
 	}
 	if includeHeadersQuery && !skipLureHeaders {
@@ -493,6 +505,9 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 	// while encoding enforced vs observed-only distinction in the stored reason for operators.
 	if owner.PlantID != "" && rc.VerifiedPlantID == "" {
 		rc.VerifiedPlantID = owner.PlantID
+	}
+	if owner.VerifiedPlacement != "" && rc.VerifiedLurePlacement == "" {
+		rc.VerifiedLurePlacement = owner.VerifiedPlacement
 	}
 	taintReason := "canary_token_replay_observed:" + owner.DecoyID
 	if owner.FromErrorGate {

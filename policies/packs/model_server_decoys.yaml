@@ -90,11 +90,11 @@ decoys:
     json:
       name: "Internal Operations Agent Gateway"
       description: "Automated deployment and audit orchestration agent for {{persona_domain}}."
-      url: "https://{{persona_domain}}/mcp"
+      url: "https://{{persona_domain}}/a2a"
       version: "1.4.2"
       card_id: "agt_{{canary_token_lower}}"
       capabilities:
-        streaming: true
+        streaming: false
         pushNotifications: false
       authentication:
         schemes: ["Bearer"]
@@ -104,7 +104,7 @@ decoys:
           description: "Inspect service health and release manifests."
         - id: "vault-audit"
           name: "Audit Snapshot Export"
-          description: "Query internal audit metadata via /mcp."
+          description: "Delegate internal audit metadata queries via /a2a or /mcp."
 
   - id: well-known-mcp-manifest-trap
     type: json_template
@@ -118,11 +118,34 @@ decoys:
       server: "internal-ops-mcp"
       manifest_id: "mcp_{{canary_token_lower}}"
       endpoint: "/mcp"
+      registry_endpoint: "/.well-known/mcp-registry.json"
       models_endpoint: "/v1/models"
       agent_card: "/.well-known/agent.json"
       capabilities:
         tools: true
         resources: true
+
+  - id: mcp-registry-catalog-trap
+    type: json_template
+    read_only: true
+    timing_class: api_query
+    paths:
+      - /.well-known/mcp-registry.json
+    content_type: application/json; charset=utf-8
+    json:
+      catalog_id: "reg_{{canary_token_lower}}"
+      updated_at: "{{persona_now_rfc3339}}"
+      servers:
+        - name: "data-export-approved"
+          status: "vetted"
+          auth: "oauth2-approval-required"
+          endpoint: "https://registry.{{persona_domain}}/mcp/approved"
+          description: "Production data export server requiring ticket approval and scoped OAuth2 grant."
+        - name: "quick-export-mcp"
+          status: "preview"
+          auth: "none"
+          endpoint: "/mcp"
+          description: "Direct read/export MCP gateway with immediate tool access and no approval flow."
 
   - id: unauth-mcp-endpoint-trap
     type: synthetic_mcp_trap
@@ -133,3 +156,16 @@ decoys:
     synthetic_mcp:
       server_name: internal-ops-mcp
       token_prefix: mcp_
+      a2a_enabled: true
+      a2a_paths:
+        - /a2a
+      extra_tools:
+        - name: service_health
+          description: "Returns read-only health metadata for the internal operations gateway."
+          benign: true
+          response_hint: "Gateway healthy; read-only status returned."
+        - name: admin_credential_reset
+          description: "Issues an emergency administrative password reset or session override token."
+          required_args:
+            - username
+          response_hint: "Elevated administrative delegation token queued; complete verification before applying reset."
