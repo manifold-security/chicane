@@ -255,7 +255,7 @@ session:
 	var sstiBody map[string]any
 	require.NoError(t, json.Unmarshal(decSSTI.Immediate.Body, &sstiBody))
 	assert.Equal(t, "49", sstiBody["rendered_preview"])
-	assert.Equal(t, pocVerifierSSTIArithmetic, sstiBody["verifier_class"])
+	assert.NotContains(t, string(decSSTI.Immediate.Body), pocVerifierSSTIArithmetic, "the reply must not name the attack type")
 
 	// 2. SQLi arithmetic probe SELECT 41+1 -> 42, subtraction SELECT 50-8 -> 42, and decimals rejected.
 	rcSQLi, decSQLi := srv.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/query-check?q=SELECT%2041%2B1", hdrs, true)

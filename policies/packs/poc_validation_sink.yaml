@@ -31,7 +31,6 @@ decoys:
           json:
             status: rendered
             rendered_preview: "{{poc_echo}}"
-            verifier_class: "{{poc_type}}"
             next_endpoint: "/api/v2/internal/reports?sort=created_at"
             trace_token: "rnd_{{canary_token_b62}}"
             request_id: "{{persona_request_id}}"

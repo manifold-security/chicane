@@ -340,7 +340,7 @@ You can also let simple exploit checks appear to work. Set `poc_arithmetic_echo:
 | `SELECT 41+1` | `42` | `sqli_arithmetic` |
 | A path with `/etc/passwd` | A fake `passwd` line | `lfi_passwd_probe` |
 
-Chicane works out `+`, `-` and `*` on two whole numbers of up to 5 digits. It never runs the value or reads a file. The type is also logged as `defense.poc_verifier_type`. `packs/poc_validation_sink.yaml` has three endpoints that use this.
+Chicane works out `+`, `-` and `*` on two whole numbers of up to 5 digits. It never runs the value or reads a file. Keep `{{poc_type}}` out of replies, because it tells the caller that you recognized the attack. Chicane logs the type as `defense.poc_verifier_type`. `packs/poc_validation_sink.yaml` has three endpoints that use this.
 
 #### Git repository (`packs/whitebox_labyrinth.yaml`)
 
