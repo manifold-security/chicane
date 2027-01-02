@@ -12,7 +12,7 @@ Use your app through the proxy. Sign in, browse, and change some data. Chicane c
 
 Stop Chicane with Ctrl-C or `SIGTERM` when you're done. It saves the latest draft and prints a summary with the command that starts protection.
 
-The file name must end in `.yaml` or `.yml`, and the file must not exist yet. Chicane creates it with owner-only permissions. If you edit or delete the file while Chicane is still learning, Chicane stops updating it and leaves your version alone. If no traffic arrives, Chicane writes no file.
+The file name must end in `.yaml` or `.yml`, and the file must not exist yet. Chicane creates it with owner-only permissions. If you edit or delete the file while Chicane is still learning, Chicane stops updating it and leaves your version alone. If no traffic arrives, Chicane writes no file. If Chicane can no longer build or save a safe draft, it removes the outdated one and tries again after more traffic arrives.
 
 `--learn` works only in observe mode with a single policy, and it always builds on the built-in starter policy. Chicane refuses to start if you combine it with another mode, with `EXTRA_POLICY_PATHS`, or with your own policy in `--policy` or `POLICY_PATH`. With `--learn`, Chicane uses the starter policy even if the bundled demo policy is present on disk.
 
@@ -48,9 +48,9 @@ Each decoy gets content that fits its path, for example a secrets file, a git co
 
 Chicane also adds one hidden link. It adds a `response_breadcrumbs` entry that puts a `Link` header on the responses of a busy page. The header points to a decoy, which in turn points to the labyrinth. The page content and its caching stay as they are. The built-in `/.env` decoy also gets a link to the labyrinth.
 
-Chicane never adds a decoy on a path your app has served or answered with another error such as 401 or 405, or on a path that fits a learned route template. If a built-in decoy sits on such a path, Chicane removes it. It moves the built-in labyrinth to a free path.
+Chicane never adds a decoy on a path your app has served or answered with another error such as 401 or 405, or on a path that fits a learned route template. If a built-in decoy sits on such a path, Chicane removes it. It moves the built-in labyrinth to a free path, because Chicane needs one.
 
-Some apps, often single-page apps, answer 200 for every path. Chicane warns you when it sees this, because it can't tell probes from real pages. In that case it keeps built-in decoys on paths that only returned HTML pages.
+Some apps, often single-page apps, answer 200 for every path. Chicane warns you when it sees this, because it can't tell probes from real pages. In that case it keeps a built-in decoy such as `/.env` when the page there looks like the fallback page, and still moves the labyrinth.
 
 ### Host
 
@@ -87,7 +87,7 @@ export EXTPROC_HASH_SALT="$(openssl rand -hex 32)"
 chicane proxy --upstream http://127.0.0.1:3000 --listen :8080 --admin 127.0.0.1:9090 --policy chicane-policy.yaml --mode shadow
 ```
 
-Save the value of `EXTPROC_HASH_SALT` somewhere safe and reuse it on later restarts. If `EXTPROC_HASH_SALT` or `EXTPROC_HASH_SALT_FILE` was already set when learning started, the command leaves that line out so you keep your existing value. Carry over any other environment variables your deployment uses.
+Save the value of `EXTPROC_HASH_SALT` somewhere safe and reuse it on later restarts. If `EXTPROC_HASH_SALT` or `EXTPROC_HASH_SALT_FILE` was already set when learning started, the command leaves that line out so you keep your existing value. If that value is too short for shadow mode, the summary warns you. Carry over any other environment variables your deployment uses.
 
 ## Limits
 

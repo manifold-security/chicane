@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/manifold-security/chicane/config"
@@ -23,7 +24,11 @@ import (
 	"github.com/manifold-security/chicane/processor"
 )
 
-const learnInterval = 5 * time.Second
+const (
+	learnInterval = 5 * time.Second
+	learnAttempts = 3
+	maxLearnBytes = 1 << 20
+)
 
 type learnConfig struct {
 	out string // as given on the command line
@@ -91,6 +96,7 @@ type learnRun struct {
 	planner *policylearn.Planner
 	command string
 	logger  *slog.Logger
+	build   func() ([]byte, policylearn.Snapshot, error)
 	seen    atomic.Int64
 
 	synced  int64
@@ -107,6 +113,11 @@ func newLearnRun(lc *learnConfig, cfg *config.Config, upstream *url.URL, binary 
 		return nil, fmt.Errorf("init --learn: %w", err)
 	}
 	return &learnRun{
+		build: func() ([]byte, policylearn.Snapshot, error) {
+			plan := pl.Plan()
+			out, err := plan.Build()
+			return out, plan.Snapshot(), err
+		},
 		cfg:     lc,
 		learner: l,
 		planner: pl,
@@ -225,7 +236,8 @@ func (s *learnRun) start(every time.Duration) (stop func()) {
 
 var errLearnEdited = errors.New("the file was changed or removed outside Chicane, so it is no longer updated")
 
-// sync writes the policy when new traffic changed it.
+// sync writes the policy when new traffic changed it. If that fails, the earlier draft may
+// be unsafe, so it is withdrawn.
 func (s *learnRun) sync() error {
 	if s.edited {
 		return errLearnEdited
@@ -234,93 +246,152 @@ func (s *learnRun) sync() error {
 	if n == s.synced {
 		return nil
 	}
-	plan := s.planner.Plan()
-	out, err := plan.Build()
-	if err != nil {
+	out, snap, err := s.build()
+	for i := 1; i < learnAttempts && errors.Is(err, policylearn.ErrStale); i++ {
+		out, snap, err = s.build()
+	}
+	if err == nil && !bytes.Equal(out, s.written) {
+		if err = s.write(out); err == nil {
+			s.logger.Info("learned policy updated", "path", s.cfg.abs)
+		}
+	}
+	if errors.Is(err, errLearnEdited) {
+		s.edited = true
 		return err
 	}
-	if !bytes.Equal(out, s.written) {
-		if err := s.write(out); err != nil {
-			s.edited = errors.Is(err, errLearnEdited)
-			return err
-		}
-		s.logger.Info("learned policy updated", "path", s.cfg.abs)
+	if err != nil {
+		return errors.Join(err, s.withdraw())
 	}
-	s.synced, s.written, s.saved, s.lastErr = n, out, plan.Snapshot(), ""
+	s.synced, s.written, s.saved, s.lastErr = n, out, snap, ""
+	return nil
+}
+
+// readDraft reads a regular file without following a symlink or blocking on a pipe.
+func readDraft(path string) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK|syscall.O_NOFOLLOW, 0) // #nosec G304 -- operator-chosen --learn path
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	fi, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !fi.Mode().IsRegular() {
+		return nil, errLearnEdited
+	}
+	return io.ReadAll(io.LimitReader(f, maxLearnBytes+1))
+}
+
+// owned reports whether path still holds exactly what this process wrote.
+func (s *learnRun) owned(path string) bool {
+	b, err := readDraft(path)
+	return err == nil && s.written != nil && bytes.Equal(b, s.written)
+}
+
+func (s *learnRun) withdraw() error {
+	if s.written == nil {
+		return nil
+	}
+	if !s.owned(s.cfg.abs) {
+		s.edited = true
+		return errLearnEdited
+	}
+	if err := os.Remove(s.cfg.abs); err != nil {
+		return fmt.Errorf("could not remove the outdated draft: %w", err)
+	}
+	s.written, s.saved = nil, policylearn.Snapshot{}
+	s.logger.Warn("removed the outdated learned policy", "path", s.cfg.abs)
 	return nil
 }
 
 // write stores the policy, replacing only the file this process wrote and nobody changed.
 func (s *learnRun) write(out []byte) error {
 	dest := s.cfg.abs
-	claimed := false
-	fi, err := os.Lstat(dest)
-	switch {
-	case errors.Is(err, os.ErrNotExist) && s.written == nil:
-		// Claim the name so a file created meanwhile is never replaced.
-		f, cerr := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600) // #nosec G304 -- operator-chosen --learn path
-		if errors.Is(cerr, os.ErrExist) {
-			return errLearnEdited
-		}
-		if cerr != nil {
-			return cerr
-		}
-		_ = f.Close()
-		claimed = true
-	case errors.Is(err, os.ErrNotExist):
-		return errLearnEdited
-	case err != nil:
-		return err
-	case s.written == nil || !fi.Mode().IsRegular():
-		return errLearnEdited
-	default:
-		prev, rerr := readBoundedInputFile(dest, "--learn", 1<<20)
-		if rerr != nil || !bytes.Equal(prev, s.written) {
-			return errLearnEdited
-		}
-	}
-	if err := writeOwnerOnlyAtomic(dest, out); err != nil {
-		if claimed {
-			_ = os.Remove(dest)
-		}
+	f, err := os.CreateTemp(filepath.Dir(dest), ".chicane-learn-*") // mode 0600
+	if err != nil {
 		return err
 	}
-	return nil
+	tmp := f.Name()
+	defer func() { _ = os.Remove(tmp) }()
+	_, err = f.Write(out)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return err
+	}
+
+	if s.written == nil {
+		// A hard link publishes the whole file at once and never replaces another.
+		err := os.Link(tmp, dest)
+		if errors.Is(err, os.ErrExist) {
+			return errLearnEdited
+		}
+		if err == nil {
+			return nil
+		}
+		// Some filesystems have no hard links.
+		if _, lerr := os.Lstat(dest); lerr == nil {
+			return errLearnEdited
+		}
+		return os.Rename(tmp, dest)
+	}
+
+	// Check as late as possible, with the new content already on disk.
+	if !s.owned(dest) {
+		return errLearnEdited
+	}
+	return os.Rename(tmp, dest)
 }
 
 // finish saves the latest policy and reports what was learned.
 func (s *learnRun) finish(w io.Writer) error {
 	err := s.sync()
-	if err == nil && s.written != nil {
+	if err == nil && s.written != nil && !s.owned(s.cfg.abs) {
 		// Notice an edit even when there was nothing new to write.
-		if prev, rerr := readBoundedInputFile(s.cfg.abs, "--learn", 1<<20); rerr != nil || !bytes.Equal(prev, s.written) {
-			err = errLearnEdited
-		}
+		err = errLearnEdited
 	}
 	var b strings.Builder
 	b.WriteString("\n")
 	switch {
 	case errors.Is(err, errLearnEdited):
 		fmt.Fprintf(&b, "%s was changed or removed while Chicane was learning, so Chicane stopped updating it.\n", s.cfg.out)
-		err = nil
-	case err != nil:
-		err = fmt.Errorf("save learned policy %q: %w", s.cfg.out, err)
-	}
-	if s.written == nil {
-		if err == nil && s.seen.Load() == 0 {
-			b.WriteString("No traffic arrived, so Chicane wrote no policy.\n")
+		if fi, serr := os.Lstat(s.cfg.abs); serr != nil || !fi.Mode().IsRegular() {
+			_, werr := io.WriteString(w, b.String())
+			return werr
 		}
-		_, _ = io.WriteString(w, b.String())
-		return err
+		if s.written != nil {
+			b.WriteString("This is what Chicane had learned before that.\n")
+		}
+	case err != nil:
+		fmt.Fprintf(&b, "Chicane could not save a current policy to %s: %v\n", s.cfg.out, err)
+		_, werr := io.WriteString(w, b.String())
+		return errors.Join(fmt.Errorf("save learned policy %q: %w", s.cfg.out, err), werr)
+	case s.written == nil:
+		b.WriteString("No traffic arrived, so Chicane wrote no policy.\n")
+		_, werr := io.WriteString(w, b.String())
+		return werr
 	}
-	s.saved.WatchedSeconds = s.planner.Plan().Snapshot().WatchedSeconds
-	writeLearnSummary(&b, s.cfg.out, s.saved)
+	if s.written != nil {
+		s.saved.WatchedSeconds = s.planner.Plan().Snapshot().WatchedSeconds
+		writeLearnSummary(&b, s.cfg.out, s.saved)
+		if serr := s.checkSecrets(); serr != nil {
+			fmt.Fprintf(&b, "\nWarning: shadow mode will refuse to start with your current secrets: %v. Fix that first.\n", serr)
+		}
+	}
 	b.WriteString("\nReview the file and add rules for your app. Then start protection with:\n\n")
 	for line := range strings.Lines(s.command) {
 		b.WriteString("  " + strings.TrimSuffix(line, "\n") + "\n")
 	}
-	_, _ = io.WriteString(w, b.String())
-	return err
+	_, werr := io.WriteString(w, b.String())
+	return werr
+}
+
+// checkSecrets applies shadow mode's checks to secrets that observe mode accepted.
+func (s *learnRun) checkSecrets() error {
+	pol, err := processor.ParsePolicyBytes(s.written)
+	if err != nil {
+		return err
+	}
+	return processor.ApplyEnvSecretsWithOptions(pol, processor.ModeShadow, s.logger, processor.SecretOptions{AllowEphemeralSecrets: true})
 }
 
 func writeLearnSummary(b *strings.Builder, path string, snap policylearn.Snapshot) {

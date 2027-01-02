@@ -3,6 +3,7 @@ package policylearn
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -616,4 +617,73 @@ func TestConcurrentObserve(t *testing.T) {
 	})
 	wg.Wait()
 	assert.Equal(t, int64(2400), f.pl.Plan().Snapshot().Requests)
+}
+
+func TestSPAKeepsOnlyFallbackLookalikes(t *testing.T) {
+	f := newFixture(t)
+	page := func(p string, size int64) {
+		f.l.Observe(Observation{Method: "GET", Path: p, Status: 200, RespType: "text/html", RespLength: size})
+	}
+	page("/", 2048)
+	page("/backup.sql", 2048)
+	page("/.env", 2050)
+	page("/.git/config", 9000)
+	page("/api/v2/internal/export", 2048)
+
+	kept, ok := f.byID("drop-dotenv-canary")
+	require.True(t, ok)
+	assert.False(t, kept.Recommended)
+	real, ok := f.byID("drop-git-config-canary")
+	require.True(t, ok)
+	assert.True(t, real.Recommended)
+	moved, ok := f.byID("drop-export-labyrinth")
+	require.True(t, ok)
+	assert.True(t, moved.Recommended)
+	out, _ := f.build()
+	assert.Contains(t, out, "/_internal/ops/export")
+}
+
+func TestLabyrinthIsNeverDropped(t *testing.T) {
+	f := newFixture(t)
+	f.hit("GET", "/api/v2/internal/export", 200, 1)
+	for _, h := range labyrinthHomes {
+		f.hit("GET", h+"/export", 200, 1)
+	}
+	for _, p := range spareHomes {
+		for _, hop := range labyrinthPaths(p) {
+			_, masked, ok := templatePath(hop)
+			assert.True(t, ok && !masked, hop)
+		}
+	}
+	_, pol := f.build()
+	assert.True(t, slices.ContainsFunc(pol.Decoys, func(d processor.DecoySpec) bool { return d.Type == "paginated_labyrinth" }))
+
+	for _, h := range spareHomes {
+		f.hit("GET", h+"/export", 200, 1)
+	}
+	_, err := f.pl.Plan().Build()
+	require.ErrorIs(t, err, ErrNoRoom)
+}
+
+func TestBuildNoticesNewerTraffic(t *testing.T) {
+	for name, later := range map[string]Observation{
+		"generated decoy": {Method: "GET", Path: "/config.json", Status: 200},
+		"built-in decoy":  {Method: "GET", Path: "/.env", Status: 200},
+		"large write":     {Method: "POST", Path: "/api/orders", Status: 200, ReqLength: 1 << 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.hit("GET", "/config.json", 404, 1)
+			f.hit("GET", "/config.json", 404, 2)
+			f.hit("POST", "/api/orders", 200, 1)
+			plan := f.pl.Plan()
+			f.hit("GET", "/about", 200, 1)
+			_, err := plan.Build()
+			require.NoError(t, err)
+			f.l.Observe(later)
+			_, err = plan.Build()
+			require.ErrorIs(t, err, ErrStale)
+			f.build()
+		})
+	}
 }

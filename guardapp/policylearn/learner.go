@@ -101,10 +101,11 @@ type writeStat struct {
 
 type servedStat struct {
 	requests int64
-	ok       bool // answered 2xx or 3xx at least once
-	page     bool // GET 200 with HTML
-	readable bool // GET 200 with a type that can carry a breadcrumb
-	htmlOnly bool // every success was a 200 HTML page
+	ok       bool  // answered 2xx or 3xx at least once
+	page     bool  // GET 200 with HTML
+	readable bool  // GET 200 with a type that can carry a breadcrumb
+	htmlOnly bool  // every success was a 200 HTML page
+	size     int64 // length of the last HTML page
 }
 
 type probeStat struct {
@@ -140,7 +141,7 @@ type Learner struct {
 	totalWrites int64
 	authWrites  int64
 	keyWrites   int64
-	spaHits     map[string]bool
+	spaHits     map[string]int64 // file probes answered with HTML, and its length
 	pageSizes   map[int64]*pageSizeStat
 	overflow    bool
 	watched     map[string]bool // paths the generator may use, always tracked exactly
@@ -160,7 +161,7 @@ func NewLearner() *Learner {
 		served:    map[string]*servedStat{},
 		probes:    map[string]*probeStat{},
 		hosts:     map[string]int64{},
-		spaHits:   map[string]bool{},
+		spaHits:   map[string]int64{},
 		pageSizes: map[int64]*pageSizeStat{},
 		watched:   map[string]bool{},
 	}
@@ -478,6 +479,8 @@ func (l *Learner) recordServed(tmpl string, o *Observation, success bool, respTy
 	html := o.Status == http.StatusOK && respType == "text/html"
 	if !html && o.Status != http.StatusNotModified {
 		st.htmlOnly = false
+	} else {
+		st.size = o.RespLength
 	}
 	if o.Method == http.MethodGet && o.Status == http.StatusOK {
 		st.page = st.page || html
@@ -512,7 +515,7 @@ func (l *Learner) recordPage(tmpl string, size int64, masked bool) {
 	if !masked && len(l.spaHits) < maxSPAEvidence {
 		low := strings.ToLower(tmpl)
 		if isFileProbe(low) {
-			l.spaHits[low] = true
+			l.spaHits[low] = size
 		}
 	}
 	if size < 256 {

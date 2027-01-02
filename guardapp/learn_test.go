@@ -2,6 +2,7 @@ package guardapp
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -153,6 +155,7 @@ func TestLearnWritesOnlyItsOwnFile(t *testing.T) {
 	require.NoError(t, s.finish(&summary))
 	assert.Contains(t, summary.String(), "stopped updating it")
 	assert.NotContains(t, summary.String(), "/api/refunds")
+	assert.Contains(t, summary.String(), "--mode shadow")
 	assert.Equal(t, "edited", readFile(t, out))
 	require.NoError(t, os.Remove(out))
 
@@ -163,6 +166,83 @@ func TestLearnWritesOnlyItsOwnFile(t *testing.T) {
 	learnHit(s, "POST", "/api/refunds")
 	require.ErrorIs(t, s.sync(), errLearnEdited)
 	assert.NoFileExists(t, out)
+}
+
+func TestLearnOmitsCommandForMissingDraft(t *testing.T) {
+	for name, replace := range map[string]func(string) error{
+		"deleted": func(string) error { return nil },
+		"pipe":    func(p string) error { return syscall.Mkfifo(p, 0o600) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			out := filepath.Join(t.TempDir(), "policy.yaml")
+			s := testLearnRun(t, out)
+			learnHit(s, "POST", "/api/orders")
+			require.NoError(t, s.sync())
+			require.NoError(t, os.Remove(out))
+			require.NoError(t, replace(out))
+			var summary bytes.Buffer
+			require.NoError(t, s.finish(&summary))
+			assert.Contains(t, summary.String(), "stopped updating it")
+			assert.NotContains(t, summary.String(), "--mode shadow")
+		})
+	}
+}
+
+func TestLearnWithdrawsOutdatedDraft(t *testing.T) {
+	dir := t.TempDir()
+	out := filepath.Join(dir, "policy.yaml")
+	s := testLearnRun(t, out)
+	build := s.build
+	learnHit(s, "POST", "/api/orders")
+	require.NoError(t, s.sync())
+
+	calls := 0
+	s.build = func() ([]byte, policylearn.Snapshot, error) {
+		if calls++; calls == 1 {
+			return nil, policylearn.Snapshot{}, policylearn.ErrStale
+		}
+		return build()
+	}
+	learnHit(s, "POST", "/api/refunds")
+	require.NoError(t, s.sync())
+	assert.Contains(t, readFile(t, out), "/api/refunds")
+
+	s.build = func() ([]byte, policylearn.Snapshot, error) {
+		return nil, policylearn.Snapshot{}, policylearn.ErrEmpty
+	}
+	learnHit(s, "POST", "/api/more")
+	var summary bytes.Buffer
+	require.ErrorIs(t, s.finish(&summary), policylearn.ErrEmpty)
+	assert.NotContains(t, summary.String(), "--mode shadow")
+	left, err := os.ReadDir(dir)
+	require.NoError(t, err)
+	assert.Empty(t, left)
+
+	s.build = build
+	require.NoError(t, s.sync())
+	assert.Contains(t, readFile(t, out), "/api/more")
+}
+
+type failWriter struct{}
+
+func (failWriter) Write([]byte) (int, error) { return 0, errors.New("closed") }
+
+func TestLearnFinishReportsProblems(t *testing.T) {
+	t.Setenv("EXTPROC_HASH_SALT", "too-short")
+	t.Setenv("EXTPROC_HASH_SALT_FILE", "")
+	s := testLearnRun(t, filepath.Join(t.TempDir(), "policy.yaml"))
+	require.ErrorContains(t, s.finish(failWriter{}), "closed")
+	learnHit(s, "POST", "/api/orders")
+	var summary bytes.Buffer
+	require.NoError(t, s.finish(&summary))
+	assert.Contains(t, summary.String(), "at least 32 characters")
+	assert.NotContains(t, summary.String(), "too-short")
+	require.ErrorContains(t, s.finish(failWriter{}), "closed")
+
+	t.Setenv("EXTPROC_HASH_SALT", "")
+	summary.Reset()
+	require.NoError(t, s.finish(&summary))
+	assert.NotContains(t, summary.String(), "refuse to start")
 }
 
 func TestLearnRestartCommand(t *testing.T) {

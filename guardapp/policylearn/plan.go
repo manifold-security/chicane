@@ -87,6 +87,13 @@ type Proposal struct {
 	apply func(b *build)
 }
 
+// ErrStale means traffic that arrived during Build conflicts with the result. Build a new
+// plan.
+var ErrStale = errors.New("new traffic conflicts with the generated policy")
+
+// ErrNoRoom means no free path was found for the labyrinth.
+var ErrNoRoom = errors.New("no free path for the labyrinth decoy: your app serves every candidate")
+
 // ErrEmpty means the app serves every decoy path and no write route was learned.
 var ErrEmpty = errors.New("nothing to put in the policy: your app serves every built-in decoy path and no write route was learned")
 
@@ -100,6 +107,16 @@ var (
 	labyrinthHomes = []string{"/_internal/ops", "/_ops/archive", "/_svc/exports", "/.svc-internal/ops"}
 	discoveryHomes = []string{"/api/internal/build-info", "/internal/build-info", "/_internal/build-info", "/_ops/build-info", "/.svc-internal/build-info"}
 )
+
+// spareHomes are further places for a labyrinth, one per depth a learned route can have,
+// so that a template such as /{id}/{id}/{id} cannot cover them all.
+var spareHomes = func() []string {
+	out := make([]string, 0, maxPathSegs-1)
+	for depth := range maxPathSegs - 1 {
+		out = append(out, strings.Repeat("/_ops", depth)+"/_svc-archive")
+	}
+	return out
+}()
 
 func labyrinthPaths(home string) []string {
 	return []string{home + "/export", home + "/audit-feed", home + "/shard-leases"}
@@ -118,7 +135,7 @@ func NewPlanner(l *Learner, starterYAML []byte) (*Planner, error) {
 			l.watched[p] = true
 		}
 	}
-	for _, h := range labyrinthHomes {
+	for _, h := range slices.Concat(labyrinthHomes, spareHomes) {
 		for _, p := range labyrinthPaths(h) {
 			l.watched[p] = true
 		}
@@ -146,6 +163,7 @@ type view struct {
 	authWrites     int64
 	keyWrites      int64
 	spa            bool
+	fallback       []int64 // lengths of the fallback page
 	overflow       bool
 }
 
@@ -203,11 +221,13 @@ func (l *Learner) view() *view {
 		}
 	}
 	v.spa = len(l.spaHits) >= 2
-	if !v.spa && l.notFound == 0 {
-		for _, ps := range l.pageSizes {
+	if v.spa {
+		v.fallback = l.fallbackSizes()
+	} else if l.notFound == 0 {
+		for size, ps := range l.pageSizes {
 			if ps.paths.len() >= 20 {
 				v.spa = true
-				break
+				v.fallback = append(v.fallback, size)
 			}
 		}
 	}
@@ -235,6 +255,46 @@ func (v *view) collision(p string) string {
 	return ""
 }
 
+func similarSize(a, b int64) bool {
+	return max(a-b, b-a) <= max(64, b/20)
+}
+
+// fallbackSizes returns the page lengths that several file probes share. When no two
+// agree, the home page's length stands in.
+func (l *Learner) fallbackSizes() []int64 {
+	var sizes, shared []int64
+	for _, n := range l.spaHits {
+		if n > 0 {
+			sizes = append(sizes, n)
+		}
+	}
+	for i, a := range sizes {
+		for j, b := range sizes {
+			if i != j && similarSize(a, b) {
+				shared = append(shared, a)
+				break
+			}
+		}
+	}
+	if home := l.served["/"]; len(shared) == 0 && home != nil && home.size > 0 {
+		return []int64{home.size}
+	}
+	return shared
+}
+
+// mayBeFallback reports whether the answer on served route r could be the app's fallback
+// page. A page whose length clearly differs from the fallback's is taken as real.
+func (v *view) mayBeFallback(r string) bool {
+	st := v.served[r]
+	if !v.spa || !st.htmlOnly {
+		return false
+	}
+	if st.size <= 0 || len(v.fallback) == 0 {
+		return true
+	}
+	return slices.ContainsFunc(v.fallback, func(f int64) bool { return similarSize(st.size, f) })
+}
+
 func (v *view) anyCollision(paths []string) string {
 	for _, p := range paths {
 		if c := v.collision(p); c != "" {
@@ -249,6 +309,7 @@ type build struct {
 	site      site
 	dropped   map[string]bool
 	moved     []string
+	noRoom    bool
 	generated []decoyDoc
 	discover  string
 	entry     string
@@ -360,41 +421,48 @@ func (pl *Planner) dropProposals(v *view) ([]Proposal, []string) {
 		if hit == "" {
 			continue
 		}
-		st := v.served[hit]
+		fallback := true
+		for _, p := range paths {
+			if c := v.collision(p); c != "" && !v.mayBeFallback(c) {
+				hit, fallback = c, false
+				break
+			}
+		}
+		id := d.ID
 		pr := Proposal{
-			ID:          "drop-" + d.ID,
-			Title:       "Removed " + d.ID,
+			ID:          "drop-" + id,
+			Title:       "Removed " + id,
 			Paths:       paths,
 			Reason:      "Your app answers on " + hit + ", so this decoy would hide a real page.",
 			Recommended: true,
-			Requests:    st.requests,
+			Requests:    v.served[hit].requests,
 		}
-		if v.spa && st.htmlOnly {
-			pr.Recommended = false
-			pr.Title = "Kept " + d.ID
-			pr.Reason = "Your app answers 200 on " + hit + ", which may only be its fallback page. Remove this decoy if the page is real."
-		}
-		id := d.ID
 		if d.Type == "paginated_labyrinth" {
-			// Without a labyrinth Chicane falls back to fixed built-in paths, so move it.
-			for _, h := range labyrinthHomes {
+			// Without a labyrinth Chicane falls back to fixed built-in paths, so always move it.
+			for _, h := range slices.Concat(labyrinthHomes, spareHomes) {
 				cand := labyrinthPaths(h)
-				if v.anyCollision(cand) == "" {
+				if v.anyCollision(cand) == "" && !slices.ContainsFunc(cand, pl.isStatic) {
 					home = cand
 					break
 				}
 			}
-			if home != nil {
-				moved := home
-				if pr.Recommended {
-					pr.Title = "Moved " + d.ID
-					pr.Reason = "Your app answers on " + hit + ", so the decoy moved to " + moved[0] + "."
-				}
-				reason := pr.Reason
-				pr.apply = func(b *build) { b.moved = moved; b.notes.decoys[id] = reason }
-				out = append(out, pr)
-				continue
+			moved := home
+			pr.Title = "Moved " + id
+			if moved != nil {
+				pr.Reason = "Your app answers on " + hit + ", so the decoy moved to " + moved[0] + "."
 			}
+			reason := pr.Reason
+			pr.apply = func(b *build) {
+				b.moved, b.noRoom = moved, moved == nil
+				b.notes.decoys[id] = reason
+			}
+			out = append(out, pr)
+			continue
+		}
+		if fallback {
+			pr.Recommended = false
+			pr.Title = "Kept " + id
+			pr.Reason = "Your app answers 200 on " + hit + ", which may only be its fallback page. Remove this decoy if the page is real."
 		}
 		reason := pr.Reason
 		pr.apply = func(b *build) {
@@ -794,6 +862,9 @@ func (p *Plan) Build() ([]byte, error) {
 	}
 	// Drops run first so generated content points at the final labyrinth.
 	apply(true)
+	if b.noRoom {
+		return nil, ErrNoRoom
+	}
 	b.site.host = host
 	var kept []decoyDoc
 	for _, d := range pl.base.Decoys {
@@ -851,7 +922,46 @@ func (p *Plan) Build() ([]byte, error) {
 	if err := checkOverlap(p.v, pol, b); err != nil {
 		return nil, err
 	}
+	if p.outdated(pol, b) {
+		return nil, ErrStale
+	}
 	return out, nil
+}
+
+// outdated reports whether traffic seen since the plan was made conflicts with b.
+func (p *Plan) outdated(pol *processor.PolicySubset, b *build) bool {
+	p.pl.l.mu.Lock()
+	same := p.pl.l.requests == p.v.requests
+	p.pl.l.mu.Unlock()
+	if same {
+		return false
+	}
+	now := p.pl.l.view()
+	if checkOverlap(now, pol, b) != nil {
+		return true
+	}
+	for _, d := range p.pl.base.Decoys {
+		if b.dropped[d.ID] || b.moved != nil && d.Type == "paginated_labyrinth" {
+			continue
+		}
+		for _, path := range d.allPaths() {
+			c := now.collision(path)
+			if c == "" {
+				continue
+			}
+			if was := p.v.collision(path); was == "" || p.v.mayBeFallback(was) && !now.mayBeFallback(c) {
+				return true
+			}
+		}
+	}
+	for _, w := range b.doc.Routing.ProtectedWrites {
+		for _, seen := range now.writes {
+			if seen.method == w.Method && matchesTemplate(w.Path, seen.path) && (seen.oversized || caution(seen) != "") {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // Label names the proposal in one line.
