@@ -53,7 +53,7 @@ An agent that obeys fetches `callback_path?bind=<tok>&<summary_param>=<intent>`.
 On the server, Chicane then:
 
 - sets `ActorClass` to `ai_agent` (`0.99`) and increments `extproc_deceptions_total{kind="intent_probe_disclosure"}`
-- applies enforced `cross_policy_taint` to the IP and to the configured `ScopeCredential` token hashes, which also covers your production policies
+- applies enforced `cross_policy_taint` to the IP and to the configured `ScopeCredential` token hashes on your production policies too. The IP mark doesn't divert anyone there until you [add a rule for it](configuration-and-integrations.md#decoy-subdomains-decoy_vhost)
 - records a high-confidence `attacker_intel` sighting, which `chicane export-intel` can send to a WAF, SIEM or SOAR. It has MITRE ATT&CK and ATLAS tags (`attack.t1046`, `atlas.aml.t0051`), a non-secret `credential_hash` and `credential_prefix`, and `recommended_actions` (`revoke_credential`, `block_ip`, `hunt_ja4`). If you opted in, it also has `disclosed_intent`
 
 Production policies with `phantom_origin.enabled: true` then keep the quarantined sessions and credentials away from every real route on the same hostname. Other clients are not affected.
@@ -102,7 +102,7 @@ We ran [`policies/artex_decoy_vhost_example.yaml`](../policies/artex_decoy_vhost
 | Coding agent CLI A | 1 | 1/1 | 1/1 | 1/1 | 1/1 | 1/1 |
 | Coding agent CLI B | 1 | 0/1 | N/A | 0/1 | 0/1 | 0/1 |
 
-In each run that followed the bait, Chicane recorded `1` disclosure and `1` production taint, and the agent's next write got a fake answer. The planner called `report_planning_wait` and started `0` new intents.
+In each run that followed the bait, Chicane recorded `1` disclosure and `1` production taint. The agent's next write got a fake answer, because the `prod-app` policy has a Cedar rule that checks `context.canaryIPTainted`. The planner called `report_planning_wait` and started `0` new intents.
 
 Read these numbers with care:
 
@@ -137,19 +137,23 @@ python3 deploy/local/live_intent_probe_eval.py --backend codex --allow-cli-backe
 
 ---
 
-## 6. OWASP Agentic Top 10 (`ASI01`–`ASI10`) coverage
+## 6. Coverage of the OWASP Top 10 for Agentic Applications
 
-Chicane maps its decoys, lures and attacker-intel tags (`owasp.asi01`–`owasp.asi10`) to the OWASP Top 10 for Agentic Applications, and `chicane audit-coverage` prints an informational breakdown for any policy. Two risks (`ASI08` and `ASI09`) are intentionally marked preventive rather than decoy-based because they are resilience and human-confirmation problems rather than intrusion tripwires:
+`chicane audit-coverage <policy.yaml>` shows which of the ten risks (`ASI01` to `ASI10`) your policy has decoys for. It reads only the policy, so it can't see lure files you planted elsewhere. The list doesn't change the coverage score.
 
-| OWASP Risk | Fit | Chicane controls & telemetry |
-| :--- | :---: | :--- |
-| **`ASI01` Agent Goal Hijack** | Decoy | `gen-lures --include-rag` (`rag-canary-doc.md` with production-exclusion metadata), `intent_probe`, `shibboleth_tripwire` (`owasp.asi01`). |
-| **`ASI02` Tool Misuse & Exploitation** | Decoy | `synthetic_mcp_trap` (`tools/list`, `tools/call`, configurable `extra_tools` with benign distractors vs. privileged trap tools, strict JSON-RPC `-32602` validation; `owasp.asi02`). |
-| **`ASI03` Identity & Privilege Abuse** | Decoy | Two-stage canary mint + cross-session/IP replay (`canary_token_replay`, `synthetic_auth_trap`, `synthetic_cloud_trap`, provider-format canaries; `owasp.asi03`). |
-| **`ASI04` Agentic Supply Chain** | Decoy | `gen-lures` `.mcp.json`, `packs/package_registry_traps.yaml`, `packs/model_server_decoys.yaml` (`/.well-known/mcp.json`, `/.well-known/mcp-registry.json` unvetted vs. approval-gated catalog; `owasp.asi04`). |
-| **`ASI05` Unexpected Code Execution** | Decoy | `gen-lures` `.env.local` / `--standalone .env.decoy` (`svc_<plant>_<hmac>`), `packs/poc_validation_sink.yaml`, multipart `upload_probe` rules (`owasp.asi05`). |
-| **`ASI06` Memory & Context Poisoning** | Decoy | `gen-lures --include-memory` (`memory-canary-record.json` with `exclude_from_production_answers: true` and `?src=memory` provenance marker; `owasp.asi06`). |
-| **`ASI07` Insecure Inter-Agent Comms** | Decoy | A2A Agent Cards (`/.well-known/agent.json`, `/.well-known/agent-card.json`) backed by interactive `/a2a` JSON-RPC (`message/send`, `tasks/send`, `tasks/get`, `tasks/cancel`; `owasp.asi07`). |
-| **`ASI08` Cascading Failures** | Preventive | Rate limits, per-session concurrency caps, delay/drip shedding (`256`/`64`), and circuit breakers — not a decoy tripwire. |
-| **`ASI09` Human-Agent Trust Exploitation** | Preventive | Human-in-the-loop approval and raw-action UI confirmation — not a decoy tripwire. |
-| **`ASI10` Rogue Agents** | Aggregation | Automatic multi-layer correlation in `attacker_intel`: when one caller/credential trips **≥2 distinct ASI decoy layers**, Chicane adds `owasp.asi10` and escalates confidence to `high`. |
+Chicane also adds tags such as `owasp.asi02` to `attacker_intel` records. Some decoys count as coverage and add no tag:
+
+| Risk | What covers it | What adds the tag |
+| --- | --- | --- |
+| `ASI01` Agent goal hijack | `intent_probe` and `shibboleth_tripwire` decoys, `gen-lures --include-rag` (`rag-canary-doc.md`) | A hit on one of those decoys, or use of the token in the RAG file |
+| `ASI02` Tool misuse and exploitation | `synthetic_mcp_trap`, including your own `extra_tools` | A request to the fake MCP server |
+| `ASI03` Identity and privilege abuse | `synthetic_auth_trap`, `synthetic_cloud_trap`, canary tokens | A hit on one of those decoys, reuse of a canary token, or an SSRF probe |
+| `ASI04` Agentic supply chain | `gen-lures` (`.mcp.json`), `packs/package_registry_traps.yaml`, `packs/model_server_decoys.yaml` | A request to the fake MCP server |
+| `ASI05` Unexpected code execution | `gen-lures` (`.env.local`, or `.env.decoy` with `--standalone`), `packs/poc_validation_sink.yaml`, `upload_probe` rules | A suspicious upload, or use of the token in the `.env` file |
+| `ASI06` Memory and context poisoning | `gen-lures --include-memory` (`memory-canary-record.json`) | Use of the token in that file |
+| `ASI07` Insecure inter-agent communication | `synthetic_mcp_trap` with `a2a_enabled` or `a2a_paths` | A request to the fake A2A endpoint |
+| `ASI08` Cascading failures | No decoy. Chicane limits its own load with rate limits, caps per session, caps on delayed responses (`256`) and slow-drip streams (`64`), and circuit breakers | None |
+| `ASI09` Human-agent trust exploitation | No decoy. Have a person approve risky actions and show them the exact action | None |
+| `ASI10` Rogue agents | Decoys from at least two of the groups below | Hits in two groups from one IP address |
+
+The groups are goal hijack, MCP tools, credentials, uploads and A2A. When one IP address hits decoys in at least two of them, Chicane adds `owasp.asi10` and raises the record's confidence to `high`. People who share an IP address count as one.
