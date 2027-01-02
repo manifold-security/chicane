@@ -130,6 +130,7 @@ type RequestContext struct {
 	RouteShieldMatched            *RouteShield
 	PhantomRouted                 bool // true when a confirmed session/credential decision cuts this caller off from real origin via local phantom responses
 	BlockRouted                   bool // true when ModeBlock returned a 403 via blockDecision
+	live                          liveTally
 	dispositionRecorded           bool // ensures extproc_request_dispositions_total increments at most once per request
 	EntityShadowAudited           bool
 	DeceptionResponse             bool

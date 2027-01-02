@@ -53,7 +53,8 @@ func (s *Server) incCanaryIntercept() {
 	s.metrics.incDeception("canary_intercept")
 }
 
-func (s *Server) incCanaryTokenReplay() {
+func (s *Server) incCanaryTokenReplay(rc *RequestContext) {
+	rc.live.countHit(&rc.live.canaryReplays, &s.liveActivity.canaryReplaysPassed)
 	s.stats.CanaryTokenReplays.Add(1)
 	s.metrics.incDeception("canary_replay")
 }
@@ -198,7 +199,8 @@ func (s *Server) incShibbolethDisclosure() {
 	s.metrics.incSignal("shibboleth_disclosure")
 }
 
-func (s *Server) incWatermarkCollision() {
+func (s *Server) incWatermarkCollision(rc *RequestContext) {
+	rc.live.countHit(&rc.live.canaryReplays, &s.liveActivity.canaryReplaysPassed)
 	s.stats.WatermarkCollisions.Add(1)
 	s.metrics.incSignal("watermark_collision")
 }

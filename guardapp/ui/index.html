@@ -162,9 +162,10 @@
     tr { background: var(--panel); }
     tbody tr { cursor: pointer; }
     tbody tr:hover, tbody tr.selected { background: var(--raised); }
-    td button { padding: 0; font-family: var(--mono); font-size: 13px; color: var(--user); }
+    td button { padding: 0; text-align: left; font-family: var(--mono); font-size: 13px; color: var(--user); }
     td button:hover, td button[aria-pressed="true"] { background: transparent; color: inherit; }
     .flagged td button { color: var(--threat); }
+    td .site { display: block; font-family: var(--sans); white-space: normal; overflow-wrap: anywhere; }
     td button.allow { padding: 4px 10px; border: 1px solid var(--border); font-family: inherit; color: var(--ink); }
 
     .visitor-facts { margin-top: 8px; color: var(--muted); }
@@ -211,6 +212,16 @@
       .workspace { grid-template-columns: minmax(0, 1fr); }
       .event-list { flex: none; max-height: 440px; }
       .wide { order: 1; }
+    }
+
+    /* On a phone, each visitor is a card: ID and button, then type and story. The counts need more room. */
+    @media (max-width: 720px) {
+      thead, td:nth-child(n+4):not(:last-child) { display: none; }
+      table, tbody { display: block; }
+      tbody tr { display: grid; grid-template-columns: minmax(0, 1fr) auto; padding: 8px 0; border-bottom: 1px solid var(--border); }
+      td { padding: 4px 8px; }
+      td:last-child:not(:first-child) { grid-area: 1 / 2; }
+      td:nth-child(2), td:nth-child(3) { grid-column: 1 / -1; min-width: 0; }
     }
 
     /* A finished log has nothing to pause and no fake replies, endless pages or reused passwords. */
@@ -582,16 +593,20 @@
         });
       }
 
+      const isWatching = (snap) => snap.mode === "observe" || Boolean(snap.watch_only);
+
       // Rows inside the decoy box. The last two only appear when they have something to show.
       function trapRows(snap) {
         const s = snap.summary || {};
-        const pathsOf = (category) => [...new Set((snap.events || []).filter((e) => e.category === category).map((e) => e.path))];
+        const pathsOf = (category) => [...new Set((snap.events || []).filter((e) => e.category === category && (isWatching(snap) || e.mode !== "observe")).map((e) => e.path))];
         const links = (snap.replay_edges || []).length;
+        // Under "Trapped by Chicane", leave out what it only recorded and passed on.
+        const held = (count, passed) => isWatching(snap) ? count : Math.max(0, Number(count || 0) - Number(passed || 0));
         const rows = [
-          { key: "decoy_hits", title: "Decoys", sub: pathsOf("decoy").slice(0, 3).join("  ") || "Fake files and logins", count: s.decoy_hits },
+          { key: "decoy_hits", title: "Decoys", sub: pathsOf("decoy").slice(0, 3).join("  ") || "Fake files and logins", count: held(s.decoy_hits, s.decoy_hits_passed) },
           { key: "labyrinth_hops", title: "Endless pages", sub: s.max_depth > 0 ? "Deepest visitor is on page " + s.max_depth : "Every page links to one more", count: s.labyrinth_hops },
           { key: "shadow_writes", title: "Fake receipts", sub: "Nothing saved in your app", count: s.shadow_writes },
-          { key: "canary_replays", title: "Reused fake passwords", sub: links > 0 ? plural(links, "pair of visitors linked", "pairs of visitors linked") : "Links visitors to each other", count: s.canary_replays }
+          { key: "canary_replays", title: "Reused fake passwords", sub: links > 0 ? plural(links, "pair of visitors linked", "pairs of visitors linked") : "Links visitors to each other", count: held(s.canary_replays, s.canary_replays_passed) }
         ];
         if (s.decoy_vhost_hits > 0) {
           rows.push({ key: "vhost_hits", title: "Fake site", sub: pathsOf("vhost").slice(0, 3).join("  ") || "Answered without your app", count: s.decoy_vhost_hits });
@@ -670,7 +685,7 @@
 
         const trapped = Number(s.contained_local || 0);
         svg.appendChild(svgEl("rect", { x: boxX, y: trapY, width: boxW, height: height - trapY, rx: 12, fill: p.raised }));
-        const watching = snap.mode === "observe" || Boolean(snap.watch_only);
+        const watching = isWatching(snap);
         write(svg, boxX + 20, trapY + 32, snap.watch_only ? "Trapped before, or would be" : watching ? "Would be trapped" : "Trapped by Chicane", { size: 17, weight: 500 });
         if (!watching) {
           write(svg, GRAPH_W - 20, trapY + 33, fmtNum(trapped), { size: 24, weight: 500, anchor: "end" });
@@ -844,7 +859,13 @@
           btn.type = "button";
           btn.setAttribute("data-sess-btn", key);
           btn.setAttribute("aria-pressed", String(chosen));
-          btn.textContent = multiPolicy ? x.session + " (" + x.policy + ")" : x.session;
+          btn.textContent = x.session;
+          if (multiPolicy) {
+            const site = document.createElement("span");
+            site.className = "site muted";
+            site.textContent = x.policy;
+            btn.appendChild(site);
+          }
           btn.addEventListener("click", (e) => {
             e.stopPropagation();
             toggle();
@@ -885,7 +906,8 @@
             return false;
           }
         }
-        if (activeFilter === "all") return true;
+        // In observe mode everything reaches the app, so "Decoy, recorded only" already says it.
+        if (activeFilter === "all") return !(ev.repeat && ev.mode === "observe" && ev.category === "origin_pass");
         if (activeFilter === "deception") return ev.category !== "origin_pass";
         return ev.category === activeFilter;
       }
@@ -930,7 +952,7 @@
           const facts = [outcome.label + (ev.depth > 0 ? " " + ev.depth : "")];
           if (ev.status) {
             facts.push("your server answered " + ev.status);
-          } else if (ev.mode === "observe" && outcome.tone === "trap") {
+          } else if (ev.mode === "observe" && !["origin_pass", "vhost"].includes(ev.category)) {
             facts.push("recorded only");
           }
           if (ev.cross_session && ev.source_session) {

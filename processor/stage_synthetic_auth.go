@@ -986,7 +986,7 @@ func (s *SyntheticAuthTrapStage) handleVerifiedJWTContainment(
 
 	if !rc.CanaryReplayObserved {
 		rc.CanaryReplayObserved = true
-		s.srv.incCanaryTokenReplay()
+		s.srv.incCanaryTokenReplay(rc)
 	}
 
 	var enforcedReason, observedReason, replaySource string

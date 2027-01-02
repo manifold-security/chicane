@@ -37,6 +37,7 @@ type promMetricsConfig struct {
 	sharedReg                *prometheus.Registry
 	mirror                   *RedisMirror
 	originVerifyConfiguredFn func() float64
+	watchOnlyFn              func() float64
 	stateGauges              []stateGaugeSource
 	storageCounters          []storageCounterSource
 }
@@ -241,6 +242,7 @@ type promMetrics struct {
 	asyncEvalDuration             prometheus.Histogram
 	canaryArmed                   *prometheus.GaugeVec
 	originVerifyConfigured        prometheus.GaugeFunc
+	watchOnly                     prometheus.GaugeFunc
 	intelWebhookCounts            map[string]*atomic.Uint64
 }
 
@@ -263,6 +265,10 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 	originVerifyFn := cfg.originVerifyConfiguredFn
 	if originVerifyFn == nil {
 		originVerifyFn = func() float64 { return 0 }
+	}
+	watchOnlyFn := cfg.watchOnlyFn
+	if watchOnlyFn == nil {
+		watchOnlyFn = func() float64 { return 0 }
 	}
 
 	webhookCounts := make(map[string]*atomic.Uint64, len(knownIntelWebhookResults))
@@ -354,6 +360,11 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 			Help:        "1 when EXTPROC_ORIGIN_VERIFY_SECRET is loaded for this policy, 0 otherwise.",
 			ConstLabels: policyLabels,
 		}, originVerifyFn),
+		watchOnly: prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+			Name:        "extproc_watch_only",
+			Help:        "1 while an operator has stopped trapping for this policy from the dashboard, 0 otherwise.",
+			ConstLabels: policyLabels,
+		}, watchOnlyFn),
 		intelWebhookCounts: webhookCounts,
 	}
 
@@ -442,6 +453,7 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 		m.asyncEvalDuration,
 		m.canaryArmed,
 		m.originVerifyConfigured,
+		m.watchOnly,
 		storageCol,
 		stateCol,
 	)
