@@ -436,6 +436,10 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	rc.BodyTooDeep = false
 	rc.BodyMalformedForm = false
 	rc.bodyReadings = nil
+	rc.detectorReadings = nil
+	if rc.encodedBody != nil {
+		rc.RawBody, rc.encodedBody = rc.encodedBody.wire, nil
+	}
 	rc.UploadFilenames = nil
 	rc.UploadSuspicious = false
 	rc.UploadObserveOnly = false
@@ -456,6 +460,29 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		rc.SSRFSurface = ""
 	}
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
+		decoded, enc, tooBig := decodeRequestBody(rc.Headers["content-encoding"], rc.RepeatedHeaderLines["content-encoding"], rc.RawBody)
+		if enc != nil || tooBig {
+			size := len(decoded)
+			if tooBig {
+				size = maxInspectBodyBytes
+			}
+			if !chargeExpansion(cmp.Or(s.expansionBudget, expansionBudget), len(rc.RawBody), size) {
+				if dec, shed := s.shedExpansion(rc); shed {
+					return dec
+				}
+				enc, tooBig = nil, true
+			}
+		}
+		switch {
+		case tooBig:
+			rc.BodyOversized, rc.RawBody = true, nil
+		case enc != nil:
+			rc.RawBody, rc.encodedBody = decoded, enc
+			// Rewriting would repair a stream the origin may have rejected.
+			allowBodyMutation = allowBodyMutation && !enc.damaged
+		}
+	}
+	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		parsed := parseInspectableBody(rc.Headers["content-type"], rc.RawBody)
 		rc.BodyMap = parsed.fields
 		rc.BodyFormat = parsed.format
@@ -464,9 +491,13 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		rc.BodyDuplicateKey = parsed.duplicateKey
 		rc.BodyTooDeep = parsed.tooDeep
 		rc.BodyMalformedForm = parsed.malformedForm
-		if rc.IsProtected && (rc.GraphQLMutationsOnly || s.celStage != nil && len(s.celStage.bodyRules) > 0) {
-			rc.bodyReadings = otherBodyReadings(rc.Headers["content-type"], rc.RepeatedHeaderLines["content-type"], rc.RawBody, parsed)
+		forRules := rc.IsProtected && (rc.GraphQLMutationsOnly || s.celStage != nil && len(s.celStage.bodyRules) > 0)
+		others := collectBodyReadings(rc.Headers["content-type"], rc.RepeatedHeaderLines["content-type"], rc.RawBody, parsed, !forRules)
+		if forRules {
+			rc.bodyReadings = others
+			others = others.forDetectors(rc.Headers["content-type"], rc.RepeatedHeaderLines["content-type"], rc.RawBody, parsed)
 		}
+		rc.detectorReadings = others
 		if up := inspectMultipartUpload(rc.Headers["content-type"], rc.RawBody); len(up.filenames) > 0 || up.suspicious {
 			rc.UploadFilenames = up.filenames
 			rc.UploadSuspicious = up.suspicious
@@ -485,8 +516,36 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				rc.UploadReason = up.reason
 			}
 		}
+		for _, rd := range others {
+			if rc.UploadSuspicious && !rc.UploadObserveOnly {
+				break
+			}
+			if !isStructuredUploadContentType(rd.typeOr(rc.Headers["content-type"]), rd.format) {
+				continue
+			}
+			up := inspectStructuredUpload(rd.fields)
+			if len(rc.UploadFilenames) == 0 {
+				rc.UploadFilenames = up.filenames
+			}
+			if up.suspicious && (!rc.UploadSuspicious || !up.observeOnly) {
+				rc.UploadSuspicious = true
+				rc.UploadObserveOnly = up.observeOnly
+				rc.UploadReason = up.reason
+			}
+		}
 		if !rc.UploadSuspicious || rc.UploadObserveOnly {
-			if osProbe := inspectWebshellOSProbeBody(rc.Headers["content-type"], rc.BodyMap, rc.BodyParsed, rc.RawBody); osProbe.matched {
+			osProbe := inspectWebshellOSProbeBody(rc.Headers["content-type"], rc.BodyMap, rc.BodyParsed, rc.RawBody)
+			for _, rd := range others {
+				if osProbe.matched && !osProbe.observeOnly {
+					break
+				}
+				if ct := rd.typeOr(rc.Headers["content-type"]); isStructuredCommandContentType(ct) {
+					if other := inspectWebshellOSProbeBody(ct, rd.fields, true, rc.RawBody); other.matched && (!osProbe.matched || !other.observeOnly) {
+						osProbe = other
+					}
+				}
+			}
+			if osProbe.matched {
 				if !rc.UploadSuspicious || !osProbe.observeOnly {
 					rc.UploadSuspicious = true
 					rc.UploadObserveOnly = osProbe.observeOnly
@@ -494,8 +553,12 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 				}
 			}
 		}
+		var ssrf ssrfProbeInfo
 		if rc.BodyParsed && len(rc.BodyMap) > 0 {
-			ssrf := inspectBodyMapForSSRF(rc.BodyMap)
+			ssrf = inspectBodyMapForSSRF(rc.BodyMap)
+		}
+		ssrf = inspectReadingsForSSRF(ssrf, others)
+		if ssrf.suspicious || ssrf.truncated {
 			rc.SSRFScanTruncated = ssrf.truncated
 			if ssrf.suspicious {
 				bodyRaw := ssrf.rawTarget
@@ -637,6 +700,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		}
 	}
 	if len(mutatedBody) > 0 {
+		if rc.encodedBody != nil {
+			mutatedBody = rc.encodedBody.encode(mutatedBody)
+		}
 		return Decision{Kind: DecisionMutateBody, MutatedBody: mutatedBody, HeaderMutation: headerMut}
 	}
 	return Decision{Kind: DecisionContinue, HeaderMutation: headerMut}

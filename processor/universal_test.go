@@ -94,6 +94,28 @@ func TestParseInspectableBodyAndFormWatermarkRewrite(t *testing.T) {
 	is.Equal("express", rewritten.Get("note"))
 	is.Empty(rewritten.Get(emailAlias))
 
+	// A compressed body is rewritten and sent on compressed.
+	rcGz, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/checkout/submit", map[string]string{
+		"cookie":           "sid=session-A",
+		"content-type":     "application/x-www-form-urlencoded",
+		"content-encoding": "gzip",
+		"user-agent":       "Mozilla/5.0",
+	}, false)
+	gzDec := srv.EvaluateHTTPBody(rcGz, (&encodedBody{codings: []bodyCoding{codingGzip}}).encode(encoded), false)
+	must.Equal(HTTPActionMutateBody, gzDec.Action)
+	unpacked, _, _ := decodeRequestBody("gzip", nil, gzDec.MutatedBody)
+	is.Equal(string(bodyDec.MutatedBody), string(unpacked))
+
+	packed := (&encodedBody{codings: []bodyCoding{codingGzip}}).encode(encoded)
+	rcCut, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/checkout/submit", map[string]string{
+		"cookie":           "sid=session-A",
+		"content-type":     "application/x-www-form-urlencoded",
+		"content-encoding": "gzip",
+		"user-agent":       "Mozilla/5.0",
+	}, false)
+	cutDec := srv.EvaluateHTTPBody(rcCut, packed[:len(packed)-8], false)
+	must.Equal(HTTPActionImmediate, cutDec.Action, "a damaged stream is not repaired by a rewrite")
+
 	// Session B replaying Session A's watermarked form field triggers cross-session bleed -> shadow response!
 	rcPostB, hdrDecB := srv.EvaluateHTTPHeaders(http.MethodPost, "/checkout/submit", map[string]string{
 		"cookie":       "sid=session-B",

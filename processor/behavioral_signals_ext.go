@@ -1990,11 +1990,23 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	prevSynthCount := rc.SyntheticFormEmailCount
 	isWriteMethod := rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch
 	isReadOnlyGraphQL := rc.isReadOnlyGraphQL()
-	if rc.BodyParsed && len(rc.BodyMap) > 0 {
-		bodyMask |= classifyWebAttackBodyMap(rc.BodyMap)
+	others := rc.detectorReadings
+	for _, rd := range others {
+		bodyMask |= classifyWebAttackBodyMap(rd.fields)
+	}
+	otherEmail := func() bool {
+		return slices.ContainsFunc(others, func(rd bodyReading) bool { return bodyMapHasSyntheticFormEmail(rd.fields) })
+	}
+	if rc.BodyParsed && len(rc.BodyMap) > 0 || len(others) > 0 {
+		var strict map[string]any
+		if rc.BodyParsed {
+			strict = rc.BodyMap
+			bodyMask |= classifyWebAttackBodyMap(strict)
+		}
 		if !rc.syntheticFormEmailChecked && isWriteMethod && !isReadOnlyGraphQL {
 			rc.syntheticFormEmailChecked = true
-			if bodyMapHasSyntheticFormEmail(rc.BodyMap) {
+			if bodyMapHasSyntheticFormEmail(strict) || otherEmail() ||
+				len(strict) == 0 && rawMultipartHasSyntheticFormEmail(rc.Headers["content-type"], rc.RawBody) {
 				s.srv.applySyntheticFormEmail(rc, true)
 			} else if deferred {
 				s.srv.applySyntheticFormEmail(rc, false)

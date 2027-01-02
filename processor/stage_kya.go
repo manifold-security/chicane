@@ -111,7 +111,7 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 		s.srv.logTelemetry(rc, "kya_body_hash_mismatch")
 		return Decision{Kind: DecisionContinue}
 	}
-	sum := sha256.Sum256(rc.RawBody)
+	sum := sha256.Sum256(rc.wireBody())
 	if !hmac.Equal(sum[:], expectedHash[:]) {
 		s.srv.logTelemetry(rc, "kya_body_hash_mismatch")
 		return Decision{Kind: DecisionContinue}
@@ -171,7 +171,7 @@ func hasStaleKYASignature(rc *RequestContext) bool {
 	if rc.KYAStaleBodySHA256 == "" || rc.BodyOversized {
 		return false
 	}
-	sum := sha256.Sum256(rc.RawBody)
+	sum := sha256.Sum256(rc.wireBody())
 	return strings.EqualFold(hex.EncodeToString(sum[:]), rc.KYAStaleBodySHA256)
 }
 

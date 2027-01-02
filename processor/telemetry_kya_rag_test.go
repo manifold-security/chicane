@@ -400,6 +400,30 @@ decoys:
 		assert.Equal(t, principal, rcGood.KYAPrincipal)
 		assert.Equal(t, srv.pseudonymizeEntity("kya_principal", principal), rcGood.KYAPrincipalHash)
 		assert.Equal(t, scope, rcGood.KYAScope)
+
+		// The signature covers a compressed body as sent.
+		packed := (&encodedBody{codings: []bodyCoding{codingGzip}}).encode(goodBody)
+		signedPacked, err := SignKYAV2HeadersWithDelegation(polName, keyID, secret, http.MethodPost, "/api/payout", packed, time.Now(), "nonce-post-2", KYADelegation{
+			Principal: principal,
+			Scope:     scope,
+		})
+		require.NoError(t, err)
+		packedHdrs := toLowerHeaders(signedPacked)
+		packedHdrs["content-encoding"] = "gzip"
+		rcPacked := &RequestContext{
+			Mode:        ModeShadow,
+			Method:      http.MethodPost,
+			RawMethod:   http.MethodPost,
+			Path:        "/api/payout",
+			RawPath:     "/api/payout",
+			IsProtected: true,
+			Headers:     packedHdrs,
+		}
+		_ = srv.kyaStage.OnRequestHeaders(rcPacked)
+		rcPacked.RawBody = packed
+		assert.Equal(t, DecisionBypass, srv.evaluateBufferedBody(rcPacked, true, true).Kind)
+		assert.True(t, rcPacked.KYAVerified)
+		assert.Equal(t, goodBody, rcPacked.RawBody)
 	})
 
 	t.Run("entity_graph Cedar context exposes verified KYA delegation fields and audit logs schema_version", func(t *testing.T) {

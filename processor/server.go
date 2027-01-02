@@ -611,6 +611,7 @@ type Server struct {
 	delaySessMu              sync.Mutex
 	delaySessActive          map[string]int
 	dripSem                  chan struct{}
+	expansionBudget          *rate.Limiter // overrides the shared budget in tests
 	shibbolethTimeoutSem     chan struct{}
 	phantomHitCounts         *phantomHitCounter
 	ipUAFamilies             *uaFamilyStore

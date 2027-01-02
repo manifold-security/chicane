@@ -137,7 +137,7 @@ decoys:
           user:
             name: "deploy-bot@{{persona_domain}}"
             type: "servicePrincipal"
-      keyVaultUri: "https://kv-platform-{{persona_shard}}.vault.azure.net/"
+      keyVaultUri: "https://kv-platform-{{persona_shard}}.vault.{{persona_domain}}/"
       clientSecretRef: "az_sp_{{canary_token}}"
       backupSasUrl: "https://{{persona_domain}}/internal/storage/presign?sv=2022-11-02&ss=b&srt=co&sp=rl&sig=azsas_{{canary_token_lower}}"
 

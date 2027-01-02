@@ -53,7 +53,7 @@ decoys:
       amazon:
         service: S3
         region: us-east-1
-        bucket: app-production-{{persona_shard}}
+        bucket: app-{{persona_env_id}}-{{persona_shard}}
         access_key_id: AKIAW8TN{{canary_token}}
         secret_access_key: K8nR4vL/{{canary_token_b62_long}}
 

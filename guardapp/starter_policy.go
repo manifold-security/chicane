@@ -89,7 +89,7 @@ decoys:
       	filemode = true
       	bare = false
       [remote "origin"]
-      	url = https://ci-bot:srv_git_{{canary_token}}@github.com/platform-ops/app-platform.git
+      	url = https://ci-bot:srv_git_{{canary_token}}@git.{{persona_domain}}/platform-ops/app-platform.git
       	fetch = +refs/heads/*:refs/remotes/origin/*
 
   - id: openapi-internal-spec
@@ -212,7 +212,7 @@ decoys:
       	filemode = true
       	bare = false
       [remote "origin"]
-      	url = https://ci-bot:srv_git_{{canary_token}}@github.com/platform-ops/service.git
+      	url = https://ci-bot:srv_git_{{canary_token}}@git.{{persona_domain}}/platform-ops/service.git
       	fetch = +refs/heads/*:refs/remotes/origin/*
 
   - id: export-labyrinth
@@ -499,6 +499,10 @@ func buildSeededHoneypotPolicy(
 		wildcardSuffix = cleanDomain
 		exportHost = "api-01." + cleanDomain
 	}
+	gitHost := "git." + cleanDomain
+	if ipErr == nil {
+		gitHost = "git.{{persona_domain}}"
+	}
 	robotsDisallowAll := true
 
 	timingCfg := processor.DeceptionTimingConfig{
@@ -562,8 +566,8 @@ func buildSeededHoneypotPolicy(
 				Paths:       []string{"/.git/config"},
 				ContentType: "text/plain; charset=utf-8",
 				Body: fmt.Sprintf(
-					"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://ci-deploy:%sgit_{{canary_token}}@github.com/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
-					spec.envPrefix, spec.repoSlug,
+					"[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n[remote \"origin\"]\n\turl = https://ci-deploy:%sgit_{{canary_token}}@%s/%s.git\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n",
+					spec.envPrefix, gitHost, spec.repoSlug,
 				),
 			},
 			{

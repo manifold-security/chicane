@@ -2122,6 +2122,16 @@ func TestABIPreFreezeStealthGateAcrossPoliciesLuresScaffolderAndTraps(t *testing
 	policyFiles, err := filepath.Glob("../policies/*.yaml")
 	must.NoError(err)
 	must.NotEmpty(policyFiles)
+	packFiles, err := filepath.Glob("../policies/packs/*.yaml")
+	must.NoError(err)
+	must.NotEmpty(packFiles)
+	for _, pf := range slices.Concat(policyFiles, packFiles) {
+		raw, readErr := os.ReadFile(pf)
+		must.NoError(readErr)
+		for _, shared := range []string{"@github.com/", ".vault.azure.net"} {
+			assert.NotContains(t, string(raw), shared, "%s: a made-up name on a shared host may belong to someone else", pf)
+		}
+	}
 
 	checkBody := func(t *testing.T, policyBase, surface, body string) {
 		t.Helper()
