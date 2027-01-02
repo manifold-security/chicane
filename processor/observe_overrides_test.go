@@ -327,3 +327,26 @@ func TestLateVerdictSparesWatchedRequests(t *testing.T) {
 	}
 	assert.False(t, srv.isShadowed(rc.SessionHash))
 }
+
+func TestWatchOnlyMetric(t *testing.T) {
+	app := newOverridePolicy(t, "app", "app.example.test")
+	decoy := newOverridePolicy(t, "decoy", "staging.example.test")
+	r, err := NewRouter([]*PolicySubset{app, decoy}, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = r.Close() })
+	r.servers[1].pol.DecoyVHost.Enabled = true
+	assertGauge := func(want string) {
+		t.Helper()
+		metrics := r.PrometheusMetrics()
+		assert.Contains(t, metrics, `extproc_watch_only{policy="app"} `+want)
+		assert.Contains(t, metrics, `extproc_watch_only{policy="decoy"} 0`, "a decoy site keeps trapping")
+	}
+
+	assertGauge("0")
+	_, err = r.StartWatchOnly()
+	require.NoError(t, err)
+	assertGauge("1")
+	_, err = r.StopWatchOnly()
+	require.NoError(t, err)
+	assertGauge("0")
+}

@@ -42,6 +42,7 @@ Send `DELETE` to the same address to undo either one.
 
 - With `REDIS_ADDR` set, other replicas follow within a few seconds and the change survives a restart. They need the same `EXTPROC_HASH_SALT` to recognise an allowed visitor. Without `REDIS_ADDR`, the change applies to one replica until that replica restarts.
 - If Valkey is down when you press "Watch only" or "Allow", the change applies to one replica and ends when Valkey is back. Chicane tells you to repeat it, so that an old change can never switch protection off again later.
+- "Watch only" has no time limit. The metric `extproc_watch_only` is `1` while it is on, so you can alert when someone forgets it: `min_over_time(extproc_watch_only[1h]) == 1`.
 - Neither button changes a `decoy_vhost` host, because it has no app behind it.
 - A visitor without your session cookie is recognised by address and `User-Agent`. Allowing them also allows anyone who shares both. Through the [Vercel relay](deploy-vercel.md), every visitor is recognised by address alone.
 - Allowing a visitor does not take back an address you already [exported to a WAF or SIEM](configuration-and-integrations.md#attacker-intel-_extprocintel-chicane-export-intel).

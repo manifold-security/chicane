@@ -960,6 +960,12 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 			}
 			return 0
 		},
+		watchOnlyFn: func() float64 {
+			if s.mode != ModeObserve && s.currentMode() == ModeObserve {
+				return 1
+			}
+			return 0
+		},
 		stateGauges: []stateGaugeSource{
 			{store: "tracked_sessions", fn: func() float64 { return float64(s.trackedSessionCount()) }},
 			{store: "active_decisions", fn: func() float64 { return float64(s.decisions.Count()) }},
