@@ -49,11 +49,15 @@ How to read the report:
 
 ### Rollout order
 
+For a walkthrough that includes writing your first policy, see [Getting started](getting-started.md).
+
 Start every new site in `EXTPROC_MODE=observe`. In this mode Chicane never changes status codes, headers or bodies, and needs no secrets. It still writes JSON logs, and Prometheus counters on `:9090/metrics`.
 
 When `/_extproc/stats` shows `0` unexpected triggers on real traffic, set `EXTPROC_HASH_SALT` (`>= 32` characters) and switch to `EXTPROC_MODE=shadow`. Canary hits, unverified protected writes and labyrinth routes then get fake `200 OK` responses. Normal browser traffic still goes straight to your origin.
 
 If you want a step in between, `challenge` serves decoys but probes or refuses risky writes instead of faking an answer.
+
+To cut flagged sessions off from every real route, add [`phantom_origin`](getting-started.md#8-turn-on-phantom-mode-optional) to the policy and stay in `shadow` mode.
 
 ### Header names that origins fold
 
@@ -71,7 +75,7 @@ Origins that map header names to CGI variables read several spellings as one hea
 
 ## 1. Standalone HTTP reverse proxy (`chicane proxy`)
 
-Use `chicane proxy` to get every feature without running Envoy.
+Use `chicane proxy` to get every feature without running Envoy. If another proxy or load balancer sits in front of it, [pass the visitor's address through](getting-started.md#9-put-it-in-production).
 
 ### Single Docker container
 

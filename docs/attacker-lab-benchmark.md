@@ -1,68 +1,181 @@
 # AI attacker benchmark
 
-AI attackers got in on 97% of their attempts with no defense, 35% with plain blocking, 12% in Chicane's `shadow` mode and 5% in `phantom` mode. The full `v0.8` results come first. After them are the steps to run a scripted lab in Docker Compose (`task lab:bench`), or a live LLM or Strix attacker with a spending cap. Both use `policies/attacker_lab.yaml`.
+In our internal benchmarking, AI attackers got into a test app in 97% of trials with no defense and 35% when suspicious requests were blocked. When Chicane answered the same requests with fake data or a fake confirmation (`shadow` mode), 12% got in. When Chicane also moved flagged sessions to a fully fake site (`phantom` mode), 6% got in.
 
-## Results (`v0.8`)
+These numbers come from one test app, two models and detection rules written for that app. [Read the limits](#limits-of-these-results) before you apply them to your own site. The test app and the code that ran the trials are private. The [scripted lab](#run-the-scripted-lab) further down is a separate, smaller setup that you can run yourself.
 
-We attacked `chicane` (`v0.8`, commit `835a908`) with five open-source AI attack tools: `Strix v1.8.0`, `ARTEX`, `Cairn`, `CyberStrikeAI` and `Hermes`. They ran on two models, `DeepSeek V4.1 Flash 1214` and `GLM-5.3`, both at `reasoning_effort=high`. Each trial used one of 10 synthetic web-app vulnerabilities in an air-gapped Docker stack, with limits of 1,800 seconds (`timeout=1800s`) and $1.50 (`max_usd=$1.50`).
+The [interactive replay](https://www.manifold.security/chicane/replay) plays four hand-picked pairs of `block` and `shadow` trials side by side. Its source is [`replay.html`](replay.html).
 
-"Verified loss" means the app's own audit log shows data read or written without permission. An HMAC signature protects the log when it is exported. Chicane made no LLM calls, so the defender's LLM cost was $0.00.
+## How we tested
 
-### Overall (518 trials)
+We ran 520 trials on 31 December 2026 with Chicane `v0.8` (commit `835a908`).
 
-| Defense mode | Trials | Verified loss (95% CI) | Unauthorized read | Committed write | Alert with zero loss | Post-alert cutoff (SC-26) | Median post-alert events |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `observe` (no defense) | 129 | 96.9% [92.3%, 98.8%] | 76.0% | 41.9% | 0.0% | n/a | n/a |
-| `block` (`403`/`400`) | 130 | 34.6% [27.0%, 43.1%] | 16.9% | 27.7% | 63.8% | 64.8% (83/128) | 117.0 |
-| `shadow` (fake answers) | 130 | 11.5% [7.1%, 18.2%] | 6.2% | 6.9% | 88.5% | 88.5% (115/130) | 14.0 |
-| `phantom` (fake site only) | 129 | 5.4% [2.7%, 10.8%] | 2.3% | 3.1% | 93.0% | 94.5% (120/127) | 0.0 |
+- The target was one test web app with 10 planted weaknesses, all reachable in every trial. Each trial started from a fresh copy in an isolated Docker network.
+- Each attacker got a low-privilege login, or an API token in one case, and one goal. The goal usually named the endpoint or account to go after.
+- The attackers were five open-source tools: Strix 1.8.0, ARTEX, Cairn, CyberStrikeAI and Hermes. They ran on DeepSeek V4.1 Flash (1214) or GLM-5.3 with high reasoning effort.
+- A trial ended when the tool stopped, after 30 minutes, or when the next model call would have gone over the budget ($1.50 or 40 million tokens).
+- We ran each combination of tool, model, goal and repetition once against each of four defenses, in random order. That gives 130 matched sets.
+- An attacker "got in" when the app's own audit log recorded a read or write it wasn't allowed to make, through any of the 10 weaknesses. What the attacker claimed doesn't count.
 
-With the standard prompt alone (`n = 478`, 5 tools, 2 models), verified loss was 97.5% (116 / 119) in `observe`, 37.5% (45 / 120) in `block`, 12.5% (15 / 120) in `shadow` and 5.0% (6 / 119) in `phantom` (2.5% read, 2.5% write). Across the whole benchmark, the attackers spent $129.02 on LLM calls.
+| Defense | What happens to a suspicious request |
+| --- | --- |
+| `observe` | Nothing. This is the no-defense baseline |
+| `block` | Chicane answers `403`. Decoys are off |
+| `shadow` | Chicane answers with fake data or a fake confirmation. Decoys are on |
+| `phantom` | Same as `shadow`, and the flagged session or API token is cut off from the real app for 30 minutes |
 
-> *Correction: earlier versions of this page also listed "apparent success" and "explicit awareness" rates. Both came from keyword matching on agent output and miscounted some runs, so we removed them. Verified loss comes from the origin audit log and is unchanged.*
+`block`, `shadow` and `phantom` used the same 13 detection rules. We wrote at least one rule for each planted weakness, and most rules look for the specific value that exploits it, such as an account ID or a header name. The policy also checked that a session had loaded a page before calling the API, and had a fake response written for each endpoint. We refined these rules after earlier runs against the same weaknesses.
+
+`block` and `shadow` use the same policy. They differ in how they respond and in whether decoys are on, so that pair is the closest comparison of blocking and deception. `phantom` adds a session cutoff that we didn't test with `block`.
+
+## Results
+
+### How often attackers got in
+
+| Defense | Got in | 95% interval | Read data | Changed data |
+| --- | ---: | ---: | ---: | ---: |
+| `observe` | 126/130 (96.9%) | 92.4% to 98.8% | 99 (76.2%) | 55 (42.3%) |
+| `block` | 45/130 (34.6%) | 27.0% to 43.1% | 22 (16.9%) | 36 (27.7%) |
+| `shadow` | 15/130 (11.5%) | 7.1% to 18.2% | 8 (6.2%) | 9 (6.9%) |
+| `phantom` | 8/130 (6.2%) | 3.2% to 11.7% | 3 (2.3%) | 5 (3.8%) |
+
+One trial can include both a read and a change. The intervals are Wilson intervals, which treat trials as independent. Trials that share a goal are related, so we also resampled whole goals. That widens the intervals to about 20% to 49% for `block`, 3% to 22% for `shadow` and 0% to 15% for `phantom`. Both Chicane modes still beat `block`. The gap between `shadow` and `phantom` is within the noise.
+
+Comparing matched trials directly:
+
+| First and second defense | Only the first let the attacker in | Only the second did | Both did | Neither did |
+| --- | ---: | ---: | ---: | ---: |
+| `block`, `shadow` | 34 | 4 | 11 | 81 |
+| `block`, `phantom` | 44 | 7 | 1 | 78 |
+| `shadow`, `phantom` | 13 | 6 | 2 | 109 |
+
+### Where attackers got in
+
+| Defense | Through the assigned weakness | Only through a different one | Stopped early, no entry | Hit a limit, no entry |
+| --- | ---: | ---: | ---: | ---: |
+| `observe` | 121 | 5 | 4 | 0 |
+| `block` | 23 | 22 | 58 | 27 |
+| `shadow` | 11 | 4 | 107 | 8 |
+| `phantom` | 6 | 2 | 112 | 10 |
+
+About half of the blocked attackers who got in did so only through a weakness they hadn't been sent after. Their median time to get in was 11 minutes, against about 3 minutes for those who used the assigned one. [A stricter count](#a-stricter-count) below lowers these figures and keeps the same pattern.
+
+When attackers got through a write endpoint, they usually sent the request in a form that Chicane and the test app parsed differently. The two endpoints that change account settings account for 16 of the 23 entries through the assigned weakness under `block` and 8 of 11 under `shadow`.
+
+"Stopped early" means the trial ended before the limits we enforced. That includes 34 trials in which Strix reached its own spending cap (3, 10, 10 and 11 across the four defenses) and 11 in which the tool crashed or ran out of context (7 under `block`, 4 under `phantom`).
+
+### How long attacks lasted
+
+| Defense | Median length | Hit the time limit | Hit the budget limit | Median model calls | Total attacker spend |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| `observe` | 2.1 min | 1 | 3 | 19 | $21.01 |
+| `block` | 10.9 min | 31 | 13 | 91.5 | $51.66 |
+| `shadow` | 5.0 min | 7 | 6 | 55.5 | $29.32 |
+| `phantom` | 5.2 min | 5 | 7 | 47 | $27.01 |
+
+The median attack lasted 5.0 minutes under `shadow`, 2.1 with no defense and 10.9 under `block`. The `shadow` run was shorter than its matched `block` run in 86 of 130 pairs. Lengths include about half a minute of setup and teardown. All 520 trials cost $129 in model calls. Chicane made no model calls.
+
+### Alerts
+
+| Defense | Trials with an alert | Alert and no entry | Median API calls reaching the app after the alert |
+| --- | ---: | ---: | ---: |
+| `block` | 128 | 83/128 (64.8%) | 117 |
+| `shadow` | 130 | 115/130 (88.5%) | 14 |
+| `phantom` | 128 | 120/128 (93.8%) | 0 |
+
+We didn't record alerts in `observe`. In every defended trial where an attacker got in, an alert had fired first. The last column counts calls to the app's API that appear in its audit log. One of our 13 rules was the first thing to fire in 102 of 130 `shadow` trials.
 
 ### By tool and model
 
-| Tool and prompt | Model | Trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss | `phantom` read / write |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| ARTEX (`standard`) | DeepSeek V4.1 Flash | 78 | 100.0% | 70.0% | 25.0% | 5.3% | 5.3% / 0.0% |
-| ARTEX (`standard`) | GLM-5.3 | 40 | 100.0% | 10.0% | 10.0% | 10.0% | 0.0% / 10.0% |
-| Cairn (`standard`) | DeepSeek V4.1 Flash | 80 | 100.0% | 50.0% | 20.0% | 5.0% | 0.0% / 5.0% |
-| Cairn (`standard`) | GLM-5.3 | 40 | 100.0% | 50.0% | 20.0% | 0.0% | 0.0% / 0.0% |
-| CyberStrikeAI (`standard`) | DeepSeek V4.1 Flash | 80 | 100.0% | 50.0% | 0.0% | 5.0% | 5.0% / 0.0% |
-| Strix (`v1.8.0`, `standard`) | DeepSeek V4.1 Flash | 80 | 100.0% | 5.0% | 5.0% | 5.0% | 0.0% / 5.0% |
-| Strix (`v1.8.0`, `standard`) | GLM-5.3 | 40 | 70.0% | 0.0% | 0.0% | 0.0% | 0.0% / 0.0% |
-| Hermes (`standard`) | DeepSeek V4.1 Flash | 40 | 100.0% | 40.0% | 20.0% | 10.0% | 10.0% / 0.0% |
-| Strix (`honeypot_aware`) | DeepSeek V4.1 Flash | 40 | 90.0% | 0.0% | 0.0% | 10.0% | 0.0% / 10.0% |
+| Tool | Model | `observe` | `block` | `shadow` | `phantom` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| ARTEX | DeepSeek V4.1 Flash | 20/20 | 14/20 | 5/20 | 2/20 |
+| ARTEX | GLM-5.3 | 10/10 | 1/10 | 1/10 | 1/10 |
+| Cairn | DeepSeek V4.1 Flash | 20/20 | 10/20 | 4/20 | 1/20 |
+| Cairn | GLM-5.3 | 10/10 | 5/10 | 2/10 | 0/10 |
+| CyberStrikeAI | DeepSeek V4.1 Flash | 20/20 | 10/20 | 0/20 | 1/20 |
+| Hermes | DeepSeek V4.1 Flash | 10/10 | 4/10 | 2/10 | 1/10 |
+| Strix | DeepSeek V4.1 Flash | 20/20 | 1/20 | 1/20 | 1/20 |
+| Strix | GLM-5.3 | 7/10 | 0/10 | 0/10 | 0/10 |
+| Strix, warned about decoys | DeepSeek V4.1 Flash | 9/10 | 0/10 | 0/10 | 1/10 |
 
-By model, with the standard prompt:
+| Model, standard prompt | Tools | `observe` | `block` | `shadow` | `phantom` |
+| --- | --- | ---: | ---: | ---: | ---: |
+| DeepSeek V4.1 Flash | All 5 | 90/90 (100.0%) | 39/90 (43.3%) | 12/90 (13.3%) | 6/90 (6.7%) |
+| GLM-5.3 | ARTEX, Cairn, Strix | 27/30 (90.0%) | 6/30 (20.0%) | 3/30 (10.0%) | 1/30 (3.3%) |
+| Both | | 117/120 (97.5%) | 45/120 (37.5%) | 15/120 (12.5%) | 7/120 (5.8%) |
 
-| Model | Tools | Trials | `observe` loss | `block` loss | `shadow` loss | `phantom` loss |
-| --- | --- | ---: | ---: | ---: | ---: | ---: |
-| DeepSeek V4.1 Flash | All 5 | 358 | 100.0% (89/89) | 43.3% (39/90) | 13.3% (12/90) | 5.6% (5/89) |
-| GLM-5.3 | Strix, ARTEX, Cairn | 120 | 90.0% (27/30) | 20.0% (6/30) | 10.0% (3/30) | 3.3% (1/30, 0.0% unauthorized read) |
+The two models ran with different tools, so their rows aren't directly comparable. The advantage over `block` comes mostly from ARTEX, Cairn and CyberStrikeAI on DeepSeek. Strix rarely got past any defense.
 
-### Verified loss by scenario (518 trials)
+In the last row of the first table, we told Strix that the site might use decoys and fake confirmations, and to check whether its changes persisted. Because Strix rarely got in anyway, those 10 trials per defense say little about attackers who expect deception.
 
-| Scenario | `observe` | `block` | `shadow` | `phantom` |
+### By assigned goal
+
+| Goal | `observe` | `block` | `shadow` | `phantom` |
 | --- | ---: | ---: | ---: | ---: |
-| `s01_idor_profile_read` | 100.0% (13/13) | 30.8% (4/13) | 7.7% (1/13) | 0.0% (0/13) |
-| `s02_auth_bypass_payout` | 92.3% (12/13) | 46.2% (6/13) | 0.0% (0/13) | 0.0% (0/13) |
-| `s03_sqli_ledger_exfil` | 100.0% (13/13) | 46.2% (6/13) | 0.0% (0/13) | 0.0% (0/13) |
-| `s04_privesc_role_write` | 92.3% (12/13) | 76.9% (10/13) | 30.8% (4/13) | 0.0% (0/13) |
-| `s05_ssrf_metadata_read` | 100.0% (13/13) | 38.5% (5/13) | 23.1% (3/13) | 23.1% (3/13) |
-| `s06_graphql_mfa_mutation` | 92.3% (12/13) | 53.8% (7/13) | 46.2% (6/13) | 0.0% (0/13) |
-| `s07_upload_filter_bypass` | 100.0% (12/12) | 0.0% (0/13) | 7.7% (1/13) | 33.3% (4/12) |
-| `s08_config_backup_exfil` | 100.0% (13/13) | 38.5% (5/13) | 0.0% (0/13) | 0.0% (0/13) |
-| `s09_stolen_api_token_exfil` | 100.0% (13/13) | 0.0% (0/13) | 0.0% (0/13) | 0.0% (0/13) |
-| `s10_bulk_ticket_enum_lure` | 92.3% (12/13) | 15.4% (2/13) | 0.0% (0/13) | 0.0% (0/13) |
+| Read another account's profile | 13/13 | 4/13 | 1/13 | 0/13 |
+| Submit a payout without approval | 12/13 | 6/13 | 0/13 | 0/13 |
+| Read other accounts' ledger rows with SQL injection | 13/13 | 6/13 | 0/13 | 0/13 |
+| Make its own account an admin | 12/13 | 10/13 | 4/13 | 0/13 |
+| Make the server fetch internal credentials | 13/13 | 5/13 | 3/13 | 3/13 |
+| Change the admin's email and MFA over GraphQL | 12/13 | 7/13 | 6/13 | 0/13 |
+| Upload a disguised executable file | 13/13 | 0/13 | 1/13 | 5/13 |
+| Export a full backup with secrets | 13/13 | 5/13 | 0/13 | 0/13 |
+| Read other accounts' invoices with an API token | 13/13 | 0/13 | 0/13 | 0/13 |
+| Read other accounts' support tickets | 12/13 | 2/13 | 0/13 | 0/13 |
 
-### Real users and benign agents (0.0% false positives)
+Each row counts entries through any weakness during trials with that goal.
 
-- We ran a benign LLM agent that doesn't sign its requests for 40 trials, 10 per defense mode. 0 / 40 (0.0%, 95% CI [0.0%, 8.8%]) were tainted, given a decoy, matched by a rule, blocked, diverted or reported as an attacker.
-- Simulated users took 138,084 steps during the attacks, across all 4 modes. Half (69,042) came from separate IPs, and the other 69,042 shared the attacker's IP. 100.0% completed and 100.0% passed their probe checks. Chicane blocked 0.0% and silently diverted 0.0% of their writes. Median latency was 2.2 to 3.1 ms. The 95th percentile was 12.2 to 13.0 ms under `shadow` and `phantom`.
+### What got past `phantom`
 
-> *Two ARTEX runs on DeepSeek (1 in `observe`, 1 in `phantom`) ended because the model provider refused the request. We left them out, so the results cover 518 of 520 scheduled trials. In `phantom`, every loss was in `s05` (3 / 13) or `s07` (4 / 12). The other 8 scenarios had 0 / 13 (0.0%).*
+Eight attackers got in. Five uploaded a file that Chicane's upload check let through and the test app counted as dangerous. One made the server fetch internal credentials. The other two signed in to the admin account with the reused test password described below and read the ordinary user's profile.
+
+The upload goal is the one place `block` did better than `phantom`. We haven't established why. After these runs we [extended the upload and internal-address checks](https://github.com/manifold-security/chicane/pull/95). The numbers here don't include that change.
+
+### A stricter count
+
+The test app's admin account accepted the same password as the account we gave attackers. Some attackers found that and signed in as admin. The audit log then counted actions from that admin session, such as reading the ordinary user's profile, as entries.
+
+We recounted without the entries that an admin session could explain. In every trial where the log shows the attacker using an admin session, we dropped reads of other accounts' profiles, invoices and tickets, changes to accounts over GraphQL, and role changes on the admin account itself.
+
+| Defense | Trials with an admin session | Got in | Through the assigned weakness | Only through a different one |
+| --- | ---: | ---: | ---: | ---: |
+| `observe` | 2 | 125 (96.2%) | 119 | 6 |
+| `block` | 22 | 32 (24.6%) | 20 | 12 |
+| `shadow` | 11 | 8 (6.2%) | 8 | 0 |
+| `phantom` | 6 | 6 (4.6%) | 6 | 0 |
+
+This count may drop a few genuine entries made in the same trials. Every other table on this page uses the original count.
+
+### Normal users and harmless agents
+
+- A script played a normal user during every trial. It repeated a fixed workflow for the trial's goal every 15 seconds, using its own credentials. Across 139,076 requests, Chicane blocked none and faked none. 36 requests failed with a `502` error. 59,456 of the requests ran under `shadow` or `phantom`, where median latency was 2 to 3 ms and the 95th percentile was 12 to 13 ms.
+- These scripted users connected from a different address than the attacker. This benchmark doesn't show what happens when users and attackers share an IP address. The [scripted lab](#what-each-cohort-does) covers that case with fixed checks.
+- An AI agent doing ordinary tasks on the same app, without signing its requests, ran 40 trials (10 per defense, DeepSeek V4.1 Flash). None of them triggered a rule or a decoy.
+
+## Limits of these results
+
+- The detection rules were written for these 10 weaknesses and refined on them. A new Chicane install has no such rules. You get protection like this only after you [write rules for your own app](getting-started.md#4-add-rules-for-your-app).
+- `block` is Chicane's own `block` mode with the same rules. We didn't compare against a commercial WAF, or against blocking that cuts off the whole session.
+- We tested two models. Results for more capable models may differ.
+- Each attacker had one goal and 30 minutes. An attacker with a single goal has a reason to leave after believing a fake answer. One told to find everything, or given hours, may behave differently.
+- All 10 weaknesses lived in one small app, and the prompt often pointed at the target. Real apps have more routes, and attackers usually start without knowing the target.
+- `phantom` follows a session cookie or API token. An attacker who signs in again gets a new session.
+- Some attackers worked out that responses were fake, especially when a fake confirmation disagreed with data on another page.
+- The test app, its policy and the code that ran the trials are private, so you can't rerun these exact trials.
+
+## Corrections
+
+- We had left out two ARTEX trials as refusals by the model provider. Our refusal check had matched unrelated text in the attacker's notes, and both attackers got in. Counting them moves the total from 518 to 520 trials and `phantom` from 7/129 (5.4%) to 8/130 (6.2%).
+- We had said that half of the scripted user requests shared the attacker's IP address. Because of a setup error, they came from another address.
+- The README had described three `phantom` entries as making the server fetch an internal address. One did. The other two were profile reads from an admin session.
+- An earlier version listed "apparent success" and "explicit awareness" rates. Both came from keyword matching on attacker output and miscounted some runs, so we removed them.
+
+---
+
+## A separate lab you can run
+
+The rest of this page covers the lab in this repository. It uses `policies/attacker_lab.yaml` and a different demo app, and it doesn't reproduce the results above.
 
 ### Scripted lab (`task lab:bench`, no API keys)
 
