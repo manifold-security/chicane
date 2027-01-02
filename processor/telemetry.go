@@ -285,6 +285,16 @@ func (s *Server) observeAsyncEvalDuration(seconds float64) {
 	s.metrics.asyncEvalDuration.Observe(seconds)
 }
 
+func (s *Server) incAsyncEvalQueued() {
+	s.stats.AsyncEvalQueued.Add(1)
+	s.metrics.incAsyncEvalEvent("queued")
+}
+
+func (s *Server) incAsyncEvalQueueFull() {
+	s.stats.AsyncEvalQueueFull.Add(1)
+	s.metrics.incAsyncEvalEvent("queue_full")
+}
+
 func (s *Server) incAsyncRateLimited() {
 	s.stats.AsyncRateLimited.Add(1)
 	s.metrics.incAsyncEvalEvent("rate_limited")

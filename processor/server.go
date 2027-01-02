@@ -491,6 +491,8 @@ type Stats struct {
 	AsyncEvalErrors              atomic.Int64
 	AsyncEvalRetries             atomic.Int64
 	AsyncEvalFallbacks           atomic.Int64
+	AsyncEvalQueued              atomic.Int64
+	AsyncEvalQueueFull           atomic.Int64
 	AsyncRateLimited             atomic.Int64
 	AsyncCircuitOpen             atomic.Int64
 	TokenWasterHops              atomic.Int64
@@ -1132,6 +1134,7 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		}
 		s.headerStages = append(s.headerStages, s.asyncStage)
 	}
+	s.metrics.registerAsyncEvalPending(pol.Name, func() float64 { return float64(s.asyncEvalPending()) })
 
 	// The rule stage flags a URL over the limit; the refusal comes last, so that a trap still
 	// answers what it owns and the evaluator still sees the request.
@@ -2454,11 +2457,14 @@ func (s *Server) PublishDecision(dec ActiveDecision) bool {
 	return ok
 }
 
-func (s *Server) StatsSnapshot() map[string]any {
-	asyncInFlight := 0
-	if s.asyncStage != nil {
-		asyncInFlight = s.asyncStage.PendingCount()
+func (s *Server) asyncEvalPending() int {
+	if s.asyncStage == nil {
+		return 0
 	}
+	return s.asyncStage.PendingCount()
+}
+
+func (s *Server) StatsSnapshot() map[string]any {
 	s.mu.RLock()
 	voided, pending := 0, 0
 	for _, st := range s.stagedWrites {
@@ -2518,7 +2524,9 @@ func (s *Server) StatsSnapshot() map[string]any {
 		"async_eval_errors":            s.stats.AsyncEvalErrors.Load(),
 		"async_eval_retries":           s.stats.AsyncEvalRetries.Load(),
 		"async_eval_fallbacks":         s.stats.AsyncEvalFallbacks.Load(),
-		"async_in_flight":              asyncInFlight,
+		"async_eval_queued":            s.stats.AsyncEvalQueued.Load(),
+		"async_eval_queue_full":        s.stats.AsyncEvalQueueFull.Load(),
+		"async_in_flight":              s.asyncEvalPending(),
 		"async_rate_limited":           s.stats.AsyncRateLimited.Load(),
 		"async_circuit_open":           s.stats.AsyncCircuitOpen.Load(),
 		"redis_errors":                 s.redis.ErrorCount(),

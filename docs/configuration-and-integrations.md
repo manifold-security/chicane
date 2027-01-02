@@ -568,7 +568,16 @@ A verified delegated request skips the deception stages and logs `kya.key_id` (u
 - **Detection & integrity signals:** `extproc_signals_total{policy,signal}` (`tls_name_mismatch`, `ja4_mutation`, `handmade_mozilla_ua`, `tool_read_scripts`, `spa_path_sweep`, `refused_post_burst`, `header_anomaly`, `several_signs`, `swarm_breadth`, `attack_wave`, `error_exploration`, `ip_intel_*`, `attacker_intel_*`, `shibboleth_disclosure`, `two_hop_error_leak`, `jwt_forgery`, `watermark_collision`, `upload_probe`, `ssrf_probe`, `mcp_invalid_params`, `oversized_body`, `url_too_long`, `origin_verify_failure`)
 - **Active deception & labyrinth:** `extproc_deceptions_total{policy,kind}` (`breadcrumb_*`, `canary_intercept`, `canary_replay`, `labyrinth_404`, `token_waster`, `shadow_response`, `shadow_write`, `near_miss_gate`, `synthetic_{auth,graphql,mcp,cloud}`, `intent_probe_{bait,disclosure}`, `decoy_vhost`, `cognitive_probe_{issued,confirmed}`, `delay_shed`, `drip_shed`), `extproc_estimated_attacker_tokens_burned_total{policy}`
 - **Policy actions & cross-policy taint:** `extproc_actions_total{policy,source,outcome}` (`cel/*`, `decision_bus/enforced`, `ja4_campaign/*`, `entity_graph/{hold,eval_error,missing_account}`, `patient_zero/voided`, `block/enforced`), `extproc_cross_policy_taint_total{policy,source_policy}`
-- **Tier-2 async evaluator:** `extproc_async_eval_events_total{policy,event}` (`enforced`, `advisory`, `benign`, `acknowledged`, `error`, `confirmation`, `retry`, `fallback`, `rate_limited`, `circuit_open`), `extproc_async_eval_duration_seconds{policy}`
+- **Tier-2 async evaluator:** `extproc_async_eval_events_total{policy,event}`
+  (`enforced`, `advisory`, `benign`, `acknowledged`, `error`, `confirmation`,
+  `retry`, `fallback`, `rate_limited`, `circuit_open`, `queued`, `queue_full`),
+  `extproc_async_eval_pending{policy}`, and `extproc_async_eval_duration_seconds{policy}`.
+  The `queued` counter records accepted queue submissions. The `queue_full` counter
+  records submissions dropped when the bounded queue is full, separately from rate
+  or budget limits, circuit breaker skips, and provider errors. The pending gauge
+  counts accepted evaluations waiting or executing, including verdict processing.
+  Stats expose these queue values as `async_eval_queued`, `async_eval_queue_full`,
+  and `async_in_flight` respectively.
 - **Storage, Valkey client, mirrors, & webhooks:** `extproc_storage_events_total{policy,subsystem,kind}` (`redis/error`, `redis_timeout/<op>`, `redis_drop/<keykind>`, `redis_pool/{conn_opened,miss,timeout,conn_removed}`, `mirror_drop/{decision,entity_graph,swarm,attack_wave,intel}`, `entity_graph/eviction`, `intel/corrupt_read`, `intel_webhook/{sent,dropped,deduped,contended}`), `extproc_redis_operation_duration_seconds{policy,operation}`
 - **Resident state & readiness gauges:** `extproc_state_entries{policy,store}` (`tracked_sessions`, `active_decisions`, `attacker_intel`, `entity_graph_nodes`, `entity_graph_records`, `redis_pool_connections`), `extproc_canary_armed{policy,decoy_id,decoy_type}`, `extproc_origin_verify_configured{policy}`, `extproc_watch_only{policy}` (`1` while [an operator has stopped trapping](deployment-guides.md#stop-trapping-or-allow-a-visitor))
 

@@ -1,6 +1,7 @@
 package processor
 
 import (
+	"cmp"
 	"net/http"
 	"slices"
 	"sync/atomic"
@@ -153,6 +154,8 @@ var (
 		"fallback",
 		"rate_limited",
 		"circuit_open",
+		"queued",
+		"queue_full",
 	}
 	knownIntelWebhookResults = []string{
 		"sent",
@@ -256,10 +259,7 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 		)
 	}
 
-	policyName := cfg.policyName
-	if policyName == "" {
-		policyName = "default"
-	}
+	policyName := cmp.Or(cfg.policyName, "default")
 	policyLabels := prometheus.Labels{"policy": policyName}
 
 	originVerifyFn := cfg.originVerifyConfiguredFn
@@ -341,7 +341,7 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 		}, []string{"source_policy"}),
 		asyncEvalEventsTotal: prometheus.NewCounterVec(prometheus.CounterOpts{
 			Name:        "extproc_async_eval_events_total",
-			Help:        "Tier-2 async evaluator outcomes and resilience events labeled by event.",
+			Help:        "Tier-2 async evaluator admission, outcomes, and resilience events labeled by event.",
 			ConstLabels: policyLabels,
 		}, []string{"event"}),
 		asyncEvalDuration: prometheus.NewHistogram(prometheus.HistogramOpts{
@@ -461,6 +461,14 @@ func newPromMetrics(cfg promMetricsConfig) *promMetrics {
 		prometheus.WrapRegistererWith(policyLabels, reg).MustRegister(cfg.mirror.metrics.duration)
 	}
 	return m
+}
+
+func (m *promMetrics) registerAsyncEvalPending(policy string, pending func() float64) {
+	m.registry.MustRegister(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name:        "extproc_async_eval_pending",
+		Help:        "Current accepted Tier-2 async evaluations queued or executing.",
+		ConstLabels: prometheus.Labels{"policy": cmp.Or(policy, "default")},
+	}, pending))
 }
 
 func (m *promMetrics) incBypass(kind string) {

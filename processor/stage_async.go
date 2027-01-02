@@ -253,7 +253,11 @@ func (s *AsyncDecisionStage) Name() string { return "async_decision_evaluator" }
 // PendingCount reports the exact number of accepted async evaluations currently queued or executing
 // (including verdict publication and observer hooks). Guaranteed 0 once Close returns.
 func (s *AsyncDecisionStage) PendingCount() int {
-	return int(max(int64(0), s.pendingItems.Load()))
+	// A sender reserves the pending slot before the select so the worker cannot
+	// finish first. Hide the provisional increment when a send finds the queue full.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int(s.pendingItems.Load())
 }
 
 func (s *AsyncDecisionStage) Close() {
@@ -500,7 +504,8 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 	}
 	enqueued := false
 	s.mu.Lock()
-	if !s.closed {
+	queueOpen := !s.closed
+	if queueOpen {
 		s.pendingItems.Add(1)
 		select {
 		case s.ch <- queuedClusterSnapshot{
@@ -557,9 +562,16 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 		}
 	}
 	s.mu.Unlock()
-	if !enqueued {
-		res.Cancel()
-		s.releaseInFlightWithBucket(reservation, bucketKey, tok)
+	if enqueued {
+		if s.srv != nil {
+			s.srv.incAsyncEvalQueued()
+		}
+		return
+	}
+	res.Cancel()
+	s.releaseInFlightWithBucket(reservation, bucketKey, tok)
+	if queueOpen && s.srv != nil {
+		s.srv.incAsyncEvalQueueFull()
 	}
 }
 
