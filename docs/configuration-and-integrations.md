@@ -195,10 +195,49 @@ rules:
   - Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups. JSON whitespace, key order and `\uXXXX` escaping don't affect them
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
 - `bypass_rewrite_header` (`bool`) and `bypass_rewrite_header_name` (`string`): the client sent `X-Original-URL`, `X-Rewrite-URL`, `X-Override-URL` or `X-Custom-IP-Authorization`. Attackers use these headers to get around path and IP rules on a reverse proxy. Chicane logs the name as `http.bypass_rewrite_header` and stops treating the client as human. An `X-Original-URL` that Chicane validated as ForwardAuth metadata doesn't count
+- `has_credential` (`bool`) and `credential_hash` (`string`): the request has a credential in the header named by `session.credential_header`, and a salted 24-character hash of it
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
 - `ip_intel_known_swarm`, `ip_intel_verified_ai_provider`, `ip_intel_spoofed_ai_ua` (`bool`)
 - `ip_intel_tags` (`list<string>`)
+
+#### CEL variables for behavior
+
+Chicane also watches what a client does over several requests. It tracks a session by its cookie, or by IP and User-Agent when there is no cookie.
+
+| Variable (`bool`) | True when | Stays true for |
+| --- | --- | --- |
+| `error_exploration` | Within 60 seconds, a session with a cookie retried a failing route 3 times with changed input and still got errors, or got errors on 4 routes. Only `400`, `401`, `403`, `405`, `422` and `500` count. Sessions that loaded a static file or a form, or sent `Sec-Fetch-Site`, are skipped | 60 seconds |
+| `corrected_retry` | A request failed, and a changed request to the same route worked within 2 minutes. `/api/v1/x` and `/api/v2/x` are the same route | 1 hour |
+| `spec_then_api` | The session read an OpenAPI file, a Swagger file or a source map and called an API route within 2 minutes. Reading 3 of `robots.txt`, `sitemap.xml`, `/graphql` and an API description within 5 minutes also counts, if the session loaded no static files | 1 hour |
+| `write_readback` | The session wrote to a path and read it back within 2 seconds, twice | 1 hour |
+| `link_no_referer` | A session that loads no static files opened 3 linked pages without a `Referer`, each 2 to 60 seconds after the page that links to them. Chicane learns the links from real browsers | 1 hour |
+| `multi_tool_burst` | One IP used 3 kinds of client in an hour, such as curl, Python and a browser. At least 2 were not browsers | 1 hour |
+| `tls_many_uas` | One IP used 3 kinds of client in an hour, all with the same JA4 | 1 hour |
+| `page_reader_attack` | An AI coding tool read a page, and within an hour the same IP used a script or scanner on that host, or sent an attack in the URL | 1 hour |
+| `tls_name_mismatch` | The JA4 belongs to Go, but the User-Agent names curl, Python, a browser or another client that is not written in Go | This request |
+| `ja4_mutated` | The TLS cipher list changed during the session. Without a cookie, Chicane only checks IPs that touched a decoy | The session, or 30 minutes for an IP |
+| `credential_new_ip` | A credential that worked at least twice, from 1 to 5 IPs, arrives from another IP. Chicane forgets an IP after 24 hours | 1 hour for that IP |
+| `multi_class_web_attack` | The client sent 3 kinds of attack to one host within 60 seconds. The kinds are path traversal, SQL injection, SSRF, command injection, XSS, template injection and unsigned JWTs | 60 seconds |
+| `synthetic_form_email` | The client sent 3 writes to one host within 10 minutes with a placeholder or disposable email address, such as `a@example.com` or `a@mailinator.com` | 10 minutes |
+| `several_signs` | At least 2 signals are active. `link_no_referer` and `error_exploration` don't count, and `multi_tool_burst` and `tls_many_uas` count as one. Signals without a variable count too, such as a burst of identical `POST` requests | While 2 are active |
+
+The counts behind them are `int` variables: `ja4_mutations`, `credential_ip_count`, `web_attack_class_count`, `synthetic_form_email_count`, `ua_family_count` (kinds of client) and `medium_signal_count` (active signals).
+
+- Chicane sets the first five when the response comes back, so a rule sees them from the next request on.
+- Without a session cookie, `multi_class_web_attack` and `synthetic_form_email` are true only on a request that carries an attack or such an address itself.
+- `synthetic_form_email` reads the request body, so like `body_fields` it only sees buffered writes.
+- The `credential_*` variables need `session.credential_header`.
+- `tls_many_uas`, `tls_name_mismatch` and the `ja4_*` variables need a JA4 that Chicane can trust. Set `session.trust_cloudfront_ja4`, or `session.trust_ingress_ja4` if your proxy overwrites `X-JA4` on every request.
+
+Normal clients can trigger these too. A phone that changes networks sets `credential_new_ip`, and an office behind one IP can set `multi_tool_burst`. Start with `action: observe`, read the matches, then switch to `shadow`:
+
+```yaml
+rules:
+  - id: several-signs-on-write
+    action: observe
+    when: 'is_protected && several_signs'
+```
 
 #### CEL functions
 
