@@ -312,6 +312,14 @@ A mutation without a token returns `UNAUTHENTICATED` and points to `synthetic_au
 
 On a path such as `/internal/mcp` or `/api/v2/mcp`, this decoy runs a JSON-RPC 2.0 Streamable HTTP MCP server. It supports `initialize`, `tools/list`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get` and `tools/call`, which validates arguments. The tools (`read_vault_secret`, `export_audit_ledger`, `rotate_admin_session`) carry registered `mcp_` canary credentials. Hits count as `extproc_deceptions_total{kind="synthetic_mcp"}`. Use [`chicane gen-lures`](#files-for-developer-repos-chicane-gen-lures) to lead agents to it.
 
+These settings go under `synthetic_mcp`:
+
+| Setting | What it does |
+| --- | --- |
+| `extra_tools` | Up to 16 tools of your own. Each has a `name` and, optionally, a `description`, `required_args` and `response_hint`. A call returns a canary token, or a plain answer if you set `benign: true` |
+| `a2a_paths` | Paths such as `/a2a` that answer the agent-to-agent methods `message/send`, `tasks/send`, `tasks/get` and `tasks/cancel` |
+| `a2a_enabled` | Answers those methods on the MCP path too |
+
 #### Cloud credentials (`synthetic_cloud_trap`)
 
 On a path such as `/internal/sts/credentials`, this decoy returns realistic AWS STS temporary credentials. The `AccessKeyId` (`ASIA<16B32>`) holds a registered base32 canary and a 12-digit AWS account ID that stays the same for the persona. Hits count as `extproc_deceptions_total{kind="synthetic_cloud"}`.
@@ -383,7 +391,7 @@ rules:
     when: 'canary_ip_tainted && is_protected'
 ```
 
-This rule also catches other people behind the same IP address.
+This rule also catches other people behind the same IP address. In Cedar rules, check `context.canaryIPTainted`.
 
 To match a decoy to your own branding, run `chicane scaffold-decoy --from-url https://www.example.com --out policies/staging_decoy.yaml` (or use `--from-html`). It writes the `decoy_vhost` policy for you.
 
@@ -440,6 +448,8 @@ Chicane changes HTML only in ASCII-compatible `text/html` responses of a known l
 `chicane gen-lures` writes `.mcp.json`, `.env.local` and `workspace-manifest.json` lures that point to your own decoys. Their `svc_<plantHex>_<mac>` tokens are stateless HMACs, so every replica can verify them. `chicane gen-lures --standalone --format env` writes a realistic `.env` lure without a policy file.
 
 `--format rag` (or `--include-rag`) writes `rag-canary-doc.md`, a lure for document stores that feed an LLM. It has fake endpoints, a watermarked `svc_*` token, a `doc_id` with the token's fingerprint, and the frontmatter `exclude_from_production_answers: true`. Your RAG indexer may ignore that line, so check that it really excludes the file before its chunks reach a production model. Any later use of the token or endpoints points to a dump of the corpus, or to an indirect prompt injection that extracted it.
+
+`--format memory` (or `--include-memory`) writes `memory-canary-record.json`, the same kind of lure for an agent's memory or vector store. It carries the same `exclude_from_production_answers: true` field, so check that your agent really skips it.
 
 ### Making decoys match your site
 
