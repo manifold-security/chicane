@@ -191,7 +191,7 @@ rules:
 - `headers` (`map<string, string>`, lowercase keys). For a header sent on several lines see [Repeated headers](#repeated-headers)
 - `body_fields` (`map<string, dyn>`): parsed JSON or `application/x-www-form-urlencoded` fields of a buffered write (`protected_writes` and shadow-pending writes). Read-only queries on `graphql_mutations_only` routes skip the write stages before these rules run.
   - Rules that use `body_fields` run after the header rules (`cel.phase="body"`) and share the same `50,000` cost budget. For a repeated form field they check the first and the last value.
-  - Rules also read bodies that tolerant parsers accept: JSON with a byte order mark, in UTF-16 or UTF-32, with `NaN` or `Infinity`, with raw control characters in strings, or followed by other data. They also read JSON sent as a form, the text fields of `multipart/form-data`, and any other `name=value` body sent under another content type. With duplicate JSON keys they check the first and the last value. These readings come on top of the standard parse and the strictest result applies, so they can add a match but never remove one. A rule that fires on a missing field therefore still fires on such bodies. Other features use only the standard parse.
+  - Rules also read bodies that tolerant parsers accept: JSON with a byte order mark, in UTF-16 or UTF-32, with `NaN` or `Infinity`, with raw control characters in strings, or followed by other data. They also read JSON sent as a form, the text fields of `multipart/form-data`, and any other `name=value` body sent under another content type. With duplicate JSON keys they check the first and the last value. These readings come on top of the standard parse and the strictest result applies, so they can add a match but never remove one. A rule that fires on a missing field therefore still fires on such bodies. The built-in SSRF, upload, attack and email detectors also check these readings of JSON and of declared forms. Other features use only the standard parse.
   - They cannot use `action: allow`, and require `chicane serve` or `chicane proxy`.
   - Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups. JSON whitespace, key order and `\uXXXX` escaping don't affect them
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
@@ -278,6 +278,10 @@ When a URL is over the limit:
 A refused request gets no rule's answer, actor label or `quarantine: session`. It counts toward no signal read from the origin's response, such as the 404 attack wave, and a shadowed session does not get a labyrinth in place of the origin's 404. The entity graph does not evaluate a refused write, so there is no Cedar hold, count or log. If the body of a refused request to an unprotected route replays a canary token, Chicane does not see it.
 
 The limit applies on every route but the static fast path, and ahead of `allow` rules, so it also covers the callers those rules let through. A policy that imports `packs/ssrf_traps.yaml` should set `max_url_length: 2048`, because that pack's patterns are long. Before you raise a limit, check that the site's rules still match a probe at the new length.
+
+#### Compressed request bodies
+
+Chicane unpacks request bodies sent with `Content-Encoding: gzip` or `deflate` and inspects them like plain ones. The 64 KiB limit applies to the unpacked size. A body that passes inspection goes to the app as the client sent it. Chicane doesn't unpack other encodings, such as `br` or `zstd`, so have your app reject encodings it doesn't expect.
 
 ### Detection settings
 

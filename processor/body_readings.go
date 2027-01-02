@@ -19,11 +19,14 @@ import (
 )
 
 // bodyReading is another way an origin may read a body besides the strict parse in
-// parseInspectableBody. Only body rules see these, so every other stage keeps the strict parse.
+// parseInspectableBody. Body rules see all of them and the built-in detectors see the declared
+// ones. Every other stage keeps the strict parse.
 type bodyReading struct {
 	fields map[string]any
 	// contentType is the earlier Content-Type line this reading depends on, if any.
 	contentType string
+	// format is set for JSON and for a declared form, the formats the strict parse reads.
+	format BodyFormat
 }
 
 type bodyReadings []bodyReading
@@ -92,13 +95,19 @@ func bodyMediaType(contentType string) (string, []string) {
 // otherBodyReadings returns the readings of raw that the strict parse missed. types holds
 // every Content-Type line when the request carried several.
 func otherBodyReadings(contentType string, types []string, raw []byte, strict parsedBodyResult) bodyReadings {
+	return collectBodyReadings(contentType, types, raw, strict, false)
+}
+
+// collectBodyReadings is otherBodyReadings. With declaredOnly it skips the readings that
+// declared would drop.
+func collectBodyReadings(contentType string, types []string, raw []byte, strict parsedBodyResult, declaredOnly bool) bodyReadings {
 	if len(raw) == 0 {
 		return nil
 	}
 	var out bodyReadings
-	add := func(m map[string]any, from string) {
+	add := func(m map[string]any, from string, format BodyFormat) {
 		if len(m) > 0 {
-			out = append(out, bodyReading{fields: m, contentType: from})
+			out = append(out, bodyReading{fields: m, contentType: from, format: format})
 		}
 	}
 
@@ -111,7 +120,7 @@ func otherBodyReadings(contentType string, types []string, raw []byte, strict pa
 		var docs []map[string]any
 		docs, complete = lenientJSONReadings(raw)
 		for _, d := range docs {
-			add(d, "")
+			add(d, "", BodyFormatJSON)
 		}
 	}
 
@@ -125,12 +134,15 @@ func otherBodyReadings(contentType string, types []string, raw []byte, strict pa
 			}
 			formDone = true
 			if !strictForm || !strict.parsed {
-				add(lenientForm(string(raw), "&"), from)
+				add(lenientForm(string(raw), "&"), from, BodyFormatFormURLEncoded)
 				if bytes.IndexByte(raw, ';') >= 0 {
-					add(lenientForm(string(raw), "&;"), from)
+					add(lenientForm(string(raw), "&;"), from, BodyFormatFormURLEncoded)
 				}
 			}
 		case multipartMediaType:
+			if declaredOnly {
+				return
+			}
 			for _, b := range boundaries {
 				if b == "" || len(tried) == maxMultipartAttempts || slices.Contains(tried, b) || !bytes.Contains(raw, []byte("--"+b)) {
 					continue
@@ -138,8 +150,8 @@ func otherBodyReadings(contentType string, types []string, raw []byte, strict pa
 				tried = append(tried, b)
 				fields, decoded, ok := multipartFields(b, raw)
 				multiDone = multiDone || ok
-				add(fields, from)
-				add(decoded, from)
+				add(fields, from, BodyFormatNone)
+				add(decoded, from, BodyFormatNone)
 			}
 		}
 	}
@@ -157,10 +169,46 @@ func otherBodyReadings(contentType string, types []string, raw []byte, strict pa
 	}
 	// Some origins read every body as a form, whatever its label. A body that is one whole
 	// JSON object or a multipart form is left to that reading.
-	if !complete && !formDone && !multiDone && bytes.IndexByte(raw, '=') >= 0 {
-		add(lenientForm(string(raw), "&"), "")
+	if !declaredOnly && !complete && !formDone && !multiDone && bytes.IndexByte(raw, '=') >= 0 {
+		add(lenientForm(string(raw), "&"), "", BodyFormatNone)
 	}
 	return out
+}
+
+// declared returns the readings the built-in detectors check. Multipart fields and forms
+// guessed under another content type are left out, because ordinary uploads and text bodies
+// would otherwise start to trip those detectors.
+func (r bodyReadings) declared() bodyReadings {
+	undeclared := func(rd bodyReading) bool { return rd.format == BodyFormatNone }
+	if !slices.ContainsFunc(r, undeclared) {
+		return r
+	}
+	return slices.DeleteFunc(slices.Clone(r), undeclared)
+}
+
+// typeOr returns the Content-Type this reading was made under.
+func (rd bodyReading) typeOr(contentType string) string {
+	if rd.contentType != "" {
+		return rd.contentType
+	}
+	return contentType
+}
+
+// inspectReadingsForSSRF returns the strictest finding over the strict parse and the other
+// readings.
+func inspectReadingsForSSRF(found ssrfProbeInfo, readings bodyReadings) ssrfProbeInfo {
+	for _, rd := range readings {
+		if found.suspicious && !found.observeOnly {
+			break
+		}
+		info := inspectBodyMapForSSRF(rd.fields)
+		truncated := found.truncated || info.truncated
+		if info.suspicious && (!found.suspicious || !info.observeOnly || found.campaign == "" && info.campaign != "") {
+			found = info
+		}
+		found.truncated = truncated && (!found.suspicious || found.observeOnly)
+	}
+	return found
 }
 
 // lenientForm splits a form the way tolerant parsers do, keeping invalid escapes as written.

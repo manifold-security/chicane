@@ -467,7 +467,7 @@ decoys:
 		is.Equal("cloud_metadata_encoded_ip", info.reason)
 	}
 
-	// 3. Malformed form bodies (BodyParsed == false) fail open instead of enforcing partial decodes.
+	// 3. One malformed escape in a form body (BodyParsed == false) does not hide the other fields.
 	srvMalformed := NewServer(pol, nil, Options{Mode: ModeBlock})
 	t.Cleanup(func() { _ = srvMalformed.Close() })
 	rcM, _ := srvMalformed.EvaluateHTTPHeadersWithOptions(
@@ -479,7 +479,7 @@ decoys:
 	)
 	_ = srvMalformed.EvaluateHTTPBody(rcM, []byte("url=http%3A%2F%2F169.254.169.254%2Flatest%2F&broken=%ZZ"), false)
 	is.False(rcM.BodyParsed)
-	is.False(rcM.SSRFSuspicious)
+	is.True(rcM.SSRFSuspicious)
 
 	// 4. Truncation is surfaced explicitly when the walk budget is exhausted without an enforced hit.
 	oversizedArr := make([]any, maxSSRFWalkValues+10)

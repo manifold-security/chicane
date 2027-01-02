@@ -168,7 +168,7 @@ Without `quarantine`, a rule affects only the matching request, and the attacker
 
 When you write rules:
 
-- `body_fields` works on protected routes and reads JSON, URL-encoded forms and multipart form fields. It also reads [common variations](configuration-and-integrations.md#4-policies-rules-and-decoys) such as UTF-16 JSON or form data sent as `text/plain`. It doesn't unpack compressed bodies. Have your app reject content types and encodings it doesn't expect. Keep enforcing permissions in the app itself.
+- `body_fields` works on protected routes and reads JSON, URL-encoded forms and multipart form fields. It also reads [common variations](configuration-and-integrations.md#4-policies-rules-and-decoys) such as UTF-16 JSON or form data sent as `text/plain`. It unpacks `gzip` and `deflate` bodies, but no other compression. Have your app reject content types and encodings it doesn't expect. Keep enforcing permissions in the app itself.
 - Match query values with `decoded_query`.
 - A `shadow` rule on a `GET` route needs a fake answer for that route, as `fake-export` provides above. Without one, and without the route in `protected_writes`, the request goes through to your app.
 - Start a new rule with `action: observe` to see how often it matches before it does anything. Remove `quarantine` while it's in that state.
@@ -331,5 +331,5 @@ The [deployment guides](deployment-guides.md#1-standalone-http-reverse-proxy-chi
 | A real user was trapped | They opened a decoy path. [Allow them from the dashboard](deployment-guides.md#stop-trapping-or-allow-a-visitor), then remove that path from the policy |
 | Real users get `422` with `idempotency_key_required` | A protected route is missing `require_form_render: false` |
 | Uploads fail with `413` | Remove that route from `protected_writes` |
-| A rule on `body_fields` never matches | The route isn't in `protected_writes`, the body is compressed, or it isn't JSON or a form |
+| A rule on `body_fields` never matches | The route isn't in `protected_writes`, the body uses a compression other than `gzip` or `deflate`, or it isn't JSON or a form |
 | Startup warns about a fallback domain | Add your public hostname under `hosts`. Until then, decoys use `corp.internal` |
