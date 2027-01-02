@@ -2,6 +2,7 @@ package processor
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/binary"
 	"fmt"
 	"log/slog"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.org/x/time/rate"
 )
 
 func packBody(s string, codings ...bodyCoding) []byte {
@@ -235,4 +237,133 @@ routing:
 	srv.EvaluateHTTPBody(rc, []byte("--b\r\nContent-Disposition: form-data; name=\"email\"\r\n\r\nprobe@example.invalid\r\n--b--\r\n"), false)
 	require.NotEmpty(t, rc.detectorReadings)
 	assert.Equal(t, 1, rc.SyntheticFormEmailCount)
+}
+
+func TestDecompressionStaysBounded(t *testing.T) {
+	t.Parallel()
+	// 8 MiB of zeros.
+	var buf bytes.Buffer
+	zw, err := gzip.NewWriterLevel(&buf, gzip.BestSpeed)
+	require.NoError(t, err)
+	zeros := make([]byte, 1<<20)
+	for range 8 {
+		_, _ = zw.Write(zeros)
+	}
+	require.NoError(t, zw.Close())
+	bomb := buf.Bytes()[:min(buf.Len(), maxInspectBodyBytes)]
+	out, enc, big := decodeRequestBody("gzip", nil, bomb)
+	assert.True(t, big)
+	assert.Nil(t, out)
+	assert.Nil(t, enc)
+	out, _ = inflate(codingGzip, bomb)
+	assert.Len(t, out, maxInspectBodyBytes+1)
+
+	nested := packBody(string(make([]byte, 4*maxInspectBodyBytes)), codingGzip, codingZlib)
+	_, _, big = decodeRequestBody("gzip, deflate", nil, nested)
+	assert.True(t, big)
+	_, _, big = decodeRequestBody("gzip", nil, make([]byte, maxInspectBodyBytes+1))
+	assert.True(t, big)
+	assert.Len(t, bodyCodings(strings.Repeat("gzip,", 10000)), maxBodyCodings+1)
+
+	empty := packBody("", codingGzip)
+	out, enc, big = decodeRequestBody("gzip", nil, bytes.Repeat(empty, maxInspectBodyBytes/len(empty)))
+	assert.False(t, big)
+	assert.NotNil(t, enc)
+	assert.Empty(t, out)
+
+	// Pooled readers carry nothing over from an earlier body.
+	for i := range 20 {
+		doc := fmt.Sprintf("n=%d", i)
+		for name, c := range map[string]bodyCoding{"gzip": codingGzip, "deflate": codingFlate} {
+			_, _, _ = decodeRequestBody(name, nil, []byte{0x1f, 0x8b, 8, 0xff})
+			got, _, _ := decodeRequestBody(name, nil, packBody(doc, c))
+			assert.Equal(t, doc, string(got))
+		}
+	}
+}
+
+func TestExpansionBudget(t *testing.T) {
+	t.Parallel()
+	spent := rate.NewLimiter(0, 0)
+	assert.True(t, chargeExpansion(spent, 100, freeExpansion))
+	assert.True(t, chargeExpansion(spent, 2000, 40000))
+	assert.False(t, chargeExpansion(spent, 100, maxInspectBodyBytes))
+	assert.True(t, chargeExpansion(newExpansionBudget(), 100, maxInspectBodyBytes))
+
+	pol := loadPolicyFromTempYAML(t, t.TempDir(), `
+name: expansion
+hosts: ["portal.example.test"]
+session:
+  cookie_name: sid
+  hash_salt: 0123456789abcdef0123456789abcdef
+routing:
+  protected_writes:
+    - {method: POST, path: /api/hook, action: hook, require_form_render: false}
+`)
+	heavy := packBody(`{"a":"`+strings.Repeat("a", 60000)+`"}`, codingGzip)
+	light := packBody(`{"a":"b"}`, codingGzip)
+	send := func(srv *Server, body []byte) (*RequestContext, HTTPDecision) {
+		rc, _ := srv.EvaluateHTTPHeaders(http.MethodPost, "/api/hook", map[string]string{
+			":authority": "portal.example.test", "cookie": "sid=session-budget", "content-type": "application/json", "content-encoding": "gzip",
+		}, false)
+		return rc, srv.EvaluateHTTPBody(rc, body, false)
+	}
+	for _, mode := range []Mode{ModeShadow, ModeObserve} {
+		srv := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: mode})
+		t.Cleanup(func() { _ = srv.Close() })
+		rc, res := send(srv, heavy)
+		assert.Equal(t, HTTPActionContinue, res.Action)
+		assert.True(t, rc.BodyParsed)
+
+		srv.expansionBudget = rate.NewLimiter(0, 0)
+		rc, res = send(srv, heavy)
+		assert.False(t, rc.BodyParsed)
+		if mode == ModeShadow {
+			require.Equal(t, HTTPActionImmediate, res.Action)
+			assert.Equal(t, http.StatusServiceUnavailable, res.Immediate.StatusCode)
+		} else {
+			assert.Equal(t, HTTPActionContinue, res.Action)
+			assert.True(t, rc.BodyOversized)
+		}
+		rc, res = send(srv, light)
+		assert.Equal(t, HTTPActionContinue, res.Action)
+		assert.True(t, rc.BodyParsed)
+	}
+}
+
+func TestDetectorReadingsAreBounded(t *testing.T) {
+	t.Parallel()
+	const imds = `"http://169.254.169.254/"`
+	var keys, form strings.Builder
+	for i := range 5000 {
+		fmt.Fprintf(&keys, `,"k%d":1`, i)
+		fmt.Fprintf(&form, "&k%d=1", i)
+	}
+	for _, tc := range []struct{ ct, body string }{
+		{"application/json", `{"a0":` + imds + keys.String() + `}`},
+		{"application/json", `{"a0":` + imds + `,"a":[` + strings.Repeat("0,", 5000) + `0],"x":NaN}`},
+		{"application/json", `{"a":` + strings.Repeat("[", 100) + strings.Repeat("]", 100) + `,"a0":` + imds + `}`},
+		{formMediaType, "a0=http://169.254.169.254/&x=%zz" + form.String()},
+	} {
+		raw := []byte(tc.body)
+		strict := parseInspectableBody(tc.ct, raw)
+		direct := collectBodyReadings(tc.ct, nil, raw, strict, true)
+		require.Len(t, direct, 1)
+		assert.LessOrEqual(t, len(direct[0].fields), maxDetectorValues)
+		assert.True(t, inspectReadingsForSSRF(ssrfProbeInfo{}, direct).suspicious)
+		assert.Equal(t, direct, otherBodyReadings(tc.ct, nil, raw, strict).forDetectors(tc.ct, nil, raw, strict))
+	}
+}
+
+func FuzzDecodeRequestBody(f *testing.F) {
+	f.Add("gzip", packBody(`{"a":1}`, codingGzip))
+	f.Add("deflate", packBody(`{"a":1}`, codingZlib))
+	f.Add("deflate", packBody(`{"a":1}`, codingFlate))
+	f.Add("gzip,deflate", packBody(`{"a":1}`, codingGzip, codingZlib))
+	f.Fuzz(func(t *testing.T, enc string, body []byte) {
+		out, e, big := decodeRequestBody(enc, nil, body)
+		if len(out) > maxInspectBodyBytes || big && e != nil {
+			t.Fatalf("decoded %d bytes, tooBig=%v", len(out), big)
+		}
+	})
 }

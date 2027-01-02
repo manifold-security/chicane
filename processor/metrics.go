@@ -94,6 +94,7 @@ var (
 		"jwt_forgery",
 		"watermark_collision",
 		"oversized_body",
+		bodyExpansionLimited,
 		urlTooLong,
 		"origin_verify_failure",
 	}

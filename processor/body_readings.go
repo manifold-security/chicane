@@ -6,7 +6,6 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"math"
 	"mime"
@@ -27,6 +26,8 @@ type bodyReading struct {
 	contentType string
 	// format is set for JSON and for a declared form, the formats the strict parse reads.
 	format BodyFormat
+	// large marks a reading beyond the bounds the built-in detectors accept.
+	large bool
 }
 
 type bodyReadings []bodyReading
@@ -36,6 +37,9 @@ const (
 	multipartMediaType   = "multipart/form-data"
 	maxBodyTypeLines     = 8
 	maxMultipartAttempts = 4
+	// maxDetectorValues bounds each reading built for the built-in detectors, which look at
+	// no more than maxSSRFWalkValues of them.
+	maxDetectorValues = 1024
 )
 
 // splitParams splits a header such as `form-data; name="a;b"` into its lowercased leading
@@ -98,8 +102,8 @@ func otherBodyReadings(contentType string, types []string, raw []byte, strict pa
 	return collectBodyReadings(contentType, types, raw, strict, false)
 }
 
-// collectBodyReadings is otherBodyReadings. With declaredOnly it skips the readings that
-// declared would drop.
+// collectBodyReadings is otherBodyReadings. With declaredOnly it builds only the readings
+// the built-in detectors check, cut down to maxDetectorValues.
 func collectBodyReadings(contentType string, types []string, raw []byte, strict parsedBodyResult, declaredOnly bool) bodyReadings {
 	if len(raw) == 0 {
 		return nil
@@ -118,9 +122,12 @@ func collectBodyReadings(contentType string, types []string, raw []byte, strict 
 	complete := strictJSON
 	if !strictJSON {
 		var docs []map[string]any
-		docs, complete = lenientJSONReadings(raw)
+		var large bool
+		docs, complete, large = decodeLenientJSON(raw, declaredOnly)
 		for _, d := range docs {
-			add(d, "", BodyFormatJSON)
+			if len(d) > 0 {
+				out = append(out, bodyReading{fields: d, format: BodyFormatJSON, large: large})
+			}
 		}
 	}
 
@@ -134,9 +141,15 @@ func collectBodyReadings(contentType string, types []string, raw []byte, strict 
 			}
 			formDone = true
 			if !strictForm || !strict.parsed {
-				add(lenientForm(string(raw), "&"), from, BodyFormatFormURLEncoded)
+				seps := []string{"&"}
 				if bytes.IndexByte(raw, ';') >= 0 {
-					add(lenientForm(string(raw), "&;"), from, BodyFormatFormURLEncoded)
+					seps = append(seps, "&;")
+				}
+				for _, sep := range seps {
+					m, large := decodeLenientForm(string(raw), sep, declaredOnly)
+					if len(m) > 0 {
+						out = append(out, bodyReading{fields: m, contentType: from, format: BodyFormatFormURLEncoded, large: large})
+					}
 				}
 			}
 		case multipartMediaType:
@@ -175,10 +188,13 @@ func collectBodyReadings(contentType string, types []string, raw []byte, strict 
 	return out
 }
 
-// declared returns the readings the built-in detectors check. Multipart fields and forms
+// forDetectors returns the readings the built-in detectors check. Multipart fields and forms
 // guessed under another content type are left out, because ordinary uploads and text bodies
-// would otherwise start to trip those detectors.
-func (r bodyReadings) declared() bodyReadings {
+// would otherwise start to trip those detectors. Large readings are cut down.
+func (r bodyReadings) forDetectors(contentType string, types []string, raw []byte, strict parsedBodyResult) bodyReadings {
+	if slices.ContainsFunc(r, func(rd bodyReading) bool { return rd.large }) {
+		return collectBodyReadings(contentType, types, raw, strict, true)
+	}
 	undeclared := func(rd bodyReading) bool { return rd.format == BodyFormatNone }
 	if !slices.ContainsFunc(r, undeclared) {
 		return r
@@ -202,7 +218,7 @@ func inspectReadingsForSSRF(found ssrfProbeInfo, readings bodyReadings) ssrfProb
 			break
 		}
 		info := inspectBodyMapForSSRF(rd.fields)
-		truncated := found.truncated || info.truncated
+		truncated := found.truncated || info.truncated || rd.large
 		if info.suspicious && (!found.suspicious || !info.observeOnly || found.campaign == "" && info.campaign != "") {
 			found = info
 		}
@@ -213,13 +229,27 @@ func inspectReadingsForSSRF(found ssrfProbeInfo, readings bodyReadings) ssrfProb
 
 // lenientForm splits a form the way tolerant parsers do, keeping invalid escapes as written.
 func lenientForm(s, seps string) map[string]any {
+	m, _ := decodeLenientForm(s, seps, false)
+	return m
+}
+
+// decodeLenientForm is lenientForm. large reports more than maxDetectorValues pairs, and
+// bounded stops there.
+func decodeLenientForm(s, seps string, bounded bool) (m map[string]any, large bool) {
 	vals := map[string][]string{}
+	n := 0
 	for pair := range strings.FieldsFuncSeq(s, func(r rune) bool { return strings.ContainsRune(seps, r) }) {
+		if n++; n > maxDetectorValues {
+			large = true
+			if bounded {
+				break
+			}
+		}
 		k, v, _ := strings.Cut(pair, "=")
 		k = tolerantQueryUnescape(k)
 		vals[k] = append(vals[k], tolerantQueryUnescape(v))
 	}
-	return formFields(vals)
+	return formFields(vals), large
 }
 
 func formFields(vals map[string][]string) map[string]any {
@@ -351,7 +381,7 @@ func jsonAsUTF8(b []byte) []byte {
 
 // nonFiniteMark prefixes the placeholder strings that stand for NaN and Infinity while
 // decoding. It is random, so a body cannot spell it.
-var nonFiniteMark = "\x00" + rand.Text() + ":"
+var nonFiniteMark = "\x00" + rand.Text()[:12] + ":"
 
 // relaxJSON rewrites extensions that lenient parsers accept into strict JSON: NaN and
 // Infinity become marked strings, and raw control characters inside strings are escaped.
@@ -373,7 +403,8 @@ func relaxJSON(b []byte, mark string) []byte {
 				inString = false
 				out = append(out, c)
 			case c < 0x20:
-				out = fmt.Appendf(out, `\u%04x`, c)
+				const hexDigits = "0123456789abcdef"
+				out = append(out, '\\', 'u', '0', '0', hexDigits[c>>4], hexDigits[c&15])
 			default:
 				out = append(out, c)
 			}
@@ -408,26 +439,34 @@ func nonFiniteLiteral(b []byte) string {
 // keys it returns two readings, first and last value winning. The input is bounded, so no
 // key or depth limit applies.
 func lenientJSONReadings(raw []byte) (docs []map[string]any, complete bool) {
+	docs, complete, _ = decodeLenientJSON(raw, false)
+	return docs, complete
+}
+
+// decodeLenientJSON is lenientJSONReadings. large reports that the document passed
+// maxDetectorValues or maxInspectJSONDepth. bounded then keeps the first maxDetectorValues
+// values and leaves out what lies deeper.
+func decodeLenientJSON(raw []byte, bounded bool) (docs []map[string]any, complete, large bool) {
 	b := bytes.TrimLeftFunc(jsonAsUTF8(raw), func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
 	if len(b) == 0 || b[0] != '{' {
-		return nil, false
+		return nil, false, false
 	}
 	mark := nonFiniteMark
 	b = relaxJSON(b, mark)
-	d := newLenientDecoder(b, mark, false)
+	d := newLenientDecoder(b, mark, false, bounded)
 	first, err := d.object()
 	if err != nil {
-		return nil, false
+		return nil, false, false
 	}
-	complete = len(bytes.TrimSpace(b[d.dec.InputOffset():])) == 0
+	complete = !d.cut && len(bytes.TrimSpace(b[d.dec.InputOffset():])) == 0
 	if !d.dup {
-		return []map[string]any{first}, complete
+		return []map[string]any{first}, complete, d.large
 	}
-	last, err := newLenientDecoder(b, mark, true).object()
+	last, err := newLenientDecoder(b, mark, true, bounded).object()
 	if err != nil {
-		return []map[string]any{first}, complete
+		return []map[string]any{first}, complete, d.large
 	}
-	return []map[string]any{first, last}, complete
+	return []map[string]any{first, last}, complete, d.large
 }
 
 type lenientDecoder struct {
@@ -435,12 +474,41 @@ type lenientDecoder struct {
 	mark     string
 	lastWins bool
 	dup      bool
+	bounded  bool
+	cut      bool
+	skipped  bool // the value just read was left out
+	large    bool
+	values   int
+	depth    int
 }
 
-func newLenientDecoder(b []byte, mark string, lastWins bool) *lenientDecoder {
-	d := &lenientDecoder{dec: json.NewDecoder(bytes.NewReader(b)), mark: mark, lastWins: lastWins}
+func newLenientDecoder(b []byte, mark string, lastWins, bounded bool) *lenientDecoder {
+	d := &lenientDecoder{dec: json.NewDecoder(bytes.NewReader(b)), mark: mark, lastWins: lastWins, bounded: bounded}
 	d.dec.UseNumber()
 	return d
+}
+
+func (d *lenientDecoder) more() bool { return !d.cut && d.dec.More() }
+
+// skip passes over the rest of the container just opened.
+func (d *lenientDecoder) skip() error {
+	for open := 1; open > 0; {
+		tok, err := d.dec.Token()
+		if err != nil {
+			return err
+		}
+		if d.values++; d.values > maxDetectorValues {
+			d.cut = true
+			return nil
+		}
+		switch tok {
+		case json.Delim('{'), json.Delim('['):
+			open++
+		case json.Delim('}'), json.Delim(']'):
+			open--
+		}
+	}
+	return nil
 }
 
 func (d *lenientDecoder) object() (map[string]any, error) {
@@ -461,6 +529,20 @@ func (d *lenientDecoder) value() (any, error) {
 		return nil, err
 	}
 	delim, ok := tok.(json.Delim)
+	d.values++
+	d.skipped = false
+	deep := ok && d.depth >= maxInspectJSONDepth
+	if d.values > maxDetectorValues || deep {
+		d.large = true
+		if d.bounded {
+			d.skipped = true
+			if d.values > maxDetectorValues {
+				d.cut = true
+				return nil, nil
+			}
+			return nil, d.skip()
+		}
+	}
 	if !ok {
 		if s, isStr := tok.(string); isStr {
 			switch strings.TrimPrefix(s, d.mark) {
@@ -475,20 +557,28 @@ func (d *lenientDecoder) value() (any, error) {
 		}
 		return tok, nil
 	}
+	d.depth++
+	defer func() { d.depth-- }()
 	if delim == '[' {
 		arr := []any{}
-		for d.dec.More() {
+		for d.more() {
 			v, err := d.value()
 			if err != nil {
 				return nil, err
 			}
-			arr = append(arr, v)
+			if !d.skipped {
+				arr = append(arr, v)
+			}
+			d.skipped = false
+		}
+		if d.cut {
+			return arr, nil
 		}
 		_, err := d.dec.Token()
 		return arr, err
 	}
 	obj := map[string]any{}
-	for d.dec.More() {
+	for d.more() {
 		keyTok, err := d.dec.Token()
 		if err != nil {
 			return nil, err
@@ -498,6 +588,10 @@ func (d *lenientDecoder) value() (any, error) {
 		if err != nil {
 			return nil, err
 		}
+		if d.skipped {
+			d.skipped = false
+			continue
+		}
 		if _, seen := obj[key]; seen {
 			d.dup = true
 			if !d.lastWins {
@@ -505,6 +599,9 @@ func (d *lenientDecoder) value() (any, error) {
 			}
 		}
 		obj[key] = v
+	}
+	if d.cut {
+		return obj, nil
 	}
 	_, err = d.dec.Token()
 	return obj, err

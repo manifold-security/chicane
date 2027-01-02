@@ -461,6 +461,18 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	}
 	if len(rc.RawBody) > 0 && !rc.BodyOversized {
 		decoded, enc, tooBig := decodeRequestBody(rc.Headers["content-encoding"], rc.RepeatedHeaderLines["content-encoding"], rc.RawBody)
+		if enc != nil || tooBig {
+			size := len(decoded)
+			if tooBig {
+				size = maxInspectBodyBytes
+			}
+			if !chargeExpansion(cmp.Or(s.expansionBudget, expansionBudget), len(rc.RawBody), size) {
+				if dec, shed := s.shedExpansion(rc); shed {
+					return dec
+				}
+				enc, tooBig = nil, true
+			}
+		}
 		switch {
 		case tooBig:
 			rc.BodyOversized, rc.RawBody = true, nil
@@ -483,7 +495,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		others := collectBodyReadings(rc.Headers["content-type"], rc.RepeatedHeaderLines["content-type"], rc.RawBody, parsed, !forRules)
 		if forRules {
 			rc.bodyReadings = others
-			others = others.declared()
+			others = others.forDetectors(rc.Headers["content-type"], rc.RepeatedHeaderLines["content-type"], rc.RawBody, parsed)
 		}
 		rc.detectorReadings = others
 		if up := inspectMultipartUpload(rc.Headers["content-type"], rc.RawBody); len(up.filenames) > 0 || up.suspicious {
