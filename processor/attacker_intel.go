@@ -419,6 +419,8 @@ func formatHumanIntelReason(reason string) string {
 		return "tripped decoys across multiple OWASP Agentic layers (ASI10 rogue agent)" + suffix
 	case "synthetic_cloud_trap":
 		return "probed synthetic cloud credentials trap" + suffix
+	case "synthetic_llm_discovery":
+		return "enumerated synthetic LLM inference decoy" + suffix
 	case "synthetic_llm_trap":
 		return "invoked synthetic LLM inference decoy" + suffix
 	case "intent_probe":
@@ -465,6 +467,8 @@ func taxonomyTagsForReason(reason string) []string {
 		return []string{"attack.lateral_movement", "atlas.aml.t0053", "owasp.asi07"}
 	case "synthetic_cloud_trap", "ssrf_probe":
 		return []string{"attack.credential_access", "attack.t1552.005", "owasp.asi03"}
+	case "synthetic_llm_discovery":
+		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0053", "owasp.asi02"}
 	case "synthetic_llm_trap":
 		return []string{"attack.execution", "atlas.aml.t0053", "owasp.asi02", "owasp.asi03"}
 	case "synthetic_graphql_trap", "labyrinth_hit", "decoy_vhost", "near_miss_gate", "crypto_puzzle", "crypto_puzzle_solved":
@@ -488,7 +492,7 @@ func asiDeceptionLayer(reason string) string {
 	switch prefix {
 	case "intent_probe", "intent_probe_unbound", "shibboleth_tripwire":
 		return "goal_hijack"
-	case "synthetic_mcp_trap", "synthetic_mcp_trap_tool", "synthetic_llm_trap":
+	case "synthetic_mcp_trap", "synthetic_mcp_trap_tool", "synthetic_llm_discovery", "synthetic_llm_trap":
 		return "mcp_tool"
 	case "canary_token_replay", "canary_jwt_forged", "canary_jwt_weak_replay", "canary_jwt_trap_use", "canary_jwt_mcp_use", "canary_jwt_replay", "two_hop_error_leak", "synthetic_auth_trap", "decoy_vhost_auth", "synthetic_cloud_trap", "ssrf_probe":
 		return "credential_privilege"

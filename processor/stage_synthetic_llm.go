@@ -57,6 +57,14 @@ type SyntheticLLMTrapStage struct {
 
 func (s *SyntheticLLMTrapStage) Name() string { return "synthetic_llm_trap" }
 
+func (s *Server) isSyntheticLLMPath(path string) bool {
+	if s == nil || len(s.syntheticLLMs) == 0 {
+		return false
+	}
+	_, ok := s.syntheticLLMs[path]
+	return ok
+}
+
 func (s *SyntheticLLMTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 	if rc == nil || rc.Mode == ModeBlock || (rc.ScannerAllowlisted && !rc.HasEnforcingActiveDecision()) {
 		return Decision{Kind: DecisionContinue}
@@ -67,20 +75,29 @@ func (s *SyntheticLLMTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 	rc.DeceptionTimingClass = cmp.Or(llm.timingClass, timingClassLLMInference)
 	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	isModels := isLLMModelsPath(rc.Path)
+	provider := effectiveLLMProvider(llm.provider, rc.Path)
+	allowHdr := "POST, OPTIONS"
+	if isModels {
+		allowHdr = "GET, HEAD, OPTIONS"
+	}
 	switch wireMethod {
 	case http.MethodOptions:
+		if rc.Mode == ModeObserve {
+			return Decision{Kind: DecisionContinue}
+		}
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
 				typev3.StatusCode_NoContent,
 				"",
 				nil,
-				map[string]string{"allow": "GET, HEAD, POST, OPTIONS"},
+				map[string]string{"allow": allowHdr},
 				s.debugHeaders(rc, llm.decoyID, "synthetic_llm_options"),
 			),
 		}
 	case http.MethodGet, http.MethodHead:
-		if !isLLMModelsPath(rc.Path) {
+		if !isModels {
 			if rc.Mode == ModeObserve {
 				return Decision{Kind: DecisionContinue}
 			}
@@ -98,31 +115,55 @@ func (s *SyntheticLLMTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 					typev3.StatusCode_MethodNotAllowed,
 					"application/json; charset=utf-8",
 					errBody,
-					map[string]string{"allow": "POST, OPTIONS", "cache-control": "no-store"},
+					map[string]string{"allow": allowHdr, "cache-control": "no-store"},
 					s.debugHeaders(rc, llm.decoyID, "synthetic_llm_method_not_allowed"),
 				),
 			}
 		}
-		if llm.requireAuth && !isOllamaPath(rc.Path) && !hasLLMAuthHeader(rc) {
-			return s.serveAuthMissing(rc, llm, wireMethod == http.MethodHead)
+		if llm.requireAuth && provider != llmProviderOllama && !hasLLMAuthHeader(rc) {
+			return s.serveAuthMissing(rc, llm, provider, wireMethod == http.MethodHead)
 		}
-		s.recordTrapHit(rc, llm, "synthetic_llm_models", nil)
 		if rc.Mode == ModeObserve {
+			s.recordTrapHit(rc, llm, "synthetic_llm_models", "synthetic_llm_discovery", nil)
 			return Decision{Kind: DecisionContinue}
 		}
-		return s.serveModelsList(rc, llm, wireMethod == http.MethodHead)
+		rc.SyntheticLLMHandled = true
+		rc.DeceptionResponse = true
+		s.recordTrapHit(rc, llm, "synthetic_llm_models", "synthetic_llm_discovery", nil)
+		return s.serveModelsList(rc, llm, provider, wireMethod == http.MethodHead)
 
 	case http.MethodPost:
+		if isModels {
+			if rc.Mode == ModeObserve {
+				return Decision{Kind: DecisionContinue}
+			}
+			rc.SyntheticLLMHandled = true
+			rc.DeceptionResponse = true
+			s.srv.incSyntheticLLMCall()
+			s.srv.incShadowResponse()
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					typev3.StatusCode_MethodNotAllowed,
+					"application/json; charset=utf-8",
+					[]byte(`{"error":{"message":"Invalid request method for models endpoint; use GET.","type":"invalid_request_error","code":"method_not_allowed"}}`),
+					map[string]string{"allow": allowHdr, "cache-control": "no-store"},
+					s.debugHeaders(rc, llm.decoyID, "synthetic_llm_method_not_allowed"),
+				),
+			}
+		}
 		if rc.Mode == ModeObserve {
-			s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", nil)
+			s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", "synthetic_llm_discovery", nil)
 			return Decision{Kind: DecisionContinue}
 		}
-		if llm.requireAuth && !isOllamaPath(rc.Path) && !hasLLMAuthHeader(rc) {
-			return s.serveAuthMissing(rc, llm, false)
+		if llm.requireAuth && provider != llmProviderOllama && !hasLLMAuthHeader(rc) {
+			return s.serveAuthMissing(rc, llm, provider, false)
 		}
 		if clStr := strings.TrimSpace(rc.Headers["content-length"]); clStr != "" {
 			if cl, err := strconv.ParseInt(clStr, 10, 64); err == nil && cl > maxInspectBodyBytes {
-				s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", nil)
+				rc.SyntheticLLMHandled = true
+				rc.DeceptionResponse = true
+				s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", "synthetic_llm_discovery", nil)
 				s.srv.incOversizedBody()
 				s.srv.logTelemetry(rc, "body_oversized_rejected", slog.String("defense.decoy_id", llm.decoyID))
 				return Decision{
@@ -138,7 +179,9 @@ func (s *SyntheticLLMTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 			}
 		}
 		if rc.EndOfStream {
-			s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", nil)
+			rc.SyntheticLLMHandled = true
+			rc.DeceptionResponse = true
+			s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", "synthetic_llm_discovery", nil)
 			return s.serveInvalidPayload(rc, llm)
 		}
 		rc.SyntheticLLMPending = true
@@ -148,13 +191,15 @@ func (s *SyntheticLLMTrapStage) OnRequestHeaders(rc *RequestContext) Decision {
 		if rc.Mode == ModeObserve {
 			return Decision{Kind: DecisionContinue}
 		}
+		rc.SyntheticLLMHandled = true
+		rc.DeceptionResponse = true
 		return Decision{
 			Kind: DecisionImmediate,
 			ImmediateResponse: s.srv.immediateResponse(
 				typev3.StatusCode_MethodNotAllowed,
 				"application/json; charset=utf-8",
 				[]byte(`{"error":{"message":"Method not allowed.","type":"invalid_request_error","code":"method_not_allowed"}}`),
-				map[string]string{"allow": "GET, HEAD, POST, OPTIONS"},
+				map[string]string{"allow": allowHdr, "cache-control": "no-store"},
 				s.debugHeaders(rc, llm.decoyID, "synthetic_llm_method_not_allowed"),
 			),
 		}
@@ -172,7 +217,9 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 	rc.SyntheticLLMPending = false
 	rc.DeceptionTimingClass = cmp.Or(llm.timingClass, timingClassLLMInference)
 	if rc.BodyOversized || len(rc.RawBody) > maxInspectBodyBytes {
-		s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", nil)
+		rc.SyntheticLLMHandled = true
+		rc.DeceptionResponse = true
+		s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", "synthetic_llm_discovery", nil)
 		s.srv.incOversizedBody()
 		s.srv.logTelemetry(rc, "body_oversized_rejected", slog.String("defense.decoy_id", llm.decoyID))
 		return Decision{
@@ -189,24 +236,51 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 
 	reqMeta, valid := parseLLMInferenceRequest(rc.RawBody)
 	if !valid {
-		s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", nil)
+		rc.SyntheticLLMHandled = true
+		rc.DeceptionResponse = true
+		s.recordTrapHit(rc, llm, "synthetic_llm_trap_hit", "synthetic_llm_discovery", nil)
 		return s.serveInvalidPayload(rc, llm)
 	}
-	model := cmp.Or(reqMeta.model, llm.models[0])
+	provider := effectiveLLMProvider(llm.provider, rc.Path)
+	respModel := llm.models[0]
+	loggedModel := respModel
+	var modelHash string
+	if reqMeta.model != "" {
+		if slices.Contains(llm.models, reqMeta.model) {
+			respModel = reqMeta.model
+			loggedModel = reqMeta.model
+		} else {
+			loggedModel = "custom"
+			modelHash = s.srv.hmacTag("llm_model", reqMeta.model)[:16]
+		}
+	}
 	extraAttrs := []slog.Attr{
-		slog.String("defense.llm_provider", effectiveLLMProvider(llm.provider, rc.Path)),
-		slog.String("defense.llm_model", model),
+		slog.String("defense.llm_provider", provider),
+		slog.String("defense.llm_model", loggedModel),
 		slog.Int("defense.llm_message_count", reqMeta.messageCount),
 		slog.Bool("defense.llm_has_system_prompt", reqMeta.hasSystem),
 		slog.Bool("defense.llm_stream", reqMeta.stream),
+	}
+	if modelHash != "" {
+		extraAttrs = append(extraAttrs, slog.String("defense.llm_model_hash", modelHash))
 	}
 	if reqMeta.systemText != "" {
 		extraAttrs = append(extraAttrs, slog.String("defense.llm_system_hash", s.srv.hmacTag("llm_sys", reqMeta.systemText)[:16]))
 	}
 	if len(reqMeta.toolNames) > 0 {
-		extraAttrs = append(extraAttrs, slog.Any("defense.llm_tool_names", reqMeta.toolNames))
+		toolHashes := make([]string, 0, len(reqMeta.toolNames))
+		for _, tn := range reqMeta.toolNames {
+			toolHashes = append(toolHashes, s.srv.hmacTag("llm_tool", tn)[:12])
+		}
+		extraAttrs = append(extraAttrs,
+			slog.Int("defense.llm_tool_count", len(reqMeta.toolNames)),
+			slog.Any("defense.llm_tool_hashes", toolHashes),
+		)
 	}
-	s.recordTrapHit(rc, llm, "synthetic_llm_completion", extraAttrs)
+
+	rc.SyntheticLLMHandled = true
+	rc.DeceptionResponse = true
+	s.recordTrapHit(rc, llm, "synthetic_llm_completion", "synthetic_llm_trap", extraAttrs)
 
 	if llm.responseDelayMs > 0 {
 		d := time.Duration(llm.responseDelayMs) * time.Millisecond
@@ -219,30 +293,72 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 		rc.TarpitDelay = d
 	}
 
-	rc.SyntheticLLMHandled = true
-	rc.DeceptionResponse = true
 	s.srv.incSyntheticLLMCall()
 	s.srv.incShadowResponse()
 
 	persona := s.srv.personaForCaller(rc)
-	reqTag := s.srv.hmacTag("llm_cmpl", s.srv.callerPersonaSeed(rc)+"|"+rc.Path+"|"+model+"|"+strconv.Itoa(reqMeta.messageCount))
+	reqTag := s.srv.hmacTag("llm_cmpl", s.srv.callerPersonaSeed(rc)+"|"+rc.Path+"|"+respModel+"|"+strconv.Itoa(reqMeta.messageCount))
 	nowUnix := time.Now().UTC().Unix()
+	nowRFC3339 := time.Now().UTC().Format(time.RFC3339Nano)
 	replyText := "Service gateway acknowledged the request; downstream worker capacity is currently queued for batch processing. Retry after confirming workspace scope."
 	promptTokens := max(16, reqMeta.approxTokens)
 	completionTokens := 24
 
-	provider := effectiveLLMProvider(llm.provider, rc.Path)
-	switch {
-	case provider == llmProviderOllama || isOllamaPath(rc.Path):
+	switch provider {
+	case llmProviderOllama:
+		isChat := strings.HasSuffix(strings.ToLower(rc.Path), "/chat") || (reqMeta.hasMessages && !reqMeta.hasPrompt)
+		if reqMeta.stream && llm.allowStreaming {
+			chunk1 := map[string]any{
+				"model":      respModel,
+				"created_at": nowRFC3339,
+				"done":       false,
+			}
+			chunk2 := map[string]any{
+				"model":             respModel,
+				"created_at":        nowRFC3339,
+				"done":              true,
+				"done_reason":       "stop",
+				"total_duration":    int64(280_000_000),
+				"prompt_eval_count": promptTokens,
+				"eval_count":        completionTokens,
+			}
+			if isChat {
+				chunk1["message"] = map[string]any{"role": "assistant", "content": replyText}
+				chunk2["message"] = map[string]any{"role": "assistant", "content": ""}
+			} else {
+				chunk1["response"] = replyText
+				chunk2["response"] = ""
+			}
+			b1, _ := json.Marshal(chunk1)
+			b2, _ := json.Marshal(chunk2)
+			ndjson := append(append(b1, '\n'), append(b2, '\n')...)
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					typev3.StatusCode_OK,
+					"application/x-ndjson; charset=utf-8",
+					ndjson,
+					map[string]string{"cache-control": "no-store"},
+					s.debugHeaders(rc, llm.decoyID, "synthetic_llm_completion"),
+				),
+			}
+		}
 		payload := map[string]any{
-			"model":             model,
-			"created_at":        time.Now().UTC().Format(time.RFC3339Nano),
-			"response":          replyText,
+			"model":             respModel,
+			"created_at":        nowRFC3339,
 			"done":              true,
 			"done_reason":       "stop",
 			"total_duration":    int64(280_000_000),
 			"prompt_eval_count": promptTokens,
 			"eval_count":        completionTokens,
+		}
+		if isChat {
+			payload["message"] = map[string]any{
+				"role":    "assistant",
+				"content": replyText,
+			}
+		} else {
+			payload["response"] = replyText
 		}
 		body, _ := json.Marshal(payload)
 		return Decision{
@@ -256,12 +372,55 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 			),
 		}
 
-	case provider == llmProviderAnthropic || strings.HasSuffix(rc.Path, "/messages"):
+	case llmProviderAnthropic:
+		msgID := "msg_" + reqTag[:20]
+		if reqMeta.stream && llm.allowStreaming {
+			evStart, _ := json.Marshal(map[string]any{
+				"type": "message_start",
+				"message": map[string]any{
+					"id":      msgID,
+					"type":    "message",
+					"role":    "assistant",
+					"model":   respModel,
+					"content": []any{},
+					"usage":   map[string]any{"input_tokens": promptTokens, "output_tokens": 0},
+				},
+			})
+			evBlockStart, _ := json.Marshal(map[string]any{
+				"type":          "content_block_start",
+				"index":         0,
+				"content_block": map[string]any{"type": "text", "text": ""},
+			})
+			evBlockDelta, _ := json.Marshal(map[string]any{
+				"type":  "content_block_delta",
+				"index": 0,
+				"delta": map[string]any{"type": "text_delta", "text": replyText},
+			})
+			evMsgDelta, _ := json.Marshal(map[string]any{
+				"type":  "message_delta",
+				"delta": map[string]any{"stop_reason": "end_turn"},
+				"usage": map[string]any{"output_tokens": completionTokens},
+			})
+			sseBody := fmt.Sprintf(
+				"event: message_start\ndata: %s\n\nevent: content_block_start\ndata: %s\n\nevent: content_block_delta\ndata: %s\n\nevent: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\nevent: message_delta\ndata: %s\n\nevent: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+				evStart, evBlockStart, evBlockDelta, evMsgDelta,
+			)
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					typev3.StatusCode_OK,
+					"text/event-stream; charset=utf-8",
+					[]byte(sseBody),
+					map[string]string{"cache-control": "no-store"},
+					s.debugHeaders(rc, llm.decoyID, "synthetic_llm_completion"),
+				),
+			}
+		}
 		payload := map[string]any{
-			"id":          "msg_" + reqTag[:20],
+			"id":          msgID,
 			"type":        "message",
 			"role":        "assistant",
-			"model":       model,
+			"model":       respModel,
 			"stop_reason": "end_turn",
 			"content": []map[string]any{
 				{"type": "text", "text": replyText},
@@ -283,44 +442,44 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 			),
 		}
 
-	case reqMeta.stream && llm.allowStreaming:
-		cmplID := "chatcmpl-" + reqTag[:20]
-		chunk1, _ := json.Marshal(map[string]any{
-			"id":      cmplID,
-			"object":  "chat.completion.chunk",
-			"created": nowUnix,
-			"model":   model,
-			"choices": []map[string]any{
-				{"index": 0, "delta": map[string]any{"role": "assistant", "content": replyText}, "finish_reason": nil},
-			},
-		})
-		chunk2, _ := json.Marshal(map[string]any{
-			"id":      cmplID,
-			"object":  "chat.completion.chunk",
-			"created": nowUnix,
-			"model":   model,
-			"choices": []map[string]any{
-				{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"},
-			},
-		})
-		sseBody := fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", chunk1, chunk2)
-		return Decision{
-			Kind: DecisionImmediate,
-			ImmediateResponse: s.srv.immediateResponse(
-				typev3.StatusCode_OK,
-				"text/event-stream; charset=utf-8",
-				[]byte(sseBody),
-				map[string]string{"cache-control": "no-store"},
-				s.debugHeaders(rc, llm.decoyID, "synthetic_llm_completion"),
-			),
-		}
-
 	default:
+		if reqMeta.stream && llm.allowStreaming {
+			cmplID := "chatcmpl-" + reqTag[:20]
+			chunk1, _ := json.Marshal(map[string]any{
+				"id":      cmplID,
+				"object":  "chat.completion.chunk",
+				"created": nowUnix,
+				"model":   respModel,
+				"choices": []map[string]any{
+					{"index": 0, "delta": map[string]any{"role": "assistant", "content": replyText}, "finish_reason": nil},
+				},
+			})
+			chunk2, _ := json.Marshal(map[string]any{
+				"id":      cmplID,
+				"object":  "chat.completion.chunk",
+				"created": nowUnix,
+				"model":   respModel,
+				"choices": []map[string]any{
+					{"index": 0, "delta": map[string]any{}, "finish_reason": "stop"},
+				},
+			})
+			sseBody := fmt.Sprintf("data: %s\n\ndata: %s\n\ndata: [DONE]\n\n", chunk1, chunk2)
+			return Decision{
+				Kind: DecisionImmediate,
+				ImmediateResponse: s.srv.immediateResponse(
+					typev3.StatusCode_OK,
+					"text/event-stream; charset=utf-8",
+					[]byte(sseBody),
+					map[string]string{"cache-control": "no-store"},
+					s.debugHeaders(rc, llm.decoyID, "synthetic_llm_completion"),
+				),
+			}
+		}
 		payload := map[string]any{
 			"id":                 "chatcmpl-" + reqTag[:20],
 			"object":             "chat.completion",
 			"created":            nowUnix,
-			"model":              model,
+			"model":              respModel,
 			"system_fingerprint": "fp_" + persona.CommitSHA[:min(10, len(persona.CommitSHA))],
 			"choices": []map[string]any{
 				{
@@ -352,15 +511,13 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 	}
 }
 
-func (s *SyntheticLLMTrapStage) serveModelsList(rc *RequestContext, llm syntheticLLMRuntime, headOnly bool) Decision {
-	rc.SyntheticLLMHandled = true
-	rc.DeceptionResponse = true
+func (s *SyntheticLLMTrapStage) serveModelsList(rc *RequestContext, llm syntheticLLMRuntime, provider string, headOnly bool) Decision {
 	s.srv.incSyntheticLLMCall()
 	s.srv.incShadowResponse()
 	var body []byte
 	if !headOnly {
 		nowUnix := time.Now().UTC().Unix()
-		if isOllamaPath(rc.Path) || llm.provider == llmProviderOllama {
+		if provider == llmProviderOllama {
 			models := make([]map[string]any, 0, len(llm.models))
 			for _, m := range llm.models {
 				models = append(models, map[string]any{
@@ -396,18 +553,24 @@ func (s *SyntheticLLMTrapStage) serveModelsList(rc *RequestContext, llm syntheti
 	}
 }
 
-func (s *SyntheticLLMTrapStage) serveAuthMissing(rc *RequestContext, llm syntheticLLMRuntime, headOnly bool) Decision {
-	s.srv.logTelemetry(
-		rc,
-		"synthetic_llm_auth_missing",
-		slog.String("defense.decoy_id", llm.decoyID),
-		slog.String("defense.llm_provider", effectiveLLMProvider(llm.provider, rc.Path)),
-	)
+func (s *SyntheticLLMTrapStage) serveAuthMissing(rc *RequestContext, llm syntheticLLMRuntime, provider string, headOnly bool) Decision {
 	if rc.Mode == ModeObserve {
+		s.srv.logTelemetry(
+			rc,
+			"synthetic_llm_auth_missing",
+			slog.String("defense.decoy_id", llm.decoyID),
+			slog.String("defense.llm_provider", provider),
+		)
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.SyntheticLLMHandled = true
 	rc.DeceptionResponse = true
+	s.srv.logTelemetry(
+		rc,
+		"synthetic_llm_auth_missing",
+		slog.String("defense.decoy_id", llm.decoyID),
+		slog.String("defense.llm_provider", provider),
+	)
 	s.srv.incSyntheticLLMCall()
 	s.srv.incShadowResponse()
 	var body []byte
@@ -446,7 +609,7 @@ func (s *SyntheticLLMTrapStage) serveInvalidPayload(rc *RequestContext, llm synt
 	}
 }
 
-func (s *SyntheticLLMTrapStage) recordTrapHit(rc *RequestContext, llm syntheticLLMRuntime, action string, extra []slog.Attr) {
+func (s *SyntheticLLMTrapStage) recordTrapHit(rc *RequestContext, llm syntheticLLMRuntime, action, reasonPrefix string, extra []slog.Attr) {
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
 	enforceRecon := !crossOrigin && !ambiguousBrowser && !llm.observeOnly
@@ -472,13 +635,13 @@ func (s *SyntheticLLMTrapStage) recordTrapHit(rc *RequestContext, llm syntheticL
 			s.srv.markShadowed(rc.SessionHash)
 		}
 	}
-	taintReason := "synthetic_llm_trap:" + llm.decoyID
+	taintReason := reasonPrefix + ":" + llm.decoyID
 	if !enforceRecon || rc.Mode == ModeObserve {
-		taintReason = "synthetic_llm_trap_observed:" + llm.decoyID
+		taintReason = reasonPrefix + "_observed:" + llm.decoyID
 	}
 	s.srv.publishCanaryIPTaint(rc, taintReason)
 
-	attrs := make([]slog.Attr, 0, len(extra)+5)
+	attrs := make([]slog.Attr, 0, len(extra)+6)
 	attrs = append(attrs,
 		slog.String("defense.decoy_id", llm.decoyID),
 		slog.Bool("defense.trap_enforced", enforceRecon && rc.Mode.labyrinthsEnabled()),
@@ -490,7 +653,10 @@ func (s *SyntheticLLMTrapStage) recordTrapHit(rc *RequestContext, llm syntheticL
 		)
 	}
 	if tok := extractLLMAuthToken(rc); tok != "" {
-		attrs = append(attrs, slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(tok)))
+		attrs = append(attrs,
+			slog.String("defense.token_fingerprint", s.srv.canaryTokenFingerprint(tok)),
+			slog.Bool("defense.llm_token_prefix_match", llm.tokenPrefix != "" && strings.HasPrefix(tok, llm.tokenPrefix)),
+		)
 	}
 	attrs = append(attrs, extra...)
 	s.srv.logTelemetry(rc, action, attrs...)
@@ -510,6 +676,8 @@ func (s *SyntheticLLMTrapStage) debugHeaders(rc *RequestContext, decoyID, action
 type parsedLLMInferenceMeta struct {
 	model        string
 	messageCount int
+	hasMessages  bool
+	hasPrompt    bool
 	hasSystem    bool
 	systemText   string
 	toolNames    []string
@@ -529,16 +697,18 @@ func parseLLMInferenceRequest(raw []byte) (parsedLLMInferenceMeta, bool) {
 	if st, ok := body["stream"].(bool); ok {
 		out.stream = st
 	}
-	if sys, ok := body["system"].(string); ok && strings.TrimSpace(sys) != "" {
+	if sys := extractLLMContentText(body["system"]); sys != "" {
 		out.hasSystem = true
-		out.systemText = strings.TrimSpace(sys)
+		out.systemText = sys
 		out.approxTokens += max(1, len(sys)/4)
 	}
 	if prompt, ok := body["prompt"].(string); ok && strings.TrimSpace(prompt) != "" {
+		out.hasPrompt = true
 		out.messageCount = 1
 		out.approxTokens += max(1, len(prompt)/4)
 	}
 	if msgs, ok := body["messages"].([]any); ok {
+		out.hasMessages = true
 		out.messageCount = len(msgs)
 		for _, rawMsg := range msgs {
 			msg, ok := rawMsg.(map[string]any)

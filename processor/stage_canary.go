@@ -658,7 +658,7 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.DeceptionResponse = true
-	if !isNotFound && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) {
+	if isReadOnly && !isNotFound && !probeHit && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) && isStaticValidatorEligibleTemplate(s.srv.canaryTemplates[idx]) {
 		rc.StaticFileDecoy = true
 	}
 	s.srv.incShadowResponse()
@@ -666,6 +666,13 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		Kind:              DecisionImmediate,
 		ImmediateResponse: s.buildCanaryResponseWithProbe(idx, rc, probeAnswer, probeHit),
 	}
+}
+
+func isStaticValidatorEligibleTemplate(tmpl []byte) bool {
+	return !bytes.Contains(tmpl, personaNowPlaceholder) &&
+		!bytes.Contains(tmpl, personaRequestIDPlaceholder) &&
+		!bytes.Contains(tmpl, personaUptimeSecPlaceholder) &&
+		!bytes.Contains(tmpl, personaReqCountPlaceholder)
 }
 
 var staticCanaryMethodNotAllowedJSON = []byte(`{"error":"method_not_allowed","message":"Method not allowed."}`)

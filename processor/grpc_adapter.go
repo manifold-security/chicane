@@ -680,6 +680,7 @@ func (s *Server) handleResponseHeaders(
 			hdrs := respHdrs.GetHeaders().GetHeaders()
 			var hdrSet map[string]struct{}
 			var mirrorMap map[string]string
+			var multiCSP bool
 			if len(s.breadcrumbs) > 0 {
 				rc.ResponseHeadersPresent = true
 				hdrSet = make(map[string]struct{}, len(hdrs))
@@ -693,7 +694,20 @@ func (s *Server) handleResponseHeaders(
 					continue
 				}
 				if mirrorMap != nil {
-					if _, already := mirrorMap[low]; !already && (slices.Contains(mirrorableOriginStaticHeaders, low) || slices.Contains(mirrorableOriginRequestIDHeaders, low)) {
+					if low == "content-security-policy" {
+						val := h.GetValue()
+						if val == "" && len(h.GetRawValue()) > 0 {
+							val = string(h.GetRawValue())
+						}
+						if val != "" {
+							if _, already := mirrorMap[low]; already || multiCSP {
+								multiCSP = true
+								delete(mirrorMap, low)
+							} else {
+								mirrorMap[low] = val
+							}
+						}
+					} else if _, already := mirrorMap[low]; !already && (slices.Contains(mirrorableOriginStaticHeaders, low) || slices.Contains(mirrorableOriginRequestIDHeaders, low)) {
 						val := h.GetValue()
 						if val == "" && len(h.GetRawValue()) > 0 {
 							val = string(h.GetRawValue())

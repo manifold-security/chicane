@@ -578,9 +578,13 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	}
 
 	rawDepth := autoindexDepth(matchedRoot, rc.Path)
+	isLeaf := isAutoindexLeafFile(matchedRoot, rc.Path, rc.PathTrailingSlash)
+	segCount := len(splitPathSegments(strings.TrimRight(rc.Path, "/")))
+	atFlattenThreshold := prof.maxPathDepth > 0 && segCount >= prof.maxPathDepth
 	queryPage := 1
 	queryCursor := ""
-	if prof.maxPathDepth > 0 && strings.Contains(rc.RawPath, "?") {
+	queryFile := ""
+	if !isLeaf && atFlattenThreshold && strings.Contains(rc.RawPath, "?") {
 		if _, rawQ, ok := strings.Cut(rc.RawPath, "?"); ok && len(rawQ) <= maxLabyrinthQueryLen {
 			if q, err := url.ParseQuery(rawQ); err == nil {
 				if pStr := strings.TrimSpace(q.Get("page")); pStr != "" {
@@ -589,6 +593,9 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 					}
 				}
 				queryCursor = sanitizeLogValue(strings.TrimSpace(q.Get("cursor")), 32)
+				if fStr := strings.TrimSpace(q.Get("file")); fStr != "" && !strings.ContainsAny(fStr, "/\\") && isAutoindexLeafFile(matchedRoot, strings.TrimRight(rc.Path, "/")+"/"+fStr, false) {
+					queryFile = sanitizeLogValue(fStr, 64)
+				}
 			}
 		}
 	}
@@ -598,12 +605,16 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 	rc.TarpitDelay = s.effectiveLabyrinthDelay(prof, depth, rc.JA4Mutations)
 	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	sessionSeed := s.srv.callerPersonaSeed(rc)
-	if (prof.deadEndPage > 0 && effectiveDepth >= prof.deadEndPage) || effectiveDepth > maxAutoindexDepth {
+	if !isLeaf && queryFile == "" && ((prof.deadEndPage > 0 && effectiveDepth >= prof.deadEndPage) || effectiveDepth > maxAutoindexDepth) {
 		return s.serveAutoindexDeadEnd(rc, prof, depth, reason)
 	}
 
-	if isAutoindexLeafFile(matchedRoot, rc.Path, rc.PathTrailingSlash) {
-		return s.serveAutoindexLeaf(rc, prof, sessionSeed, depth, reason, dbgHdrs)
+	if isLeaf {
+		return s.serveAutoindexLeaf(rc, prof, sessionSeed, rc.Path, depth, reason, dbgHdrs)
+	}
+	if queryFile != "" {
+		virtualLeafPath := strings.TrimRight(rc.Path, "/") + "/" + queryFile
+		return s.serveAutoindexLeaf(rc, prof, sessionSeed, virtualLeafPath, depth, reason, dbgHdrs)
 	}
 
 	body := s.buildHTMLAutoindexBodyWithPage(prof, sessionSeed, matchedRoot, rc.Path, depth, queryPage, queryCursor)
@@ -642,15 +653,24 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 	rc *RequestContext,
 	prof *labyrinthProfile,
 	sessionSeed string,
+	leafPath string,
 	depth int,
 	reason string,
 	dbgHdrs map[string]string,
 ) Decision {
 	persona := s.srv.personaForCaller(rc)
-	parentDir := rc.Path[:strings.LastIndexByte(rc.Path, '/')]
-	nextTag := s.srv.hmacTag("autoindex_next", sessionSeed+"|"+rc.Path)
-	nextSub := (&url.URL{Path: parentDir + "/shard-" + persona.Shard + "-" + nextTag[:8] + "/"}).EscapedPath()
-	lower := strings.ToLower(rc.Path)
+	parentDir := leafPath[:strings.LastIndexByte(leafPath, '/')]
+	nextTag := s.srv.hmacTag("autoindex_next", sessionSeed+"|"+leafPath)
+	var nextSub string
+	if prof.maxPathDepth > 0 && len(splitPathSegments(parentDir)) >= prof.maxPathDepth {
+		nextSub = (&url.URL{
+			Path:     parentDir + "/",
+			RawQuery: "page=" + strconv.Itoa(max(depth+1, 2)) + "&cursor=" + nextTag[:10],
+		}).RequestURI()
+	} else {
+		nextSub = (&url.URL{Path: parentDir + "/shard-" + persona.Shard + "-" + nextTag[:8] + "/"}).EscapedPath()
+	}
+	lower := strings.ToLower(leafPath)
 
 	var (
 		ct   string
@@ -675,9 +695,9 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 		body = append(body, '\n')
 	case strings.HasSuffix(lower, ".sql"):
 		ct = "text/plain; charset=utf-8"
-		tok := s.srv.resolveCanaryTokenForScope(rc, sessionSeed, "canary", "autoindex_sql", prof.decoyID+":"+rc.Path, true)
+		tok := s.srv.resolveCanaryTokenForScope(rc, sessionSeed, "canary", "autoindex_sql", prof.decoyID+":"+leafPath, true)
 		if cmp.Or(rc.RawMethod, rc.Method) != http.MethodHead {
-			tok = s.srv.recordIssuedCanaryTokenScoped(rc, prof.decoyID, "canary", tok, "autoindex_sql", rc.Path)
+			tok = s.srv.recordIssuedCanaryTokenScoped(rc, prof.decoyID, "canary", tok, "autoindex_sql", leafPath)
 		}
 		tokLow := strings.ToLower(tok)
 		body = fmt.Appendf(nil,
@@ -691,7 +711,7 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 		)
 	default:
 		ct = "text/plain; charset=utf-8"
-		chk := sha256.Sum256([]byte("autoindex_leaf|" + sessionSeed + "|" + rc.Path))
+		chk := sha256.Sum256([]byte("autoindex_leaf|" + sessionSeed + "|" + leafPath))
 		body = fmt.Appendf(nil,
 			"# %s shard %s archive checksum manifest\n%s  %s%s.dump.enc\n# continuation directory: %s\n",
 			persona.EnvID,
@@ -1192,7 +1212,15 @@ func (s *TokenWasterStage) buildHTMLAutoindexBodyWithPage(prof *labyrinthProfile
 		minute := parseHex16(tag[12:16]) % 60
 		size := ft.minSz + parseHex16(tag[16:20])%640
 		name := ft.prefix + tag[20:28] + ft.ext
-		href := (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
+		var href string
+		if flattenDirs {
+			href = (&url.URL{
+				Path:     baseClean + "/",
+				RawQuery: "file=" + name + "&cursor=" + tag[20:28],
+			}).RequestURI()
+		} else {
+			href = (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
+		}
 		entries = append(entries, autoindexEntry{
 			name:  name,
 			href:  href,

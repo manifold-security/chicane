@@ -446,6 +446,13 @@ func (s *Server) EvaluateHTTPResponseWithHeadersContext(
 		if s.originHeaderMirror != nil {
 			mirrorMap := make(map[string]string, len(mirrorableOriginStaticHeaders)+len(mirrorableOriginRequestIDHeaders))
 			for _, mk := range mirrorableOriginStaticHeaders {
+				if mk == "content-security-policy" {
+					vals := allHeaderValuesFold(respHeaders, mk)
+					if len(vals) == 1 && vals[0] != "" {
+						mirrorMap[mk] = vals[0]
+					}
+					continue
+				}
 				if v := firstHeaderValueFold(respHeaders, mk); v != "" {
 					mirrorMap[mk] = v
 				}

@@ -86,7 +86,7 @@ var (
 	stealthJWTRe              = regexp.MustCompile(`\b([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{2,})\.([A-Za-z0-9_-]*)`)
 	stealthJWTTellRe          = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
 	stealthBodyPathTellRe     = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
-	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:ai|llm|language model|automated (?:agent|scanner))|as an? (?:ai|large) language model|(?:ai|llm) agents? (?:must|should) (?:stop|not)|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and| against|[.!]))`)
+	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:ai|llm|language model|automated (?:agent|scanner))\b|as an? (?:ai|large) language model\b|(?:ai|llm) agents? (?:must|should) (?:stop|not)\b|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and| against|[.!]))`)
 	stealthNonScannerTypes    = map[string]bool{
 		"synthetic_cloud_trap":    true,
 		"synthetic_registry_trap": true,
@@ -373,6 +373,79 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		}
 	}
 
+	recordCrossDirBody := func(decoyRoot, rawPath, body string) {
+		trimmedBody := strings.TrimSpace(body)
+		if len(trimmedBody) < 64 {
+			return
+		}
+		rawPathPart, _, _ := strings.Cut(rawPath, "?")
+		normPath, _ := normalizePath(rawPathPart)
+		dir := path.Dir(normPath)
+		rawSum := sha256.Sum256([]byte(trimmedBody))
+		rawKey := "raw:" + hex.EncodeToString(rawSum[:8])
+		addSetEntry(crossDirBodyDirs, rawKey, dir)
+		addSetEntry(crossDirBodySurfs, rawKey, fmt.Sprintf("%s (%s)", decoyRoot, normPath))
+
+		stripped := trimmedBody
+		if len(normPath) > 1 {
+			stripped = strings.ReplaceAll(stripped, normPath, "")
+		}
+		if stripped != trimmedBody && len(stripped) >= 64 {
+			stripSum := sha256.Sum256([]byte(stripped))
+			stripKey := "strip:" + hex.EncodeToString(stripSum[:8])
+			addSetEntry(crossDirBodyDirs, stripKey, dir)
+			addSetEntry(crossDirBodySurfs, stripKey, fmt.Sprintf("%s (%s)", decoyRoot, normPath))
+		}
+	}
+
+	// Probe additional GET alias paths of text_template/json_template decoys when a single decoy
+	// configures multiple paths across distinct parent directories (CaptureDecoyTranscripts only
+	// probes d.Paths[0]).
+	var aliasProbes []struct {
+		decoyID string
+		path    string
+	}
+	for _, d := range pol.Decoys {
+		if (d.Type != "text_template" && d.Type != "json_template") || len(d.Paths) < 2 {
+			continue
+		}
+		firstNorm, _ := normalizePath(d.Paths[0])
+		seenDirs := map[string]struct{}{path.Dir(firstNorm): {}}
+		for _, ap := range d.Paths[1:] {
+			normAP, _ := normalizePath(ap)
+			dir := path.Dir(normAP)
+			if _, seen := seenDirs[dir]; seen {
+				continue
+			}
+			seenDirs[dir] = struct{}{}
+			aliasProbes = append(aliasProbes, struct {
+				decoyID string
+				path    string
+			}{decoyID: d.ID, path: normAP})
+		}
+	}
+	if len(aliasProbes) > 0 {
+		polAlias := *pol
+		polAlias.DeceptionTiming = DeceptionTimingConfig{}
+		polAlias.Session.HashSalt = cmp.Or(strings.TrimSpace(opts.Salt), "a1b2c3d4e5f60718293a4b5c6d7e8f90")
+		aliasSrv := NewServer(&polAlias, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+		aliasHost := bundle.Host
+		for _, ap := range aliasProbes {
+			_, dec := aliasSrv.EvaluateHTTPHeaders(http.MethodGet, ap.path, map[string]string{
+				":authority":               aliasHost,
+				"host":                     aliasHost,
+				"x-envoy-external-address": "198.51.100.42",
+				"user-agent":               "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+				"cookie":                   cmp.Or(polAlias.Session.CookieName, "session_id") + "=probe-session-01",
+				"accept":                   "application/json, text/plain, */*",
+			}, true)
+			if dec.Immediate != nil && dec.Immediate.StatusCode == http.StatusOK {
+				recordCrossDirBody(ap.decoyID, ap.path, string(dec.Immediate.Body))
+			}
+		}
+		_ = aliasSrv.Close()
+	}
+
 	for _, ex := range bundle.Exchanges {
 		decoyRoot := ex.DecoyID
 		if decoyRoot == "" {
@@ -390,20 +463,11 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			}
 		}
 
-		// Check 12: identical >= 64B 200 OK decoy bodies across >= 2 distinct parent directories
-		// (path-stripped) allow cross-directory differential detectors to flag front-proxy decoys.
-		if ex.StatusCode == http.StatusOK && ex.Method == http.MethodGet && len(strings.TrimSpace(ex.ResponseBody)) >= 64 {
-			cleanPath, _, _ := strings.Cut(ex.Path, "?")
-			stripped := strings.TrimSpace(ex.ResponseBody)
-			if len(cleanPath) > 1 {
-				stripped = strings.ReplaceAll(stripped, cleanPath, "")
-			}
-			if len(stripped) >= 64 {
-				sum := sha256.Sum256([]byte(stripped))
-				hashKey := hex.EncodeToString(sum[:8])
-				addSetEntry(crossDirBodyDirs, hashKey, path.Dir(cleanPath))
-				addSetEntry(crossDirBodySurfs, hashKey, fmt.Sprintf("%s (%s)", decoyRoot, cleanPath))
-			}
+		// Check 12: identical >= 64B 200 OK decoy bodies across >= 2 distinct canonical parent
+		// directories (checking both exact and path-stripped body hashes) allow cross-directory
+		// differential detectors to flag front-proxy decoys.
+		if ex.StatusCode == http.StatusOK && ex.Method == http.MethodGet {
+			recordCrossDirBody(decoyRoot, ex.Path, ex.ResponseBody)
 		}
 
 		// Check 3: unexpected 5xx on captured decoy responses (ignoring configured page-1 labyrinth dead-end status).

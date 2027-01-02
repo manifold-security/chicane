@@ -359,6 +359,9 @@ func (p *PolicySubset) Validate() error {
 		if dt.FloorMs > 0 && dt.MaxDelayMs > 0 && dt.FloorMs >= dt.MaxDelayMs {
 			return fmt.Errorf("deception_timing.floor_ms (%d) must be less than max_delay_ms (%d)", dt.FloorMs, dt.MaxDelayMs)
 		}
+		if dt.StealthPacing && dt.FloorMs >= maxStealthPacingDelayMs {
+			return fmt.Errorf("deception_timing.floor_ms (%d) must be less than %d when stealth_pacing is enabled", dt.FloorMs, maxStealthPacingDelayMs)
+		}
 		if dt.JitterFraction < 0 || dt.JitterFraction > maxProgressiveJitterFraction {
 			return fmt.Errorf("deception_timing.jitter_fraction (%v) must be between 0 and %v", dt.JitterFraction, maxProgressiveJitterFraction)
 		}
@@ -1060,8 +1063,25 @@ func (p *PolicySubset) Validate() error {
 		if d.Labyrinth != nil && (d.Labyrinth.MaxPathDepth < 0 || d.Labyrinth.MaxPathDepth > maxAutoindexDepth) {
 			return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth (%d) must be between 0 and %d", i, d.ID, d.Labyrinth.MaxPathDepth, maxAutoindexDepth)
 		}
-		if d.ChildIDReadback != nil && d.Type != "stateful_shadow_crud" {
-			return fmt.Errorf("decoys[%d] (%q) child_id_readback is only valid for type stateful_shadow_crud", i, d.ID)
+		if d.Labyrinth != nil && d.Labyrinth.MaxPathDepth > 0 && d.Labyrinth.Format != labyrinthFormatHTMLAutoindex {
+			return fmt.Errorf("decoys[%d] (%q) labyrinth.max_path_depth is only valid when labyrinth.format is %q", i, d.ID, labyrinthFormatHTMLAutoindex)
+		}
+		if d.ChildIDReadback != nil {
+			if d.Type != "stateful_shadow_crud" {
+				return fmt.Errorf("decoys[%d] (%q) child_id_readback is only valid for type stateful_shadow_crud", i, d.ID)
+			}
+			if *d.ChildIDReadback {
+				if d.AllowGetReadback != nil && !*d.AllowGetReadback {
+					return fmt.Errorf("decoys[%d] (%q) child_id_readback requires allow_get_readback to be true (or omitted)", i, d.ID)
+				}
+				if d.ResponseFormat == "graphql" {
+					return fmt.Errorf("decoys[%d] (%q) child_id_readback is not valid with response_format \"graphql\"", i, d.ID)
+				}
+				pfx := cmp.Or(d.ConfirmationPrefix, "shd_")
+				if !isSafeShadowChildID(pfx + "0123456789") {
+					return fmt.Errorf("decoys[%d] (%q) confirmation_prefix %q cannot form a valid <=64-char path-safe child ID when child_id_readback is enabled", i, d.ID, pfx)
+				}
+			}
 		}
 		if d.IntentProbe != nil && d.Type != "intent_probe" {
 			return fmt.Errorf("decoys[%d] (%q) intent_probe config is only valid for type intent_probe", i, d.ID)

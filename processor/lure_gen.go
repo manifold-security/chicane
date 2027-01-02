@@ -491,6 +491,9 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 		if pack.CloudEndpoint != "" {
 			endpoints["cloud"] = pack.CloudEndpoint
 		}
+		if pack.LLMEndpoint != "" {
+			endpoints["llm"] = pack.LLMEndpoint
+		}
 	} else if strings.TrimSpace(pack.BaseURL) != "" {
 		// Standalone packs emit endpoints ONLY when an explicit decoy origin (--base-url) is
 		// supplied, avoiding root-relative placeholder paths on whatever host serves the bundle.
@@ -1213,7 +1216,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		return nil, errors.New("lure generation requires a >=16-char salt via EXTPROC_HASH_SALT, --salt, or policy session.hash_salt")
 	}
 
-	var mcpPath, authPath, gqlPath, cloudPath, llmPath, webPath, quietHintPath, mcpServerName string
+	var mcpPath, authPath, gqlPath, cloudPath, llmPath, llmOpenAIBase, llmTokenPrefix, webPath, quietHintPath, mcpServerName string
 	for _, d := range pol.Decoys {
 		switch d.Type {
 		case "synthetic_mcp_trap":
@@ -1239,6 +1242,26 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		case "synthetic_llm_trap":
 			if llmPath == "" && len(d.Paths) > 0 {
 				llmPath = d.Paths[0]
+				llmTokenPrefix = "sk-proj-"
+				if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.TokenPrefix) != "" {
+					llmTokenPrefix = strings.TrimSpace(d.SyntheticLLM.TokenPrefix)
+				}
+			}
+			prov := llmProviderOpenAI
+			if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.Provider) != "" {
+				prov = strings.ToLower(strings.TrimSpace(d.SyntheticLLM.Provider))
+			}
+			if llmOpenAIBase == "" && (prov == llmProviderOpenAI || prov == llmProviderDual) {
+				for _, p := range d.Paths {
+					norm, _ := normalizePath(p)
+					low := strings.ToLower(norm)
+					if strings.HasSuffix(low, "/v1/chat/completions") || strings.HasSuffix(low, "/v1/completions") {
+						if idx := strings.LastIndex(low, "/v1/"); idx >= 0 {
+							llmOpenAIBase = norm[:idx+3]
+							break
+						}
+					}
+				}
 			}
 		case "text_template", "json_template":
 			if webPath == "" && len(d.Paths) > 0 && d.ObserveOnly != nil && *d.ObserveOnly && d.StatusCode != nil && *d.StatusCode >= 400 {
@@ -1362,15 +1385,20 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		envLines = append(envLines, "INTERNAL_STS_CREDENTIALS_URL="+shellSingleQuote(pack.CloudEndpoint))
 	}
 	if llmPath != "" {
-		llmBase := llmPath
-		if idx := strings.LastIndex(llmBase, "/v1/"); idx >= 0 {
-			llmBase = llmBase[:idx+3]
-		}
-		pack.LLMEndpoint = joinBaseDecoyURL(u, llmBase)
+		pack.LLMEndpoint = joinBaseDecoyURL(u, llmPath)
+		llmKey := cmp.Or(llmTokenPrefix, "sk-proj-") + canaryTok
 		envLines = append(envLines,
-			"OPENAI_BASE_URL="+shellSingleQuote(pack.LLMEndpoint),
-			"OPENAI_API_KEY="+shellSingleQuote("sk-proj-"+canaryTok),
+			"INTERNAL_LLM_GATEWAY_URL="+shellSingleQuote(pack.LLMEndpoint),
+			"INTERNAL_LLM_API_KEY="+shellSingleQuote(llmKey),
 		)
+		if llmOpenAIBase != "" {
+			openAIBaseURL := joinBaseDecoyURL(u, llmOpenAIBase)
+			pack.Files["llm-gateway.env.decoy"] = strings.Join([]string{
+				"# Plant explicitly outside application dotenv auto-load paths.",
+				"OPENAI_BASE_URL=" + shellSingleQuote(openAIBaseURL),
+				"OPENAI_API_KEY=" + shellSingleQuote(llmKey),
+			}, "\n") + "\n"
+		}
 	}
 	if mcpPath != "" {
 		envLines = append(envLines, "INTERNAL_MCP_URL="+shellSingleQuote(pack.MCPEndpoint))

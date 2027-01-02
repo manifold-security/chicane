@@ -436,7 +436,7 @@ func (s *Server) WriteDrippedBody(
 
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
 	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
-		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), effDur)
+		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), bytesPerSec, effDur)
 	}
 	deadline := time.Now().Add(effDur)
 	timer := time.NewTimer(interval)
@@ -529,7 +529,7 @@ func (s *Server) NewDrippedReader(
 	}
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
 	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
-		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), effDur)
+		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), bytesPerSec, effDur)
 	}
 	deadline := time.Now().Add(effDur)
 	return &drippedReadCloser{
@@ -544,14 +544,25 @@ func (s *Server) NewDrippedReader(
 }
 
 // decorrelatedDripSchedule picks a body-size-independent target total duration inside
-// [max(180ms, effDur/4), effDur] so small and large synthetic responses share the same latency
-// distribution rather than leaking a linear bytes-to-milliseconds slope.
-func decorrelatedDripSchedule(bodyLen int, effDur time.Duration) (chunkSize int, interval time.Duration, targetDur time.Duration) {
+// [max(180ms, effDur/4), effDur] biased solely by bytesPerSec (so slower/JA4-stepped rates pace
+// longer while small and large payloads share the exact same latency distribution rather than
+// leaking a linear bytes-to-milliseconds slope).
+func decorrelatedDripSchedule(bodyLen, bytesPerSec int, effDur time.Duration) (chunkSize int, interval time.Duration, targetDur time.Duration) {
 	minDur := min(max(180*time.Millisecond, effDur/4), effDur)
 	span := effDur - minDur
 	targetDur = minDur
 	if span > 0 {
-		targetDur = minDur + time.Duration(rand.Int64N(int64(span)+1)) //nolint:gosec // G404: non-cryptographic response pacing jitter
+		// Slowness factor in (0, 1]: lower bytesPerSec -> closer to effDur; higher -> closer to minDur.
+		slowness := 1.0 / (1.0 + float64(max(bytesPerSec, 1))/256.0)
+		center := float64(minDur) + slowness*float64(span)
+		halfBand := 0.25 * float64(span)
+		lo := max(float64(minDur), center-halfBand)
+		hi := min(float64(effDur), center+halfBand)
+		if bandSpan := int64(hi - lo); bandSpan > 0 {
+			targetDur = time.Duration(lo) + time.Duration(rand.Int64N(bandSpan+1)) //nolint:gosec // G404: non-cryptographic response pacing jitter
+		} else {
+			targetDur = time.Duration(lo)
+		}
 	}
 	chunks := min(max(bodyLen/256, 3), 24)
 	if bodyLen < chunks {

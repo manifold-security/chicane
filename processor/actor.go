@@ -265,6 +265,7 @@ type SessionTelemetry struct {
 	specSeenAt                 float64
 	LastDecoyGETPath           string
 	LastDecoyGETRepeat         int
+	WriteGen                   uint64
 	CounterDeceptionProbes     int
 	discoveryMask              uint8
 	discoveryFirstAt           float64

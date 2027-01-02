@@ -1252,6 +1252,9 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 			if k == "allow_get_readback" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].allow_get_readback must be a boolean, not null", scope, i)
 			}
+			if k == "child_id_readback" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].child_id_readback must be a boolean, not null", scope, i)
+			}
 			if k == "headers_only" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].headers_only must be a boolean, not null", scope, i)
 			}
@@ -1449,6 +1452,21 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 					if string(bytes.TrimSpace(lval)) == "null" {
 						return fmt.Errorf("%s decoys[%d].synthetic_llm.%s must not be null", scope, i, lk)
 					}
+					switch lk {
+					case "models":
+						var items []json.RawMessage
+						if decErr := json.Unmarshal(lval, &items); decErr != nil {
+							return fmt.Errorf("%s decoys[%d].synthetic_llm.models must be a non-empty list of model names", scope, i)
+						}
+						if len(items) == 0 {
+							return fmt.Errorf("%s decoys[%d].synthetic_llm.models must not be empty when specified", scope, i)
+						}
+					case "provider", "token_prefix":
+						var strVal string
+						if decErr := json.Unmarshal(lval, &strVal); decErr != nil || strings.TrimSpace(strVal) == "" {
+							return fmt.Errorf("%s decoys[%d].synthetic_llm.%s must be a non-empty string when specified", scope, i, lk)
+						}
+					}
 				}
 				continue
 			}
@@ -1512,13 +1530,13 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 						if decErr := json.Unmarshal(rawLabVal, &fmtVal); decErr != nil || (fmtVal != labyrinthFormatJSON && fmtVal != labyrinthFormatHTMLAutoindex && fmtVal != labyrinthFormatCredentialChain) {
 							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\", \"html_autoindex\", or \"credential_chain\" (omit to default to \"json\")", scope, i)
 						}
-					case "omit_cursor_header", "auth_aware":
+					case "omit_cursor_header", "auth_aware", "vary_skeleton":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
 						}
 					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "tarpit_ja4_mutation_ms",
 						"drip_bytes_per_sec", "drip_min_bytes_per_sec", "drip_ja4_step_bytes_per_sec", "drip_max_duration_ms",
-						"dead_end_page", "dead_end_status", "dead_end_message", "dead_end_retry_after_seconds":
+						"dead_end_page", "dead_end_status", "dead_end_message", "dead_end_retry_after_seconds", "max_path_depth":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
 						}

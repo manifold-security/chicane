@@ -89,7 +89,7 @@ func decoyAttackPhase(d DecoySpec) string {
 	case "synthetic_cloud_trap":
 		return "cloud_pivot"
 	case "synthetic_llm_trap":
-		return "llm_inference_pivot"
+		return "mcp_pivot"
 	case "intent_probe":
 		return "active_disruption"
 	case "shibboleth_tripwire":

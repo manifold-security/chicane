@@ -117,7 +117,7 @@ func (m *originHeaderMirror) snapshot() *mirroredOriginSnapshot {
 }
 
 func (m *originHeaderMirror) observe(headers map[string]string) {
-	if m == nil || len(headers) == 0 {
+	if m == nil {
 		return
 	}
 	m.mu.Lock()
@@ -148,22 +148,23 @@ func (m *originHeaderMirror) observe(headers map[string]string) {
 
 func (m *originHeaderMirror) publishLocked() {
 	threshold := (m.samples + 1) / 2
+	// Require at least 2 matching observations for static header values so per-response rotating
+	// values (such as CSP nonces) are never mirrored after a single observation.
+	minStaticMatches := max(threshold, 2)
 	out := make([]deceptionHeaderKV, 0, len(mirrorableOriginStaticHeaders))
 	for _, k := range mirrorableOriginStaticHeaders {
 		bucket := m.valCounts[k]
 		if len(bucket) == 0 {
 			continue
 		}
-		total := 0
 		bestVal, bestCount := "", 0
 		for v, cnt := range bucket {
-			total += cnt
 			if cnt > bestCount || (cnt == bestCount && v < bestVal) {
 				bestVal = v
 				bestCount = cnt
 			}
 		}
-		if total >= threshold && bestVal != "" {
+		if bestCount >= minStaticMatches && bestVal != "" {
 			out = append(out, deceptionHeaderKV{key: k, val: bestVal})
 		}
 	}
@@ -425,7 +426,11 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 			hour := parseHex16(tag[4:8]) % 24
 			minute := parseHex16(tag[8:12]) % 60
 			sec := parseHex16(tag[12:16]) % 60
-			baseDay := time.Now().UTC().Truncate(24*time.Hour).AddDate(0, 0, -daysBack)
+			anchor := s.startedAt
+			if anchor.IsZero() {
+				anchor = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+			}
+			baseDay := anchor.UTC().Truncate(24*time.Hour).AddDate(0, 0, -daysBack)
 			mtime := baseDay.Add(time.Duration(hour)*time.Hour + time.Duration(minute)*time.Minute + time.Duration(sec)*time.Second)
 			imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, headerOpt("last-modified", mtime.UTC().Format(http.TimeFormat)))
 		}
@@ -433,7 +438,7 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 }
 
 func (s *Server) observeOriginResponseHeaders(rc *RequestContext, statusCode int, headers map[string]string) {
-	if s == nil || s.originHeaderMirror == nil || rc == nil || len(headers) == 0 {
+	if s == nil || s.originHeaderMirror == nil || rc == nil {
 		return
 	}
 	if rc.DeceptionResponse || rc.StaticFastPath || statusCode < 200 || statusCode >= 400 {
@@ -443,7 +448,7 @@ func (s *Server) observeOriginResponseHeaders(rc *RequestContext, statusCode int
 }
 
 // trackCounterDeceptionProbe detects repeat identical GET reads to the same synthetic decoy
-// path without an intervening write (a classic schema-drift / state-consistency probe).
+// route+query without an intervening write (a classic schema-drift / state-consistency probe).
 func (s *Server) trackCounterDeceptionProbe(rc *RequestContext) {
 	if s == nil || rc == nil || rc.Telemetry == nil || rc.Path == "" {
 		return
@@ -456,6 +461,10 @@ func (s *Server) trackCounterDeceptionProbe(rc *RequestContext) {
 	if sh == nil {
 		return
 	}
+	probeKey := rc.Path
+	if _, rawQ, hasQ := strings.Cut(rc.RawPath, "?"); hasQ && rawQ != "" {
+		probeKey += "?" + s.hmacTag("probe_q", rawQ)[:12]
+	}
 	var (
 		emitProbe      bool
 		baselineWalked bool
@@ -464,7 +473,11 @@ func (s *Server) trackCounterDeceptionProbe(rc *RequestContext) {
 	sh.mu.Lock()
 	switch wireMethod {
 	case http.MethodGet:
-		if rc.Telemetry.LastDecoyGETPath == rc.Path {
+		if rc.Telemetry.WriteGen != rc.SessionWriteGen {
+			sh.mu.Unlock()
+			return
+		}
+		if rc.Telemetry.LastDecoyGETPath == probeKey {
 			rc.Telemetry.LastDecoyGETRepeat++
 			repeatCount = rc.Telemetry.LastDecoyGETRepeat
 			if repeatCount == 2 {
@@ -473,7 +486,7 @@ func (s *Server) trackCounterDeceptionProbe(rc *RequestContext) {
 				baselineWalked = rc.Telemetry.FormRendered || rc.Telemetry.DynamicCount >= 2
 			}
 		} else {
-			rc.Telemetry.LastDecoyGETPath = rc.Path
+			rc.Telemetry.LastDecoyGETPath = probeKey
 			rc.Telemetry.LastDecoyGETRepeat = 1
 		}
 	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:

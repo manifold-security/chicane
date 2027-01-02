@@ -119,6 +119,15 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 		if protoVer := hdrs["mcp-protocol-version"]; protoVer != "" {
 			wireReqHdrs["mcp-protocol-version"] = protoVer
 		}
+		if auth := hdrs["authorization"]; strings.Contains(auth, "audit0000000000000000") {
+			wireReqHdrs["authorization"] = auth
+		}
+		if apiKey := hdrs["x-api-key"]; strings.Contains(apiKey, "audit0000000000000000") {
+			wireReqHdrs["x-api-key"] = apiKey
+		}
+		if anthVer := hdrs["anthropic-version"]; anthVer != "" {
+			wireReqHdrs["anthropic-version"] = anthVer
+		}
 		ex := DecoyTranscriptExchange{
 			Surface:         surface,
 			DecoyID:         currentDecoyID,
@@ -237,16 +246,41 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 			}
 
 		case "synthetic_llm_trap":
+			llmRT := buildSyntheticLLMRuntime(0, d)
+			auditKey := cmp.Or(llmRT.tokenPrefix, "sk-proj-") + "audit0000000000000000"
+			probeModel := llmRT.models[0]
 			for _, p := range d.Paths {
 				norm, _ := normalizePath(p)
+				prov := effectiveLLMProvider(llmRT.provider, norm)
+				hdrs := map[string]string{}
+				if prov == llmProviderAnthropic {
+					hdrs["x-api-key"] = auditKey
+					hdrs["anthropic-version"] = "2023-06-01"
+				} else if prov != llmProviderOllama {
+					hdrs["authorization"] = "Bearer " + auditKey
+				}
 				if isLLMModelsPath(norm) {
-					if _, err := mustRun(d.ID+":models", d.Type, http.MethodGet, norm, map[string]string{"authorization": "Bearer sk-proj-audit0000000000000000"}, ""); err != nil {
+					if _, err := mustRun(d.ID+":models", d.Type, http.MethodGet, norm, hdrs, ""); err != nil {
 						return nil, err
 					}
-				} else {
-					if _, err := mustRun(d.ID+":completion", d.Type, http.MethodPost, norm, map[string]string{"authorization": "Bearer sk-proj-audit0000000000000000", "content-type": "application/json"}, `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"status check"}]}`); err != nil {
-						return nil, err
+					continue
+				}
+				hdrs["content-type"] = "application/json"
+				var reqPayload string
+				switch prov {
+				case llmProviderAnthropic:
+					reqPayload = fmt.Sprintf(`{"model":%q,"max_tokens":64,"messages":[{"role":"user","content":"status check"}]}`, probeModel)
+				case llmProviderOllama:
+					if strings.HasSuffix(strings.ToLower(norm), "/chat") {
+						reqPayload = fmt.Sprintf(`{"model":%q,"stream":false,"messages":[{"role":"user","content":"status check"}]}`, probeModel)
+					} else {
+						reqPayload = fmt.Sprintf(`{"model":%q,"stream":false,"prompt":"status check"}`, probeModel)
 					}
+				default:
+					reqPayload = fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"status check"}]}`, probeModel)
+				}
+				if _, err := mustRun(d.ID+":completion", d.Type, http.MethodPost, norm, hdrs, reqPayload); err != nil {
+					return nil, err
 				}
 			}
 

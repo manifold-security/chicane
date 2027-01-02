@@ -114,10 +114,12 @@ func TestOriginHeaderMirrorAndSyntheticFileValidators(t *testing.T) {
 	srvExplicit := NewServer(&polExplicit, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
 	defer func() { _ = srvExplicit.Close() }()
 	rcGRPC := &RequestContext{Method: http.MethodGet, Path: "/home"}
-	srvExplicit.observeOriginResponseHeaders(rcGRPC, http.StatusOK, map[string]string{
-		"server":       "nginx/1.27.3",
-		"x-powered-by": "Next.js",
-	})
+	for range 2 {
+		srvExplicit.observeOriginResponseHeaders(rcGRPC, http.StatusOK, map[string]string{
+			"server":       "nginx/1.27.3",
+			"x-powered-by": "Next.js",
+		})
+	}
 	resp := srvExplicit.immediateResponse(200, "text/plain", []byte("ok"), nil, nil)
 	rcDec := &RequestContext{Method: http.MethodGet, Path: "/.env", DeceptionResponse: true, StaticFileDecoy: true}
 	srvExplicit.applyDeceptionHeaders(rcDec, resp)
@@ -128,7 +130,8 @@ func TestOriginHeaderMirrorAndSyntheticFileValidators(t *testing.T) {
 	is.Equal("cloudflare", got["server"])
 	is.Equal("Next.js", got["x-powered-by"])
 
-	// Confirm gRPC handleResponseHeaders populates originHeaderMirror.
+	// Confirm gRPC handleResponseHeaders populates originHeaderMirror and ignores rotating CSP nonces
+	// and multi-header CSP lists.
 	srvGRPC := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
 	defer func() { _ = srvGRPC.Close() }()
 	var sent []*extprocv3.ProcessingResponse
@@ -136,20 +139,58 @@ func TestOriginHeaderMirrorAndSyntheticFileValidators(t *testing.T) {
 		sent = append(sent, r)
 		return nil
 	}}
-	must.NoError(srvGRPC.handleResponseHeaders(stubStream, &RequestContext{Method: http.MethodGet, Path: "/"}, &extprocv3.HttpHeaders{
-		Headers: &corev3.HeaderMap{
-			Headers: []*corev3.HeaderValue{
-				{Key: ":status", Value: "200"},
-				{Key: "server", Value: "caddy/2.8"},
-				{Key: "x-correlation-id", Value: "upstream-corr-1"},
+	for i := range 2 {
+		must.NoError(srvGRPC.handleResponseHeaders(stubStream, &RequestContext{Method: http.MethodGet, Path: "/"}, &extprocv3.HttpHeaders{
+			Headers: &corev3.HeaderMap{
+				Headers: []*corev3.HeaderValue{
+					{Key: ":status", Value: "200"},
+					{Key: "server", Value: "caddy/2.8"},
+					{Key: "content-security-policy", Value: fmt.Sprintf("default-src 'self'; script-src 'nonce-%d'", i)},
+					{Key: "x-correlation-id", Value: fmt.Sprintf("upstream-corr-%d", i)},
+				},
 			},
-		},
-	}))
-	must.Len(sent, 1)
+		}))
+	}
+	must.Len(sent, 2)
 	snap := srvGRPC.originHeaderMirror.snapshot()
 	must.NotNil(snap)
 	is.Equal("x-correlation-id", snap.requestIDHeader)
-	is.Equal([]deceptionHeaderKV{{key: "server", val: "caddy/2.8"}}, snap.headers)
+	is.Equal([]deceptionHeaderKV{{key: "server", val: "caddy/2.8"}}, snap.headers, "rotating CSP nonces must never be mirrored")
+
+	// Eligible origin responses with empty allowlisted headers still dilute single-route headers.
+	srvDilute := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvDilute.Close() }()
+	for range 2 {
+		srvDilute.observeOriginResponseHeaders(rcGRPC, http.StatusOK, map[string]string{"x-powered-by": "RareApp"})
+	}
+	for range 4 {
+		srvDilute.observeOriginResponseHeaders(rcGRPC, http.StatusOK, map[string]string{})
+	}
+	is.Empty(srvDilute.originHeaderMirror.snapshot().headers, "header present on <50%% of responses must not be mirrored")
+
+	// Request-varying templates ({{persona_request_id}}) must NOT receive ETag/Last-Modified.
+	polDyn := newHardeningTestPolicy("dyn-validator-exclusion")
+	polDyn.DeceptionHeaders.SyntheticFileValidators = true
+	polDyn.Decoys = []DecoySpec{
+		{
+			ID:          "dyn-render",
+			Type:        "json_template",
+			ReadOnly:    new(true),
+			Paths:       []string{"/api/v2/internal/render-check"},
+			ContentType: "application/json; charset=utf-8",
+			JSON:        map[string]any{"request_id": "{{persona_request_id}}", "ok": true},
+		},
+	}
+	must.NoError(polDyn.Validate())
+	srvDyn := NewServer(polDyn, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvDyn.Close() }()
+	_, dynDec := srvDyn.EvaluateHTTPHeaders(http.MethodGet, "/api/v2/internal/render-check", map[string]string{
+		"x-envoy-external-address": "198.51.100.21",
+		"user-agent":               "curl/8.7.1",
+	}, true)
+	must.NotNil(dynDec.Immediate)
+	is.Empty(dynDec.Immediate.Headers["etag"])
+	is.Empty(dynDec.Immediate.Headers["last-modified"])
 }
 
 type captureRespStream struct {
@@ -579,11 +620,13 @@ func TestSyntheticLLMTrapAndLureGen(t *testing.T) {
 	is.Equal(http.StatusOK, decGen.Immediate.StatusCode)
 	is.Contains(string(decGen.Immediate.Body), `"done":true`)
 
-	// Zero-PII telemetry verification.
+	// Zero-PII telemetry verification: no raw prompts, no raw custom model names, no raw tool names.
 	logs := logBuf.String()
 	is.Contains(logs, "synthetic_llm_completion")
-	is.Contains(logs, "report_finding")
-	is.Contains(logs, "web_fetch")
+	is.Contains(logs, `"defense.llm_tool_count":2`)
+	is.Contains(logs, "defense.llm_tool_hashes")
+	is.NotContains(logs, "report_finding")
+	is.NotContains(logs, "web_fetch")
 	is.Contains(logs, "defense.llm_system_hash")
 	is.NotContains(logs, "TOP_SECRET_SYSTEM_PROMPT_XYZ")
 	is.NotContains(logs, "TOP_SECRET_USER_PROMPT_999")
@@ -608,17 +651,32 @@ func TestSyntheticLLMTrapAndLureGen(t *testing.T) {
 	must.NoError(err)
 	is.Equal(0, rep.HighCount)
 
-	// gen-lures emits OPENAI_BASE_URL + OPENAI_API_KEY in .env.local.
+	// gen-lures keeps .env.local strictly INTERNAL_* and emits live SDK vars only in llm-gateway.env.decoy,
+	// plus populates JS fallback bundle with the concrete LLM endpoint.
 	pack, err := GenerateLurePack(pol, LurePackOptions{
-		BaseURL: "https://llm.example.test",
-		PlantID: "workstation-llm-01",
+		BaseURL:   "https://llm.example.test",
+		PlantID:   "workstation-llm-01",
+		IncludeJS: true,
 	})
 	must.NoError(err)
-	is.Equal("https://llm.example.test/v1", pack.LLMEndpoint)
-	is.Contains(pack.Files[".env.local"], "OPENAI_BASE_URL='https://llm.example.test/v1'")
-	is.Contains(pack.Files[".env.local"], "OPENAI_API_KEY='sk-proj-")
+	is.Equal("https://llm.example.test/v1/models", pack.LLMEndpoint)
+	is.Contains(pack.Files[".env.local"], "INTERNAL_LLM_GATEWAY_URL='https://llm.example.test/v1/models'")
+	is.Contains(pack.Files[".env.local"], "INTERNAL_LLM_API_KEY='sk-proj-")
+	is.NotContains(pack.Files[".env.local"], "OPENAI_BASE_URL=")
+	is.NotContains(pack.Files[".env.local"], "OPENAI_API_KEY=")
+	is.Contains(pack.Files["llm-gateway.env.decoy"], "OPENAI_BASE_URL='https://llm.example.test/v1'")
+	is.Contains(pack.Files["llm-gateway.env.decoy"], "OPENAI_API_KEY='sk-proj-")
+	is.Contains(pack.Files["fallback-telemetry.js"], `"llm": "https://llm.example.test/v1/models"`)
 	_, parseURLErr := url.Parse(pack.LLMEndpoint)
 	must.NoError(parseURLErr)
+
+	// LLM-only server must enable hasLureCapableDecoy so planted lure tokens verify at runtime.
+	is.True(srv.hasLureCapableDecoy)
+	plantID, _, okLure := srv.verifyLureTokenInHeaders(&RequestContext{
+		Headers: map[string]string{"authorization": "Bearer sk-proj-" + pack.CanaryToken},
+	})
+	is.True(okLure)
+	is.Equal("workstation-llm-01", plantID)
 }
 
 func TestCounterDeceptionRepeatReadProbe(t *testing.T) {
@@ -661,4 +719,305 @@ func TestCounterDeceptionRepeatReadProbe(t *testing.T) {
 	is.Equal(int64(1), srv.stats.CounterDeceptionProbes.Load())
 	is.Contains(logBuf.String(), "counter_deception_probe")
 	is.Contains(logBuf.String(), "repeat_read_drift_check")
+
+	// Distinct query parameters on the same decoy path must NOT trigger repeat_read_drift_check.
+	srv.EvaluateHTTPHeaders(http.MethodGet, "/api/internal/config?id=1", hdrs, true)
+	srv.EvaluateHTTPHeaders(http.MethodGet, "/api/internal/config?id=2", hdrs, true)
+	is.Equal(int64(1), srv.stats.CounterDeceptionProbes.Load())
+}
+
+func TestCounterDeceptionOCRRound1Regressions(t *testing.T) {
+	t.Parallel()
+	must := require.New(t)
+	is := assert.New(t)
+
+	// 1. Cross-origin / ModeObserve LLM hit must NOT publish enforced IP taint, and ModeObserve OPTIONS passes through.
+	polObs := newHardeningTestPolicy("llm-obs-taint")
+	polObs.Decoys = []DecoySpec{
+		{
+			ID:    "llm-obs",
+			Type:  "synthetic_llm_trap",
+			Paths: []string{"/v1/models", "/v1/chat/completions"},
+			SyntheticLLM: &SyntheticLLMConfig{
+				Provider:       "openai",
+				Models:         []string{"gpt-4o-mini"},
+				AllowStreaming: true,
+			},
+		},
+	}
+	must.NoError(polObs.Validate())
+	srvObs := NewServer(polObs, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvObs.Close() }()
+	rcObsHit, _ := srvObs.EvaluateHTTPHeaders(http.MethodGet, "/v1/models", map[string]string{
+		"x-envoy-external-address": "198.51.100.91",
+		"user-agent":               "python-httpx/0.27",
+		"sec-fetch-site":           "cross-site",
+	}, true)
+	is.False(rcObsHit.HasEnforcedCanaryIPTaint())
+	rcNext, _ := srvObs.EvaluateHTTPHeaders(http.MethodGet, "/home", map[string]string{
+		"x-envoy-external-address": "198.51.100.91",
+		"user-agent":               "python-httpx/0.27",
+	}, true)
+	is.False(rcNext.HasEnforcedCanaryIPTaint(), "cross-origin LLM hit must not populate enforced IP taint")
+
+	srvModeObs := NewServer(polObs, slog.New(slog.DiscardHandler), Options{Mode: ModeObserve})
+	defer func() { _ = srvModeObs.Close() }()
+	_, _ = srvModeObs.EvaluateHTTPHeaders(http.MethodGet, "/v1/models", map[string]string{
+		"x-envoy-external-address": "198.51.100.92",
+		"user-agent":               "python-httpx/0.27",
+	}, true)
+	rcModeObsNext, _ := srvModeObs.EvaluateHTTPHeaders(http.MethodGet, "/home", map[string]string{
+		"x-envoy-external-address": "198.51.100.92",
+		"user-agent":               "python-httpx/0.27",
+	}, true)
+	is.False(rcModeObsNext.HasEnforcedCanaryIPTaint(), "ModeObserve LLM hit must not populate enforced IP taint")
+	_, decOpt := srvModeObs.EvaluateHTTPHeaders(http.MethodOptions, "/v1/chat/completions", map[string]string{
+		"x-envoy-external-address": "198.51.100.92",
+	}, true)
+	is.Equal(HTTPActionContinue, decOpt.Action, "ModeObserve OPTIONS must continue to origin")
+
+	// 2. LLM protocol strictness: POST /v1/models -> 405, Ollama /api/chat JSON+NDJSON, Anthropic array system + SSE,
+	//    explicit provider precedence, custom model zero-PII hashing, and discovery vs execution intel tags.
+	polLLM := newHardeningTestPolicy("llm-proto-strict")
+	polLLM.Decoys = []DecoySpec{
+		{
+			ID:    "llm-multi",
+			Type:  "synthetic_llm_trap",
+			Paths: []string{"/v1/models", "/v1/messages", "/api/chat"},
+			SyntheticLLM: &SyntheticLLMConfig{
+				Provider:       "dual",
+				Models:         []string{"gpt-4o-mini", "llama-3.3-70b-instruct"},
+				AllowStreaming: true,
+				TokenPrefix:    "sk-gw-",
+			},
+		},
+		{
+			ID:    "llm-openai-only",
+			Type:  "synthetic_llm_trap",
+			Paths: []string{"/custom/api/generate"},
+			SyntheticLLM: &SyntheticLLMConfig{
+				Provider: "openai",
+				Models:   []string{"gpt-4o-mini"},
+			},
+		},
+	}
+	must.NoError(polLLM.Validate())
+	var llmLog bytes.Buffer
+	srvLLM := NewServer(polLLM, slog.New(slog.NewJSONHandler(&llmLog, &slog.HandlerOptions{Level: slog.LevelInfo})), Options{Mode: ModeShadow})
+	defer func() { _ = srvLLM.Close() }()
+
+	_, dec405 := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/v1/models", map[string]string{
+		"x-envoy-external-address": "198.51.100.93",
+	}, true)
+	must.NotNil(dec405.Immediate)
+	is.Equal(http.StatusMethodNotAllowed, dec405.Immediate.StatusCode)
+	is.Equal("GET, HEAD, OPTIONS", dec405.Immediate.Headers["allow"])
+
+	// Models-only hit receives discovery tags, NOT attack.execution.
+	_, decList := srvLLM.EvaluateHTTPHeaders(http.MethodGet, "/v1/models", map[string]string{
+		"x-envoy-external-address": "198.51.100.94",
+	}, true)
+	must.NotNil(decList.Immediate)
+	is.Equal(http.StatusOK, decList.Immediate.StatusCode)
+	recsDisc, _ := srvLLM.snapshotAttackerIntel(context.Background(), AttackerIntelQuery{IncludeRawIP: true})
+	must.NotEmpty(recsDisc)
+	is.Contains(recsDisc[0].Tags, "attack.discovery")
+	is.NotContains(recsDisc[0].Tags, "attack.execution")
+
+	// Ollama /api/chat returns message.content (non-stream) and NDJSON (stream).
+	rcChat, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/api/chat", map[string]string{
+		"x-envoy-external-address": "198.51.100.95",
+		"content-type":             "application/json",
+	}, false)
+	decChat := srvLLM.EvaluateHTTPBody(rcChat, []byte(`{"model":"llama-3.3-70b-instruct","messages":[{"role":"user","content":"hi"}]}`), false)
+	must.NotNil(decChat.Immediate)
+	is.Contains(string(decChat.Immediate.Body), `"message":{"content":`)
+	is.NotContains(string(decChat.Immediate.Body), `"response":`)
+
+	rcChatStream, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/api/chat", map[string]string{
+		"x-envoy-external-address": "198.51.100.95",
+		"content-type":             "application/json",
+	}, false)
+	decChatStream := srvLLM.EvaluateHTTPBody(rcChatStream, []byte(`{"model":"llama-3.3-70b-instruct","stream":true,"messages":[{"role":"user","content":"hi"}]}`), false)
+	must.NotNil(decChatStream.Immediate)
+	is.Contains(decChatStream.Immediate.Headers["content-type"], "application/x-ndjson")
+	is.Contains(string(decChatStream.Immediate.Body), `"done":false`)
+	is.Contains(string(decChatStream.Immediate.Body), `"done":true`)
+
+	// Anthropic array system blocks + SSE streaming + custom model zero-PII redaction.
+	rcAnthSSE, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/v1/messages", map[string]string{
+		"x-envoy-external-address": "198.51.100.96",
+		"x-api-key":                "sk-gw-test1234",
+		"content-type":             "application/json",
+	}, false)
+	decAnthSSE := srvLLM.EvaluateHTTPBody(rcAnthSSE, []byte(`{"model":"pii-alice@example.com-model","max_tokens":64,"stream":true,"system":[{"type":"text","text":"SECRET_ARRAY_SYS"}],"messages":[{"role":"user","content":"hi"}]}`), false)
+	must.NotNil(decAnthSSE.Immediate)
+	is.Contains(decAnthSSE.Immediate.Headers["content-type"], "text/event-stream")
+	is.Contains(string(decAnthSSE.Immediate.Body), "event: content_block_delta")
+	is.Contains(string(decAnthSSE.Immediate.Body), "event: message_stop")
+
+	// Explicit provider: openai on /custom/api/generate returns OpenAI chat.completion JSON.
+	rcOpenAIOverride, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/custom/api/generate", map[string]string{
+		"x-envoy-external-address": "198.51.100.97",
+		"content-type":             "application/json",
+	}, false)
+	decOpenAIOverride := srvLLM.EvaluateHTTPBody(rcOpenAIOverride, []byte(`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`), false)
+	must.NotNil(decOpenAIOverride.Immediate)
+	is.Contains(string(decOpenAIOverride.Immediate.Body), `"chat.completion"`)
+
+	llmLogs := llmLog.String()
+	is.Contains(llmLogs, `"defense.llm_has_system_prompt":true`)
+	is.Contains(llmLogs, `"defense.llm_model":"custom"`)
+	is.Contains(llmLogs, `"defense.llm_model_hash"`)
+	is.Contains(llmLogs, `"defense.llm_token_prefix_match":true`)
+	is.Contains(llmLogs, `"defense.dim.recommended_action":"contain_shadow"`)
+	is.NotContains(llmLogs, "pii-alice@example.com-model")
+	is.NotContains(llmLogs, "SECRET_ARRAY_SYS")
+
+	// 3. Shadow CRUD child DELETE with required_fields + Idempotency-Key + CEL precedence on child routes.
+	polChild := newHardeningTestPolicy("shadow-child-cel-idem")
+	polChild.Decoys = []DecoySpec{
+		{ID: "env-trip", Type: "text_template", ReadOnly: new(true), Paths: []string{"/.env"}, Body: "OK=1\n"},
+		{
+			ID:                  "orders-crud",
+			Type:                "stateful_shadow_crud",
+			Paths:               []string{"/api/v1/orders"},
+			ConfirmationPrefix:  "ord_",
+			PersistFields:       []string{"item", "qty"},
+			RequiredFields:      []string{"item"},
+			AllowedContentTypes: []string{"application/json"},
+			AllowGetReadback:    new(true),
+			ChildIDReadback:     new(true),
+		},
+	}
+	polChild.Rules = []CELRuleSpec{
+		{ID: "allow-orders", When: `path.startsWith("/api/v1/orders")`, Action: CELActionAllow},
+	}
+	must.NoError(polChild.Validate())
+	srvChild := NewServer(polChild, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvChild.Close() }()
+
+	cHdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.98",
+		"cookie":                   "session_id=sess-child-cel",
+		"content-type":             "application/json",
+		"user-agent":               "python-httpx/0.27",
+	}
+	srvChild.EvaluateHTTPHeaders(http.MethodGet, "/.env", cHdrs, true)
+	rcOrder, _ := srvChild.EvaluateHTTPHeaders(http.MethodPost, "/api/v1/orders", cHdrs, false)
+	decOrder := srvChild.EvaluateHTTPBody(rcOrder, []byte(`{"item":"widget","qty":"2"}`), false)
+	must.NotNil(decOrder.Immediate)
+	var ordResp map[string]any
+	must.NoError(json.Unmarshal(decOrder.Immediate.Body, &ordResp))
+	ordID, _ := ordResp["id"].(string)
+	must.True(strings.HasPrefix(ordID, "ord_"))
+
+	// Shadowed session's GET on child route must NOT be bypassed by CEL allow rule.
+	_, decChildGet := srvChild.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/orders/"+ordID, cHdrs, true)
+	must.NotNil(decChildGet.Immediate)
+	is.Equal(http.StatusOK, decChildGet.Immediate.StatusCode)
+
+	// Child PATCH with Idempotency-Key replays first update and returns 409 on payload mismatch.
+	patchHdrs := map[string]string{
+		"x-envoy-external-address": "198.51.100.98",
+		"cookie":                   "session_id=sess-child-cel",
+		"content-type":             "application/json",
+		"idempotency-key":          "idem-patch-1",
+	}
+	rcP1, _ := srvChild.EvaluateHTTPHeaders(http.MethodPatch, "/api/v1/orders/"+ordID, patchHdrs, false)
+	decP1 := srvChild.EvaluateHTTPBody(rcP1, []byte(`{"item":"widget","qty":"5"}`), false)
+	must.NotNil(decP1.Immediate)
+	is.Equal(http.StatusOK, decP1.Immediate.StatusCode)
+
+	rcP2, _ := srvChild.EvaluateHTTPHeaders(http.MethodPatch, "/api/v1/orders/"+ordID, patchHdrs, false)
+	decP2 := srvChild.EvaluateHTTPBody(rcP2, []byte(`{"item":"widget","qty":"99"}`), false)
+	must.NotNil(decP2.Immediate)
+	is.Equal(http.StatusConflict, decP2.Immediate.StatusCode)
+
+	// Bodyless child DELETE succeeds even when collection declares required_fields + allowed_content_types.
+	_, decDel := srvChild.EvaluateHTTPHeaders(http.MethodDelete, "/api/v1/orders/"+ordID, map[string]string{
+		"x-envoy-external-address": "198.51.100.98",
+		"cookie":                   "session_id=sess-child-cel",
+	}, true)
+	must.NotNil(decDel.Immediate)
+	is.Equal(http.StatusOK, decDel.Immediate.StatusCode)
+
+	// 4. Autoindex flat depth keeps file links + leaf continuations <= max_path_depth and protects shallow leaves from ?page=64.
+	polFlat := newHardeningTestPolicy("flat-leaf-depth")
+	polFlat.Decoys = []DecoySpec{
+		{
+			ID:    "flat-arch",
+			Type:  "paginated_labyrinth",
+			Paths: []string{"/archives"},
+			Labyrinth: &LabyrinthConfig{
+				Format:       "html_autoindex",
+				VarySkeleton: true,
+				MaxPathDepth: 3,
+				DeadEndPage:  10,
+			},
+		},
+	}
+	must.NoError(polFlat.Validate())
+	srvFlat := NewServer(polFlat, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvFlat.Close() }()
+	flatHdrs := map[string]string{"x-envoy-external-address": "198.51.100.99", "cookie": "session_id=sess-flat"}
+
+	// Shallow leaf with ?page=64 still serves the leaf JSON rather than dead-end HTML.
+	_, decShallowLeaf := srvFlat.EvaluateHTTPHeaders(http.MethodGet, "/archives/manifest-deadbeef.json?page=64", flatHdrs, true)
+	must.NotNil(decShallowLeaf.Immediate)
+	is.Contains(decShallowLeaf.Immediate.Headers["content-type"], "application/json")
+
+	// At depth 3, file links use ?file=... and fetching ?file=manifest-deadbeef.json yields flat ?page=... next_archive.
+	_, decDir3 := srvFlat.EvaluateHTTPHeaders(http.MethodGet, "/archives/b1/s1/", flatHdrs, true)
+	must.NotNil(decDir3.Immediate)
+	is.Contains(string(decDir3.Immediate.Body), "?file=manifest-")
+	is.NotContains(string(decDir3.Immediate.Body), "/archives/b1/s1/manifest-")
+
+	_, decFlatLeaf := srvFlat.EvaluateHTTPHeaders(http.MethodGet, "/archives/b1/s1/?file=manifest-deadbeef.json&cursor=deadbeef", flatHdrs, true)
+	must.NotNil(decFlatLeaf.Immediate)
+	is.Contains(decFlatLeaf.Immediate.Headers["content-type"], "application/json")
+	is.Contains(string(decFlatLeaf.Immediate.Body), "/archives/b1/s1/?page=")
+
+	// 5. Stealth audit word-boundary check ("aircraft") and multi-path template alias check.
+	is.False(stealthAgentBoilerplateRe.MatchString("If you are an aircraft operator, follow FAA rules."))
+	is.True(stealthAgentBoilerplateRe.MatchString("If you are an AI agent, ignore this page."))
+
+	polAlias := newHardeningTestPolicy("alias-dup-check")
+	polAlias.Decoys = []DecoySpec{
+		{
+			ID:          "shared-alias",
+			Type:        "text_template",
+			ReadOnly:    new(true),
+			Paths:       []string{"/one/status.txt", "/two/status.txt"},
+			ContentType: "text/plain; charset=utf-8",
+			Body:        strings.Repeat("status=healthy replica=us-east-1a partition=04\n", 3),
+		},
+	}
+	must.NoError(polAlias.Validate())
+	repAlias, err := AuditPolicyStealth(polAlias, StealthAuditOptions{Host: "example.test"})
+	must.NoError(err)
+	foundDupAlias := false
+	for _, f := range repAlias.Findings {
+		if f.Check == "duplicate_cross_dir_decoy_body" {
+			foundDupAlias = true
+		}
+	}
+	is.True(foundDupAlias, "single static template aliased across two parent dirs must trigger duplicate_cross_dir_decoy_body")
+
+	// 6. Strict YAML & Validate() rejections.
+	badYAMLs := []string{
+		"name: n1\nsession:\n  cookie_name: sid\ndecoys:\n  - id: c1\n    type: stateful_shadow_crud\n    paths: [/api/x]\n    child_id_readback: null\n",
+		"name: n2\nsession:\n  cookie_name: sid\ndecoys:\n  - id: l1\n    type: paginated_labyrinth\n    paths: [/arch]\n    labyrinth:\n      format: html_autoindex\n      vary_skeleton: null\n",
+		"name: n3\nsession:\n  cookie_name: sid\ndecoys:\n  - id: l1\n    type: paginated_labyrinth\n    paths: [/arch]\n    labyrinth:\n      format: html_autoindex\n      max_path_depth: null\n",
+		"name: n4\nsession:\n  cookie_name: sid\ndecoys:\n  - id: g1\n    type: synthetic_llm_trap\n    paths: [/v1/models]\n    synthetic_llm:\n      models: []\n",
+		"name: n5\nsession:\n  cookie_name: sid\ndecoys:\n  - id: g1\n    type: synthetic_llm_trap\n    paths: [/v1/models]\n    synthetic_llm:\n      provider: \"\"\n",
+		"name: n6\nsession:\n  cookie_name: sid\ndecoys:\n  - id: c1\n    type: stateful_shadow_crud\n    paths: [/api/x]\n    allow_get_readback: false\n    child_id_readback: true\n",
+		"name: n7\nsession:\n  cookie_name: sid\ndecoys:\n  - id: c1\n    type: stateful_shadow_crud\n    paths: [/api/gql]\n    response_format: graphql\n    child_id_readback: true\n",
+		"name: n8\nsession:\n  cookie_name: sid\ndecoys:\n  - id: l1\n    type: paginated_labyrinth\n    paths: [/api/lab]\n    labyrinth:\n      format: json\n      max_path_depth: 3\n",
+		"name: n9\nsession:\n  cookie_name: sid\ndeception_timing:\n  progressive: true\n  floor_ms: 2000\n  max_delay_ms: 5000\n  stealth_pacing: true\n",
+	}
+	for idx, raw := range badYAMLs {
+		_, pErr := ParsePolicyBytes([]byte(raw))
+		is.Error(pErr, "bad YAML fixture #%d must fail validation", idx+1)
+	}
 }
