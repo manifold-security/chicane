@@ -324,6 +324,16 @@ A `json_template` decoy can react to one query parameter. Values that match `ben
 
 `packs/verification_probes.yaml` has SQLi (`sort`), SSRF (`url`), IDOR (`account_id`) and template-injection (`template`) endpoints. They never confirm a finding, and they carry session-bound canary tokens. Chicane only matches and hashes the values. It doesn't query, fetch, render or echo them, and it doesn't inspect request bodies. The answers imitate Node and Postgres, so edit them to match your stack.
 
+You can also let simple exploit checks appear to work. Set `poc_arithmetic_echo: true` in `param_probe`, and Chicane recognizes these values and fills two placeholders in your response:
+
+| Value | `{{poc_echo}}` | `{{poc_type}}` |
+| --- | --- | --- |
+| `{{7*7}}`, `${7*7}`, `<%= 7*7 %>` or `#{7*7}` | `49` | `ssti_arithmetic` |
+| `SELECT 41+1` | `42` | `sqli_arithmetic` |
+| A path with `/etc/passwd` | A fake `passwd` line | `lfi_passwd_probe` |
+
+Chicane works out `+`, `-` and `*` on two whole numbers of up to 5 digits. It never runs the value or reads a file. The type is also logged as `defense.poc_verifier_type`. `packs/poc_validation_sink.yaml` has three endpoints that use this.
+
 #### Git repository (`packs/whitebox_labyrinth.yaml`)
 
 This pack serves `/.git/refs/heads/main`, `/.git/description`, `/.git/info/refs`, `/.git/COMMIT_EDITMSG`, `/.git/logs/HEAD` and a binary `/.git/index` (`{{git_index_v2}}`). It also serves zlib-compressed loose objects under `/.git/objects/<2-hex>/<38-hex>` (`{{git_loose_object}}`). The SHA-1s of its blobs and nested trees match `/.git/index` byte for byte, and it has no client-side hooks. Add `packs/error_gate_decoys.yaml` for an observe-only `403 Forbidden` on the `/.git` directory (`observe_only: true`).
@@ -435,22 +445,17 @@ Chicane changes HTML only in ASCII-compatible `text/html` responses of a known l
 
 #### Response timing (`deception_timing`)
 
-`deception_timing` adds bounded latency exclusively to synthetic decoy responses in the standalone proxy. Benign traffic, KYA-verified callers, `OPTIONS` preflights and Envoy `ext_proc` streams always get `0 ms`:
+`deception_timing` delays decoy responses in `chicane proxy`, so that they don't answer faster than a real app would. It is off by default. Chicane never delays real traffic, KYA-verified callers, `OPTIONS` requests or Envoy `ext_proc` responses.
 
-- **Flat jitter:** `{ min_ms: 15, max_ms: 50 }` (`0..250 ms`) prevents decoys from replying unrealistically fast.
-- **Endpoint-aware profiles:** `{ endpoint_aware: true }` keys latency by decoy class (`static_file` 18–65 ms, `api_query` 95–240 ms, `auth_hash` 220–460 ms, `llm_inference` 450–950 ms), with optional per-decoy `timing_class` overrides.
-- **Progressive pacing:** `{ progressive: true, base_ms: 250, growth_ms: 900, max_delay_ms: 18000, max_concurrent_per_session: 2 }` scales delay logarithmically per session depth while staying below typical `24 s` agent HTTP timeouts.
+| Setting | Delay |
+| --- | --- |
+| `min_ms`, `max_ms` (`0..250`) | Random, within that range. Example: `{ min_ms: 15, max_ms: 50 }` |
+| `endpoint_aware: true` | Random, within a range that suits the decoy: `static_file` 18 to 65 ms, `api_query` 95 to 240 ms, `auth_hash` 220 to 460 ms, `llm_inference` 450 to 950 ms. Chicane picks the class from the decoy's type and path, or you set `timing_class` on the decoy. Replaces `min_ms` and `max_ms` |
+| `progressive: true` | Grows with each decoy response in a session, by less each time and with some random variation. Example: `{ progressive: true, base_ms: 250, growth_ms: 900, max_delay_ms: 18000, max_concurrent_per_session: 2 }` |
 
-Up to `256` responses per policy can wait at once (and at most `64` slow-drip streams); beyond that, Chicane answers without the delay and counts `delay_shed` or `drip_shed` in `extproc_deceptions_total{kind}`.
+`max_delay_ms` defaults to `15000` and can't exceed `23000`. That stays below the HTTP timeout of `24 s` that is common in agents, so they wait instead of disconnecting.
 
-#### Opt-in arithmetic PoC verifiers (`param_probe.poc_arithmetic_echo`)
-
-By default, `param_probe` never echoes user input and returns plausible near-misses (`packs/verification_probes.yaml`). Setting `poc_arithmetic_echo: true` on a decoy's `param_probe` opts into pure-memory bounded integer arithmetic (`{{a*b}}`, `SELECT a+b`) and `/etc/passwd` path-boundary verification (`packs/poc_validation_sink.yaml`), substituting `{{poc_echo}}` / `{{poc_type}}` with zero eval, shell or disk I/O and logging `defense.poc_verifier_type`.
-
-#### Bypass-rewrite headers & decoded JWT stealth checks
-
-- Client-supplied ACL/path-override headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Override-URL`, `X-Custom-IP-Authorization`) set `bypass_rewrite_header` / `bypass_rewrite_header_name` in CEL, log `http.bypass_rewrite_header`, and escalate actor classification (excluding ForwardAuth-validated `X-Original-Url` metadata so Traefik/NGINX ForwardAuth never false-positives).
-- `chicane audit-stealth` (both offline and `--target` live mode) Base64URL-decodes compact JWT header/payload claims (including `\uXXXX` escapes), raw JWT signatures, response bodies, headers and all configured decoy paths to flag overt deception tells before deployment.
+Up to `256` responses per policy can wait at once. Beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`. Slow-drip streams have a separate limit of `64` and count as `drip_shed`.
 
 #### Response headers (`deception_headers`)
 
@@ -467,6 +472,10 @@ Decoy templates can also use `{{persona_now_rfc3339}}`, `{{persona_commit_sha}}`
 `GET /_extproc/canaries` lists your canaries, and the Prometheus gauge `extproc_canary_armed{policy,decoy_id,decoy_type}` shows which are armed and which are degraded, so a broken decoy doesn't go unnoticed. The endpoint is off until you set `EXTPROC_ADMIN_TOKEN`, and needs `Authorization: Bearer <token>`. Limit the admin port `:9090` (`/metrics`) to a trusted cluster or VPC network. The Helm chart has a `NetworkPolicy` for this.
 
 Run `chicane audit-coverage --min-percent 100 <policy.yaml>` in CI to score how many of the 7 kill-chain phases have a decoy. It also suggests paths that don't clash with yours. The report lists `trap_classes`, the step of an agent's loop each decoy works on (`read`, `reason`, `remember`, `act`, `delegate`, `report`). Trap classes are informational and never change `coverage_percent`.
+
+#### Signs that give a decoy away (`chicane audit-stealth`)
+
+`chicane audit-stealth <policy.yaml>` runs a list of checks for details that expose a decoy. One looks for words such as `honeypot` or `canary` in response bodies, headers and decoy paths. It decodes JWTs too and checks the header, claims and signature, including `\uXXXX` escapes. Add `--target <url>` to check a running deployment.
 
 #### Attacker intel (`/_extproc/intel`, `chicane export-intel`)
 

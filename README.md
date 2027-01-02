@@ -222,7 +222,9 @@ No. Fixed rules route each request and choose the decoy response.
 <details>
 <summary>Can an attacker spot decoys by response timing?</summary>
 
-`deception_timing` adds bounded latency to decoy responses in proxy mode, while normal traffic gets `0 ms`. You can use flat jitter (`min_ms`/`max_ms`, up to `250 ms`), realistic per-endpoint classes (`endpoint_aware: true` — fast for `/.env`, slower for auth and LLM routes), or depth-scaled progressive pacing (`progressive: true`, capped below `24 s` so agents wait rather than disconnect). Endless pages can also slow down page by page (`tarpit_base_ms`), start at normal speed (`tarpit_start_page`) and stop at a page you choose (`dead_end_page`).
+They can if a decoy always answers faster than your app. `deception_timing` slows decoy responses in `chicane proxy` and never delays real traffic. It is off by default. You can set a random delay of up to `250 ms` (`min_ms` and `max_ms`), a delay that suits the path (`endpoint_aware: true`, short for `/.env`, longer for sign-in and LLM routes), or a delay that grows with each decoy response (`progressive: true`, at most `23 s`).
+
+Endless pages have their own settings. `tarpit_base_ms` slows each page down, `tarpit_start_page` picks the page where that starts, and `dead_end_page` picks the last page.
 
 </details>
 
@@ -234,7 +236,7 @@ Not on routes with a `stateful_shadow_crud` decoy. When a flagged session create
 </details>
 
 <details>
-<summary>Does a decoy hit actually alert someone and protect my real app?</summary>
+<summary>Does a decoy hit alert someone and protect my real app?</summary>
 
 Chicane logs every hit as JSON (`defense.is_decoy=true`) and counts it in Prometheus. To get alerts, set `EXTPROC_INTEL_WEBHOOK_URL` and `EXTPROC_INTEL_WEBHOOK_SECRET`. Chicane then sends each confirmed, high-confidence attacker to that URL and signs the message with HMAC. The message is Chicane's own JSON, so Slack and PagerDuty need a small adapter in between. A SIEM can also read the TAXII 2.1 feed at `/taxii2/`.
 
@@ -243,7 +245,7 @@ In `shadow` mode, a session that opens a decoy on your app gets fake answers on 
 </details>
 
 <details>
-<summary>Can an AI agent with a real built-in browser bypass Chicane?</summary>
+<summary>Can an AI agent with a real browser bypass Chicane?</summary>
 
 It can get past User-Agent and headless-browser checks. Chicane also looks at what a session does. A session that opens a decoy or reuses a planted token is flagged in any browser, and its protected writes then get fake answers. Two opt-in checks can catch sessions that touch no decoy. `entity_graph` rules look at an account's history and at destinations that several accounts share, and `ja4_campaign` looks for one TLS fingerprint on many IP addresses.
 
