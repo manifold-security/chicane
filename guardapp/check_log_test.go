@@ -11,6 +11,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/manifold-security/chicane/processor"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -203,6 +204,7 @@ func TestLogDashboard(t *testing.T) {
 	assert.Equal(t, "203.0.113.7", got.Sessions[0].Session)
 	assert.Equal(t, scriptUA, got.Sessions[0].UserAgent)
 	assert.Equal(t, "203.0.113.7 (2)", got.Sessions[1].Session)
+	assert.Equal(t, []processor.VisitorStep{processor.StepSecrets, processor.StepOriginWrite}, got.Sessions[0].Steps)
 	require.Len(t, got.Events, 3)
 	assert.Equal(t, "decoy", got.Events[0].Category)
 	assert.Equal(t, "origin_pass", got.Events[1].Category)

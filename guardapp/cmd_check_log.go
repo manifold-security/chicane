@@ -355,6 +355,11 @@ func (a *logActivity) addVisitor(name, policy string, v caughtVisitor) {
 			ev.RuleID = s.Decoy
 		}
 		a.Events = append(a.Events, ev)
+		sess.AddStep(ev.LiveActivityEvent)
+	}
+	if v.Writes > 0 {
+		// Steps stop at maxStepsPerVisitor, so the first write can be missing from them.
+		sess.AddStep(processor.LiveActivityEvent{Category: "origin_pass", Method: http.MethodPost})
 	}
 	a.Sessions = append(a.Sessions, sess)
 }

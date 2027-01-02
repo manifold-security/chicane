@@ -72,6 +72,8 @@ type LiveSessionSummary struct {
 	DecoysHit       []string `json:"decoys_hit,omitempty"`
 	Hosts           []string `json:"hosts,omitempty"`
 	VHostHosts      []string `json:"vhost_hosts,omitempty"`
+
+	Steps []VisitorStep `json:"steps,omitempty"`
 }
 
 // LiveReplayEdge captures a cross-session canary or watermark correlation link between the
@@ -482,6 +484,8 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		rec.summary.Tainted = true
 	}
 
+	rec.summary.AddStep(ev)
+
 	if ev.Category == "replay" && ev.CrossSession && issuerSession != "" && ev.Session != "" && issuerSession != "anon" && ev.Session != "anon" && issuerSession != ev.Session {
 		edgeKey := ev.Policy + "|" + issuerSession + "->" + ev.Session + "|" + ev.RuleID
 		edgeRec, exists := t.replayEdges[edgeKey]
@@ -589,6 +593,7 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 		sum.DecoysHit = slices.Clone(sum.DecoysHit)
 		sum.Hosts = slices.Clone(sum.Hosts)
 		sum.VHostHosts = slices.Clone(sum.VHostHosts)
+		sum.Steps = slices.Clone(sum.Steps)
 		if sum.Tainted {
 			taintedCount++
 		}

@@ -154,7 +154,8 @@
     table { width: 100%; border-collapse: collapse; }
     th, td { padding: 8px; text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
     th { font-size: 13px; font-weight: 500; color: var(--muted); border-bottom: 1px solid var(--border); }
-    th:nth-child(-n+2), td:nth-child(-n+2) { text-align: left; }
+    th:nth-child(-n+3), td:nth-child(-n+3) { text-align: left; }
+    td:nth-child(3) { min-width: 260px; white-space: normal; }
     tbody tr { cursor: pointer; }
     tbody tr:hover, tbody tr.selected { background: var(--raised); }
     td button { padding: 0; font-family: var(--mono); font-size: 13px; color: var(--user); }
@@ -208,7 +209,7 @@
     }
 
     /* A finished log has nothing to pause and no fake replies, endless pages or reused passwords. */
-    [data-source="log"] :is(#btn-pause, .filter-tab:nth-child(n+4), th:nth-child(n+5), td:nth-child(n+5)) { display: none; }
+    [data-source="log"] :is(#btn-pause, .filter-tab:nth-child(n+4), th:nth-child(n+6), td:nth-child(n+6)) { display: none; }
 
     @media (prefers-reduced-motion: reduce) {
       .moving { display: none; }
@@ -293,6 +294,7 @@
             <tr>
               <th>Visitor</th>
               <th>Type</th>
+              <th>What they did</th>
               <th>Reached app</th>
               <th>Decoys</th>
               <th>Reused fakes</th>
@@ -470,6 +472,30 @@
         block: { label: "Blocked", tone: "threat" },
         signal: { label: "Suspicious", tone: "threat" }
       };
+
+      const STEP = {
+        secrets: "looked for passwords",
+        decoy: "asked for a decoy page",
+        endless: "followed endless pages",
+        fake_site: "opened a fake site",
+        replay: "used a fake password",
+        write: "tried to change data",
+        fake_page: "got a fake page",
+        origin_write: "sent data to your app",
+        blocked: "was blocked"
+      };
+
+      // Steps come in the order they first happened: "Looked for passwords, then tried to change data".
+      function storyOf(sess) {
+        const did = (sess.steps || []).map((step) => STEP[step]).filter(Boolean);
+        if (did.length === 0) {
+          return sess.tainted ? "Flagged" : "Hasn't asked for a decoy";
+        }
+        const last = did.pop();
+        const line = did.length > 0 ? did.join(", ") + ", then " + last : last;
+        return line[0].toUpperCase() + line.slice(1);
+      }
+
       const outcomeOf = (category) => OUTCOME[category] || OUTCOME.signal;
       const shortId = (id) => isLog() ? id : (id || "anon").slice(0, 6);
       const plural = (n, one, many) => fmtNum(n) + " " + (Number(n) === 1 ? one : many);
@@ -743,7 +769,7 @@
 
         if (sessions.length === 0) {
           const td = document.createElement("td");
-          td.colSpan = 8;
+          td.colSpan = 9;
           td.className = "muted";
           td.textContent = "No visitors yet.";
           const tr = document.createElement("tr");
@@ -775,7 +801,8 @@
           tr.addEventListener("click", toggle);
           [
             btn,
-            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted && !isLog() ? ", flagged" : "") + (x.stage > 0 ? " (S" + x.stage + " " + (x.stage_label || "") + ")" : ""),
+            (ACTOR_LABEL[x.actor_class] || x.actor_class || "Unknown") + (x.tainted && !isLog() ? ", flagged" : ""),
+            storyOf(x),
             fmtNum(x.origin_pass),
             fmtNum(x.decoy_hits),
             fmtNum(x.canary_replays),
