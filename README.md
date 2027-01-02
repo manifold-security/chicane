@@ -229,28 +229,34 @@ No. Fixed rules route each request and choose the decoy response.
 <details>
 <summary>Can an attacker expose Chicane by submitting a write and reading it back?</summary>
 
-Not on routes backed by `stateful_shadow_crud`. When a flagged session creates or edits a record, Chicane stores that change per session in Valkey/Redis and serves it back on subsequent `GET` readbacks. The attacker sees their own change persist while your real database stays untouched.
+Not on routes with a `stateful_shadow_crud` decoy. When a flagged session creates or edits a record there, Chicane keeps the fake record in memory and returns it when that session reads it back. Your database never sees the change. Each replica keeps its own copy, so use sticky sessions if you run more than one.
 
 </details>
 
 <details>
 <summary>Does a decoy hit actually alert someone and protect my real app?</summary>
 
-Yes. Every confirmed hit logs structured OpenTelemetry JSON (`defense.is_decoy=true`, `defense.rule_id`), increments Prometheus counters, serves TAXII 2.1 feeds (`/taxii2/`), and pushes HMAC-signed alerts to `EXTPROC_INTEL_WEBHOOK_URL` for Slack, PagerDuty or your SIEM. With `cross_policy_taint`, a hit on a standalone decoy subdomain immediately shadows or blocks that visitor on your real production policies too.
+Chicane logs every hit as JSON (`defense.is_decoy=true`) and counts it in Prometheus. To get alerts, set `EXTPROC_INTEL_WEBHOOK_URL` and `EXTPROC_INTEL_WEBHOOK_SECRET`. Chicane then sends each confirmed, high-confidence attacker to that URL and signs the message with HMAC. The message is Chicane's own JSON, so Slack and PagerDuty need a small adapter in between. A SIEM can also read the TAXII 2.1 feed at `/taxii2/`.
+
+In `shadow` mode, a session that opens a decoy on your app gets fake answers on protected routes from then on. A hit on a separate decoy subdomain only marks the visitor's IP address on your production policy, and only with `cross_policy_taint: true`. To divert that visitor, [add a rule that checks the mark](docs/configuration-and-integrations.md#decoy-subdomains-decoy_vhost).
 
 </details>
 
 <details>
 <summary>Can an AI agent with a real built-in browser bypass Chicane?</summary>
 
-Using a real Chromium browser removes naive User-Agent and JavaScript tells, but Chicane does not depend on them alone. `protected_writes`, `entity_graph` Cedar invariants (e.g. account-history and shared-destination rules), `stateful_shadow_crud`, `canary_replay` tokens, wire header-order fingerprints and `ja4_campaign` all apply to real-browser sessions without blocking normal users.
+It can get past User-Agent and headless-browser checks. Chicane also looks at what a session does. A session that opens a decoy or reuses a planted token is flagged in any browser, and its protected writes then get fake answers. Two opt-in checks can catch sessions that touch no decoy. `entity_graph` rules look at an account's history and at destinations that several accounts share, and `ja4_campaign` looks for one TLS fingerprint on many IP addresses.
+
+An agent that opens no decoy, matches no rule and behaves like a normal user can still get through.
 
 </details>
 
 <details>
 <summary>Can an attacker flood the decoys and take down the proxy?</summary>
 
-No. Every expensive path has a hard cap and sheds load cleanly: at most `256` delayed responses and `64` slow-drip streams per policy, per-session concurrency limits (`max_concurrent_per_session`), bounded LRU session tables, a `4 MiB` cap on generated `bulk_export` responses, and `failure_mode_allow: true` in Envoy `ext_proc` mode so real users keep flowing even under flood.
+Chicane limits what decoys can cost. Each policy runs at most `256` delayed responses and `64` slow-drip streams at once, and beyond that it answers without the delay. With `progressive` timing, one session can hold `2` delayed responses by default (`max_concurrent_per_session`). Session tables have a fixed size, and a `bulk_export` file is at most `4 MiB`.
+
+Your real traffic still passes through the proxy, so keep your usual DDoS protection. In Envoy, `failure_mode_allow: true` lets requests reach your app, without Chicane's protection, when Chicane doesn't answer.
 
 </details>
 

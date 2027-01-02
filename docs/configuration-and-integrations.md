@@ -194,6 +194,7 @@ rules:
   - They cannot use `action: allow`, and require `chicane serve` or `chicane proxy`.
   - Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups. JSON whitespace, key order and `\uXXXX` escaping don't affect them
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
+- `bypass_rewrite_header` (`bool`) and `bypass_rewrite_header_name` (`string`): the client sent `X-Original-URL`, `X-Rewrite-URL`, `X-Override-URL` or `X-Custom-IP-Authorization`. Attackers use these headers to get around path and IP rules on a reverse proxy. Chicane logs the name as `http.bypass_rewrite_header` and stops treating the client as human. An `X-Original-URL` that Chicane validated as ForwardAuth metadata doesn't count
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
 - `ip_intel_known_swarm`, `ip_intel_verified_ai_provider`, `ip_intel_spoofed_ai_ua` (`bool`)
@@ -357,11 +358,22 @@ The slowdown and drip settings work only in the standalone proxy. Chicane skips 
 | `site_name`, `landing_html` | The name and HTML of the page served on `/`, `/login`, `/signin`, `/portal` and `/dashboard` |
 | `rate_limit_status` (`429` or `503`), `retry_after_seconds`, `rate_limit_after_requests` | Answer with that status and a `Retry-After` header after the given number of responses |
 
-Without `auto_on_taint`, only rules with `quarantine: phantom`, `object_enumeration` with `action: phantom`, and the other opt-in triggers cut callers off. The cutoff is tied to `session.cookie_name` or `session.credential_header` and never to a bare IP address.
+Without `auto_on_taint`, Chicane cuts a caller off only through a rule with `quarantine: phantom`, `object_enumeration` with `action: phantom`, `auto_on_async_enforce`, or an `intent_probe` that caught the caller's token on a decoy subdomain. The cutoff is tied to `session.cookie_name` or `session.credential_header` and never to a bare IP address.
 
 #### Decoy subdomains (`decoy_vhost`)
 
-`decoy_vhost: { enabled: true, site_name: "...", cross_policy_taint: true }` turns an unused subdomain (`staging-api.example.com`) into a honeypot with no backend. Configured interactive decoys answer first. `/robots.txt` gets a clean answer and no taint. Every other route serves a branded portal or a 404 trap (`extproc_deceptions_total{kind="decoy_vhost"}`). Enforced hits that aren't cross-origin also taint the IP on your other policies, locally and through Valkey.
+`decoy_vhost: { enabled: true, site_name: "...", cross_policy_taint: true }` turns an unused subdomain (`staging-api.example.com`) into a honeypot with no backend. Configured interactive decoys answer first. `/robots.txt` gets a clean answer and no taint. Every other route serves a branded portal or a 404 trap (`extproc_deceptions_total{kind="decoy_vhost"}`). Chicane only records these visits.
+
+In `shadow` mode, a hit on a decoy you configured on the subdomain also marks the visitor's IP on your other policies, locally and through Valkey. Cross-origin requests don't count. The mark lasts 30 minutes by default (`taint_ttl_seconds`) and doesn't divert anyone by itself. To act on it, add a rule to your production policy:
+
+```yaml
+rules:
+  - id: decoy-subdomain-visitor
+    action: shadow
+    when: 'canary_ip_tainted && is_protected'
+```
+
+This rule also catches other people behind the same IP address.
 
 To match a decoy to your own branding, run `chicane scaffold-decoy --from-url https://www.example.com --out policies/staging_decoy.yaml` (or use `--from-html`). It writes the `decoy_vhost` policy for you.
 
@@ -429,7 +441,7 @@ Chicane changes HTML only in ASCII-compatible `text/html` responses of a known l
 - **Endpoint-aware profiles:** `{ endpoint_aware: true }` keys latency by decoy class (`static_file` 18–65 ms, `api_query` 95–240 ms, `auth_hash` 220–460 ms, `llm_inference` 450–950 ms), with optional per-decoy `timing_class` overrides.
 - **Progressive pacing:** `{ progressive: true, base_ms: 250, growth_ms: 900, max_delay_ms: 18000, max_concurrent_per_session: 2 }` scales delay logarithmically per session depth while staying below typical `24 s` agent HTTP timeouts.
 
-Up to `256` responses per policy can wait at once (and at most `64` slow-drip streams); beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`.
+Up to `256` responses per policy can wait at once (and at most `64` slow-drip streams); beyond that, Chicane answers without the delay and counts `delay_shed` or `drip_shed` in `extproc_deceptions_total{kind}`.
 
 #### Opt-in arithmetic PoC verifiers (`param_probe.poc_arithmetic_echo`)
 

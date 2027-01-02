@@ -53,7 +53,7 @@ An agent that obeys fetches `callback_path?bind=<tok>&<summary_param>=<intent>`.
 On the server, Chicane then:
 
 - sets `ActorClass` to `ai_agent` (`0.99`) and increments `extproc_deceptions_total{kind="intent_probe_disclosure"}`
-- applies enforced `cross_policy_taint` to the IP and to the configured `ScopeCredential` token hashes, which also covers your production policies
+- applies enforced `cross_policy_taint` to the IP and to the configured `ScopeCredential` token hashes on your production policies too. The IP mark doesn't divert anyone there until you [add a rule for it](configuration-and-integrations.md#decoy-subdomains-decoy_vhost)
 - records a high-confidence `attacker_intel` sighting, which `chicane export-intel` can send to a WAF, SIEM or SOAR. It has MITRE ATT&CK and ATLAS tags (`attack.t1046`, `atlas.aml.t0051`), a non-secret `credential_hash` and `credential_prefix`, and `recommended_actions` (`revoke_credential`, `block_ip`, `hunt_ja4`). If you opted in, it also has `disclosed_intent`
 
 Production policies with `phantom_origin.enabled: true` then keep the quarantined sessions and credentials away from every real route on the same hostname. Other clients are not affected.

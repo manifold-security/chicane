@@ -143,7 +143,7 @@ EXTPROC_HASH_SALT=replace-with-at-least-32-random-hex-chars
 
 ### Several hosts, and decoy subdomains with no backend
 
-To serve several hosts, list the extra policies in `EXTRA_POLICY_PATHS`, separated by commas, and set `PROXY_PRESERVE_HOST=true`. Some of those hosts can be fake, such as `staging-api.*` or `internal-admin.*`. With `decoy_vhost.enabled: true`, they never contact an upstream server:
+To serve several hosts, list the extra policies in `EXTRA_POLICY_PATHS`, separated by commas, and set `PROXY_PRESERVE_HOST=true`. Some of those hosts can be fake, such as `staging-api.*` or `internal-admin.*`. With `decoy_vhost.enabled: true`, they never contact an upstream server. A hit on a fake host doesn't divert anyone on your real hosts until you [add a rule for it](configuration-and-integrations.md#decoy-subdomains-decoy_vhost):
 
 ```bash
 chicane scaffold-decoy --from-url https://app.example.com --out policies/staging_decoy.yaml
