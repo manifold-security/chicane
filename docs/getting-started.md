@@ -246,7 +246,7 @@ curl -si -b 'sessionid=test-attacker-1' \
   http://127.0.0.1:8080/api/orders
 ```
 
-Then use the app normally in a browser and confirm that your changes are saved. Avoid opening decoy paths in that browser. `chicane sim` sends its own test writes, some of which can reach your app, so keep it for the demo and staging.
+Then use the app normally in a browser and confirm that your changes are saved. Avoid opening decoy paths in that browser. `chicane sim` sends only `GET` requests by default. They still open decoy paths and can set off your alerts. Add `--allow-writes` to include its test writes. Some of those can reach your app, so use that flag only for the demo and staging.
 
 Chicane reads the policy at startup. Restart it after each change. To roll back, restart without `--mode shadow`.
 

@@ -61,6 +61,7 @@ func TestDemoSimulationEndToEndProtectsOriginAndLinksReplay(t *testing.T) {
 		LabyrinthPages: 4,
 		Repeat:         1,
 		Pause:          0,
+		AllowWrites:    true,
 		Out:            &simOut,
 		Client:         proxySrv.Client(),
 	})
