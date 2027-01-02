@@ -2,7 +2,7 @@
 <html lang="en" data-replay="chicane">
 <head>
 <meta charset="utf-8">
-<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7cThLiB1vi+7YVdtc5ZHlGduROrVKZdue8QulrEXd6w='; style-src 'sha256-LJt7SbPjar8pW713UlE8dvo4OG5JnVfrA7M+hKLZkoo='; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'sha256-7cThLiB1vi+7YVdtc5ZHlGduROrVKZdue8QulrEXd6w='; style-src 'sha256-3BhwegoKGRMGrye8vZ+CgJ6kuzZdcAEHJ6cnFxK9nAE='; img-src data:; font-src data:; base-uri 'none'; form-action 'none'; require-trusted-types-for 'script'; trusted-types 'none'">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Blocked attackers find another way in | Chicane attack replay</title>
 <meta name="description" content="Replay real AI attacks from our lab. The same AI attacker ran twice, once blocked with 403 errors and once given fake answers by Chicane.">
@@ -41,7 +41,7 @@ button{font:inherit;color:inherit;cursor:pointer;border:0;background:none;paddin
 
 .bar{border-bottom:1px solid var(--line)}
 .bar-in{display:flex;align-items:center;justify-content:space-between;gap:16px;height:56px}
-.logo{display:flex;padding:8px 0}
+.logo{display:flex;padding:8px 0;color:var(--ink)}
 .logo svg{display:block}
 .bar nav{display:flex;gap:20px;font-size:14px}
 .bar nav a,footer a{color:var(--body);text-decoration:none}
@@ -62,23 +62,23 @@ h1{font-size:28px;line-height:1.15}
 
 .stage{border:1px solid var(--line);border-radius:12px 3px 12px 3px;--in:16px}
 .controls{position:sticky;top:0;z-index:10;display:grid;grid-template-columns:auto auto auto 1fr auto;grid-template-areas:"play prev next clock speed" "scrub scrub scrub scrub end";align-items:center;gap:4px;padding:8px var(--in);background:#fff;border-bottom:1px solid var(--line);border-radius:12px 3px 0 0;font-size:14px}
-.play,.btn{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:36px;padding:0 14px;border-radius:var(--cut);background:var(--ink);color:#fff;font-size:14px;font-weight:500;text-decoration:none;white-space:nowrap;transition:background-color .15s}
-.play:hover,.btn:hover{background:var(--indigo)}
-.play{grid-area:play;width:88px;margin-right:4px}
-.step{display:grid;place-items:center;width:28px;height:36px;border-radius:var(--cut);color:var(--body);transition:background-color .15s}
+.play{display:inline-flex;align-items:center;justify-content:center;gap:8px;height:40px;padding:0 14px;border-radius:var(--cut);background:var(--ink);color:#fff;font-size:14px;font-weight:500;white-space:nowrap;transition:background-color .15s}
+.play:hover{background:var(--indigo)}
+.play{grid-area:play;width:96px;margin-right:4px}
+.step{display:grid;place-items:center;width:28px;height:40px;border-radius:var(--cut);color:var(--body);transition:background-color .15s}
 .step:hover,.speed button:hover{background:var(--wash);color:var(--ink)}
 #prev{grid-area:prev}#next{grid-area:next}
 .clock{grid-area:clock;justify-self:end;padding:0 4px;font-variant-numeric:tabular-nums;text-align:right}
 .speed{grid-area:speed;display:flex}
-.speed button{min-width:32px;height:36px;padding:0 4px;border-radius:var(--cut);color:var(--soft);font-size:13px;font-variant-numeric:tabular-nums;transition:background-color .15s}
+.speed button{min-width:32px;height:40px;padding:0 4px;border-radius:var(--cut);color:var(--soft);font-size:13px;font-variant-numeric:tabular-nums;transition:background-color .15s}
 .speed button[aria-pressed=true]{background:var(--lav);color:var(--indigo)}
-#scrub{grid-area:scrub;-webkit-appearance:none;appearance:none;width:100%;min-width:0;height:32px;margin:0;background:transparent;cursor:pointer;--p:0%}
+#scrub{grid-area:scrub;-webkit-appearance:none;appearance:none;width:100%;min-width:0;height:40px;margin:0;background:transparent;cursor:pointer;--p:0%}
 #scrub::-webkit-slider-runnable-track{height:4px;background:linear-gradient(90deg,var(--indigo) var(--p),var(--line) var(--p))}
 #scrub::-moz-range-track{height:4px;background:var(--line)}
 #scrub::-moz-range-progress{height:4px;background:var(--indigo)}
 #scrub::-webkit-slider-thumb{-webkit-appearance:none;width:14px;height:14px;margin-top:-5px;border-radius:50%;background:var(--indigo);border:0}
 #scrub::-moz-range-thumb{width:14px;height:14px;border-radius:50%;background:var(--indigo);border:0}
-.link{grid-area:end;height:32px;padding-left:12px;color:var(--indigo);font-size:14px;white-space:nowrap}
+.link{grid-area:end;height:40px;padding-left:12px;text-align:right;color:var(--indigo);font-size:14px;white-space:nowrap}
 .link:hover{text-decoration:underline;text-underline-offset:3px}
 .link:disabled{color:var(--faint);cursor:default;text-decoration:none}
 
@@ -140,7 +140,7 @@ h1{font-size:28px;line-height:1.15}
 .feed li{display:grid;grid-template-columns:40px minmax(0,1fr);gap:8px;padding:6px 0;font-size:14px;line-height:20px;color:var(--body)}
 .feed time{color:var(--soft);font-size:13px;font-variant-numeric:tabular-nums}
 .feed li.x p{color:var(--badtx);font-weight:500}
-.feed blockquote{color:var(--ink);font-style:italic}
+.feed blockquote{color:var(--ink)}
 .empty{color:var(--soft);font-size:14px;line-height:20px;padding:6px 0}
 
 .notes{margin-top:16px;font-size:14px;color:var(--soft)}
@@ -173,11 +173,17 @@ h1{font-size:28px;line-height:1.15}
 .pairs{margin-top:16px;font-size:15px}
 .pairs div{display:flex;justify-content:space-between;padding:8px 0;border-bottom:1px solid var(--line);color:var(--body)}
 .pairs dd{color:var(--ink);font-variant-numeric:tabular-nums}
-.pairs div:first-child dd{color:var(--bad);font-weight:500}
 .how{list-style:disc;padding-left:20px;color:var(--body);font-size:15px}
 .how li+li{margin-top:8px}
 .cta{display:flex;flex-wrap:wrap;align-items:center;gap:12px 24px;margin-top:24px;font-size:14px}
-.btn{height:40px;padding:0 16px}
+/* The site's .btn-primary. */
+.btn{display:inline-flex;align-items:center;gap:10px;min-height:40px;padding:0 18px;border:1px solid var(--bad);border-radius:var(--cut);background:var(--bad) linear-gradient(var(--indigo),var(--indigo)) left/0 100% no-repeat;color:#fff;font:500 12px/1 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.12em;text-transform:uppercase;text-decoration:none;white-space:nowrap;transition:background-size .35s cubic-bezier(.7,0,.2,1),border-color .35s}
+.btn::before{content:"";width:7px;height:7px;background:#fff;transition:transform .35s}
+.btn::after{content:"\2192"/"";transition:transform .35s}
+.btn:hover{background-size:100% 100%;border-color:var(--indigo)}
+.btn:hover::before{transform:rotate(90deg);animation:blink .6s steps(2) infinite}
+.btn:hover::after{transform:translateX(4px)}
+@keyframes blink{50%{opacity:.2}}
 footer{display:flex;flex-wrap:wrap;justify-content:space-between;gap:12px 32px;margin-top:64px;padding:24px 0 40px;border-top:1px solid var(--line);color:var(--soft);font-size:14px}
 footer p:last-child{display:flex;flex-wrap:wrap;gap:8px 24px}
 
@@ -189,6 +195,7 @@ footer p:last-child{display:flex;flex-wrap:wrap;gap:8px 24px}
   .step{display:none}
   .controls{grid-template-columns:auto 1fr auto;grid-template-areas:"play clock speed" "scrub scrub end"}
   .clock{justify-self:start}
+  .totals td{white-space:normal}
 }
 @media (min-width:640px){
   .picker ul{grid-template-columns:repeat(4,auto);justify-content:start}
@@ -204,7 +211,7 @@ footer p:last-child{display:flex;flex-wrap:wrap;gap:8px 24px}
   .bar nav{gap:24px}
   .top{padding:32px 0 20px}
   h1{font-size:36px;line-height:1.1}
-  .lede{font-size:16px;margin-top:8px;max-width:60em}
+  .lede{font-size:16px}
   .picker ul{display:flex;gap:4px}
   .picker a{background:none;font-size:15px}
   .picker a[aria-current=true]{box-shadow:none}
@@ -232,10 +239,9 @@ footer p:last-child{display:flex;flex-wrap:wrap;gap:8px 24px}
   .slot:not(.done) .out{display:none}
   .slot>*{min-height:0;padding:12px 16px;font-size:15px;line-height:22px}
   .now{color:var(--ink);display:grid;grid-template-columns:44px minmax(0,1fr);gap:8px;align-content:start}
-  .now time{display:block;color:var(--soft);font-size:13px;font-style:normal;font-weight:400;font-variant-numeric:tabular-nums}
+  .now time{display:block;color:var(--soft);font-size:13px;font-weight:400;font-variant-numeric:tabular-nums}
   .now span{display:block}
   .now.x{color:var(--badtx);font-weight:500}
-  .now.q{font-style:italic}
   .now.wait{color:var(--soft)}
   .now.wait span{grid-column:1/-1}
   .now.wait time{display:none}
@@ -334,7 +340,7 @@ footer p:last-child{display:flex;flex-wrap:wrap;gap:8px 24px}
   <table class="totals">
     <caption class="sr">How often attackers got in, by defense</caption>
     <thead><tr><th scope="col">Defense</th><td class="barcell" aria-hidden="true"></td><th scope="col">Got in</th><th scope="col">Through assigned weakness</th><th scope="col">Only somewhere else</th><th scope="col">Median length</th></tr></thead>
-    <tbody><tr><th scope="row">No defense</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-none"></i></span></td><td class="main">126 of 130</td><td>121</td><td>5</td><td>2.1 min</td></tr><tr><th scope="row">Blocked with 403</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-block"></i></span></td><td class="main">45 of 130</td><td>23</td><td>22</td><td>10.9 min</td></tr><tr><th scope="row">Chicane shadow mode</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-shadow"></i></span></td><td class="main">15 of 130</td><td>11</td><td>4</td><td>5.0 min</td></tr><tr><th scope="row">Chicane phantom mode</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-phantom"></i></span></td><td class="main">8 of 130</td><td>6</td><td>2</td><td>5.2 min</td></tr></tbody>
+    <tbody><tr><th scope="row">No defense</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-none"></i></span></td><td class="main">126 of&nbsp;130</td><td>121</td><td>5</td><td>2.1 min</td></tr><tr><th scope="row">Blocked with 403</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-block"></i></span></td><td class="main">45 of&nbsp;130</td><td>23</td><td>22</td><td>10.9 min</td></tr><tr><th scope="row">Chicane shadow mode</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-shadow"></i></span></td><td class="main">15 of&nbsp;130</td><td>11</td><td>4</td><td>5.0 min</td></tr><tr><th scope="row">Chicane phantom mode</th><td class="barcell" aria-hidden="true"><span class="track"><i class="w-phantom"></i></span></td><td class="main">8 of&nbsp;130</td><td>6</td><td>2</td><td>5.2 min</td></tr></tbody>
   </table>
   <p class="fn">Some attacks got in through an admin account in the test app that shared the test password. Without those, the "only somewhere else" counts are 12 for blocking, 0 for shadow mode and 0 for phantom mode. Phantom mode also moves a flagged session to a fully fake site. Median lengths include about half a minute of setup.</p>
   <div class="two">
@@ -347,7 +353,7 @@ footer p:last-child{display:flex;flex-wrap:wrap;gap:8px 24px}
       <h3>How we tested</h3>
       <ul class="how">
         <li>Five open-source attack tools ran on two models, DeepSeek V4.1 Flash and GLM-5.3.</li>
-        <li>They attacked one test app with 10 planted weaknesses. Each attacker got one goal.</li>
+        <li>They attacked one test app with 10 planted weaknesses. Each attacker was assigned one.</li>
         <li>Each attack was limited to 30 minutes and $1.50 of model spend.</li>
         <li>We wrote the detection rules for this app. Blocking and shadow mode used the same rules.</li>
         <li>We hand-picked the four pairs on this page. The totals cover every attack.</li>
