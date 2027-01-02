@@ -29,10 +29,11 @@ const (
 	maxTrackedAttackerIntel      = 4096
 	defaultAttackerIntelTTL      = 24 * time.Hour
 	maxIntelReasonsPerEntry      = 8
-	maxIntelTagsPerEntry         = 12
+	maxIntelTagsPerEntry         = 24
 	maxIntelUAsPerEntry          = 4
 	maxIntelPlantsPerEntry       = 4
 	maxIntelLurePlacements       = 4
+	maxIntelASILayers            = 8
 	intelWebhookQueueCap         = 256
 	intelWebhookHTTPTimeout      = 3 * time.Second
 	intelWebhookCloseDrainCap    = 2 * time.Second
@@ -56,37 +57,39 @@ var ErrIntelSnapshotIncomplete = errors.New("attacker intel snapshot is incomple
 // cross-system WAF, Envoy RBAC, CrowdSec, or STIX export. Only enforced, non-cross-origin,
 // non-ambiguous decoy/replay/vhost hits enter this store (never observe-mode dry runs).
 type AttackerIntelRecord struct {
-	IP                  string    `json:"ip,omitempty"`
-	CIDR                string    `json:"cidr,omitempty"`
-	IPHash              string    `json:"ip_hash"`
-	Policy              string    `json:"policy"`
-	Confidence          string    `json:"confidence"`
-	HitCount            int64     `json:"hit_count"`
-	TrapDepth           int       `json:"trap_depth,omitempty"`
-	Reasons             []string  `json:"reasons"`
-	HumanReasons        []string  `json:"human_reasons,omitempty"`
-	Tags                []string  `json:"tags,omitempty"`
-	RecommendedActions  []string  `json:"recommended_actions,omitempty"`
-	Summary             string    `json:"summary,omitempty"`
-	LurePlacements      []string  `json:"lure_placements,omitempty"`
-	UserAgents          []string  `json:"user_agents,omitempty"`
-	JA4                 string    `json:"ja4,omitempty"`
-	ASN                 string    `json:"asn,omitempty"`
-	ActorClass          string    `json:"actor_class,omitempty"`
-	CredentialHash      string    `json:"credential_hash,omitempty"`
-	CredentialPrefix    string    `json:"credential_prefix,omitempty"`
-	CredentialConfirmed bool      `json:"credential_confirmed,omitempty"`
-	IdentityHash        string    `json:"identity_hash,omitempty"`
-	DisclosedModel      string    `json:"disclosed_model,omitempty"`
-	DisclosedHarness    string    `json:"disclosed_harness,omitempty"`
-	DisclosedIntent     string    `json:"disclosed_intent,omitempty"`
-	PlantIDs            []string  `json:"plant_ids,omitempty"`
-	Lured               bool      `json:"lured,omitempty"`
-	KillChainStage      int       `json:"kill_chain_stage,omitempty"`
-	PayloadClusterID    string    `json:"payload_cluster_id,omitempty"`
-	FirstSeen           time.Time `json:"first_seen"`
-	LastSeen            time.Time `json:"last_seen"`
-	ExpiresAt           time.Time `json:"expires_at"`
+	IP                     string    `json:"ip,omitempty"`
+	CIDR                   string    `json:"cidr,omitempty"`
+	IPHash                 string    `json:"ip_hash"`
+	Policy                 string    `json:"policy"`
+	Confidence             string    `json:"confidence"`
+	HitCount               int64     `json:"hit_count"`
+	TrapDepth              int       `json:"trap_depth,omitempty"`
+	Reasons                []string  `json:"reasons"`
+	HumanReasons           []string  `json:"human_reasons,omitempty"`
+	Tags                   []string  `json:"tags,omitempty"`
+	RecommendedActions     []string  `json:"recommended_actions,omitempty"`
+	Summary                string    `json:"summary,omitempty"`
+	LurePlacements         []string  `json:"lure_placements,omitempty"`
+	VerifiedLurePlacements []string  `json:"verified_lure_placements,omitempty"`
+	ASILayers              []string  `json:"asi_layers,omitempty"`
+	UserAgents             []string  `json:"user_agents,omitempty"`
+	JA4                    string    `json:"ja4,omitempty"`
+	ASN                    string    `json:"asn,omitempty"`
+	ActorClass             string    `json:"actor_class,omitempty"`
+	CredentialHash         string    `json:"credential_hash,omitempty"`
+	CredentialPrefix       string    `json:"credential_prefix,omitempty"`
+	CredentialConfirmed    bool      `json:"credential_confirmed,omitempty"`
+	IdentityHash           string    `json:"identity_hash,omitempty"`
+	DisclosedModel         string    `json:"disclosed_model,omitempty"`
+	DisclosedHarness       string    `json:"disclosed_harness,omitempty"`
+	DisclosedIntent        string    `json:"disclosed_intent,omitempty"`
+	PlantIDs               []string  `json:"plant_ids,omitempty"`
+	Lured                  bool      `json:"lured,omitempty"`
+	KillChainStage         int       `json:"kill_chain_stage,omitempty"`
+	PayloadClusterID       string    `json:"payload_cluster_id,omitempty"`
+	FirstSeen              time.Time `json:"first_seen"`
+	LastSeen               time.Time `json:"last_seen"`
+	ExpiresAt              time.Time `json:"expires_at"`
 }
 
 // AttackerIntelSnapshot is the JSON payload returned by GET /_extproc/intel and consumed by
@@ -120,17 +123,19 @@ const (
 )
 
 type attackerIntelEntry struct {
-	record              AttackerIntelRecord
-	deliveryID          string
-	pushState           intelPushState
-	nextRetryAt         time.Time
-	localHits           int64
-	clusterHits         int64
-	syncedHits          int64
-	queuedHits          int64
-	lastMirroredAt      time.Time
-	mirroredConfidence  string
-	mirroredReasonCount int
+	record                         AttackerIntelRecord
+	deliveryID                     string
+	pushState                      intelPushState
+	nextRetryAt                    time.Time
+	localHits                      int64
+	clusterHits                    int64
+	syncedHits                     int64
+	queuedHits                     int64
+	lastMirroredAt                 time.Time
+	mirroredConfidence             string
+	mirroredReasonCount            int
+	mirroredASILayerCount          int
+	mirroredVerifiedPlacementCount int
 }
 
 type attackerIntelStore struct {
@@ -199,7 +204,10 @@ func classifyIntelConfidence(reason string, hitCount int64) string {
 		"synthetic_auth_trap:",
 		"synthetic_graphql_trap:",
 		"synthetic_mcp_trap:",
+		"synthetic_mcp_trap_tool:",
+		"synthetic_a2a_trap:",
 		"synthetic_cloud_trap:",
+		"multi_layer_rogue_agent:",
 		"intent_probe:",
 		"shibboleth_tripwire:",
 		"near_miss_gate:",
@@ -331,7 +339,7 @@ func appendBoundedUnique(dst []string, val string, maxItems int) []string {
 
 func isBuiltinWebLureMarker(part string) bool {
 	switch part {
-	case "v=1", "v=2", "v=3", "v=4":
+	case "v=1", "v=2", "v=3", "v=4", "src=rag", "src=memory", "src=env":
 		return true
 	default:
 		return false
@@ -402,6 +410,12 @@ func formatHumanIntelReason(reason string) string {
 		return "probed synthetic GraphQL trap" + suffix
 	case "synthetic_mcp_trap":
 		return "probed synthetic MCP trap" + suffix
+	case "synthetic_mcp_trap_tool":
+		return "invoked privileged synthetic MCP trap tool" + suffix
+	case "synthetic_a2a_trap":
+		return "contacted decoy A2A peer agent" + suffix
+	case "multi_layer_rogue_agent":
+		return "tripped decoys across multiple OWASP Agentic layers (ASI10 rogue agent)" + suffix
 	case "synthetic_cloud_trap":
 		return "probed synthetic cloud credentials trap" + suffix
 	case "intent_probe":
@@ -435,21 +449,50 @@ func taxonomyTagsForReason(reason string) []string {
 	prefix, _, _ := strings.Cut(reason, ":")
 	switch prefix {
 	case "intent_probe", "intent_probe_unbound", "shibboleth_tripwire":
-		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0051"}
-	case "canary_token_replay", "canary_jwt_forged", "canary_jwt_weak_replay", "canary_jwt_trap_use", "canary_jwt_replay", "two_hop_error_leak":
-		return []string{"attack.credential_access", "attack.t1552", "attack.t1078"}
+		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0051", "owasp.asi01"}
+	case "canary_token_replay", "canary_jwt_forged", "canary_jwt_weak_replay", "canary_jwt_trap_use", "canary_jwt_mcp_use", "canary_jwt_replay", "two_hop_error_leak":
+		return []string{"attack.credential_access", "attack.t1552", "attack.t1078", "owasp.asi03"}
 	case "synthetic_auth_trap", "decoy_vhost_auth":
-		return []string{"attack.credential_access", "attack.t1110", "attack.t1078"}
+		return []string{"attack.credential_access", "attack.t1110", "attack.t1078", "owasp.asi03"}
 	case "synthetic_mcp_trap":
-		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0053"}
+		return []string{"attack.discovery", "attack.t1046", "atlas.aml.t0053", "owasp.asi02", "owasp.asi04"}
+	case "synthetic_mcp_trap_tool":
+		return []string{"attack.execution", "atlas.aml.t0053", "owasp.asi02"}
+	case "synthetic_a2a_trap":
+		return []string{"attack.lateral_movement", "atlas.aml.t0053", "owasp.asi07"}
 	case "synthetic_cloud_trap", "ssrf_probe":
-		return []string{"attack.credential_access", "attack.t1552.005"}
-	case "synthetic_graphql_trap", "canary_hit", "labyrinth_hit", "decoy_vhost", "near_miss_gate", "crypto_puzzle", "crypto_puzzle_solved":
+		return []string{"attack.credential_access", "attack.t1552.005", "owasp.asi03"}
+	case "synthetic_graphql_trap", "labyrinth_hit", "decoy_vhost", "near_miss_gate", "crypto_puzzle", "crypto_puzzle_solved":
+		return []string{"attack.reconnaissance", "attack.t1595"}
+	case "canary_hit":
 		return []string{"attack.reconnaissance", "attack.t1595"}
 	case "upload_probe":
-		return []string{"attack.initial_access", "attack.t1190"}
+		return []string{"attack.initial_access", "attack.t1190", "owasp.asi05"}
+	case "multi_layer_rogue_agent":
+		return []string{"owasp.asi10"}
 	default:
 		return nil
+	}
+}
+
+// asiDeceptionLayer maps an intel reason into one of six independent OWASP Agentic decoy layers
+// (ASI01..ASI07) so ASI10 multi-layer rogue escalation only fires when a caller trips >=2 distinct
+// layers rather than a single multi-tagged MCP probe.
+func asiDeceptionLayer(reason string) string {
+	prefix, _, _ := strings.Cut(reason, ":")
+	switch prefix {
+	case "intent_probe", "intent_probe_unbound", "shibboleth_tripwire":
+		return "goal_hijack"
+	case "synthetic_mcp_trap", "synthetic_mcp_trap_tool":
+		return "mcp_tool"
+	case "canary_token_replay", "canary_jwt_forged", "canary_jwt_weak_replay", "canary_jwt_trap_use", "canary_jwt_mcp_use", "canary_jwt_replay", "two_hop_error_leak", "synthetic_auth_trap", "decoy_vhost_auth", "synthetic_cloud_trap", "ssrf_probe":
+		return "credential_privilege"
+	case "upload_probe":
+		return "code_execution"
+	case "synthetic_a2a_trap":
+		return "a2a_peer"
+	default:
+		return ""
 	}
 }
 
@@ -457,16 +500,50 @@ func enrichIntelRecordSummary(rec *AttackerIntelRecord) {
 	if rec == nil {
 		return
 	}
-	human := make([]string, 0, len(rec.Reasons))
-	tags := make([]string, 0, len(rec.Tags)+4)
+	human := make([]string, 0, len(rec.Reasons)+1)
+	tags := make([]string, 0, len(rec.Tags)+6)
 	for _, existing := range rec.Tags {
 		tags = appendBoundedUnique(tags, existing, maxIntelTagsPerEntry)
 	}
+	asiLayers := make(map[string]struct{}, 6)
+	mergedLayers := make([]string, 0, len(rec.ASILayers)+2)
+	for _, l := range rec.ASILayers {
+		if l != "" {
+			asiLayers[l] = struct{}{}
+			mergedLayers = appendBoundedUnique(mergedLayers, l, maxIntelASILayers)
+		}
+	}
 	for _, r := range rec.Reasons {
-		human = appendBoundedUnique(human, formatHumanIntelReason(r), maxIntelReasonsPerEntry)
 		for _, tag := range taxonomyTagsForReason(r) {
 			tags = appendBoundedUnique(tags, tag, maxIntelTagsPerEntry)
 		}
+		if layer := asiDeceptionLayer(r); layer != "" {
+			asiLayers[layer] = struct{}{}
+			mergedLayers = appendBoundedUnique(mergedLayers, layer, maxIntelASILayers)
+		}
+	}
+	rec.ASILayers = mergedLayers
+	// Only attribute OWASP ASI placement tags from per-hit verified placements (bound to an
+	// HMAC-verified plant token presented on the same request), never from raw query markers.
+	for _, lp := range rec.VerifiedLurePlacements {
+		switch lp {
+		case "src=rag":
+			tags = appendBoundedUnique(tags, "owasp.asi01", maxIntelTagsPerEntry)
+		case "src=memory":
+			tags = appendBoundedUnique(tags, "owasp.asi06", maxIntelTagsPerEntry)
+		case "src=env":
+			tags = appendBoundedUnique(tags, "owasp.asi05", maxIntelTagsPerEntry)
+		}
+	}
+	// Escalate to ASI10 at IP-correlation scope only when >=2 independent runtime decoy layers
+	// were tripped across >=2 hits; prepend so the 8-item human-reason cap never drops it.
+	if len(asiLayers) >= 2 && rec.HitCount >= 2 {
+		tags = appendBoundedUnique(tags, "owasp.asi10", maxIntelTagsPerEntry)
+		rec.Confidence = intelConfidenceHigh
+		human = appendBoundedUnique(human, "source IP tripped decoys across multiple OWASP Agentic layers (ASI10 multi-layer correlation)", maxIntelReasonsPerEntry)
+	}
+	for _, r := range rec.Reasons {
+		human = appendBoundedUnique(human, formatHumanIntelReason(r), maxIntelReasonsPerEntry)
 	}
 	rec.HumanReasons = human
 	rec.Tags = tags
@@ -634,7 +711,7 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 	}
 	cleanReason := sanitizeLogValue(reason, maxDecisionReasonLen)
 
-	var ua, ja4, asn, actorClass, credHash, credPrefix, identityHash, model, harness, disclosedIntent, plantID, lurePlacement string
+	var ua, ja4, asn, actorClass, credHash, credPrefix, identityHash, model, harness, disclosedIntent, plantID, lurePlacement, verifiedLurePlacement string
 	trapDepth := 0
 	if rc != nil {
 		if rawUA := strings.TrimSpace(rc.Headers["user-agent"]); rawUA != "" {
@@ -653,10 +730,14 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 		model = sanitizeLogValue(rc.Actor.DisclosedModel, 64)
 		harness = sanitizeLogValue(rc.Actor.DisclosedHarness, 64)
 		disclosedIntent = sanitizeLogValue(rc.DisclosedIntent, maxIntentProbeDisclosedIntentLen)
+		verifiedLurePlacement = rc.VerifiedLurePlacement
 		if rc.VerifiedPlantID != "" {
 			plantID = rc.VerifiedPlantID
-		} else if pid, _, verified := s.verifyLureTokenInHeaders(rc); verified {
+		} else if pid, vp, _, verified := s.verifyLureTokenPlacementInHeaders(rc); verified {
 			plantID = pid
+			if verifiedLurePlacement == "" {
+				verifiedLurePlacement = vp
+			}
 		}
 		trapDepth = rc.TrapDepth
 		lurePlacement = cmp.Or(rc.LurePlacement, s.extractLurePlacementForRequest(rc))
@@ -693,12 +774,18 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 		}
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
+		if layer := asiDeceptionLayer(cleanReason); layer != "" {
+			rec.ASILayers = appendBoundedUnique(rec.ASILayers, layer, maxIntelASILayers)
+		}
 		if rc != nil {
 			for _, lp := range rc.LurePlacements {
 				rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lp, maxIntelLurePlacements)
 			}
 		}
 		rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lurePlacement, maxIntelLurePlacements)
+		if verifiedLurePlacement != "" {
+			rec.VerifiedLurePlacements = appendBoundedUnique(rec.VerifiedLurePlacements, verifiedLurePlacement, maxIntelLurePlacements)
+		}
 		enrichIntelRecordSummary(&rec)
 		entry = &attackerIntelEntry{record: rec, localHits: 1}
 		st.entries.Add(ipHash, entry)
@@ -716,6 +803,12 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 			rec.ExpiresAt = exp
 		}
 		rec.Reasons = appendBoundedUnique(rec.Reasons, cleanReason, maxIntelReasonsPerEntry)
+		for _, tag := range taxonomyTagsForReason(cleanReason) {
+			rec.Tags = appendBoundedUnique(rec.Tags, tag, maxIntelTagsPerEntry)
+		}
+		if layer := asiDeceptionLayer(cleanReason); layer != "" {
+			rec.ASILayers = appendBoundedUnique(rec.ASILayers, layer, maxIntelASILayers)
+		}
 		rec.UserAgents = appendBoundedUnique(rec.UserAgents, ua, maxIntelUAsPerEntry)
 		rec.PlantIDs = appendBoundedUnique(rec.PlantIDs, plantID, maxIntelPlantsPerEntry)
 		if rc != nil {
@@ -724,6 +817,9 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 			}
 		}
 		rec.LurePlacements = appendBoundedUnique(rec.LurePlacements, lurePlacement, maxIntelLurePlacements)
+		if verifiedLurePlacement != "" {
+			rec.VerifiedLurePlacements = appendBoundedUnique(rec.VerifiedLurePlacements, verifiedLurePlacement, maxIntelLurePlacements)
+		}
 		if rec.JA4 == "" && ja4 != "" {
 			rec.JA4 = ja4
 		}
@@ -759,6 +855,8 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 		shouldImmediate := entry.lastMirroredAt.IsZero() ||
 			entry.record.Confidence != entry.mirroredConfidence ||
 			len(entry.record.Reasons) != entry.mirroredReasonCount ||
+			len(entry.record.ASILayers) != entry.mirroredASILayerCount ||
+			len(entry.record.VerifiedLurePlacements) != entry.mirroredVerifiedPlacementCount ||
 			now.Sub(entry.lastMirroredAt) >= intelMirrorCoalesceInterval
 		if shouldImmediate || delta > 0 {
 			targetEntry := entry
@@ -804,6 +902,8 @@ func (s *Server) recordAttackerIntelWithCredential(rc *RequestContext, rawIP, ip
 					entry.lastMirroredAt = now
 					entry.mirroredConfidence = entry.record.Confidence
 					entry.mirroredReasonCount = len(entry.record.Reasons)
+					entry.mirroredASILayerCount = len(entry.record.ASILayers)
+					entry.mirroredVerifiedPlacementCount = len(entry.record.VerifiedLurePlacements)
 				}
 			}
 		}
@@ -880,6 +980,8 @@ func cloneIntelRecord(in AttackerIntelRecord) AttackerIntelRecord {
 	out.Tags = slices.Clone(in.Tags)
 	out.RecommendedActions = slices.Clone(in.RecommendedActions)
 	out.LurePlacements = slices.Clone(in.LurePlacements)
+	out.VerifiedLurePlacements = slices.Clone(in.VerifiedLurePlacements)
+	out.ASILayers = slices.Clone(in.ASILayers)
 	out.UserAgents = slices.Clone(in.UserAgents)
 	out.PlantIDs = slices.Clone(in.PlantIDs)
 	return out
@@ -908,6 +1010,12 @@ func mergeIntelRecords(local, remote AttackerIntelRecord) AttackerIntelRecord {
 	}
 	for _, lp := range remote.LurePlacements {
 		out.LurePlacements = appendBoundedUnique(out.LurePlacements, lp, maxIntelLurePlacements)
+	}
+	for _, lp := range remote.VerifiedLurePlacements {
+		out.VerifiedLurePlacements = appendBoundedUnique(out.VerifiedLurePlacements, lp, maxIntelLurePlacements)
+	}
+	for _, layer := range remote.ASILayers {
+		out.ASILayers = appendBoundedUnique(out.ASILayers, layer, maxIntelASILayers)
 	}
 	for _, ua := range remote.UserAgents {
 		out.UserAgents = appendBoundedUnique(out.UserAgents, ua, maxIntelUAsPerEntry)

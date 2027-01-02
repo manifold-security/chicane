@@ -42,6 +42,11 @@ func (s *Server) processStream(
 	s.metrics.requestsTotal.Inc()
 	rc := &RequestContext{Ctx: stream.Context(), Mode: s.mode}
 	defer s.ReleaseStreamInflight(rc)
+	defer func() {
+		if rc.SyntheticMCPPending && !rc.SyntheticMCPHitRecorded && s.syntheticMCPStage != nil {
+			s.syntheticMCPStage.recordPendingFallbackHit(rc)
+		}
+	}()
 
 	for {
 		var req *extprocv3.ProcessingRequest
@@ -602,6 +607,9 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 		dec := stage.OnRequestBody(rc)
 		switch dec.Kind {
 		case DecisionImmediate, DecisionBypass:
+			if rc.SyntheticMCPPending && !rc.SyntheticMCPHitRecorded && s.syntheticMCPStage != nil {
+				s.syntheticMCPStage.recordPendingFallbackHit(rc)
+			}
 			return dec
 		case DecisionMutateBody:
 			if !allowBodyMutation {

@@ -119,6 +119,13 @@ func decoyEffectivePaths(d DecoySpec) []string {
 			}
 		}
 	}
+	if d.Type == "synthetic_mcp_trap" && d.SyntheticMCP != nil {
+		for _, ap := range d.SyntheticMCP.A2APaths {
+			if norm, _ := normalizePath(strings.TrimSpace(ap)); norm != "" && !slices.Contains(out, norm) {
+				out = append(out, norm)
+			}
+		}
+	}
 	if d.Type == "synthetic_cloud_trap" {
 		presignPaths := []string{defaultSyntheticCloudPresignPath}
 		if d.SyntheticCloud != nil && len(d.SyntheticCloud.PresignPaths) > 0 {

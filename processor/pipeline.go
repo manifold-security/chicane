@@ -139,10 +139,12 @@ type RequestContext struct {
 	SyntheticGraphQLPending       bool
 	SyntheticMCPPending           bool
 	SyntheticMCPHandled           bool
+	SyntheticMCPHitRecorded       bool
 	SyntheticCloudPending         bool
 	SyntheticCloudHandled         bool
 	SyntheticRegistryHandled      bool
 	VerifiedPlantID               string // verified HMAC-authenticated plant ID from lure token replay or trap header
+	VerifiedLurePlacement         string // verified placement bound into the HMAC lure token (e.g. "src=memory")
 	KYAKeyID                      string // verified KYA key ID (populated only after signature + freshness + body/nonce verification)
 	KYAPrincipal                  string // optional verified KYA initiating principal (never logged raw)
 	KYAPrincipalHash              string // policy-salted HMAC pseudonym of verified KYAPrincipal for zero-PII audit logs
@@ -320,6 +322,7 @@ func isObservedOnlyIPTaint(reason string) bool {
 		strings.HasPrefix(reason, "synthetic_auth_trap_observed:") ||
 		strings.HasPrefix(reason, "synthetic_graphql_trap_observed:") ||
 		strings.HasPrefix(reason, "synthetic_mcp_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_a2a_trap_observed:") ||
 		strings.HasPrefix(reason, "synthetic_cloud_trap_observed:") ||
 		strings.HasPrefix(reason, "synthetic_cloud_presign_gate_observed:") ||
 		strings.HasPrefix(reason, "synthetic_registry_gate_observed:") ||
