@@ -1,4 +1,4 @@
-package guidedsetup
+package policylearn
 
 import (
 	"path"
@@ -20,7 +20,7 @@ type writeRule struct {
 	segments map[string]bool
 }
 
-// writeRules lists write routes that are proposed unchecked, in priority order.
+// writeRules lists write routes that are left out, in priority order.
 var writeRules = []writeRule{
 	{
 		reason: "Looks like a sign-in or sign-out route.",
@@ -82,7 +82,7 @@ var writeRules = []writeRule{
 	},
 }
 
-// writeCaution returns a reason to leave a write route unchecked, or "".
+// writeCaution returns a reason to leave a write route out, or "".
 func writeCaution(tmpl string) string {
 	low := strings.ToLower(tmpl)
 	segs := splitPath(low)
@@ -138,7 +138,6 @@ const (
 	kindActuator decoyKind = "actuator"
 	kindStatus   decoyKind = "status"
 	kindAPI      decoyKind = "api"
-	kindPage     decoyKind = "page"
 )
 
 var kindLabels = map[decoyKind]string{
@@ -154,7 +153,6 @@ var kindLabels = map[decoyKind]string{
 	kindActuator: "Fake admin endpoint",
 	kindStatus:   "Fake server status page",
 	kindAPI:      "Fake API response",
-	kindPage:     "Fake internal page",
 }
 
 var (
@@ -365,7 +363,7 @@ func isHiddenPath(low string) bool {
 }
 
 // softTargets are scanner targets that real visitors also type by hand. They are
-// proposed unchecked.
+// left out.
 var softTargets = wordSet("/admin", "/admin/login", "/user/login", "/console", "/env",
 	"/trace", "/mappings", "/beans", "/sql", "/dump", "/jenkins", "/solr")
 
@@ -382,14 +380,4 @@ func isSoftTarget(low string) bool {
 		return len(segs) > 1
 	}
 	return false
-}
-
-// genericKind picks content for a repeatedly probed path that is not a known target.
-func genericKind(low string) decoyKind {
-	segs := splitPath(low)
-	if ext(low) == ".json" || segs[0] == "api" || segs[0] == "rest" || isVersion(segs[0]) ||
-		slices.Contains(segs, "api") || slices.Contains(segs, "graphql") {
-		return kindAPI
-	}
-	return kindPage
 }

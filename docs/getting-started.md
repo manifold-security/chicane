@@ -20,20 +20,17 @@ If you have an NGINX, Apache or Cloudflare access log, run `chicane check-log ac
 
 ## 2. Let Chicane draft a policy
 
-Start Chicane in front of your app with `--setup`. In this mode it only watches and changes nothing:
+Start Chicane in front of your app with `--learn`. In this mode it only watches and changes nothing:
 
 ```bash
 chicane proxy --upstream http://127.0.0.1:3000 \
   --listen 127.0.0.1:8080 \
-  --setup --setup-out chicane-policy.yaml \
-  --ui-no-auth
+  --learn chicane-policy.yaml
 ```
 
 Send traffic to port `8080`. Use your app the way a customer would: sign in, browse, and submit the forms and API calls you care about. On a live site, a day of traffic also shows which paths scanners ask for.
 
-Open `http://127.0.0.1:9090/ui/setup`. Chicane proposes your session cookie, the write routes to protect and decoys for paths that scanners probe. Untick anything you don't want and select Approve. Chicane writes `chicane-policy.yaml`. The [guided setup guide](guided-setup.md) explains what it records.
-
-`--ui-no-auth` opens the dashboard without a token to anyone on the same machine. On a shared or production host, leave it out and set `EXTPROC_ADMIN_TOKEN` to a random value instead.
+Chicane writes `chicane-policy.yaml` with your session cookie, the write routes to protect and decoys for paths that scanners probe. It keeps the file current while traffic arrives. Press Ctrl-C when you're done to see a summary, then delete anything in the file you don't want. [Learn a policy from traffic](learn-policy.md) explains what Chicane records.
 
 If you have an OpenAPI spec, `chicane scaffold-policy --openapi spec.yaml --out chicane-policy.yaml` drafts a policy without traffic. Check `session.cookie_name` in the result, because it defaults to `session_id`.
 
@@ -150,7 +147,7 @@ Check that your app really returns `404` on each decoy path. In `shadow` mode th
 
 ## 4. Add rules for your app
 
-Decoys catch visitors who go looking for secrets. Rules catch misuse of your real routes. In our [benchmark](attacker-lab-benchmark.md), a rule was the first thing to fire in most attacks. Guided setup doesn't write rules. You know which requests your app should never receive.
+Decoys catch visitors who go looking for secrets. Rules catch misuse of your real routes. In our [benchmark](attacker-lab-benchmark.md), a rule was the first thing to fire in most attacks. `--learn` doesn't write rules. You know which requests your app should never receive.
 
 Good rules describe something your own frontend never sends:
 
@@ -204,6 +201,8 @@ chicane proxy --upstream http://127.0.0.1:3000 \
   --policy chicane-policy.yaml \
   --ui-no-auth
 ```
+
+`--ui-no-auth` opens the dashboard without a token to anyone on the same machine. On a shared or production host, leave it out and set `EXTPROC_ADMIN_TOKEN` to a random value instead.
 
 `observe` is the default mode. Chicane logs what it would have done and forwards everything unchanged. Leave it running through a normal busy period, then look at the counters:
 

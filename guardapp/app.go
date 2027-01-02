@@ -49,7 +49,7 @@ type Options struct {
 	IPClassifiers              []processor.IPClassifier
 	NewIPClassifiers           func(cfg *config.Config, logger *slog.Logger) ([]processor.IPClassifier, error)
 
-	// preferFallbackPolicy makes guided setup use the starter policy even when the
+	// preferFallbackPolicy makes --learn use the starter policy even when the
 	// bundled demo policy exists on disk.
 	preferFallbackPolicy bool
 }

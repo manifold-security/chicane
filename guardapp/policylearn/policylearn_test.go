@@ -1,4 +1,4 @@
-package guidedsetup
+package policylearn
 
 import (
 	"fmt"
@@ -109,22 +109,9 @@ func (f *fixture) hasDecoyPath(path string) bool {
 	return ok
 }
 
-func ids(s Snapshot, all bool) []string {
-	var out []string
-	for _, g := range s.Groups {
-		for _, p := range g.Proposals {
-			if all || p.Checked {
-				out = append(out, p.ID)
-			}
-		}
-	}
-	return out
-}
-
-func (f *fixture) build(all bool) (string, *processor.PolicySubset) {
+func (f *fixture) build() (string, *processor.PolicySubset) {
 	f.t.Helper()
-	plan := f.pl.Plan()
-	out, err := plan.Build(Selection{Proposals: ids(plan.Snapshot(), all)})
+	out, err := f.pl.Plan().Build()
 	require.NoError(f.t, err)
 	pol, err := processor.ParsePolicyBytes(out)
 	require.NoError(f.t, err)
@@ -220,8 +207,8 @@ func TestWeakCookiesNotProposed(t *testing.T) {
 	assert.False(t, s.Detected)
 	assert.Equal(t, "session_id", s.CookieName)
 	assert.NotEmpty(t, s.Candidates)
-	_, offered := f.byID(phantomID)
-	assert.False(t, offered)
+	out, _ := f.build()
+	assert.NotContains(t, out, "phantom_origin")
 }
 
 func TestCredentialHeader(t *testing.T) {
@@ -232,14 +219,9 @@ func TestCredentialHeader(t *testing.T) {
 	f.hit("POST", "/v1/charges", 200, 9)
 	s := f.pl.Plan().Snapshot().Session
 	assert.Equal(t, "x-api-key", s.CredentialHeader)
-	_, pol := f.build(false)
+	_, pol := f.build()
 	assert.Equal(t, "x-api-key", pol.Session.CredentialHeader)
 	assert.Equal(t, "session_id", pol.Session.CookieName)
-
-	out, err := f.pl.Plan().Build(Selection{CookieName: "custom_sid"})
-	require.NoError(t, err)
-	assert.Contains(t, string(out), "cookie_name: custom_sid")
-	assert.NotContains(t, string(out), "credential_header")
 }
 
 func TestWriteProposals(t *testing.T) {
@@ -260,7 +242,7 @@ func TestWriteProposals(t *testing.T) {
 
 	p, ok := f.byTitle("PUT /api/orders/{id}")
 	require.True(t, ok)
-	assert.True(t, p.Checked)
+	assert.True(t, p.Recommended)
 	assert.Equal(t, int64(2), p.Requests)
 	assert.Equal(t, 2, p.Clients)
 
@@ -270,13 +252,15 @@ func TestWriteProposals(t *testing.T) {
 		}
 		for _, w := range g.Proposals {
 			want := w.Title == "PUT /api/orders/{id}" || w.Title == "POST /graphql"
-			assert.Equal(t, want, w.Checked, w.Title)
+			assert.Equal(t, want, w.Recommended, w.Title)
 		}
-		assert.Len(t, g.Proposals, 14)
+		assert.Len(t, g.Proposals, 15)
 	}
-	assert.Contains(t, strings.Join(f.pl.Plan().Snapshot().Warnings, " "), "64 KiB")
+	p, ok = f.byTitle("POST /api/big")
+	require.True(t, ok)
+	assert.Contains(t, p.Reason, "64 KiB")
 
-	_, pol := f.build(false)
+	_, pol := f.build()
 	require.Len(t, pol.Routing.ProtectedWrites, 2)
 	for _, w := range pol.Routing.ProtectedWrites {
 		require.NotNil(t, w.RequireFormRender)
@@ -291,7 +275,7 @@ func TestTemplateCoveringRiskyRoute(t *testing.T) {
 	f.hit("POST", "/users/login", 200, 1)
 	p, ok := f.byTitle("POST /users/{id}")
 	require.True(t, ok)
-	assert.False(t, p.Checked)
+	assert.False(t, p.Recommended)
 }
 
 func TestFoldSiblingWrites(t *testing.T) {
@@ -309,12 +293,13 @@ func TestFoldSiblingWrites(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, int64(9), p.Requests)
 	assert.Equal(t, 2, p.Clients)
-	_, pol := f.build(false)
+	_, pol := f.build()
 	assert.Len(t, pol.Routing.ProtectedWrites, 1)
 
 	f.l.Observe(Observation{Method: "POST", Path: "/teams/456/notes", Status: 200, ReqLength: 1 << 20})
-	_, ok = f.byTitle("POST /teams/{id}/notes")
-	assert.False(t, ok)
+	p, ok = f.byTitle("POST /teams/{id}/notes")
+	require.True(t, ok)
+	assert.False(t, p.Recommended)
 }
 
 func TestDecoyProposals(t *testing.T) {
@@ -344,11 +329,11 @@ func TestDecoyProposals(t *testing.T) {
 		"/f.woff2", "/.well-known/acme-challenge/abc", "/security.txt", "/.well-known/security.txt", "/robots.txt", "/static/x", "/private-area"} {
 		assert.False(t, f.hasDecoyPath(p), p)
 	}
-	generic, ok := f.byID(shortID("decoy", "/old-page"))
+	generic, ok := f.byID("decoy /old-page")
 	require.True(t, ok)
-	assert.False(t, generic.Checked)
+	assert.False(t, generic.Recommended)
 
-	out, pol := f.build(true)
+	out, pol := f.build()
 	assert.Equal(t, []string{"shop.example.com"}, pol.Hosts)
 	require.Len(t, pol.ResponseBreadcrumbs, 1)
 	assert.Equal(t, []string{"/"}, pol.ResponseBreadcrumbs[0].Paths)
@@ -362,7 +347,7 @@ func TestDecoyProposals(t *testing.T) {
 		assert.Contains(t, content, "{{canary_token", d.ID)
 		assert.Contains(t, content, "/api/v2/internal/export", d.ID)
 	}
-	assert.Equal(t, 13, generated)
+	assert.Equal(t, 12, generated)
 	assert.NotContains(t, out, "://shop.example.com")
 	for _, bad := range []string{"coreplatform", "github.com", "persona_domain", "persona_db_host", "amazonaws"} {
 		assert.NotContains(t, out, bad)
@@ -387,11 +372,11 @@ func TestForbiddenAndLinkedProbes(t *testing.T) {
 	assert.True(t, f.hasDecoyPath("/app/.env"))
 	assert.True(t, f.hasDecoyPath("/app/.git/config"))
 
-	p, ok := f.byID(shortID("decoy", "/docs/swagger-ui"))
+	p, ok := f.byID("decoy /docs/swagger-ui")
 	require.True(t, ok)
-	assert.False(t, p.Checked)
+	assert.False(t, p.Recommended)
 	assert.Contains(t, p.Reason, "your own pages")
-	f.build(true)
+	f.build()
 }
 
 func TestEveryDecoyKindBuilds(t *testing.T) {
@@ -401,7 +386,7 @@ func TestEveryDecoyKindBuilds(t *testing.T) {
 		for k := range kindLabels {
 			base.Decoys = append(base.Decoys, decoyFor(k, "k-"+string(k), []string{"/k/" + string(k)}, site{host: host, labyrinth: "/api/v2/internal/export"}))
 		}
-		out, err := encodePolicy(base)
+		out, err := encodePolicy(base, &notes{})
 		require.NoError(t, err)
 		_, err = processor.ParsePolicyBytes(out)
 		require.NoError(t, err, string(out))
@@ -419,7 +404,6 @@ func TestCollisions(t *testing.T) {
 	probe("/admin/backup.sql")
 	probe("/swagger.json")
 	require.True(t, f.hasDecoyPath("/config.json"))
-	stale := f.pl.Plan()
 
 	f.hit("GET", "/config.json", 200, 3)
 	f.hit("GET", "/admin/9912", 200, 3) // /admin/{id} covers /admin/backup.sql
@@ -430,28 +414,23 @@ func TestCollisions(t *testing.T) {
 	for _, p := range []string{"/config.json", "/admin/backup.sql", "/swagger.json"} {
 		assert.False(t, f.hasDecoyPath(p), p)
 	}
-	_, err := stale.Build(Selection{Proposals: ids(stale.Snapshot(), false)})
-	require.ErrorIs(t, err, ErrStale)
 
 	drop, ok := f.byID("drop-dotenv-canary")
 	require.True(t, ok)
-	assert.True(t, drop.Checked)
+	assert.True(t, drop.Recommended)
 	_, ok = f.byID("drop-git-config-canary")
 	assert.False(t, ok)
 
-	out, pol := f.build(false)
-	assert.NotContains(t, out, "dotenv-canary")
-	assert.NotContains(t, out, "/api/v2/internal")
+	out, pol := f.build()
+	assert.NotContains(t, out, "id: dotenv-canary")
+	assert.Contains(t, out, "# Removed the built-in decoy dotenv-canary.")
+	for line := range strings.Lines(out) {
+		if !strings.HasPrefix(strings.TrimSpace(line), "#") {
+			assert.NotContains(t, line, "/api/v2/internal")
+		}
+	}
 	assert.Contains(t, out, "/_internal/ops/export")
 	assert.Len(t, pol.Decoys, 3)
-
-	// A collision on a starter decoy that the reviewed plan didn't show is stale too.
-	_, err = stale.Build(Selection{Proposals: []string{discoveryID}})
-	require.ErrorIs(t, err, ErrStale)
-
-	// Keeping a colliding starter decoy is the operator's choice.
-	_, err = f.pl.Plan().Build(Selection{Proposals: []string{discoveryID}})
-	require.NoError(t, err)
 }
 
 func TestSPAFallbackWarning(t *testing.T) {
@@ -464,7 +443,7 @@ func TestSPAFallbackWarning(t *testing.T) {
 	assert.Contains(t, s.Warnings[0], "200 OK")
 	drop, ok := f.byID("drop-dotenv-canary")
 	require.True(t, ok)
-	assert.False(t, drop.Checked)
+	assert.False(t, drop.Recommended)
 
 	g := newFixture(t)
 	g.hit("GET", "/", 200, 1)
@@ -485,7 +464,7 @@ func TestInjection(t *testing.T) {
 		SetCookies: []string{"sess{x}=abcdefghij; HttpOnly"}})
 	f.l.Observe(Observation{Method: "POST", Path: "/ok", Status: 200, SuspiciousPath: true})
 
-	out, pol := f.build(true)
+	out, pol := f.build()
 	for _, bad := range []string{"pwned", "<", "script>", "evil", "alias", "anchor", "binary"} {
 		assert.NotContains(t, out, bad)
 	}
@@ -495,51 +474,59 @@ func TestInjection(t *testing.T) {
 	}
 	assert.Empty(t, f.pl.Plan().Snapshot().Session.Candidates)
 
-	plan := f.pl.Plan()
-	for _, sel := range []Selection{
-		{CookieName: "a\nhosts: [x]"}, {CookieName: "a b"}, {CookieName: strings.Repeat("a", 65)},
-		{Host: "evil.com\nx: y"}, {Host: "http://x.com"}, {Host: "x.com:80"}, {Host: "*.x.com"}, {Host: "a_b"},
-		{CredentialHeader: "cookie"}, {CookieName: "a", CredentialHeader: "authorization"},
-	} {
-		_, err := plan.Build(sel)
-		var se *SelectionError
-		require.ErrorAs(t, err, &se, "%+v", sel)
+	for _, c := range []string{"a\nhosts: [x]", "a b", strings.Repeat("a", 65)} {
+		assert.False(t, validCookieName(c), c)
 	}
-	_, err := plan.Build(Selection{Proposals: []string{"nope"}})
-	require.ErrorIs(t, err, ErrStale)
+	for _, h := range []string{"evil.com\nx: y", "http://x.com", "x.com:80", "*.x.com", "a_b"} {
+		assert.False(t, validHost(h), h)
+	}
+	assert.Equal(t, "# a b: c\n", commentLines("a\rb: c"))
 }
 
 func TestAmbiguousScalarsStayStrings(t *testing.T) {
 	f := newFixture(t)
 	f.hit("GET", "/", 200, 1)
 	for _, v := range []string{"true", "null", "yes", "off", "123", "1.5", "0x1f", "1e3", "2024-01-01", "0o17", "1_000", ".inf", "-1", ".5", "._x"} {
-		sel := Selection{CookieName: v}
-		if ValidHost(v) {
-			sel.Host = v
+		plan := f.pl.Plan()
+		plan.snap.Session.CookieName = v
+		if validHost(v) {
+			plan.snap.Host.Value = v
 		}
-		out, err := f.pl.Plan().Build(sel)
+		out, err := plan.Build()
 		require.NoError(t, err, v)
 		pol, err := processor.ParsePolicyBytes(out)
 		require.NoError(t, err)
 		assert.Equal(t, v, pol.Session.CookieName)
-		if sel.Host != "" {
-			assert.Equal(t, []string{v}, pol.Hosts)
-		}
+		assert.Equal(t, []string{plan.snap.Host.Value}, pol.Hosts)
 	}
 }
 
-func TestPhantomOption(t *testing.T) {
+func TestComments(t *testing.T) {
 	f := newFixture(t)
-	f.login(1, "JSESSIONID")
-	p, ok := f.byID(phantomID)
-	require.True(t, ok)
-	assert.False(t, p.Checked)
-	assert.Contains(t, p.Warning, "30 minutes")
-	_, pol := f.build(true)
+	traffic := func() {
+		f.login(1, "JSESSIONID")
+		f.hit("POST", "/login", 200, 1)
+		f.hit("POST", "/graphql", 200, 1)
+		f.hit("GET", "/wp-login.php", 404, 1)
+		f.hit("GET", "/wp-login.php", 404, 2)
+	}
+	traffic()
+	out, pol := f.build()
+	for _, want := range []string{"# Standard Java session cookie", "# Routes your app accepted", "# GraphQL endpoint.",
+		"# Common scanner target.", "# Built-in decoy.", "#   POST /login: Looks like a sign-in"} {
+		assert.Contains(t, out, want)
+	}
+	traffic()
+	again, _ := f.build()
+	assert.Equal(t, out, again, "more of the same traffic leaves the file unchanged")
+
+	require.False(t, pol.PhantomOrigin.Enabled)
+	on := strings.NewReplacer("# phantom_origin:", "phantom_origin:", "#   enabled", "  enabled",
+		"#   auto_on_taint", "  auto_on_taint", "#   ttl_seconds", "  ttl_seconds").Replace(out)
+	pol, err := processor.ParsePolicyBytes([]byte(on))
+	require.NoError(t, err)
 	assert.True(t, pol.PhantomOrigin.Enabled)
 	assert.True(t, pol.PhantomOrigin.AutoOnTaint)
-	_, err := f.pl.Plan().Build(Selection{Proposals: []string{phantomID}, CookieName: "made_up"})
-	require.Error(t, err)
 }
 
 func TestNothingSensitiveStored(t *testing.T) {
@@ -597,8 +584,12 @@ func TestBounds(t *testing.T) {
 	s := f.pl.Plan().Snapshot()
 	assert.Equal(t, "PHPSESSID", s.Session.CookieName)
 	assert.NotEmpty(t, s.Warnings)
-	assert.LessOrEqual(t, len(ids(s, true)), 100)
-	f.build(true)
+	total := 0
+	for _, g := range s.Groups {
+		total += len(g.Proposals)
+	}
+	assert.LessOrEqual(t, total, 100)
+	f.build()
 
 	var d distinctSet
 	for i := range 1000 {
@@ -620,8 +611,7 @@ func TestConcurrentObserve(t *testing.T) {
 	}
 	wg.Go(func() {
 		for range 20 {
-			plan := f.pl.Plan()
-			_, _ = plan.Build(Selection{Proposals: ids(plan.Snapshot(), false)})
+			_, _ = f.pl.Plan().Build()
 		}
 	})
 	wg.Wait()

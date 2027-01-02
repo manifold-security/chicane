@@ -1,4 +1,4 @@
-package guidedsetup
+package policylearn
 
 import (
 	"net/netip"
@@ -148,12 +148,6 @@ func decoyFor(kind decoyKind, id string, paths []string, s site) decoyDoc {
 				}},
 			}}},
 		})
-	case kindPage:
-		return asHTML("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><title>Internal tools</title></head>\n<body>\n" +
-			"<h1>Internal tools</h1>\n" +
-			"<ul><li><a href=\"" + s.link() + "\">Export records</a></li></ul>\n" +
-			"<!-- service key: svc_{{canary_token}} -->\n" +
-			"</body></html>\n")
 	default:
 		return asJSON(obj{
 			{"service", "internal"},

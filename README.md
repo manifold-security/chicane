@@ -51,11 +51,11 @@ Install Chicane and start it in front of your app. It begins in `observe` mode, 
 
 ```bash
 go install github.com/manifold-security/chicane/cmd/chicane@main
-chicane proxy --upstream http://127.0.0.1:3000 --setup --setup-out chicane-policy.yaml --ui-no-auth
+chicane proxy --upstream http://127.0.0.1:3000 --learn chicane-policy.yaml
 ```
 
 1. Send traffic to port `8080` and use your app normally.
-2. Open `http://127.0.0.1:9090/ui/setup`. Chicane proposes a policy with your session cookie, the routes worth protecting and decoys for paths scanners probe. Approve what you want.
+2. Press Ctrl-C. `chicane-policy.yaml` now holds your session cookie, the routes worth protecting and decoys for paths scanners probe. Review it.
 3. Add a few rules for requests your own frontend never sends.
 4. Restart with that policy in `shadow` mode.
 
@@ -147,7 +147,7 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 | --- | --- |
 | `chicane demo` | Start a sample app, the proxy and the dashboard (`:9090/ui`), then attack the app. Does not need Docker |
 | `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance |
-| `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui`. `--setup` drafts a policy from your traffic |
+| `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui`. `--learn FILE` drafts a policy from your traffic |
 | `chicane check-log access.log` | Show who asked for a decoy in an NGINX, Apache or Cloudflare log, and what they did next. Runs offline |
 | `chicane honeypot` | Run as a fake company with no app behind it. Can also answer for every `*.<domain>` |
 | `chicane forward-auth` | Run as an HTTP ForwardAuth server (`127.0.0.1:8082`) for NGINX, Traefik, Caddy, and HAProxy |
@@ -273,7 +273,7 @@ No. Decoys don't run code on the visitor's machine, and never include real third
 ## Docs
 
 - [Getting started](docs/getting-started.md): from install to a protected app, including phantom mode
-- [Guided setup](docs/guided-setup.md): draft a policy from your traffic
+- [Learn a policy](docs/learn-policy.md): draft a policy from your traffic
 - [Deployment guides](docs/deployment-guides.md): proxy, ForwardAuth, Envoy, Helm, webhooks, Go library
 - [Configuration reference](docs/configuration-and-integrations.md): rules, decoys, metrics
 - [Benchmark](docs/attacker-lab-benchmark.md): results, method, limits and a lab you can run

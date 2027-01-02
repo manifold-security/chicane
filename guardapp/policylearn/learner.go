@@ -1,6 +1,6 @@
-// Package guidedsetup learns an application's shape from observed traffic and proposes a
+// Package policylearn learns an application's shape from observed traffic and proposes a
 // Chicane policy for the operator to review.
-package guidedsetup
+package policylearn
 
 import (
 	"crypto/hmac"
@@ -239,7 +239,7 @@ func (l *Learner) parseCookies(o *Observation, dst []seenCookie) []seenCookie {
 }
 
 func trackableCookie(name string) bool {
-	if !ValidCookieName(name) {
+	if !validCookieName(name) {
 		return false
 	}
 	base := cookieBase(name)
@@ -381,14 +381,14 @@ func normalizeHost(raw string) string {
 		h = host
 	}
 	h = strings.TrimSuffix(strings.ToLower(h), ".")
-	if !ValidHost(h) {
+	if !validHost(h) {
 		return ""
 	}
 	return h
 }
 
-// ValidHost reports whether h is a lowercase literal hostname or IPv4 address.
-func ValidHost(h string) bool {
+// validHost reports whether h is a lowercase literal hostname or IPv4 address.
+func validHost(h string) bool {
 	if h == "" || len(h) > 253 {
 		return false
 	}

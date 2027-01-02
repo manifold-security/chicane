@@ -1,9 +1,7 @@
-package guidedsetup
+package policylearn
 
 import (
 	"cmp"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"maps"
@@ -23,81 +21,74 @@ const (
 	minGenericHits      = 5
 	minGenericClients   = 2
 	foldSiblings        = 8
-	phantomTTLSeconds   = 1800
 
 	// Group IDs.
-	GroupDrop    = "drop"
-	GroupWrites  = "writes"
-	GroupDecoys  = "decoys"
-	GroupOptions = "options"
+	GroupDrop   = "drop"
+	GroupWrites = "writes"
+	GroupDecoys = "decoys"
 
-	phantomID   = "option-phantom"
 	discoveryID = "decoy-discovery"
 )
 
-// Snapshot is everything the setup page shows.
+// Snapshot describes what was learned from the traffic seen so far.
 type Snapshot struct {
-	WatchedSeconds int64       `json:"watched_seconds"`
-	Requests       int64       `json:"requests"`
-	Session        SessionPlan `json:"session"`
-	Host           HostPlan    `json:"host"`
-	Warnings       []string    `json:"warnings"`
-	Groups         []Group     `json:"groups"`
-	DistinctCap    int         `json:"distinct_cap"`
+	WatchedSeconds int64
+	Requests       int64
+	Session        SessionPlan
+	Host           HostPlan
+	Warnings       []string
+	Groups         []Group
 }
 
 // SessionPlan describes how the policy will tell visitors apart.
 type SessionPlan struct {
-	Candidates       []CookieCandidate `json:"candidates"`
-	CookieName       string            `json:"cookie_name"`
-	CredentialHeader string            `json:"credential_header,omitempty"`
-	Detected         bool              `json:"detected"`
-	Reason           string            `json:"reason"`
+	Candidates       []CookieCandidate
+	CookieName       string
+	CredentialHeader string
+	Detected         bool
+	Reason           string
+	note             string // Reason without counts, for the policy file
+}
+
+// OtherCookies lists candidates besides the chosen one.
+func (s SessionPlan) OtherCookies() []string {
+	var out []string
+	for _, c := range s.Candidates {
+		if !s.Detected || c.Name != s.CookieName {
+			out = append(out, c.Name)
+		}
+	}
+	return out
 }
 
 // HostPlan is the proposed policy host.
 type HostPlan struct {
-	Value  string `json:"value"`
-	Reason string `json:"reason"`
+	Value  string
+	Reason string
 }
 
-// Group is a titled list of proposals.
+// Group is a list of proposals of one kind.
 type Group struct {
-	ID        string     `json:"id"`
-	Title     string     `json:"title"`
-	Help      string     `json:"help"`
-	Proposals []Proposal `json:"proposals"`
+	ID        string
+	Proposals []Proposal
 }
 
-// Proposal is one change the operator can accept or reject.
+// Proposal is one possible change to the starter policy. Only recommended proposals are
+// written. The others are reported so the operator can add them by hand.
 type Proposal struct {
-	ID       string   `json:"id"`
-	Title    string   `json:"title"`
-	Paths    []string `json:"paths,omitempty"`
-	Reason   string   `json:"reason"`
-	Checked  bool     `json:"checked"`
-	Requests int64    `json:"requests,omitempty"`
-	Clients  int      `json:"clients,omitempty"`
-	Warning  string   `json:"warning,omitempty"`
+	ID          string
+	Title       string
+	Paths       []string
+	Reason      string
+	Recommended bool
+	Requests    int64
+	Clients     int
 
 	apply func(b *build)
 }
 
-// Selection is the operator's choice. Empty strings keep the proposed value.
-type Selection struct {
-	Proposals        []string `json:"proposals"`
-	CookieName       string   `json:"cookie_name,omitempty"`
-	CredentialHeader string   `json:"credential_header,omitempty"`
-	Host             string   `json:"host,omitempty"`
-}
-
-// ErrStale means a selected proposal no longer exists.
-var ErrStale = errors.New("some proposals changed while you were reviewing; check the list and try again")
-
-// SelectionError reports an invalid choice by the operator.
-type SelectionError struct{ Msg string }
-
-func (e *SelectionError) Error() string { return e.Msg }
+// ErrEmpty means the app serves every decoy path and no write route was learned.
+var ErrEmpty = errors.New("nothing to put in the policy: your app serves every built-in decoy path and no write route was learned")
 
 // Planner turns learned traffic into proposals on top of the starter policy.
 type Planner struct {
@@ -187,6 +178,9 @@ func (l *Learner) view() *view {
 			v.templates[n] = append(v.templates[n], p)
 		}
 	}
+	for _, ts := range v.templates {
+		slices.Sort(ts)
+	}
 	for _, p := range l.probes {
 		c := *p
 		c.clients = p.clients.clone()
@@ -258,21 +252,14 @@ type build struct {
 	generated []decoyDoc
 	discover  string
 	entry     string
+	notes     notes
 }
 
-// Plan is a fixed set of proposals. Building from the same Plan the operator reviewed
-// keeps new traffic from changing what gets written.
+// Plan is a fixed set of proposals.
 type Plan struct {
-	pl        *Planner
-	snap      Snapshot
-	v         *view
-	proposals map[string]*Proposal
-	order     []string
-}
-
-func shortID(prefix, key string) string {
-	sum := sha256.Sum256([]byte(key))
-	return prefix + "-" + hex.EncodeToString(sum[:6])
+	pl   *Planner
+	snap Snapshot
+	v    *view
 }
 
 // Snapshot returns the proposals in this plan.
@@ -281,64 +268,35 @@ func (p *Plan) Snapshot() Snapshot { return p.snap }
 // Plan computes proposals from the traffic seen so far.
 func (pl *Planner) Plan() *Plan {
 	v := pl.l.view()
-	p := &Plan{pl: pl, v: v, proposals: map[string]*Proposal{}}
+	p := &Plan{pl: pl, v: v}
 	p.snap = Snapshot{
 		WatchedSeconds: v.watchedSeconds,
 		Requests:       v.requests,
 		Session:        pl.sessionPlan(v),
 		Host:           pl.hostPlan(v),
-		Warnings:       []string{},
-		Groups:         []Group{},
-		DistinctCap:    maxDistinct,
 	}
 	if v.requests == 0 {
 		return p
 	}
 	if v.spa {
-		p.snap.Warnings = append(p.snap.Warnings, "Your app answers 200 OK for paths that should not exist, as many single-page apps do. Chicane cannot tell probes apart from real pages, so it proposes few or no decoys.")
+		p.snap.Warnings = append(p.snap.Warnings, "Your app answers 200 OK for paths that should not exist, as many single-page apps do. Chicane cannot tell probes apart from real pages, so it adds few or no decoys.")
 	}
 	if v.overflow {
 		p.snap.Warnings = append(p.snap.Warnings, "Chicane reached its limit for tracked routes or cookies. Some newer ones were left out.")
 	}
 
 	drops, home := pl.dropProposals(v)
-	writes, skipped := pl.writeProposals(v)
-	if skipped > 0 {
-		p.snap.Warnings = append(p.snap.Warnings, fmt.Sprintf("Left out %s that received a request body over 64 KiB. Chicane rejects bodies that large on protected routes.", count(int64(skipped), "write route", "write routes")))
+	writes, more := pl.writeProposals(v)
+	if more > 0 {
+		p.snap.Warnings = append(p.snap.Warnings, fmt.Sprintf("Left out %s beyond the limit of %d.", count(int64(more), "quieter write route", "quieter write routes"), maxWriteProposals))
 	}
-	decoys := pl.decoyProposals(v, home)
-
-	var opts []Proposal
-	if p.snap.Session.Detected {
-		opts = append(opts, Proposal{
-			ID:      phantomID,
-			Title:   "Send flagged visitors to a fully fake site",
-			Reason:  "After a visitor opens a decoy, none of their requests reach your app.",
-			Warning: "If a real user is flagged by mistake, they see only the fake site for 30 minutes.",
-			apply: func(b *build) {
-				name := b.site.host
-				if len(name) > 80 {
-					name = ""
-				}
-				b.doc.Phantom = &phantomDoc{Enabled: true, AutoOnTaint: true, SiteName: name, TTLSeconds: phantomTTLSeconds}
-			},
-		})
-	}
-
 	for _, g := range []Group{
-		{ID: GroupDrop, Title: "Built-in decoys in the way", Help: "These built-in decoys sit on paths your app uses.", Proposals: drops},
-		{ID: GroupWrites, Title: "Protect changes to your data", Help: "Flagged visitors who send these requests get a fake confirmation. Everyone else reaches your app as usual.", Proposals: writes},
-		{ID: GroupDecoys, Title: "Add decoys", Help: "Fake files and pages that only attackers open. Each one holds a fake password and points to an endless fake API.", Proposals: decoys},
-		{ID: GroupOptions, Title: "Stronger protection", Help: "Optional and off by default.", Proposals: opts},
+		{ID: GroupDrop, Proposals: drops},
+		{ID: GroupWrites, Proposals: writes},
+		{ID: GroupDecoys, Proposals: pl.decoyProposals(v, home)},
 	} {
-		if len(g.Proposals) == 0 {
-			continue
-		}
-		p.snap.Groups = append(p.snap.Groups, g)
-		for i := range g.Proposals {
-			pr := &g.Proposals[i]
-			p.proposals[pr.ID] = pr
-			p.order = append(p.order, pr.ID)
+		if len(g.Proposals) > 0 {
+			p.snap.Groups = append(p.snap.Groups, g)
 		}
 	}
 	return p
@@ -352,22 +310,27 @@ func (pl *Planner) sessionPlan(v *view) SessionPlan {
 	}
 	if v.totalWrites > 0 && (v.authWrites+v.keyWrites)*2 > v.totalWrites {
 		s.CredentialHeader = header
-		s.Reason = fmt.Sprintf("%d of %s carried an API credential in the %s header and no session cookie. Chicane follows that credential only for rules you add with quarantine: credential.", hits, count(v.totalWrites, "write", "writes"), http.CanonicalHeaderKey(header))
+		const follow = " Chicane follows that credential only for rules you add with quarantine: credential."
+		name := http.CanonicalHeaderKey(header)
+		s.Reason = fmt.Sprintf("%d of %s carried an API credential in the %s header and no session cookie.", hits, count(v.totalWrites, "write", "writes"), name) + follow
+		s.note = "Most writes carried an API credential in the " + name + " header and no session cookie." + follow
 		return s
 	}
 	if len(v.cookies) > 0 && v.cookies[0].Likely {
 		s.CookieName = v.cookies[0].Name
 		s.Detected = true
 		s.Reason = v.cookies[0].Reason
+		s.note = v.cookies[0].note
 		return s
 	}
-	s.Reason = "No session cookie found yet. Without one, Chicane tells visitors apart by IP address and browser."
+	s.Reason = "No session cookie found, so this is the default name. Until you set the right one, Chicane tells visitors apart by IP address and browser."
+	s.note = s.Reason
 	return s
 }
 
 func (pl *Planner) hostPlan(v *view) HostPlan {
 	if v.host == "" {
-		return HostPlan{Value: pl.base.Hosts[0], Reason: "No valid host seen yet."}
+		return HostPlan{Value: pl.base.Hosts[0], Reason: "No valid host seen."}
 	}
 	return HostPlan{Value: v.host, Reason: fmt.Sprintf("Used by %d of %s.", v.hostHits, count(v.successes, "successful request", "successful requests"))}
 }
@@ -399,16 +362,17 @@ func (pl *Planner) dropProposals(v *view) ([]Proposal, []string) {
 		}
 		st := v.served[hit]
 		pr := Proposal{
-			ID:       "drop-" + d.ID,
-			Title:    "Remove " + d.ID,
-			Paths:    paths,
-			Reason:   "Your app answers on " + hit + ", so this decoy would hide a real page.",
-			Checked:  true,
-			Requests: st.requests,
+			ID:          "drop-" + d.ID,
+			Title:       "Removed " + d.ID,
+			Paths:       paths,
+			Reason:      "Your app answers on " + hit + ", so this decoy would hide a real page.",
+			Recommended: true,
+			Requests:    st.requests,
 		}
 		if v.spa && st.htmlOnly {
-			pr.Checked = false
-			pr.Reason = "Your app answers 200 on " + hit + ", which may only be its fallback page."
+			pr.Recommended = false
+			pr.Title = "Kept " + d.ID
+			pr.Reason = "Your app answers 200 on " + hit + ", which may only be its fallback page. Remove this decoy if the page is real."
 		}
 		id := d.ID
 		if d.Type == "paginated_labyrinth" {
@@ -422,17 +386,21 @@ func (pl *Planner) dropProposals(v *view) ([]Proposal, []string) {
 			}
 			if home != nil {
 				moved := home
-				pr.Title = "Move " + d.ID
-				pr.Reason = "Your app answers on " + hit + ". The decoy moves to " + moved[0] + "."
-				if !pr.Checked {
-					pr.Reason = "Your app answers 200 on " + hit + ", maybe only its fallback page. This moves the decoy to " + moved[0] + "."
+				if pr.Recommended {
+					pr.Title = "Moved " + d.ID
+					pr.Reason = "Your app answers on " + hit + ", so the decoy moved to " + moved[0] + "."
 				}
-				pr.apply = func(b *build) { b.moved = moved }
+				reason := pr.Reason
+				pr.apply = func(b *build) { b.moved = moved; b.notes.decoys[id] = reason }
 				out = append(out, pr)
 				continue
 			}
 		}
-		pr.apply = func(b *build) { b.dropped[id] = true }
+		reason := pr.Reason
+		pr.apply = func(b *build) {
+			b.dropped[id] = true
+			b.notes.removed = append(b.notes.removed, "Removed the built-in decoy "+id+". "+reason)
+		}
 		out = append(out, pr)
 	}
 	return out, home
@@ -540,17 +508,17 @@ func (pl *Planner) writeProposals(v *view) ([]Proposal, int) {
 			risky = append(risky, w)
 		}
 	}
+	slices.SortFunc(risky, func(a, b writeStat) int { return cmp.Compare(a.path, b.path) })
 	var good, careful []Proposal
-	skipped := 0
+	more := 0
 	for _, w := range ws {
-		if w.oversized {
-			skipped++
-			continue
-		}
 		if !safePath(w.path, true) {
 			continue
 		}
 		why := caution(w)
+		if w.oversized {
+			why = "Received a body over 64 KiB, which Chicane rejects on protected routes."
+		}
 		if why == "" && strings.Contains(w.path, idPlaceholder) {
 			for _, r := range risky {
 				if r.method == w.method && r.path != w.path && matchesTemplate(w.path, r.path) {
@@ -559,35 +527,42 @@ func (pl *Planner) writeProposals(v *view) ([]Proposal, int) {
 				}
 			}
 		}
-		doc := writeDoc{Method: w.method, Path: w.path, Action: actionName(w.method, w.path), GraphQLMutationsOnly: w.graphql}
+		title := w.method + " " + w.path
 		pr := Proposal{
-			ID:       shortID("write", w.method+" "+w.path),
-			Title:    w.method + " " + w.path,
-			Reason:   "Your app accepted this change.",
-			Checked:  why == "",
-			Requests: w.requests,
-			Clients:  w.clients.len(),
-			apply:    func(b *build) { b.doc.Routing.ProtectedWrites = append(b.doc.Routing.ProtectedWrites, doc) },
-		}
-		if w.graphql {
-			pr.Reason = "GraphQL endpoint. Only mutations are protected, and queries pass through."
+			ID:          "write " + title,
+			Title:       title,
+			Reason:      "Your app accepted this change.",
+			Recommended: why == "",
+			Requests:    w.requests,
+			Clients:     w.clients.len(),
 		}
 		if why != "" {
-			pr.Reason = "Left off: " + why
+			pr.Reason = why
 			if len(careful) < maxCautionProposals {
 				careful = append(careful, pr)
 			}
 			continue
 		}
-		if len(good) < maxWriteProposals {
-			good = append(good, pr)
+		if len(good) == maxWriteProposals {
+			more++
+			continue
 		}
+		doc := writeDoc{Method: w.method, Path: w.path, Action: actionName(w.method, w.path), GraphQLMutationsOnly: w.graphql}
+		if w.graphql {
+			pr.Reason = "GraphQL endpoint. Only mutations are protected, and queries pass through."
+		}
+		reason := pr.Reason
+		pr.apply = func(b *build) {
+			b.doc.Routing.ProtectedWrites = append(b.doc.Routing.ProtectedWrites, doc)
+			b.notes.writes[title] = reason
+		}
+		good = append(good, pr)
 	}
 	// Keep the busiest routes, then list them in a stable order.
 	byTitle := func(a, b Proposal) int { return cmp.Compare(a.Title, b.Title) }
 	slices.SortFunc(good, byTitle)
 	slices.SortFunc(careful, byTitle)
-	return append(good, careful...), skipped
+	return append(good, careful...), more
 }
 
 func probeReason(requests, forbidden int64, known bool) string {
@@ -601,7 +576,7 @@ func probeReason(requests, forbidden int64, known bool) string {
 	if known {
 		return "Common scanner target. Your app answered " + answer + "."
 	}
-	return "Left off: unknown path that several clients asked for. Your app answered " + answer + "."
+	return "Unknown path that several clients asked for. Your app answered " + answer + "."
 }
 
 func (pl *Planner) decoyProposals(v *view, home []string) []Proposal {
@@ -625,14 +600,17 @@ func (pl *Planner) decoyProposals(v *view, home []string) []Proposal {
 				continue
 			}
 			taken[target] = true
+			reason := "A Link header on responses from " + entry + " leads scanners to " + target + " and then to the endless fake API. The page itself stays unchanged."
 			out = append(out, Proposal{
-				ID:      discoveryID,
-				Title:   "Hidden link to a fake API",
-				Paths:   []string{target},
-				Reason:  "Adds a Link header to responses on " + entry + " that leads scanners to a decoy and then to the endless fake API. The page itself stays unchanged.",
-				Checked: true,
+				ID:          discoveryID,
+				Title:       "Hidden link to a fake API",
+				Paths:       []string{target},
+				Reason:      reason,
+				Recommended: true,
 				apply: func(b *build) {
 					b.discover, b.entry = target, entry
+					b.notes.link = reason
+					b.notes.decoys[discoveryID] = "Target of the hidden link on " + entry + "."
 				},
 			})
 			break
@@ -680,27 +658,22 @@ func (pl *Planner) decoyProposals(v *view, home []string) []Proposal {
 		if len(loose) >= maxGenericDecoys {
 			continue
 		}
-		kind, reason := pr.kind, ""
-		if kind != "" {
+		reason := probeReason(pr.requests, pr.forbidden, false)
+		if pr.kind != "" {
 			if pr.requests < minScannerHits {
 				continue
 			}
-			why := "real visitors sometimes open this path. "
+			why := "Real visitors sometimes open this path. "
 			if linked {
-				why = "visitors reached this path from your own pages. "
+				why = "Visitors reached this path from your own pages. "
 			}
-			reason = "Left off: " + why + strings.TrimPrefix(probeReason(pr.requests, pr.forbidden, true), "Common scanner target. ")
-		} else {
-			if pr.requests < minGenericHits || pr.clients.len() < minGenericClients || linked {
-				continue
-			}
-			kind, reason = genericKind(low), probeReason(pr.requests, pr.forbidden, false)
+			reason = why + strings.TrimPrefix(probeReason(pr.requests, pr.forbidden, true), "Common scanner target. ")
+		} else if pr.requests < minGenericHits || pr.clients.len() < minGenericClients || linked {
+			continue
 		}
-		id, paths := shortID("decoy", pr.path), []string{pr.path}
 		loose = append(loose, Proposal{
-			ID: id, Title: kindLabels[kind], Paths: paths, Reason: reason,
+			ID: "decoy " + pr.path, Title: "Possible decoy", Paths: []string{pr.path}, Reason: reason,
 			Requests: pr.requests, Clients: pr.clients.len(),
-			apply: func(b *build) { b.generated = append(b.generated, decoyFor(kind, id, paths, b.site)) },
 		})
 	}
 	slices.Sort(kinds)
@@ -708,11 +681,15 @@ func (pl *Planner) decoyProposals(v *view, home []string) []Proposal {
 		c := clusters[k]
 		slices.Sort(c.paths)
 		id := "decoy-" + string(k)
+		reason := probeReason(c.requests, c.forbidden, true)
 		out = append(out, Proposal{
-			ID: id, Title: kindLabels[k], Paths: c.paths, Checked: true,
-			Reason:   probeReason(c.requests, c.forbidden, true),
+			ID: id, Title: kindLabels[k], Paths: c.paths, Recommended: true,
+			Reason:   reason,
 			Requests: c.requests, Clients: c.clients.len(),
-			apply: func(b *build) { b.generated = append(b.generated, decoyFor(k, id, c.paths, b.site)) },
+			apply: func(b *build) {
+				b.generated = append(b.generated, decoyFor(k, id, c.paths, b.site))
+				b.notes.decoys[id] = reason
+			},
 		})
 	}
 	return append(out, loose...)
@@ -774,65 +751,49 @@ func (pl *Planner) entryPage(v *view, taken map[string]bool) string {
 	return best
 }
 
-// Build renders and validates the policy for a selection. It returns ErrStale when a
-// chosen decoy now overlaps a route the app has served since the plan was made.
-func (p *Plan) Build(sel Selection) ([]byte, error) {
+// Build renders and validates the policy with every recommended proposal.
+func (p *Plan) Build() ([]byte, error) {
 	pl := p.pl
-	chosen := make(map[string]bool, len(sel.Proposals))
-	for _, id := range sel.Proposals {
-		if p.proposals[id] == nil {
-			return nil, ErrStale
-		}
-		chosen[id] = true
-	}
-
-	b := &build{doc: *pl.base, dropped: map[string]bool{}}
+	b := &build{doc: *pl.base, dropped: map[string]bool{}, notes: notes{writes: map[string]string{}, decoys: map[string]string{}}}
 	b.doc.Decoys = nil
 	b.doc.Routing.ProtectedWrites = nil
 	b.doc.Breadcrumbs = nil
 
 	host := p.snap.Host.Value
-	if sel.Host != "" {
-		host = strings.ToLower(strings.TrimSpace(sel.Host))
-		if !ValidHost(host) {
-			return nil, &SelectionError{"Enter a host name such as app.example.com, without http:// or a port."}
-		}
-	}
 	b.doc.Hosts = []string{host}
 	b.doc.Name = policyName(host)
 	b.doc.Description = "Policy learned from observed traffic for " + host + "."
+	b.notes.host = "The host seen most often on successful requests."
+	if p.v.host == "" {
+		b.notes.host = "No valid host seen. Put your public hostname here."
+	}
 
 	sess := p.snap.Session
-	switch {
-	case sel.CredentialHeader != "" && sel.CookieName != "":
-		return nil, &SelectionError{"Choose a cookie or a header, not both."}
-	case sel.CredentialHeader != "":
-		if sel.CredentialHeader != "authorization" && sel.CredentialHeader != "x-api-key" {
-			return nil, &SelectionError{"The credential header must be authorization or x-api-key."}
-		}
-		b.doc.Session.CredentialHeader = sel.CredentialHeader
-	case sel.CookieName != "":
-		if !ValidCookieName(sel.CookieName) {
-			return nil, &SelectionError{"Cookie names may use up to 64 letters, digits, dots, dashes and underscores."}
-		}
-		b.doc.Session.CookieName = sel.CookieName
-	default:
-		b.doc.Session.CookieName = sess.CookieName
-		b.doc.Session.CredentialHeader = sess.CredentialHeader
+	b.doc.Session.CookieName = sess.CookieName
+	b.doc.Session.CredentialHeader = sess.CredentialHeader
+	b.notes.session = sess.note
+	if other := sess.OtherCookies(); len(other) > 0 {
+		b.notes.session += "\nOther cookies seen: " + strings.Join(other, ", ") + "."
 	}
-	if chosen[phantomID] {
-		detected := slices.ContainsFunc(sess.Candidates, func(c CookieCandidate) bool { return c.Name == b.doc.Session.CookieName })
-		if b.doc.Session.CredentialHeader != "" || !detected {
-			return nil, &SelectionError{"The fully fake site needs one of the detected session cookies."}
-		}
-	}
+	b.notes.phantom = sess.Detected
+	b.notes.warnings = p.snap.Warnings
 
-	// Drops run first so generated content points at the final labyrinth.
-	for _, id := range p.order {
-		if chosen[id] && strings.HasPrefix(id, "drop-") {
-			p.proposals[id].apply(b)
+	apply := func(drops bool) {
+		for _, g := range p.snap.Groups {
+			if (g.ID == GroupDrop) != drops {
+				continue
+			}
+			for _, pr := range g.Proposals {
+				if pr.Recommended {
+					pr.apply(b)
+				} else {
+					b.notes.skipped = append(b.notes.skipped, pr.Label()+": "+pr.Reason)
+				}
+			}
 		}
 	}
+	// Drops run first so generated content points at the final labyrinth.
+	apply(true)
 	b.site.host = host
 	var kept []decoyDoc
 	for _, d := range pl.base.Decoys {
@@ -860,11 +821,7 @@ func (p *Plan) Build(sel Selection) ([]byte, error) {
 			break
 		}
 	}
-	for _, id := range p.order {
-		if chosen[id] && !strings.HasPrefix(id, "drop-") {
-			p.proposals[id].apply(b)
-		}
-	}
+	apply(false)
 
 	slices.SortFunc(b.doc.Routing.ProtectedWrites, func(x, y writeDoc) int {
 		return cmp.Or(cmp.Compare(x.Path, y.Path), cmp.Compare(x.Method, y.Method))
@@ -880,10 +837,10 @@ func (p *Plan) Build(sel Selection) ([]byte, error) {
 	}
 	b.doc.Decoys = slices.Concat(kept, b.generated)
 	if len(b.doc.Decoys) == 0 && len(b.doc.Routing.ProtectedWrites) == 0 {
-		return nil, &SelectionError{"Select at least one route or decoy."}
+		return nil, ErrEmpty
 	}
 
-	out, err := encodePolicy(&b.doc)
+	out, err := encodePolicy(&b.doc, &b.notes)
 	if err != nil {
 		return nil, fmt.Errorf("encode policy: %w", err)
 	}
@@ -891,28 +848,18 @@ func (p *Plan) Build(sel Selection) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("generated policy is invalid: %w", err)
 	}
-	now := pl.l.view()
-	// Keeping a starter decoy on a served route must be the operator's informed choice.
-	for _, d := range kept {
-		if p.proposals["drop-"+d.ID] == nil && now.anyCollision(d.allPaths()) != "" {
-			return nil, ErrStale
-		}
-	}
-	if err := checkOverlap(now, pol, b); err != nil {
+	if err := checkOverlap(p.v, pol, b); err != nil {
 		return nil, err
 	}
-	for _, w := range b.doc.Routing.ProtectedWrites {
-		was := p.proposals[shortID("write", w.Method+" "+w.Path)]
-		for _, seen := range now.writes {
-			if seen.method != w.Method || !matchesTemplate(w.Path, seen.path) {
-				continue
-			}
-			if seen.oversized || was != nil && was.Checked && caution(seen) != "" {
-				return nil, ErrStale
-			}
-		}
-	}
 	return out, nil
+}
+
+// Label names the proposal in one line.
+func (pr Proposal) Label() string {
+	if len(pr.Paths) == 0 || strings.HasPrefix(pr.ID, "drop-") {
+		return pr.Title
+	}
+	return pr.Title + " at " + strings.Join(pr.Paths, ", ")
 }
 
 func dedupeActions(ws []writeDoc) {
@@ -933,6 +880,8 @@ func policyName(host string) string {
 	}
 	return name + "-policy"
 }
+
+var errOverlap = errors.New("a generated decoy overlaps a route your app serves")
 
 // checkOverlap confirms that no generated decoy sits on a served route.
 func checkOverlap(v *view, pol *processor.PolicySubset, b *build) error {
@@ -968,7 +917,7 @@ func checkOverlap(v *view, pol *processor.PolicySubset, b *build) error {
 		return err
 	}
 	if !rep.ZeroOverlap {
-		return ErrStale
+		return errOverlap
 	}
 	for _, d := range sub.Decoys {
 		paths := d.Paths
@@ -976,7 +925,7 @@ func checkOverlap(v *view, pol *processor.PolicySubset, b *build) error {
 			paths = append(slices.Clone(paths), d.Labyrinth.HopPaths...)
 		}
 		if v.anyCollision(paths) != "" {
-			return ErrStale
+			return errOverlap
 		}
 	}
 	return nil

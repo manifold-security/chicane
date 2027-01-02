@@ -1,4 +1,4 @@
-package guidedsetup
+package policylearn
 
 import (
 	"path"

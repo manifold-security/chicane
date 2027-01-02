@@ -1,4 +1,4 @@
-package guidedsetup
+package policylearn
 
 import (
 	"cmp"
@@ -12,8 +12,8 @@ const (
 	minCookieScore   = 50
 )
 
-// ValidCookieName reports whether name may be used as session.cookie_name.
-func ValidCookieName(name string) bool {
+// validCookieName reports whether name may be used as session.cookie_name.
+func validCookieName(name string) bool {
 	if name == "" || len(name) > maxCookieNameLen {
 		return false
 	}
@@ -285,18 +285,23 @@ func (c *cookieStat) plausible() bool {
 	return c.httpOnly && c.set > 0 && c.values.len() >= 2
 }
 
-// CookieCandidate is one possible session cookie shown to the operator.
+// CookieCandidate is one possible session cookie.
 type CookieCandidate struct {
-	Name     string `json:"name"`
-	Reason   string `json:"reason"`
-	Requests int64  `json:"requests"`
-	Clients  int    `json:"clients"`
-	Values   int    `json:"values"`
-	HTTPOnly bool   `json:"http_only"`
-	Likely   bool   `json:"likely"`
+	Name     string
+	Reason   string
+	Requests int64
+	Clients  int
+	Values   int
+	HTTPOnly bool
+	Likely   bool
+	note     string
 }
 
 func (c *cookieStat) reason() string {
+	return fmt.Sprintf("%s, %s across %s.", c.note(), countDistinct(c.values.len(), "value", "values"), countDistinct(c.clients.len(), "client", "clients"))
+}
+
+func (c *cookieStat) note() string {
 	var parts []string
 	if fw, known := knownFramework(c.base); known {
 		if fw != "" {
@@ -315,8 +320,7 @@ func (c *cookieStat) reason() string {
 	if c.set > 0 {
 		parts = append(parts, "set by your app")
 	}
-	parts = append(parts, fmt.Sprintf("%s across %s", countDistinct(c.values.len(), "value", "values"), countDistinct(c.clients.len(), "client", "clients")))
-	return strings.Join(parts, ", ") + "."
+	return strings.Join(parts, ", ")
 }
 
 func rankCookies(stats map[string]*cookieStat) []CookieCandidate {
@@ -338,6 +342,7 @@ func rankCookies(stats map[string]*cookieStat) []CookieCandidate {
 		out = append(out, CookieCandidate{
 			Name:     c.name,
 			Reason:   c.reason(),
+			note:     c.note() + ".",
 			Requests: c.sent + c.set,
 			Clients:  c.clients.len(),
 			Values:   c.values.len(),
