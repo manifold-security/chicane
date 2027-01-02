@@ -22,12 +22,20 @@ func TestEmbeddedPoliciesAndHoneypotPersonasValidate(t *testing.T) {
 	starterPol, err := processor.ParsePolicyBytes([]byte(embeddedStarterProxyPolicyYAML))
 	require.NoError(t, err)
 	assert.Equal(t, "chicane-starter-proxy", starterPol.Name)
+	assert.NotContains(t, embeddedDemoPolicyYAML, "@github.com/")
+	assert.NotContains(t, embeddedStarterProxyPolicyYAML, "@github.com/")
 
 	for _, persona := range []string{"saas", "fintech", "cloud", "healthcare", "ci-cd"} {
 		hp, hpErr := buildHoneypotPolicy("trap.example.test", "", persona, []string{"portal.example.test"}, true)
 		require.NoError(t, hpErr, "persona %s", persona)
 		assert.True(t, hp.DecoyVHost.Enabled)
 		assert.Equal(t, "trap.example.test", hp.DecoyVHost.WildcardSuffix)
+		for _, d := range hp.Decoys {
+			assert.NotContains(t, d.Body, "@github.com/", "persona %s decoy %s", persona, d.ID)
+			if d.ID == "git-config-canary" {
+				assert.Contains(t, d.Body, "@git.trap.example.test/", "persona %s", persona)
+			}
+		}
 	}
 	_, badErr := buildHoneypotPolicy("trap.example.test", "", "unknown-persona", nil, true)
 	require.Error(t, badErr)

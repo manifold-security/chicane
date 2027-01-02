@@ -19,7 +19,7 @@ decoys:
       ConnectionStrings:
         DefaultConnection: "Host={{persona_db_host}};Port=5432;Database=portal_prod;Username=svc_portal_ro;Password=asp_pg_{{canary_token}}"
       AzureKeyVault:
-        VaultUri: "https://kv-portal-{{persona_shard}}.vault.azure.net/"
+        VaultUri: "https://kv-portal-{{persona_shard}}.vault.{{persona_domain}}/"
         ClientId: "91327cda-4f10-4b88-a312-0c8e7d6a5b11"
         ClientSecret: "asp_kv_{{canary_token}}"
       BackupStorage:

@@ -27,7 +27,7 @@ A new pack for a framework or industry you know is a good first pull request. It
 
 1. Only claim paths that real browsers, crawlers and production API clients never request, such as editor backups (`.bak`, `.old`), leaked `.env` variants and internal export endpoints.
 2. Put a per-session token in every fake credential, so that Chicane can link replays across sessions and IPs. Use `{{canary_token}}`, `{{canary_token_lower}}` or `{{canary_token_b62}}`, or a checksum-valid provider format (`{{canary_ghp}}`, `{{canary_npm}}`, `{{canary_stripe}}`, `{{canary_gitlab}}`, `{{canary_google}}`, `{{canary_slack}}`, `{{canary_sendgrid}}`).
-3. Use `{{persona_domain}}`, `{{persona_db_host}}` and `{{persona_now_rfc3339}}`. Fixed hosts and old dates give a decoy away. `{{persona_domain}}` comes from the first public hostname under `hosts` in the policy that imports the pack. If there is none, Chicane uses `corp.internal`, which is under a reserved TLD, so test with a real hostname.
+3. Use `{{persona_domain}}`, `{{persona_db_host}}` and `{{persona_now_rfc3339}}`. Fixed hosts and old dates give a decoy away. `{{persona_domain}}` comes from the first public hostname under `hosts` in the policy that imports the pack. If there is none, Chicane uses `corp.internal`, which is under a reserved TLD, so test with a real hostname. Avoid made-up names on shared hosts such as GitHub or `vault.azure.net`, where someone else may own them.
 4. Set `read_only: true` on file and config decoys, so `POST` and `PUT` get a realistic `405 Method Not Allowed`.
 5. Check `policies/packs/*.yaml` before you add a path. If your pack can't be combined with another, say so in the comment at the top, as `wordpress_traps.yaml` does for `non_php_stack.yaml`.
 

@@ -74,7 +74,7 @@ decoys:
       	filemode = true
       	bare = false
       [remote "origin"]
-      	url = https://ci-bot:srv_git_{{canary_token}}@github.com/platform-ops/app-platform.git
+      	url = https://ci-bot:srv_git_{{canary_token}}@git.{{persona_domain}}/platform-ops/app-platform.git
       	fetch = +refs/heads/*:refs/remotes/origin/*
 
   - id: openapi-internal-spec

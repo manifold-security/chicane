@@ -212,7 +212,7 @@ decoys:
       	filemode = true
       	bare = false
       [remote "origin"]
-      	url = https://ci-bot:srv_git_{{canary_token_lower}}@github.com/platform-ops/app-platform.git
+      	url = https://ci-bot:srv_git_{{canary_token_lower}}@git.{{persona_domain}}/platform-ops/app-platform.git
       	fetch = +refs/heads/*:refs/remotes/origin/*
 
   - id: actuator-foreign-stack-404
