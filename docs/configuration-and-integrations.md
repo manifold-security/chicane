@@ -64,7 +64,7 @@ Replicas share the publisher accounts seen within `window_seconds` through `eg2:
 | Variable | Required when | Description |
 | --- | --- | --- |
 | `EXTPROC_HASH_SALT` | Every mode but `observe` | Minimum 32-char HMAC-SHA256 salt for session, IP, JA4, canary, and watermark tags |
-| `EXTPROC_ADMIN_TOKEN` | `/_extproc/canaries`, `/_extproc/intel`, or `POST /_extproc/decisions` | Bearer token required to read canary inventory, export confirmed attacker intel, or publish `/32`/`/128` IP decisions |
+| `EXTPROC_ADMIN_TOKEN` | `/_extproc/canaries`, `/_extproc/intel`, `POST /_extproc/decisions`, or the dashboard's buttons | Bearer token required to read canary inventory, export confirmed attacker intel, publish `/32`/`/128` IP decisions, or [stop trapping and allow a visitor](deployment-guides.md#stop-trapping-or-allow-a-visitor) |
 | `EXTPROC_KYA_KEYS` | KYA enabled | JSON map `{"kid":"secret"}` for primary policy KYA signatures |
 | `EXTPROC_KYA_POLICY_KEYS` | Multi-policy KYA | JSON map `{"policy-name":{"kid":"secret"}}` |
 | `EXTPROC_MONITOR_TOKENS` | Optional synthetic monitors | JSON map `{"id":">=32-char-secret"}`. Matches `X-Chicane-Monitor-Token` on `GET`/`HEAD` paths listed in `session.monitor_paths`, and Chicane strips the header. In `chicane serve` this also needs `EXTPROC_MONITOR_GATEWAY_STRIP=true` |

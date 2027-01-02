@@ -223,9 +223,10 @@ func (s *Server) CanaryInventorySnapshot(ctx context.Context) CanaryInventoryRep
 }
 
 func (s *Server) canaryInventorySnapshot(ctx context.Context, useCachedPing bool) CanaryInventoryReport {
+	mode := s.currentMode()
 	rep := CanaryInventoryReport{
 		Policy:        s.pol.Name,
-		Mode:          s.mode,
+		Mode:          mode,
 		TotalCanaries: len(s.pol.Decoys),
 		Canaries:      make([]CanaryInventoryItem, 0, len(s.pol.Decoys)),
 	}
@@ -245,7 +246,7 @@ func (s *Server) canaryInventorySnapshot(ctx context.Context, useCachedPing bool
 	for _, d := range s.pol.Decoys {
 		id := cmp.Or(d.ID, d.Type)
 		var reasons []string
-		if modeReason := decoyInactiveReason(s.mode, d.Type, s.pol.DecoyVHost.Enabled); modeReason != "" {
+		if modeReason := decoyInactiveReason(mode, d.Type, s.pol.DecoyVHost.Enabled); modeReason != "" {
 			reasons = append(reasons, modeReason)
 		}
 		if redisDisconnected {

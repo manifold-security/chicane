@@ -573,6 +573,7 @@ func newAdminAndHealthServersWithOptions(
 			"mirror_dropped": mirrorDropped,
 		})
 	})
+	registerOverrides(mux, router, authorizeAdmin)
 	mux.HandleFunc("GET /_extproc/shields", func(w http.ResponseWriter, r *http.Request) {
 		if !authorizeAdmin(w, r, "route_shields_disabled", "/_extproc/shields") {
 			return

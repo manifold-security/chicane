@@ -223,6 +223,7 @@ func (s *Server) EvaluateHTTPHeadersWithOptions(
 	rc.DeferStaticCredit = opts.ExpectUpstreamResponse && rc.IsStatic &&
 		(strings.HasSuffix(strings.ToLower(rc.Path), ".map") || rc.SyntheticAuthHeaderOverflow)
 	rc.SessionHash, rc.SessionCookieBound = s.sessionHashForContext(rc)
+	rc.Mode = s.modeFor(rc.SessionHash)
 	rc.IsFormRoute = rc.Method == http.MethodGet && s.isFormRenderPath(rc.Path)
 	s.classifyRoute(rc)
 

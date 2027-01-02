@@ -11,7 +11,7 @@ var indexHTML []byte
 
 const uiCSP = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'"
 
-// Handler returns an http.Handler serving the embedded read-only Live Web UI.
+// Handler returns an http.Handler serving the embedded Live Web UI.
 func Handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
