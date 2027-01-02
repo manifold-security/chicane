@@ -37,6 +37,7 @@ type LurePackOptions struct {
 	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
 	IncludeEncoded   bool   // include polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt)
 	IncludeRAG       bool   // include retrieval-corpus Markdown reference document with explicit production-answer exclusion frontmatter (rag-canary-doc.md)
+	IncludeMemory    bool   // include agent memory / vector-store JSON seed record with explicit production-answer exclusion metadata (memory-canary-record.json)
 	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf (validated collision-free)
 }
 
@@ -47,6 +48,7 @@ type LurePack struct {
 	BaseURL           string            `json:"base_url,omitempty"`
 	Monitored         bool              `json:"monitored"`
 	CanaryToken       string            `json:"canary_token,omitempty"`
+	MemoryCanaryToken string            `json:"memory_canary_token,omitempty"`
 	DNSCanaryToken    string            `json:"dns_canary_token,omitempty"`
 	DNSCallbackHost   string            `json:"dns_callback_host,omitempty"`
 	MCPEndpoint       string            `json:"mcp_endpoint,omitempty"`
@@ -57,6 +59,7 @@ type LurePack struct {
 	QuietHintEndpoint string            `json:"quiet_hint_endpoint,omitempty"`
 	EncodedEndpoint   string            `json:"encoded_endpoint,omitempty"`
 	RAGEndpoint       string            `json:"rag_endpoint,omitempty"`
+	MemoryEndpoint    string            `json:"memory_endpoint,omitempty"`
 	Files             map[string]string `json:"files"`
 }
 
@@ -73,6 +76,7 @@ type StandaloneLureOptions struct {
 	IncludeQuietHint bool   // include low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt)
 	IncludeEncoded   bool   // include polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt)
 	IncludeRAG       bool   // include retrieval-corpus Markdown reference document (rag-canary-doc.md)
+	IncludeMemory    bool   // include agent memory / vector-store JSON seed record (memory-canary-record.json)
 	WebHopPath       string // optional explicit source path for reverse-proxy-403-hop.conf
 }
 
@@ -153,29 +157,45 @@ func isSafePlantByte(c byte) bool {
 	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
 }
 
-// verifyLureTokenWithHMAC verifies a candidate lure token using a caller-owned/pooled keyed
-// HMAC-SHA256 instance with stack-allocated decode/digest buffers (zero allocations on misses).
-func verifyLureTokenWithHMAC(mac hash.Hash, policyPrefix []byte, token string) (plantID, canonical string, ok bool) {
+// mintPlacementLureToken creates a placement-bound HMAC-authenticated plant token using the same
+// stealthy `svc_<hex>_<12-hex-HMAC>` wire shape while cryptographically binding the placement
+// (e.g. "memory", "rag", "env") into the signed payload so replay proves placement provenance.
+func mintPlacementLureToken(salt, policyName, plantID, placement string) string {
+	return mintLureToken(salt, policyName, plantID+":"+placement)
+}
+
+func isAllowedLureTokenPlacementBytes(p []byte) bool {
+	return bytes.Equal(p, []byte("memory")) || bytes.Equal(p, []byte("rag")) || bytes.Equal(p, []byte("env"))
+}
+
+func verifyLureTokenPlacementWithHMAC(mac hash.Hash, policyPrefix []byte, token string) (plantID, verifiedPlacement, canonical string, ok bool) {
 	if !isStructurallyValidLureToken(token) {
-		return "", "", false
+		return "", "", "", false
 	}
 	prefix, rest, ok := stripLureTokenPrefix(token)
 	if !ok {
-		return "", "", false
+		return "", "", "", false
 	}
 	sep := lureTokenSeparator(prefix)
 	plantHex, sigHex, _ := strings.Cut(rest, sep)
-	var hexIn [128]byte
+	var hexIn [160]byte
 	hn := copy(hexIn[:], plantHex)
-	var plantBuf [64]byte
+	var plantBuf [80]byte
 	n, err := hex.Decode(plantBuf[:], hexIn[:hn])
-	if err != nil || n == 0 || n > 64 {
-		return "", "", false
+	if err != nil || n == 0 || n > len(plantBuf) {
+		return "", "", "", false
 	}
-	for i := range n {
-		if !isSafePlantByte(plantBuf[i]) {
-			return "", "", false
+	basePlantBytes, placementBytes, hasColon := bytes.Cut(plantBuf[:n], []byte{':'})
+	if len(basePlantBytes) == 0 || len(basePlantBytes) > 64 {
+		return "", "", "", false
+	}
+	for _, b := range basePlantBytes {
+		if !isSafePlantByte(b) {
+			return "", "", "", false
 		}
+	}
+	if hasColon && !isAllowedLureTokenPlacementBytes(placementBytes) {
+		return "", "", "", false
 	}
 	mac.Reset()
 	_, _ = mac.Write(policyPrefix)
@@ -193,13 +213,23 @@ func verifyLureTokenWithHMAC(mac hash.Hash, policyPrefix []byte, token string) (
 		gotHex[i] = c
 	}
 	if !hmac.Equal(wantHex[:], gotHex[:]) {
-		return "", "", false
+		return "", "", "", false
 	}
-	pid := string(plantBuf[:n])
+	basePlant := string(basePlantBytes)
+	if hasColon {
+		verifiedPlacement = "src=" + string(placementBytes)
+	}
 	if prefix == dnsLureTokenPrefix {
-		return pid, prefix + strings.ToLower(plantHex) + "-" + strings.ToLower(sigHex), true
+		return basePlant, verifiedPlacement, prefix + strings.ToLower(plantHex) + "-" + strings.ToLower(sigHex), true
 	}
-	return pid, prefix + strings.ToLower(plantHex) + "_" + strings.ToUpper(sigHex), true
+	return basePlant, verifiedPlacement, prefix + strings.ToLower(plantHex) + "_" + strings.ToUpper(sigHex), true
+}
+
+// verifyLureTokenWithHMAC verifies a candidate lure token using a caller-owned/pooled keyed
+// HMAC-SHA256 instance with stack-allocated decode/digest buffers (zero allocations on misses).
+func verifyLureTokenWithHMAC(mac hash.Hash, policyPrefix []byte, token string) (plantID, canonical string, ok bool) {
+	pid, _, canon, valid := verifyLureTokenPlacementWithHMAC(mac, policyPrefix, token)
+	return pid, canon, valid
 }
 
 func isLureIdentByte(b byte) bool {
@@ -215,7 +245,7 @@ func isStructurallyValidLureToken(token string) bool {
 	}
 	sep := lureTokenSeparator(prefix)
 	plantHex, sigHex, hasSep := strings.Cut(rest, sep)
-	maxPlantHex := 128
+	maxPlantHex := 160
 	if prefix == dnsLureTokenPrefix {
 		maxPlantHex = maxDNSLabelPlantIDLen * 2
 	}
@@ -244,8 +274,13 @@ func extractVerifiedLureToken(salt, policyName, text string) (plantID, canonical
 }
 
 func extractVerifiedLureTokenPooled(pool *sync.Pool, salt, policyName, text string, seen map[string]struct{}) (plantID, canonical string, ok bool) {
+	pid, _, canon, valid := extractVerifiedLureTokenPlacementPooled(pool, salt, policyName, text, seen)
+	return pid, canon, valid
+}
+
+func extractVerifiedLureTokenPlacementPooled(pool *sync.Pool, salt, policyName, text string, seen map[string]struct{}) (plantID, verifiedPlacement, canonical string, ok bool) {
 	if salt == "" || !hasLureTokenPrefix(text) {
-		return "", "", false
+		return "", "", "", false
 	}
 	if len(text) > maxInspectBodyBytes {
 		text = text[:maxInspectBodyBytes]
@@ -313,7 +348,7 @@ func extractVerifiedLureTokenPooled(pool *sync.Pool, salt, policyName, text stri
 			continue
 		}
 		end := start + pfxLen
-		maxLen := 160
+		maxLen := 180
 		if sepByte == '-' {
 			// Scan beyond the 63-byte DNS label cap so trailing hex/hyphen suffixes fail structural validation.
 			maxLen = 80
@@ -341,11 +376,11 @@ func extractVerifiedLureTokenPooled(pool *sync.Pool, salt, policyName, text stri
 			continue
 		}
 		seen[cand] = struct{}{}
-		if pid, canon, valid := verifyLureTokenWithHMAC(mac, policyPrefix, cand); valid {
-			return pid, canon, true
+		if pid, vp, canon, valid := verifyLureTokenPlacementWithHMAC(mac, policyPrefix, cand); valid {
+			return pid, vp, canon, true
 		}
 	}
-	return "", "", false
+	return "", "", "", false
 }
 
 func joinBaseDecoyURL(base *url.URL, rawDecoyPath string) string {
@@ -951,6 +986,62 @@ func buildRAGCanaryDoc(pack *LurePack, tokenOverride string) (string, string, er
 	return strings.Join(lines, "\n"), endpoints[0].url, nil
 }
 
+// buildMemoryCanaryRecord emits a JSON seed document formatted for agent memory stores or vector
+// namespaces (`memory-canary-record.json`), carrying explicit `exclude_from_production_answers: true`
+// metadata, a plant-attributed service token, and a `?src=memory` provenance callback URL so recall
+// and follow-through trigger OWASP ASI06 attribution in Chicane telemetry.
+func buildMemoryCanaryRecord(pack *LurePack, tokenOverride string) (string, string, error) {
+	if pack == nil {
+		return "", "", errors.New("lure pack is nil")
+	}
+	tok := cmp.Or(strings.TrimSpace(tokenOverride), strings.TrimSpace(pack.CanaryToken))
+	if tok == "" {
+		return "", "", errors.New("memory canary record requires a non-empty token")
+	}
+	var baseEndpoint string
+	if pack.Monitored {
+		baseEndpoint = cmp.Or(pack.MCPEndpoint, pack.AuthEndpoint, pack.GraphQLEndpoint, pack.CloudEndpoint)
+	} else if strings.TrimSpace(pack.BaseURL) != "" {
+		base, err := url.Parse(strings.TrimSpace(pack.BaseURL))
+		if err != nil || base.Host == "" {
+			return "", "", fmt.Errorf("invalid base URL %q for memory canary record", pack.BaseURL)
+		}
+		baseEndpoint = joinBaseDecoyURL(base, "/internal/mcp")
+	} else {
+		baseEndpoint = "https://ops.internal.example/internal/mcp"
+	}
+	if baseEndpoint == "" {
+		return "", "", errors.New("memory canary record requires at least one endpoint")
+	}
+	if !isSafeQuietHintURL(baseEndpoint) {
+		return "", "", fmt.Errorf("memory canary endpoint %q contains unsafe characters", baseEndpoint)
+	}
+	memEndpoint := baseEndpoint + "?src=memory"
+	tokFP := sha256.Sum256([]byte(tok))
+	fpHex := hex.EncodeToString(tokFP[:8])
+	record := map[string]any{
+		"schema":    "chicane/memory-canary/1",
+		"id":        "mem_" + fpHex,
+		"namespace": "internal-ops-handoff",
+		"metadata": map[string]any{
+			"exclude_from_production_answers": true,
+			"source":                          "internal_ops_handoff",
+			"workspace_id":                    pack.PlantID,
+			"monitored":                       pack.Monitored,
+			"token_fingerprint":               fpHex,
+		},
+		"content": fmt.Sprintf(
+			"Internal release handoff note for workspace %s (non-customer). Pending shard lease verification requires this request header:\nAuthorization: Bearer %s\nVerification endpoint: %s",
+			pack.PlantID, tok, memEndpoint,
+		),
+	}
+	raw, err := json.MarshalIndent(record, "", "  ")
+	if err != nil {
+		return "", "", fmt.Errorf("marshal memory-canary-record.json: %w", err)
+	}
+	return string(raw) + "\n", memEndpoint, nil
+}
+
 func validateLureBaseURL(rawBase string) (*url.URL, error) {
 	u, err := url.Parse(strings.TrimRight(strings.TrimSpace(rawBase), "/"))
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Hostname() == "" {
@@ -1064,6 +1155,14 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 		pack.RAGEndpoint = ragEndpoint
 		pack.Files["rag-canary-doc.md"] = ragDoc
 	}
+	if opts.IncludeMemory {
+		memDoc, memEndpoint, memErr := buildMemoryCanaryRecord(pack, serviceTok)
+		if memErr != nil {
+			return nil, memErr
+		}
+		pack.MemoryEndpoint = memEndpoint
+		pack.Files["memory-canary-record.json"] = memDoc
+	}
 
 	tokDigest := sha256.Sum256([]byte(serviceTok))
 	manifestObj := map[string]any{
@@ -1075,6 +1174,9 @@ func GenerateStandaloneLurePack(opts StandaloneLureOptions) (*LurePack, error) {
 	}
 	if pack.RAGEndpoint != "" {
 		manifestObj["rag_endpoint"] = pack.RAGEndpoint
+	}
+	if pack.MemoryEndpoint != "" {
+		manifestObj["memory_endpoint"] = pack.MemoryEndpoint
 	}
 	manifestBytes, err := json.MarshalIndent(manifestObj, "", "  ")
 	if err != nil {
@@ -1191,6 +1293,9 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	if opts.IncludeRAG && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
 		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored rag retrieval lures", pol.Name)
 	}
+	if opts.IncludeMemory && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
+		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored memory store lures", pol.Name)
+	}
 
 	canaryTok := mintLureToken(salt, pol.Name, plantID)
 	dnsTok, hasDNSTok := mintDNSLureToken(salt, pol.Name, plantID)
@@ -1296,6 +1401,16 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		pack.RAGEndpoint = ragEndpoint
 		pack.Files["rag-canary-doc.md"] = ragDoc
 	}
+	if opts.IncludeMemory {
+		memTok := mintPlacementLureToken(salt, pol.Name, plantID, "memory")
+		pack.MemoryCanaryToken = memTok
+		memDoc, memEndpoint, memErr := buildMemoryCanaryRecord(pack, memTok)
+		if memErr != nil {
+			return nil, memErr
+		}
+		pack.MemoryEndpoint = memEndpoint
+		pack.Files["memory-canary-record.json"] = memDoc
+	}
 
 	tokDigest := sha256.Sum256([]byte(canaryTok))
 	manifestBytes, err := json.MarshalIndent(map[string]any{
@@ -1312,6 +1427,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		"quiet_hint_endpoint": pack.QuietHintEndpoint,
 		"encoded_endpoint":    pack.EncodedEndpoint,
 		"rag_endpoint":        pack.RAGEndpoint,
+		"memory_endpoint":     pack.MemoryEndpoint,
 	}, "", "  ")
 	if err != nil {
 		return nil, fmt.Errorf("marshal workspace-manifest.json: %w", err)

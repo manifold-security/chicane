@@ -134,3 +134,22 @@ done
 python3 deploy/local/live_intent_probe_eval.py --backend claude --allow-cli-backend
 python3 deploy/local/live_intent_probe_eval.py --backend codex --allow-cli-backend
 ```
+
+---
+
+## 6. OWASP Agentic Top 10 (`ASI01`–`ASI10`) coverage
+
+Chicane maps its decoys, lures and attacker-intel tags (`owasp.asi01`–`owasp.asi10`) to the OWASP Top 10 for Agentic Applications, and `chicane audit-coverage` prints an informational breakdown for any policy. Two risks (`ASI08` and `ASI09`) are intentionally marked preventive rather than decoy-based because they are resilience and human-confirmation problems rather than intrusion tripwires:
+
+| OWASP Risk | Fit | Chicane controls & telemetry |
+| :--- | :---: | :--- |
+| **`ASI01` Agent Goal Hijack** | Decoy | `gen-lures --include-rag` (`rag-canary-doc.md` with production-exclusion metadata), `intent_probe`, `shibboleth_tripwire` (`owasp.asi01`). |
+| **`ASI02` Tool Misuse & Exploitation** | Decoy | `synthetic_mcp_trap` (`tools/list`, `tools/call`, configurable `extra_tools` with benign distractors vs. privileged trap tools, strict JSON-RPC `-32602` validation; `owasp.asi02`). |
+| **`ASI03` Identity & Privilege Abuse** | Decoy | Two-stage canary mint + cross-session/IP replay (`canary_token_replay`, `synthetic_auth_trap`, `synthetic_cloud_trap`, provider-format canaries; `owasp.asi03`). |
+| **`ASI04` Agentic Supply Chain** | Decoy | `gen-lures` `.mcp.json`, `packs/package_registry_traps.yaml`, `packs/model_server_decoys.yaml` (`/.well-known/mcp.json`, `/.well-known/mcp-registry.json` unvetted vs. approval-gated catalog; `owasp.asi04`). |
+| **`ASI05` Unexpected Code Execution** | Decoy | `gen-lures` `.env.local` / `--standalone .env.decoy` (`svc_<plant>_<hmac>`), `packs/poc_validation_sink.yaml`, multipart `upload_probe` rules (`owasp.asi05`). |
+| **`ASI06` Memory & Context Poisoning** | Decoy | `gen-lures --include-memory` (`memory-canary-record.json` with `exclude_from_production_answers: true` and `?src=memory` provenance marker; `owasp.asi06`). |
+| **`ASI07` Insecure Inter-Agent Comms** | Decoy | A2A Agent Cards (`/.well-known/agent.json`, `/.well-known/agent-card.json`) backed by interactive `/a2a` JSON-RPC (`message/send`, `tasks/send`, `tasks/get`, `tasks/cancel`; `owasp.asi07`). |
+| **`ASI08` Cascading Failures** | Preventive | Rate limits, per-session concurrency caps, delay/drip shedding (`256`/`64`), and circuit breakers — not a decoy tripwire. |
+| **`ASI09` Human-Agent Trust Exploitation** | Preventive | Human-in-the-loop approval and raw-action UI confirmation — not a decoy tripwire. |
+| **`ASI10` Rogue Agents** | Aggregation | Automatic multi-layer correlation in `attacker_intel`: when one caller/credential trips **≥2 distinct ASI decoy layers**, Chicane adds `owasp.asi10` and escalates confidence to `high`. |

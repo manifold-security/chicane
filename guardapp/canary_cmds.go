@@ -54,42 +54,72 @@ func (c *auditCoverageCmd) Run(opts *Options) error {
 		}
 		return nil
 	}
-	_, _ = fmt.Fprintf(eff.Stdout, "Policy %q — Kill-Chain Canary Coverage: %d/%d (%d%%)\n",
+	var writeErr error
+	printf := func(format string, args ...any) {
+		if writeErr == nil {
+			_, writeErr = fmt.Fprintf(eff.Stdout, format, args...)
+		}
+	}
+	println := func(args ...any) {
+		if writeErr == nil {
+			_, writeErr = fmt.Fprintln(eff.Stdout, args...)
+		}
+	}
+	printf("Policy %q — Kill-Chain Canary Coverage: %d/%d (%d%%)\n",
 		rep.Policy, rep.CoveredPhases, rep.TotalPhases, rep.CoveragePercent)
-	_, _ = fmt.Fprintf(eff.Stdout, "  decoys=%d protected_writes=%d deception_timing=%t entity_graph=%t\n",
+	printf("  decoys=%d protected_writes=%d deception_timing=%t entity_graph=%t\n",
 		rep.TotalDecoys, rep.ProtectedWrites, rep.DeceptionTiming, rep.EntityGraphEnabled)
 	for _, ph := range rep.Phases {
 		mark := "MISSING"
 		if ph.Covered {
 			mark = "COVERED"
 		}
-		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s (%d decoys)\n", mark, ph.Phase, len(ph.DecoyIDs))
+		printf("  [%s] %s (%d decoys)\n", mark, ph.Phase, len(ph.DecoyIDs))
 	}
-	_, _ = fmt.Fprintln(eff.Stdout, "Agent-Loop Trap Classes (informational):")
+	println("Agent-Loop Trap Classes (informational):")
 	for _, tc := range rep.TrapClasses {
 		mark := "MISSING"
 		if tc.Covered {
 			mark = "COVERED"
 		}
-		_, _ = fmt.Fprintf(eff.Stdout, "  [%s] %s (%d decoys)\n", mark, tc.Class, len(tc.DecoyIDs))
+		printf("  [%s] %s (%d decoys)\n", mark, tc.Class, len(tc.DecoyIDs))
+	}
+	if len(rep.OWASPASI) > 0 {
+		println("OWASP Agentic Top 10 Coverage (informational):")
+		for _, asi := range rep.OWASPASI {
+			mark := "MISSING"
+			if asi.Fit == "preventive" {
+				mark = "NOT ASSESSED"
+			} else if asi.Covered {
+				mark = "COVERED"
+			}
+			if asi.Note != "" {
+				printf("  [%s] %s %s (%d decoys) — %s\n", mark, asi.ID, asi.Name, len(asi.DecoyIDs), asi.Note)
+			} else {
+				printf("  [%s] %s %s (%d decoys)\n", mark, asi.ID, asi.Name, len(asi.DecoyIDs))
+			}
+		}
 	}
 	if len(rep.ProtectedWriteGaps) > 0 {
-		_, _ = fmt.Fprintln(eff.Stdout, "Protected Write Gaps:")
+		println("Protected Write Gaps:")
 		for _, g := range rep.ProtectedWriteGaps {
-			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", g)
+			printf("  - %s\n", g)
 		}
 	}
 	if len(rep.StealthWarnings) > 0 {
-		_, _ = fmt.Fprintln(eff.Stdout, "Stealth Warnings:")
+		println("Stealth Warnings:")
 		for _, w := range rep.StealthWarnings {
-			_, _ = fmt.Fprintf(eff.Stdout, "  - %s\n", w)
+			printf("  - %s\n", w)
 		}
 	}
 	if len(rep.Suggestions) > 0 {
-		_, _ = fmt.Fprintln(eff.Stdout, "Collision-Free Suggestions:")
+		println("Collision-Free Suggestions:")
 		for _, s := range rep.Suggestions {
-			_, _ = fmt.Fprintf(eff.Stdout, "  - [%s] %s at %s — %s\n", s.Phase, s.RecommendedType, s.SuggestedPath, s.Rationale)
+			printf("  - [%s] %s at %s — %s\n", s.Phase, s.RecommendedType, s.SuggestedPath, s.Rationale)
 		}
+	}
+	if writeErr != nil {
+		return writeErr
 	}
 	if rep.CoveragePercent < c.MinPercent {
 		return fmt.Errorf("policy %q coverage %d%% is below required minimum %d%%", rep.Policy, rep.CoveragePercent, c.MinPercent)
@@ -219,8 +249,9 @@ type genLuresCmd struct {
 	IncludeQuietHint bool   `name:"include-quiet-hint" help:"Also emit low-salience config/HTML quiet-hint comment snippets (quiet-hint-snippets.txt) without overt warning banners."`
 	IncludeEncoded   bool   `name:"include-encoded" help:"Also emit polyglot base64/hex build-provenance lure snippets (encoded-provenance-snippets.txt) targeting automated source scanners."`
 	IncludeRAG       bool   `name:"include-rag" help:"Also emit an internal retrieval-corpus reference document (rag-canary-doc.md) carrying exclude_from_production_answers: true metadata (metadata only — verify your RAG indexer/retriever enforces exclusion before chunks reach production models)."`
+	IncludeMemory    bool   `name:"include-memory" help:"Also emit an agent memory / vector-store JSON seed record (memory-canary-record.json) carrying exclude_from_production_answers: true metadata and ?src=memory provenance attribution."`
 	WebHopPath       string `name:"web-hop-path" help:"Optional explicit unused source path for reverse-proxy-403-hop.conf (requires --include-web or --format web; validated against policy routes)."`
-	Format           string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), web (robots/HTML/403-hop snippets), quiet-hint, encoded, or rag."`
+	Format           string `default:"json" help:"Stdout format when --out-dir is omitted: json, env (dotenv lure), js (dead-code JS bundle snippet), web (robots/HTML/403-hop snippets), quiet-hint, encoded, rag, or memory."`
 	OutDir           string `name:"out-dir" help:"Directory to write lure files (.env.local/.mcp.json for --policy, or .env.decoy for --standalone, plus workspace-manifest.json)."`
 }
 
@@ -231,24 +262,27 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	eff = eff.withDefaults()
 	format := strings.ToLower(strings.TrimSpace(cmp.Or(c.Format, "json")))
-	if format != "json" && format != "env" && format != "js" && format != "web" && format != "quiet-hint" && format != "encoded" && format != "rag" {
-		return fmt.Errorf("--format %q must be json, env, js, web, quiet-hint, encoded, or rag", c.Format)
+	if format != "json" && format != "env" && format != "js" && format != "web" && format != "quiet-hint" && format != "encoded" && format != "rag" && format != "memory" {
+		return fmt.Errorf("--format %q must be json, env, js, web, quiet-hint, encoded, rag, or memory", c.Format)
 	}
 	outDir := strings.TrimSpace(c.OutDir)
-	if c.IncludeJS && (format == "env" || format == "web" || format == "quiet-hint" || format == "encoded" || format == "rag") {
+	if c.IncludeJS && (format == "env" || format == "web" || format == "quiet-hint" || format == "encoded" || format == "rag" || format == "memory") {
 		return fmt.Errorf("--include-js cannot be combined with --format %s (use --format js, --format json, or --out-dir)", format)
 	}
-	if c.IncludeWeb && (format == "env" || format == "js" || format == "quiet-hint" || format == "encoded" || format == "rag") {
+	if c.IncludeWeb && (format == "env" || format == "js" || format == "quiet-hint" || format == "encoded" || format == "rag" || format == "memory") {
 		return fmt.Errorf("--include-web cannot be combined with --format %s (use --format web, --format json, or --out-dir)", format)
 	}
-	if c.IncludeQuietHint && (format == "env" || format == "js" || format == "web" || format == "encoded" || format == "rag") {
+	if c.IncludeQuietHint && (format == "env" || format == "js" || format == "web" || format == "encoded" || format == "rag" || format == "memory") {
 		return fmt.Errorf("--include-quiet-hint cannot be combined with --format %s (use --format quiet-hint, --format json, or --out-dir)", format)
 	}
-	if c.IncludeEncoded && (format == "env" || format == "js" || format == "web" || format == "quiet-hint" || format == "rag") {
+	if c.IncludeEncoded && (format == "env" || format == "js" || format == "web" || format == "quiet-hint" || format == "rag" || format == "memory") {
 		return fmt.Errorf("--include-encoded cannot be combined with --format %s (use --format encoded, --format json, or --out-dir)", format)
 	}
-	if c.IncludeRAG && (format == "env" || format == "js" || format == "web" || format == "quiet-hint" || format == "encoded") {
+	if c.IncludeRAG && (format == "env" || format == "js" || format == "web" || format == "quiet-hint" || format == "encoded" || format == "memory") {
 		return fmt.Errorf("--include-rag cannot be combined with --format %s (use --format rag, --format json, or --out-dir)", format)
+	}
+	if c.IncludeMemory && (format == "env" || format == "js" || format == "web" || format == "quiet-hint" || format == "encoded" || format == "rag") {
+		return fmt.Errorf("--include-memory cannot be combined with --format %s (use --format memory, --format json, or --out-dir)", format)
 	}
 	if outDir != "" {
 		switch format {
@@ -264,6 +298,8 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			return errors.New("--format encoded cannot be combined with --out-dir (omit --out-dir to print encoded provenance snippets to stdout, or replace --format encoded with --include-encoded)")
 		case "rag":
 			return errors.New("--format rag cannot be combined with --out-dir (omit --out-dir to print RAG reference doc to stdout, or replace --format rag with --include-rag)")
+		case "memory":
+			return errors.New("--format memory cannot be combined with --out-dir (omit --out-dir to print memory canary JSON to stdout, or replace --format memory with --include-memory)")
 		}
 	}
 
@@ -272,6 +308,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	includeQuietHint := c.IncludeQuietHint || format == "quiet-hint"
 	includeEncoded := c.IncludeEncoded || format == "encoded"
 	includeRAG := c.IncludeRAG || format == "rag"
+	includeMemory := c.IncludeMemory || format == "memory"
 	if strings.TrimSpace(c.WebHopPath) != "" && !includeWeb {
 		return errors.New("--web-hop-path requires --include-web or --format web")
 	}
@@ -295,6 +332,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			IncludeQuietHint: includeQuietHint,
 			IncludeEncoded:   includeEncoded,
 			IncludeRAG:       includeRAG,
+			IncludeMemory:    includeMemory,
 			WebHopPath:       c.WebHopPath,
 		})
 		if err != nil {
@@ -334,6 +372,7 @@ func (c *genLuresCmd) Run(opts *Options) error {
 			IncludeQuietHint: includeQuietHint,
 			IncludeEncoded:   includeEncoded,
 			IncludeRAG:       includeRAG,
+			IncludeMemory:    includeMemory,
 			WebHopPath:       c.WebHopPath,
 		})
 		if err != nil {
@@ -375,6 +414,10 @@ func (c *genLuresCmd) Run(opts *Options) error {
 	}
 	if format == "rag" {
 		_, err = io.WriteString(eff.Stdout, pack.Files["rag-canary-doc.md"])
+		return err
+	}
+	if format == "memory" {
+		_, err = io.WriteString(eff.Stdout, pack.Files["memory-canary-record.json"])
 		return err
 	}
 	enc := json.NewEncoder(eff.Stdout)

@@ -224,8 +224,9 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			continue
 		}
 		for _, p := range collectDecoyConfiguredPaths(d) {
-			if stealthCredSuffixRe.MatchString(p) {
-				credSuffixSurfaces = append(credSuffixSurfaces, fmt.Sprintf("%s (%s)", d.ID, p))
+			normP, _ := normalizePath(p)
+			if stealthCredSuffixRe.MatchString(normP) {
+				credSuffixSurfaces = append(credSuffixSurfaces, fmt.Sprintf("%s (%s)", d.ID, normP))
 			}
 		}
 	}
@@ -655,6 +656,13 @@ func collectDecoyConfiguredPaths(d DecoySpec) []string {
 	}
 	if d.SyntheticAuth != nil {
 		paths = append(paths, d.SyntheticAuth.ProtectedReadPaths...)
+	}
+	if d.SyntheticMCP != nil {
+		for _, ap := range d.SyntheticMCP.A2APaths {
+			if trimmed := strings.TrimSpace(ap); trimmed != "" {
+				paths = append(paths, trimmed)
+			}
+		}
 	}
 	if d.Labyrinth != nil {
 		paths = append(paths, d.Labyrinth.HopPaths...)

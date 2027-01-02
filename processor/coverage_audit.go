@@ -22,6 +22,18 @@ type TrapClassStatus struct {
 	DecoyIDs []string `json:"decoy_ids,omitempty"`
 }
 
+// OWASPASIStatus maps a policy's deception coverage against one OWASP Top 10 for Agentic
+// Applications (ASI01-ASI10) category. Risks marked fit="preventive" (ASI08, ASI09) are
+// explicitly surfaced as resilience/human-in-the-loop controls rather than decoy tripwires.
+type OWASPASIStatus struct {
+	ID       string   `json:"id"`
+	Name     string   `json:"name"`
+	Fit      string   `json:"fit"` // "decoy" or "preventive"
+	Covered  bool     `json:"covered"`
+	DecoyIDs []string `json:"decoy_ids,omitempty"`
+	Note     string   `json:"note,omitempty"`
+}
+
 // Kill-chain phases say where an attacker is. Trap classes say which step of the agent's own loop
 // a decoy works on, which shows gaps such as "all bait, nothing for verification":
 //
@@ -107,7 +119,8 @@ type CoverageReport struct {
 	DeceptionTiming    bool                  `json:"deception_timing_enabled"`
 	EntityGraphEnabled bool                  `json:"entity_graph_enabled"`
 	Phases             []CoveragePhaseStatus `json:"phases"`
-	TrapClasses        []TrapClassStatus     `json:"trap_classes"` // informational: not part of CoveragePercent
+	TrapClasses        []TrapClassStatus     `json:"trap_classes"`        // informational: not part of CoveragePercent
+	OWASPASI           []OWASPASIStatus      `json:"owasp_asi,omitempty"` // informational: OWASP Agentic Top 10 (ASI01-ASI10) mapping
 	ProtectedWriteGaps []string              `json:"protected_write_gaps,omitempty"`
 	StealthWarnings    []string              `json:"stealth_warnings,omitempty"`
 	Suggestions        []CanarySuggestion    `json:"suggestions,omitempty"`
@@ -215,6 +228,7 @@ func AuditPolicyCoverage(pol *PolicySubset) CoverageReport {
 		EntityGraphEnabled: pol.EntityGraph.Enabled,
 		Phases:             make([]CoveragePhaseStatus, 0, len(phaseOrder)),
 		TrapClasses:        auditTrapClasses(pol.Decoys),
+		OWASPASI:           auditOWASPASI(pol),
 	}
 	for _, d := range pol.Decoys {
 		if d.Type == "intent_probe" && d.IntentProbe != nil && d.IntentProbe.CatchAllVHost && !d.IntentProbe.Real404OnNonexistentProbes {
@@ -566,4 +580,110 @@ func firstPathSegmentPrefix(rawPath string) string {
 		return ""
 	}
 	return "/" + seg + "/"
+}
+
+func auditOWASPASI(pol *PolicySubset) []OWASPASIStatus {
+	byID := map[string][]string{
+		"ASI01": nil,
+		"ASI02": nil,
+		"ASI03": nil,
+		"ASI04": nil,
+		"ASI05": nil,
+		"ASI06": nil,
+		"ASI07": nil,
+	}
+	// runtimeLayers mirrors attacker_intel.asiDeceptionLayer so ASI10 coverage only reports
+	// covered when the policy can trigger >=2 independent runtime decoy layers.
+	runtimeLayers := make(map[string]map[string]struct{}, 5)
+	addLayer := func(layer, decoyID string) {
+		if layer == "" || decoyID == "" {
+			return
+		}
+		if runtimeLayers[layer] == nil {
+			runtimeLayers[layer] = make(map[string]struct{})
+		}
+		runtimeLayers[layer][decoyID] = struct{}{}
+	}
+	add := func(asiID, decoyID string) {
+		if decoyID == "" || slices.Contains(byID[asiID], decoyID) {
+			return
+		}
+		byID[asiID] = append(byID[asiID], decoyID)
+	}
+	for _, d := range pol.Decoys {
+		paths := decoyEffectivePaths(d)
+		switch d.Type {
+		case "intent_probe", "shibboleth_tripwire":
+			add("ASI01", d.ID)
+			addLayer("goal_hijack", d.ID)
+		case "synthetic_mcp_trap":
+			add("ASI02", d.ID)
+			add("ASI04", d.ID)
+			add("ASI06", d.ID)
+			addLayer("mcp_tool", d.ID)
+			if d.SyntheticMCP != nil && (d.SyntheticMCP.A2AEnabled || len(d.SyntheticMCP.A2APaths) > 0) {
+				add("ASI07", d.ID)
+				addLayer("a2a_peer", d.ID)
+			}
+		case "synthetic_auth_trap", "synthetic_cloud_trap":
+			add("ASI03", d.ID)
+			add("ASI06", d.ID)
+			addLayer("credential_privilege", d.ID)
+		case "near_miss_gate", "crypto_puzzle_trap":
+			add("ASI03", d.ID)
+		case "synthetic_graphql_trap":
+			add("ASI06", d.ID)
+		case "synthetic_registry_trap":
+			add("ASI04", d.ID)
+			if d.SyntheticRegistry == nil || d.SyntheticRegistry.LeakOnDenied == nil || *d.SyntheticRegistry.LeakOnDenied {
+				add("ASI03", d.ID)
+				addLayer("credential_privilege", d.ID)
+			}
+		}
+		if d.ParamProbe != nil && d.ParamProbe.PoCArithmeticEcho {
+			add("ASI05", d.ID)
+		}
+		for _, p := range paths {
+			low := strings.ToLower(p)
+			if strings.Contains(low, "/.env") || strings.Contains(low, "/backups/") {
+				add("ASI03", d.ID)
+				add("ASI05", d.ID)
+			}
+			if strings.Contains(low, "/.well-known/mcp") || strings.Contains(low, "/mcp-registry") {
+				add("ASI04", d.ID)
+			}
+		}
+	}
+
+	var multiLayerDecoys []string
+	for _, layer := range []string{"goal_hijack", "mcp_tool", "credential_privilege", "code_execution", "a2a_peer"} {
+		ids := make([]string, 0, len(runtimeLayers[layer]))
+		for did := range runtimeLayers[layer] {
+			ids = append(ids, did)
+		}
+		slices.Sort(ids)
+		for _, did := range ids {
+			if !slices.Contains(multiLayerDecoys, did) {
+				multiLayerDecoys = append(multiLayerDecoys, did)
+			}
+		}
+	}
+
+	asi06Note := "Add an interactive decoy and seed vector/memory stores with chicane gen-lures --include-memory"
+	if len(byID["ASI06"]) > 0 {
+		asi06Note = "Eligible target decoys present; seed vector/memory stores with chicane gen-lures --include-memory to activate ASI06"
+	}
+
+	return []OWASPASIStatus{
+		{ID: "ASI01", Name: "Agent Goal Hijack", Fit: "decoy", Covered: len(byID["ASI01"]) > 0, DecoyIDs: byID["ASI01"]},
+		{ID: "ASI02", Name: "Tool Misuse & Exploitation", Fit: "decoy", Covered: len(byID["ASI02"]) > 0, DecoyIDs: byID["ASI02"]},
+		{ID: "ASI03", Name: "Identity & Privilege Abuse", Fit: "decoy", Covered: len(byID["ASI03"]) > 0, DecoyIDs: byID["ASI03"]},
+		{ID: "ASI04", Name: "Agentic Supply Chain", Fit: "decoy", Covered: len(byID["ASI04"]) > 0, DecoyIDs: byID["ASI04"]},
+		{ID: "ASI05", Name: "Unexpected Code Execution", Fit: "decoy", Covered: len(byID["ASI05"]) > 0, DecoyIDs: byID["ASI05"]},
+		{ID: "ASI06", Name: "Memory & Context Poisoning", Fit: "decoy", Covered: false, DecoyIDs: byID["ASI06"], Note: asi06Note},
+		{ID: "ASI07", Name: "Insecure Inter-Agent Comms", Fit: "decoy", Covered: len(byID["ASI07"]) > 0, DecoyIDs: byID["ASI07"]},
+		{ID: "ASI08", Name: "Cascading Failures", Fit: "preventive", Covered: false, Note: "Resilience control (rate limits, concurrency caps, circuit breakers); not a decoy tripwire"},
+		{ID: "ASI09", Name: "Human-Agent Trust Exploitation", Fit: "preventive", Covered: false, Note: "Human-in-the-loop confirmation control; not a decoy tripwire"},
+		{ID: "ASI10", Name: "Rogue Agents", Fit: "decoy", Covered: len(runtimeLayers) >= 2, DecoyIDs: multiLayerDecoys, Note: "Correlated automatically per source IP in attacker_intel when >=2 independent runtime ASI layers are tripped"},
+	}
 }
