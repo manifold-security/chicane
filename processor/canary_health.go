@@ -88,6 +88,8 @@ func decoyAttackPhase(d DecoySpec) string {
 		return "mcp_pivot"
 	case "synthetic_cloud_trap":
 		return "cloud_pivot"
+	case "synthetic_llm_trap":
+		return "llm_inference_pivot"
 	case "intent_probe":
 		return "active_disruption"
 	case "shibboleth_tripwire":
@@ -178,7 +180,7 @@ func decoyEffectivePaths(d DecoySpec) []string {
 
 func decoySupportsPlantedLures(decoyType string) bool {
 	switch decoyType {
-	case "synthetic_mcp_trap", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_cloud_trap":
+	case "synthetic_mcp_trap", "synthetic_auth_trap", "synthetic_graphql_trap", "synthetic_cloud_trap", "synthetic_llm_trap":
 		return true
 	default:
 		return false

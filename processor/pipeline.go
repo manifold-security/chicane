@@ -136,6 +136,8 @@ type RequestContext struct {
 	dispositionRecorded           bool // ensures extproc_request_dispositions_total increments at most once per request
 	EntityShadowAudited           bool
 	DeceptionResponse             bool
+	StaticFileDecoy               bool   // true on read-only/static decoy hits eligible for deterministic ETag/Last-Modified validators
+	SessionWriteGen               uint64 // monotonic session write generation captured at ingress to order repeat-read drift probes
 	PersonaRequestID              string // per-request UUIDv4 shared between {{persona_request_id}} body tokens and deception_headers.request_id_header
 	NearMissGatePending           bool
 	NearMissGateDecoyIdx          int
@@ -147,6 +149,8 @@ type RequestContext struct {
 	SyntheticCloudPending         bool
 	SyntheticCloudHandled         bool
 	SyntheticRegistryHandled      bool
+	SyntheticLLMPending           bool
+	SyntheticLLMHandled           bool
 	VerifiedPlantID               string // verified HMAC-authenticated plant ID from lure token replay or trap header
 	VerifiedLurePlacement         string // verified placement bound into the HMAC lure token (e.g. "src=memory")
 	KYAKeyID                      string // verified KYA key ID (populated only after signature + freshness + body/nonce verification)
@@ -331,6 +335,8 @@ func isObservedOnlyIPTaint(reason string) bool {
 		strings.HasPrefix(reason, "synthetic_cloud_presign_gate_observed:") ||
 		strings.HasPrefix(reason, "synthetic_registry_gate_observed:") ||
 		strings.HasPrefix(reason, "synthetic_registry_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_llm_trap_observed:") ||
+		strings.HasPrefix(reason, "synthetic_llm_discovery_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_observed:") ||
 		strings.HasPrefix(reason, "intent_probe_bait_observed:") ||
 		strings.HasPrefix(reason, "shibboleth_tripwire_observed:") ||
@@ -353,6 +359,7 @@ func (rc *RequestContext) HasPendingBodyTrap() bool {
 		rc.SyntheticGraphQLPending ||
 		rc.SyntheticMCPPending ||
 		rc.SyntheticCloudPending ||
+		rc.SyntheticLLMPending ||
 		rc.ShadowBodyPending ||
 		rc.KYABodySHA256 != ""
 }

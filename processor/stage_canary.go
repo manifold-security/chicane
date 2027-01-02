@@ -665,6 +665,13 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 	}
 }
 
+func isStaticValidatorEligibleTemplate(tmpl []byte) bool {
+	return !bytes.Contains(tmpl, personaNowPlaceholder) &&
+		!bytes.Contains(tmpl, personaRequestIDPlaceholder) &&
+		!bytes.Contains(tmpl, personaUptimeSecPlaceholder) &&
+		!bytes.Contains(tmpl, personaReqCountPlaceholder)
+}
+
 var staticCanaryMethodNotAllowedJSON = []byte(`{"error":"method_not_allowed","message":"Method not allowed."}`)
 
 func (s *CanaryShibbolethStage) buildCanaryResponse(decoyIdx int, rc *RequestContext) *extprocv3.ProcessingResponse {
@@ -703,6 +710,9 @@ func (s *CanaryShibbolethStage) buildCanaryResponseWithProbe(decoyIdx int, rc *R
 	isNotFound := d.StatusCode != nil && *d.StatusCode == http.StatusNotFound
 	isReadOnly := d.ReadOnly != nil && *d.ReadOnly
 	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	if isReadOnly && !isNotFound && !probeHit && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) && isStaticValidatorEligibleTemplate(s.srv.canaryTemplates[decoyIdx]) {
+		rc.StaticFileDecoy = true
+	}
 	if isReadOnly && !isNotFound {
 		switch wireMethod {
 		case http.MethodGet, http.MethodHead:

@@ -377,7 +377,7 @@ func (s *AsyncDecisionStage) enqueueIfEligible(rc *RequestContext) {
 	nowMs := time.Now().UnixMilli()
 	ja4SwarmElevated := rc.EffectiveSwarmElevated(nowMs) && rc.SwarmScope == "ip_ja4" && rc.SessionCookieBound
 	isConfirmedHuman := rc.Actor.Class == ActorHuman && !rc.Actor.AdvisoryOnly
-	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || (isConfirmedHuman && !ja4SwarmElevated) || rc.DynamicCount < 3 {
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.SyntheticLLMPending || (isConfirmedHuman && !ja4SwarmElevated) || rc.DynamicCount < 3 {
 		return
 	}
 	if s.srv != nil && s.srv.pol != nil {
@@ -411,7 +411,7 @@ func (s *AsyncDecisionStage) enqueueErrorExplorationFollowUp(rc *RequestContext)
 	if s == nil || rc == nil || rc.SessionHash == "" || !rc.SessionCookieBound || !rc.ErrorExplorationFlagged {
 		return
 	}
-	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.SyntheticLLMPending {
 		return
 	}
 	s.enqueue(rc, "err_explore:"+rc.SessionHash, true)
@@ -429,7 +429,7 @@ func (s *AsyncDecisionStage) enqueueBodySignalFollowUp(rc *RequestContext, signa
 	if !rc.MultiClassWebAttackFlagged && !rc.SyntheticFormEmailFlagged {
 		return
 	}
-	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+	if rc.IsStatic || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.SyntheticLLMPending {
 		return
 	}
 	s.enqueue(rc, "body_sig:"+signalKind+":"+rc.SessionHash, true)

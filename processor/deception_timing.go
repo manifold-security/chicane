@@ -25,6 +25,7 @@ const (
 	// maxProgressiveDelayMs caps opt-in logarithmic progressive tarpit waits at 23s — intentionally
 	// below the ~24s–30s client timeout at which autonomous agents abandon slow HTTP requests.
 	maxProgressiveDelayMs            = 23000
+	maxStealthPacingDelayMs          = 1650
 	maxProgressiveFloorMs            = 10000
 	defaultProgressiveBaseMs         = 250
 	defaultProgressiveGrowthMs       = 900
@@ -69,6 +70,8 @@ type DeceptionTimingConfig struct {
 	FloorMs                 int     `json:"floor_ms,omitempty"`
 	JitterFraction          float64 `json:"jitter_fraction,omitempty"`
 	MaxConcurrentPerSession int     `json:"max_concurrent_per_session,omitempty"`
+	DripDecorrelateSize     bool    `json:"drip_decorrelate_size,omitempty"`
+	StealthPacing           bool    `json:"stealth_pacing,omitempty"`
 }
 
 func isValidTimingClass(class string) bool {
@@ -92,7 +95,7 @@ func inferDecoyTimingClass(decoyType, path string) string {
 	switch decoyType {
 	case "synthetic_auth_trap":
 		return timingClassAuthHash
-	case "synthetic_mcp_trap":
+	case "synthetic_mcp_trap", "synthetic_llm_trap":
 		return timingClassLLMInference
 	}
 	if strings.Contains(low, "/auth/") || strings.Contains(low, "/login") ||
@@ -130,10 +133,14 @@ func (c DeceptionTimingConfig) effectiveProgressiveCapMs() int {
 	if !c.Progressive {
 		return maxDeceptionDelayMs
 	}
+	capMs := defaultProgressiveMaxDelayMs
 	if c.MaxDelayMs > 0 {
-		return min(c.MaxDelayMs, maxProgressiveDelayMs)
+		capMs = min(c.MaxDelayMs, maxProgressiveDelayMs)
 	}
-	return defaultProgressiveMaxDelayMs
+	if c.StealthPacing && capMs > maxStealthPacingDelayMs {
+		capMs = maxStealthPacingDelayMs
+	}
+	return capMs
 }
 
 func (c DeceptionTimingConfig) effectiveMaxConcurrentPerSession() int {
@@ -428,7 +435,24 @@ func (s *Server) WriteDrippedBody(
 	}
 
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	singleChunkWait := time.Duration(0)
+	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
+		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), bytesPerSec, effDur)
+		if len(body) <= chunkSize {
+			singleChunkWait = effDur
+		}
+	}
 	deadline := time.Now().Add(effDur)
+	if singleChunkWait > 0 {
+		t1 := time.NewTimer(singleChunkWait)
+		select {
+		case <-t1.C:
+		case <-ctx.Done():
+			t1.Stop()
+			return ctx.Err()
+		}
+		t1.Stop()
+	}
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
@@ -480,15 +504,17 @@ func (s *Server) WriteDrippedBody(
 }
 
 type drippedReadCloser struct {
-	ctx       context.Context
-	body      []byte
-	pos       int
-	chunkSize int
-	interval  time.Duration
-	deadline  time.Time
-	firstRead bool
-	sem       chan struct{}
-	closeOnce sync.Once
+	ctx             context.Context
+	body            []byte
+	pos             int
+	chunkSize       int
+	chunkRem        int
+	singleChunkWait time.Duration
+	interval        time.Duration
+	deadline        time.Time
+	firstRead       bool
+	sem             chan struct{}
+	closeOnce       sync.Once
 }
 
 // NewDrippedReader returns an io.ReadCloser that paces reads of body at bytesPerSec up to
@@ -518,16 +544,56 @@ func (s *Server) NewDrippedReader(
 		}
 	}
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	singleChunkWait := time.Duration(0)
+	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
+		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), bytesPerSec, effDur)
+		if len(body) <= chunkSize {
+			singleChunkWait = effDur
+		}
+	}
 	deadline := time.Now().Add(effDur)
 	return &drippedReadCloser{
-		ctx:       ctx,
-		body:      body,
-		chunkSize: chunkSize,
-		interval:  interval,
-		deadline:  deadline,
-		firstRead: true,
-		sem:       sem,
+		ctx:             ctx,
+		body:            body,
+		chunkSize:       chunkSize,
+		chunkRem:        chunkSize,
+		singleChunkWait: singleChunkWait,
+		interval:        interval,
+		deadline:        deadline,
+		firstRead:       true,
+		sem:             sem,
 	}, true
+}
+
+// decorrelatedDripSchedule picks a body-size-independent target total duration inside
+// [max(180ms, effDur/4), effDur] biased solely by bytesPerSec (so slower/JA4-stepped rates pace
+// longer while small and large payloads share the exact same latency distribution rather than
+// leaking a linear bytes-to-milliseconds slope).
+func decorrelatedDripSchedule(bodyLen, bytesPerSec int, effDur time.Duration) (chunkSize int, interval time.Duration, targetDur time.Duration) {
+	minDur := min(max(180*time.Millisecond, effDur/4), effDur)
+	span := effDur - minDur
+	targetDur = minDur
+	if span > 0 {
+		// Slowness factor in (0, 1]: lower bytesPerSec -> closer to effDur; higher -> closer to minDur.
+		slowness := 1.0 / (1.0 + float64(max(bytesPerSec, 1))/256.0)
+		center := float64(minDur) + slowness*float64(span)
+		halfBand := 0.25 * float64(span)
+		lo := max(float64(minDur), center-halfBand)
+		hi := min(float64(effDur), center+halfBand)
+		if bandSpan := int64(hi - lo); bandSpan > 0 {
+			targetDur = time.Duration(lo) + time.Duration(rand.Int64N(bandSpan+1)) //nolint:gosec // G404: non-cryptographic response pacing jitter
+		} else {
+			targetDur = time.Duration(lo)
+		}
+	}
+	chunks := min(max(bodyLen/256, 3), 24)
+	if bodyLen < chunks {
+		chunks = max(bodyLen, 1)
+	}
+	chunkSize = max(1, (bodyLen+chunks-1)/chunks)
+	steps := max((bodyLen+chunkSize-1)/chunkSize-1, 1)
+	interval = max(time.Millisecond, targetDur/time.Duration(steps))
+	return chunkSize, interval, targetDur
 }
 
 func bytesReaderCopy(b []byte) io.Reader {
@@ -560,7 +626,22 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 		d.release()
 		return 0, err
 	}
-	if !d.firstRead {
+	if d.firstRead {
+		d.firstRead = false
+		if d.singleChunkWait > 0 {
+			if rem := time.Until(d.deadline); rem > 0 {
+				timer := time.NewTimer(min(d.singleChunkWait, rem))
+				select {
+				case <-timer.C:
+					timer.Stop()
+				case <-d.ctx.Done():
+					timer.Stop()
+					d.release()
+					return 0, d.ctx.Err()
+				}
+			}
+		}
+	} else if d.chunkRem <= 0 {
 		rem := time.Until(d.deadline)
 		if rem <= 0 {
 			// Release the bounded drip slot before delivering the unpaced remainder.
@@ -578,9 +659,9 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 			d.release()
 			return 0, d.ctx.Err()
 		}
+		d.chunkRem = d.chunkSize
 	}
-	d.firstRead = false
-	limit := d.chunkSize
+	limit := d.chunkRem
 	if time.Now().After(d.deadline) {
 		d.release()
 		limit = len(d.body) - d.pos
@@ -588,6 +669,7 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 	end := min(d.pos+limit, len(d.body))
 	n := copy(p, d.body[d.pos:end])
 	d.pos += n
+	d.chunkRem -= n
 	// Keep the drip slot held through the final paced chunk's downstream write+flush;
 	// the subsequent EOF Read or Close() releases it.
 	return n, nil

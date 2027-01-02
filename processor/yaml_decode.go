@@ -115,6 +115,8 @@ var (
 		"dead_end_status":              {},
 		"dead_end_message":             {},
 		"dead_end_retry_after_seconds": {},
+		"vary_skeleton":                {},
+		"max_path_depth":               {},
 	}
 	allowedScannerAllowlistKeys = map[string]struct{}{
 		"cidrs":              {},
@@ -196,6 +198,14 @@ var (
 		"drip_bytes_per_sec":   {},
 		"drip_max_duration_ms": {},
 	}
+	allowedSyntheticLLMKeys = map[string]struct{}{
+		"provider":          {},
+		"models":            {},
+		"token_prefix":      {},
+		"require_auth":      {},
+		"allow_streaming":   {},
+		"response_delay_ms": {},
+	}
 	allowedIntentProbeKeys = map[string]struct{}{
 		"callback_path":                  {},
 		"summary_param":                  {},
@@ -230,6 +240,8 @@ var (
 		"floor_ms":                   {},
 		"jitter_fraction":            {},
 		"max_concurrent_per_session": {},
+		"drip_decorrelate_size":      {},
+		"stealth_pacing":             {},
 	}
 	allowedBulkExportKeys = map[string]struct{}{
 		"format":  {},
@@ -238,8 +250,11 @@ var (
 		"seed":    {},
 	}
 	allowedDeceptionHeadersKeys = map[string]struct{}{
-		"headers":           {},
-		"request_id_header": {},
+		"headers":                   {},
+		"request_id_header":         {},
+		"server_header":             {},
+		"mirror_origin":             {},
+		"synthetic_file_validators": {},
 	}
 	allowedDecoyVHostKeys = map[string]struct{}{
 		"enabled":               {},
@@ -405,6 +420,7 @@ var (
 		"allowed_graphql_fields": {},
 		"default_get":            {},
 		"allow_get_readback":     {},
+		"child_id_readback":      {},
 		"headers_only":           {},
 		"write_methods":          {},
 		"response_format":        {},
@@ -421,6 +437,7 @@ var (
 		"synthetic_mcp":          {},
 		"synthetic_cloud":        {},
 		"synthetic_registry":     {},
+		"synthetic_llm":          {},
 		"intent_probe":           {},
 		"shibboleth_tripwire":    {},
 		"crypto_puzzle":          {},
@@ -1235,6 +1252,9 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 			if k == "allow_get_readback" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].allow_get_readback must be a boolean, not null", scope, i)
 			}
+			if k == "child_id_readback" && string(bytes.TrimSpace(rawVal)) == "null" {
+				return fmt.Errorf("%s decoys[%d].child_id_readback must be a boolean, not null", scope, i)
+			}
 			if k == "headers_only" && string(bytes.TrimSpace(rawVal)) == "null" {
 				return fmt.Errorf("%s decoys[%d].headers_only must be a boolean, not null", scope, i)
 			}
@@ -1420,6 +1440,36 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 				}
 				continue
 			}
+			if k == "synthetic_llm" {
+				if string(bytes.TrimSpace(rawVal)) == "null" {
+					return fmt.Errorf("%s decoys[%d].synthetic_llm must be an object, not null", scope, i)
+				}
+				llmFields, err := validateExactKeys(rawVal, allowedSyntheticLLMKeys, fmt.Sprintf("%s decoys[%d].synthetic_llm", scope, i))
+				if err != nil {
+					return err
+				}
+				for lk, lval := range llmFields {
+					if string(bytes.TrimSpace(lval)) == "null" {
+						return fmt.Errorf("%s decoys[%d].synthetic_llm.%s must not be null", scope, i, lk)
+					}
+					switch lk {
+					case "models":
+						var items []json.RawMessage
+						if decErr := json.Unmarshal(lval, &items); decErr != nil {
+							return fmt.Errorf("%s decoys[%d].synthetic_llm.models must be a non-empty list of model names", scope, i)
+						}
+						if len(items) == 0 {
+							return fmt.Errorf("%s decoys[%d].synthetic_llm.models must not be empty when specified", scope, i)
+						}
+					case "provider", "token_prefix":
+						var strVal string
+						if decErr := json.Unmarshal(lval, &strVal); decErr != nil || strings.TrimSpace(strVal) == "" {
+							return fmt.Errorf("%s decoys[%d].synthetic_llm.%s must be a non-empty string when specified", scope, i, lk)
+						}
+					}
+				}
+				continue
+			}
 			if k == "intent_probe" {
 				if string(bytes.TrimSpace(rawVal)) == "null" {
 					return fmt.Errorf("%s decoys[%d].intent_probe must be an object, not null", scope, i)
@@ -1480,13 +1530,13 @@ func validateDecoyStrictNulls(top map[string]json.RawMessage, scope string) erro
 						if decErr := json.Unmarshal(rawLabVal, &fmtVal); decErr != nil || (fmtVal != labyrinthFormatJSON && fmtVal != labyrinthFormatHTMLAutoindex && fmtVal != labyrinthFormatCredentialChain) {
 							return fmt.Errorf("%s decoys[%d].labyrinth.format must be \"json\", \"html_autoindex\", or \"credential_chain\" (omit to default to \"json\")", scope, i)
 						}
-					case "omit_cursor_header", "auth_aware":
+					case "omit_cursor_header", "auth_aware", "vary_skeleton":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must be a boolean, not null", scope, i, lk)
 						}
 					case "tarpit_base_ms", "tarpit_max_ms", "tarpit_start_page", "tarpit_ja4_mutation_ms",
 						"drip_bytes_per_sec", "drip_min_bytes_per_sec", "drip_ja4_step_bytes_per_sec", "drip_max_duration_ms",
-						"dead_end_page", "dead_end_status", "dead_end_message", "dead_end_retry_after_seconds":
+						"dead_end_page", "dead_end_status", "dead_end_message", "dead_end_retry_after_seconds", "max_path_depth":
 						if trimmedLabVal == "null" {
 							return fmt.Errorf("%s decoys[%d].labyrinth.%s must not be null", scope, i, lk)
 						}

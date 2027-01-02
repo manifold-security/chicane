@@ -55,6 +55,7 @@ type LurePack struct {
 	AuthEndpoint      string            `json:"auth_endpoint,omitempty"`
 	GraphQLEndpoint   string            `json:"graphql_endpoint,omitempty"`
 	CloudEndpoint     string            `json:"cloud_endpoint,omitempty"`
+	LLMEndpoint       string            `json:"llm_endpoint,omitempty"`
 	WebLureEndpoint   string            `json:"web_lure_endpoint,omitempty"`
 	QuietHintEndpoint string            `json:"quiet_hint_endpoint,omitempty"`
 	EncodedEndpoint   string            `json:"encoded_endpoint,omitempty"`
@@ -489,6 +490,9 @@ func buildJSBundleLureWithToken(pack *LurePack, tokenOverride string) string {
 		}
 		if pack.CloudEndpoint != "" {
 			endpoints["cloud"] = pack.CloudEndpoint
+		}
+		if pack.LLMEndpoint != "" {
+			endpoints["llm"] = pack.LLMEndpoint
 		}
 	} else if strings.TrimSpace(pack.BaseURL) != "" {
 		// Standalone packs emit endpoints ONLY when an explicit decoy origin (--base-url) is
@@ -1212,7 +1216,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		return nil, errors.New("lure generation requires a >=16-char salt via EXTPROC_HASH_SALT, --salt, or policy session.hash_salt")
 	}
 
-	var mcpPath, authPath, gqlPath, cloudPath, webPath, quietHintPath, mcpServerName string
+	var mcpPath, authPath, gqlPath, cloudPath, llmPath, llmOpenAIBase, llmTokenPrefix, llmOpenAITokenPrefix, webPath, quietHintPath, mcpServerName string
 	for _, d := range pol.Decoys {
 		switch d.Type {
 		case "synthetic_mcp_trap":
@@ -1234,6 +1238,37 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		case "synthetic_cloud_trap":
 			if cloudPath == "" && len(d.Paths) > 0 {
 				cloudPath = d.Paths[0]
+			}
+		case "synthetic_llm_trap":
+			decoyPrefix := "sk-proj-"
+			if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.TokenPrefix) != "" {
+				decoyPrefix = strings.TrimSpace(d.SyntheticLLM.TokenPrefix)
+			}
+			if llmPath == "" && len(d.Paths) > 0 {
+				// Prefer a POST-capable inference path over a models-discovery path when available.
+				picked := d.Paths[0]
+				for _, p := range d.Paths {
+					if norm, _ := normalizePath(p); !isLLMModelsPath(norm) {
+						picked = p
+						break
+					}
+				}
+				llmPath = picked
+				llmTokenPrefix = decoyPrefix
+			}
+			prov := llmProviderOpenAI
+			if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.Provider) != "" {
+				prov = strings.ToLower(strings.TrimSpace(d.SyntheticLLM.Provider))
+			}
+			if llmOpenAIBase == "" && (prov == llmProviderOpenAI || prov == llmProviderDual) {
+				for _, p := range d.Paths {
+					norm, _ := normalizePath(p)
+					if base, ok := strings.CutSuffix(norm, "/chat/completions"); ok && strings.HasSuffix(base, "/v1") {
+						llmOpenAIBase = base
+						llmOpenAITokenPrefix = decoyPrefix
+						break
+					}
+				}
 			}
 		case "text_template", "json_template":
 			if webPath == "" && len(d.Paths) > 0 && d.ObserveOnly != nil && *d.ObserveOnly && d.StatusCode != nil && *d.StatusCode >= 400 {
@@ -1283,12 +1318,12 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	if opts.IncludeQuietHint && quietHintPath == "" {
 		return nil, fmt.Errorf("policy %q declares no enforcing secondary trap decoy usable for quiet-hint lures", pol.Name)
 	}
-	encodedPath := cmp.Or(webPath, quietHintPath, authPath, gqlPath, cloudPath, mcpPath)
-	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && (!opts.IncludeWeb || webPath == "") && (!opts.IncludeQuietHint || quietHintPath == "") {
-		return nil, fmt.Errorf("policy %q declares no synthetic_mcp_trap, synthetic_auth_trap, synthetic_graphql_trap, or synthetic_cloud_trap decoys", pol.Name)
+	encodedPath := cmp.Or(webPath, quietHintPath, authPath, gqlPath, cloudPath, llmPath, mcpPath)
+	if mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && llmPath == "" && (!opts.IncludeWeb || webPath == "") && (!opts.IncludeQuietHint || quietHintPath == "") {
+		return nil, fmt.Errorf("policy %q declares no synthetic_mcp_trap, synthetic_auth_trap, synthetic_graphql_trap, synthetic_cloud_trap, or synthetic_llm_trap decoys", pol.Name)
 	}
-	if opts.IncludeEncoded && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
-		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored encoded provenance lures", pol.Name)
+	if opts.IncludeEncoded && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "" && llmPath == "") {
+		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud/llm) for monitored encoded provenance lures", pol.Name)
 	}
 	if opts.IncludeRAG && (mcpPath == "" && authPath == "" && gqlPath == "" && cloudPath == "") {
 		return nil, fmt.Errorf("policy %q requires at least one synthetic trap decoy (mcp/auth/graphql/cloud) for monitored rag retrieval lures", pol.Name)
@@ -1355,6 +1390,33 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	if cloudPath != "" {
 		pack.CloudEndpoint = joinBaseDecoyURL(u, cloudPath)
 		envLines = append(envLines, "INTERNAL_STS_CREDENTIALS_URL="+shellSingleQuote(pack.CloudEndpoint))
+	}
+	if llmPath != "" {
+		pack.LLMEndpoint = joinBaseDecoyURL(u, llmPath)
+		formatLLMKey := func(pfx string) string {
+			p := cmp.Or(pfx, "sk-proj-")
+			// Separate with '-' when prefix ends in an identifier char so extractVerifiedLureToken
+			// recognizes the embedded svc_ token at a non-identifier boundary.
+			if isLureIdentByte(p[len(p)-1]) {
+				return p + "-" + canaryTok
+			}
+			return p + canaryTok
+		}
+		envLines = append(envLines,
+			"INTERNAL_LLM_GATEWAY_URL="+shellSingleQuote(pack.LLMEndpoint),
+			"INTERNAL_LLM_API_KEY="+shellSingleQuote(formatLLMKey(llmTokenPrefix)),
+		)
+		if llmOpenAIBase != "" {
+			joined := *u
+			joined.Path = strings.TrimRight(u.Path, "/") + llmOpenAIBase
+			joined.RawPath = ""
+			openAIBaseURL := joined.String()
+			pack.Files["llm-gateway.env.decoy"] = strings.Join([]string{
+				"# Plant explicitly outside application dotenv auto-load paths.",
+				"OPENAI_BASE_URL=" + shellSingleQuote(openAIBaseURL),
+				"OPENAI_API_KEY=" + shellSingleQuote(formatLLMKey(llmOpenAITokenPrefix)),
+			}, "\n") + "\n"
+		}
 	}
 	if mcpPath != "" {
 		envLines = append(envLines, "INTERNAL_MCP_URL="+shellSingleQuote(pack.MCPEndpoint))
@@ -1424,6 +1486,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		"auth_endpoint":       pack.AuthEndpoint,
 		"graphql_endpoint":    pack.GraphQLEndpoint,
 		"cloud_endpoint":      pack.CloudEndpoint,
+		"llm_endpoint":        pack.LLMEndpoint,
 		"quiet_hint_endpoint": pack.QuietHintEndpoint,
 		"encoded_endpoint":    pack.EncodedEndpoint,
 		"rag_endpoint":        pack.RAGEndpoint,

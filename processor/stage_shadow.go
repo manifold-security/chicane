@@ -16,7 +16,7 @@ type ShadowRouterStage struct{ srv *Server }
 func (s *ShadowRouterStage) Name() string { return "shadow_router" }
 
 func (s *ShadowRouterStage) recordShadowDecoyHit(path string) {
-	if cfg, ok := s.srv.shadowPaths[path]; ok {
+	if cfg, ok, _, _ := s.srv.lookupShadowPath(path); ok {
 		s.srv.recordDecoyHit(cfg.decoyID)
 	}
 }

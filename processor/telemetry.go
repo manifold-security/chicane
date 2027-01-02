@@ -126,6 +126,16 @@ func (s *Server) incSyntheticRegistryCall() {
 	s.metrics.incDeception("synthetic_registry")
 }
 
+func (s *Server) incSyntheticLLMCall() {
+	s.stats.SyntheticLLMCalls.Add(1)
+	s.metrics.incDeception("synthetic_llm")
+}
+
+func (s *Server) incCounterDeceptionProbe() {
+	s.stats.CounterDeceptionProbes.Add(1)
+	s.metrics.incSignal("counter_deception_probe")
+}
+
 func (s *Server) incIntentProbeBait() {
 	s.stats.IntentProbeBaits.Add(1)
 	s.metrics.incDeception("intent_probe_bait")

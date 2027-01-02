@@ -1223,7 +1223,7 @@ func (s *Server) maybeBuild404LabyrinthResponse(rc *RequestContext, statusCode i
 		seed := s.callerPersonaSeed(rc)
 		page := parsePageQuery(rc.RawPath)
 		prof := s.wasterStage.fallback
-		rc.TarpitDelay = tarpitDelayForRequest(prof, page, rc.JA4Mutations)
+		rc.TarpitDelay = s.wasterStage.effectiveLabyrinthDelay(prof, page, rc.JA4Mutations)
 		rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 		if prof != nil && prof.deadEndPage > 0 && page >= prof.deadEndPage {
 			deStatus, envoyStatus, deBody, deHdrs := s.wasterStage.buildDeadEndResponseData(prof, seed, page, authState)

@@ -734,10 +734,10 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isSyntheticLLMPath(rc.Path) || s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
 		return false
 	}
-	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {
+	if _, isShadowRoute, _, childID := s.srv.lookupShadowPath(rc.Path); isShadowRoute && (childID == "" || rc.Mode != ModeBlock) {
 		return false
 	}
 	if s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath {
@@ -1065,7 +1065,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isSyntheticLLMPath(rc.Path) || s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
 		return false
 	}
 	if s.waster != nil {
@@ -1073,7 +1073,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 			return false
 		}
 	}
-	if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute && rc.Mode.keepsFromOrigin() && s.srv.isShadowed(rc.SessionHash) {
+	if _, isShadowRoute, _, _ := s.srv.lookupShadowPath(rc.Path); isShadowRoute && rc.Mode.keepsFromOrigin() && s.srv.isShadowed(rc.SessionHash) {
 		return false
 	}
 	return true
@@ -1258,10 +1258,10 @@ func (s *CELRuleStage) applyMatch(rc *RequestContext, r compiledCELRule, bodyPha
 			if s.srv.isCanaryPath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
-			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isCryptoPuzzlePath(rc.Path) || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isShibbolethTripwirePath(rc.Path) {
+			if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isCryptoPuzzlePath(rc.Path) || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isSyntheticLLMPath(rc.Path) || s.srv.isShibbolethTripwirePath(rc.Path) {
 				return Decision{Kind: DecisionContinue}
 			}
-			if _, isShadowRoute := s.srv.shadowPaths[rc.Path]; isShadowRoute {
+			if _, isShadowRoute, _, _ := s.srv.lookupShadowPath(rc.Path); isShadowRoute {
 				return Decision{Kind: DecisionContinue}
 			}
 			if s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath {
@@ -1320,7 +1320,7 @@ func (s *CELRuleStage) applyMatch(rc *RequestContext, r compiledCELRule, bodyPha
 // blockLabyrinthMatch refuses, in ModeBlock, what a labyrinth rule matched. ShadowRouterStage
 // refuses protected and shadow routes itself, and the CDN proof endpoint stays reachable.
 func (s *CELRuleStage) blockLabyrinthMatch(rc *RequestContext, ruleID string) Decision {
-	_, isShadowRoute := s.srv.shadowPaths[rc.Path]
+	_, isShadowRoute, _, _ := s.srv.lookupShadowPath(rc.Path)
 	isProofMint := s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath
 	if rc.IsProtected || isShadowRoute || isProofMint {
 		return Decision{Kind: DecisionContinue}

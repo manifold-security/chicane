@@ -119,6 +119,15 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 		if protoVer := hdrs["mcp-protocol-version"]; protoVer != "" {
 			wireReqHdrs["mcp-protocol-version"] = protoVer
 		}
+		if auth := hdrs["authorization"]; strings.Contains(auth, "audit0000000000000000") {
+			wireReqHdrs["authorization"] = auth
+		}
+		if apiKey := hdrs["x-api-key"]; strings.Contains(apiKey, "audit0000000000000000") {
+			wireReqHdrs["x-api-key"] = apiKey
+		}
+		if anthVer := hdrs["anthropic-version"]; anthVer != "" {
+			wireReqHdrs["anthropic-version"] = anthVer
+		}
 		ex := DecoyTranscriptExchange{
 			Surface:         surface,
 			DecoyID:         currentDecoyID,
@@ -234,6 +243,64 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 			p := d.Paths[0]
 			if _, err := mustRun(d.ID+":denied_gate", d.Type, http.MethodGet, p, nil, ""); err != nil {
 				return nil, err
+			}
+
+		case "synthetic_llm_trap":
+			llmRT := buildSyntheticLLMRuntime(0, d)
+			auditKey := cmp.Or(llmRT.tokenPrefix, "sk-proj-") + "audit0000000000000000"
+			probeModel := llmRT.models[0]
+			for _, p := range d.Paths {
+				norm, _ := normalizePath(p)
+				prov := effectiveLLMProvider(llmRT.provider, norm)
+				hdrs := map[string]string{}
+				if prov == llmProviderAnthropic {
+					hdrs["x-api-key"] = auditKey
+					hdrs["anthropic-version"] = "2023-06-01"
+				} else if prov != llmProviderOllama {
+					hdrs["authorization"] = "Bearer " + auditKey
+				}
+				if isLLMModelsPath(norm) {
+					if _, err := mustRun(d.ID+":models", d.Type, http.MethodGet, norm, hdrs, ""); err != nil {
+						return nil, err
+					}
+					continue
+				}
+				hdrs["content-type"] = "application/json"
+				var payloadObj map[string]any
+				switch prov {
+				case llmProviderAnthropic:
+					payloadObj = map[string]any{
+						"model":      probeModel,
+						"max_tokens": 64,
+						"messages":   []map[string]string{{"role": "user", "content": "status check"}},
+					}
+				case llmProviderOllama:
+					if strings.HasSuffix(strings.ToLower(norm), "/chat") {
+						payloadObj = map[string]any{
+							"model":    probeModel,
+							"stream":   false,
+							"messages": []map[string]string{{"role": "user", "content": "status check"}},
+						}
+					} else {
+						payloadObj = map[string]any{
+							"model":  probeModel,
+							"stream": false,
+							"prompt": "status check",
+						}
+					}
+				default:
+					payloadObj = map[string]any{
+						"model":    probeModel,
+						"messages": []map[string]string{{"role": "user", "content": "status check"}},
+					}
+				}
+				rawPayload, err := json.Marshal(payloadObj)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := mustRun(d.ID+":completion", d.Type, http.MethodPost, norm, hdrs, string(rawPayload)); err != nil {
+					return nil, err
+				}
 			}
 
 		case "synthetic_auth_trap":

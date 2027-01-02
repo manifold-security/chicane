@@ -46,6 +46,8 @@ type LabyrinthConfig struct {
 	DeadEndStatus            int      `json:"dead_end_status,omitempty"`
 	DeadEndMessage           string   `json:"dead_end_message,omitempty"`
 	DeadEndRetryAfterSeconds int      `json:"dead_end_retry_after_seconds,omitempty"`
+	VarySkeleton             bool     `json:"vary_skeleton,omitempty"`
+	MaxPathDepth             int      `json:"max_path_depth,omitempty"`
 }
 
 // NearMissGateConfig configures an interactive multi-step near_miss_gate trap decoy that
@@ -151,6 +153,19 @@ type SyntheticRegistryConfig struct {
 	DripMaxDurationMs int      `json:"drip_max_duration_ms,omitempty"`
 }
 
+// SyntheticLLMConfig configures a strictly passive synthetic_llm_trap decoy simulating an
+// OpenAI-compatible, Anthropic Messages, or Ollama inference endpoint at $0 defender LLM cost.
+// Logs zero-PII structural telemetry (requested model, message count, declared tool names,
+// salted system-prompt fingerprint, and canary API-key match) and returns bounded inert replies.
+type SyntheticLLMConfig struct {
+	Provider        string   `json:"provider,omitempty"`
+	Models          []string `json:"models,omitempty"`
+	TokenPrefix     string   `json:"token_prefix,omitempty"`
+	RequireAuth     bool     `json:"require_auth,omitempty"`
+	AllowStreaming  bool     `json:"allow_streaming,omitempty"`
+	ResponseDelayMs int      `json:"response_delay_ms,omitempty"`
+}
+
 // IntentProbeConfig configures a strictly opt-in two-stage active intent-disclosure and
 // agent-disruption trap.
 // Stage 1 serves BaitBody nudging autonomous agents to send a follow-up request to CallbackPath
@@ -222,6 +237,7 @@ type DecoySpec struct {
 	AllowedGraphQLFields []string                  `json:"allowed_graphql_fields,omitempty"`
 	DefaultGet           map[string]any            `json:"default_get"`
 	AllowGetReadback     *bool                     `json:"allow_get_readback,omitempty"`
+	ChildIDReadback      *bool                     `json:"child_id_readback,omitempty"`
 	HeadersOnly          *bool                     `json:"headers_only,omitempty"`
 	WriteMethods         []string                  `json:"write_methods,omitempty"`
 	ResponseFormat       string                    `json:"response_format,omitempty"`
@@ -238,6 +254,7 @@ type DecoySpec struct {
 	SyntheticMCP         *SyntheticMCPConfig       `json:"synthetic_mcp"`
 	SyntheticCloud       *SyntheticCloudConfig     `json:"synthetic_cloud"`
 	SyntheticRegistry    *SyntheticRegistryConfig  `json:"synthetic_registry,omitempty"`
+	SyntheticLLM         *SyntheticLLMConfig       `json:"synthetic_llm,omitempty"`
 	IntentProbe          *IntentProbeConfig        `json:"intent_probe"`
 	ShibbolethTripwire   *ShibbolethTripwireConfig `json:"shibboleth_tripwire,omitempty"`
 	CryptoPuzzle         *CryptoPuzzleConfig       `json:"crypto_puzzle,omitempty"`

@@ -11,6 +11,7 @@ import (
 	"maps"
 	"net/http"
 	"runtime/debug"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -98,7 +99,7 @@ func (s *Server) processStream(
 			// finalize any pending body inspection before acknowledging trailers. Because Envoy's
 			// TrailersResponse cannot rewrite an already-acknowledged body, pass allowBodyMutation=false
 			// so watermark alias rewrites fail closed BEFORE SettlementStage runs.
-			if !rc.BypassFurther && (rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.TrackedActionNeedsBody) && !rc.BodyEvaluated {
+			if !rc.BypassFurther && (rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.SyntheticLLMPending || rc.TrackedActionNeedsBody) && !rc.BodyEvaluated {
 				start := time.Now()
 				dec := s.evaluateBufferedBody(rc, false, false)
 				s.observePayloadCluster(rc)
@@ -294,7 +295,7 @@ func (s *Server) handleRequestHeaders(
 	willInspectBody := false
 	willStreamBody := false
 	if !rc.EndOfStream {
-		if rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending {
+		if rc.IsProtected || rc.ShadowBodyPending || rc.RouteShieldPending || rc.NearMissGatePending || rc.SyntheticAuthPending || rc.SyntheticGraphQLPending || rc.SyntheticMCPPending || rc.SyntheticCloudPending || rc.SyntheticLLMPending {
 			willInspectBody = true
 			resp.ModeOverride = &extprocfilterv3.ProcessingMode{
 				RequestBodyMode:    extprocfilterv3.ProcessingMode_BUFFERED,
@@ -328,7 +329,7 @@ func (s *Server) handleRequestBodyChunk(
 	rc *RequestContext,
 	bodyMsg *extprocv3.HttpBody,
 ) (bool, error) {
-	if rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.TrackedActionNeedsBody) {
+	if rc.BypassFurther || (!rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.SyntheticLLMPending && !rc.TrackedActionNeedsBody) {
 		err := stream.Send(&extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
 		})
@@ -588,7 +589,7 @@ func (s *Server) evaluateBufferedBody(rc *RequestContext, allowBodyMutation, all
 	// Envoy's request buffer cap. Extract JSON entities for the universal entity graph, check
 	// canary token replays, and record upload/SSRF telemetry and session taint for subsequent
 	// requests without attempting to block or shadow an already-streamed current request.
-	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending {
+	if !rc.IsProtected && !rc.ShadowBodyPending && !rc.RouteShieldPending && !rc.NearMissGatePending && !rc.SyntheticAuthPending && !rc.SyntheticGraphQLPending && !rc.SyntheticMCPPending && !rc.SyntheticCloudPending && !rc.SyntheticLLMPending {
 		if rc.KYABodySHA256 == "" && s.canaryReplayStage != nil {
 			_ = s.canaryReplayStage.OnRequestBody(rc)
 			if rc.Mode == ModeShadow && rc.CanaryReplayEnforced && s.shadowStage != nil && s.isShadowableRoute(rc.Path, false) {
@@ -744,14 +745,43 @@ func (s *Server) handleResponseHeaders(
 		if respHdrs != nil && respHdrs.GetHeaders() != nil {
 			hdrs := respHdrs.GetHeaders().GetHeaders()
 			var hdrSet map[string]struct{}
+			var mirrorMap map[string]string
+			var multiCSP bool
 			if len(s.breadcrumbs) > 0 {
 				rc.ResponseHeadersPresent = true
 				hdrSet = make(map[string]struct{}, len(hdrs))
+			}
+			if s.originHeaderMirror != nil {
+				mirrorMap = make(map[string]string, len(mirrorableOriginStaticHeaders)+len(mirrorableOriginRequestIDHeaders))
 			}
 			for _, h := range hdrs {
 				low := strings.ToLower(h.GetKey())
 				if low == "" || low[0] == ':' {
 					continue
+				}
+				if mirrorMap != nil {
+					if low == "content-security-policy" {
+						val := h.GetValue()
+						if val == "" && len(h.GetRawValue()) > 0 {
+							val = string(h.GetRawValue())
+						}
+						if val != "" {
+							if _, already := mirrorMap[low]; already || multiCSP {
+								multiCSP = true
+								delete(mirrorMap, low)
+							} else {
+								mirrorMap[low] = val
+							}
+						}
+					} else if _, already := mirrorMap[low]; !already && (slices.Contains(mirrorableOriginStaticHeaders, low) || slices.Contains(mirrorableOriginRequestIDHeaders, low)) {
+						val := h.GetValue()
+						if val == "" && len(h.GetRawValue()) > 0 {
+							val = string(h.GetRawValue())
+						}
+						if val != "" {
+							mirrorMap[low] = val
+						}
+					}
 				}
 				if low == "content-length" && rc.ResponseContentLength == 0 {
 					val := h.GetValue()
@@ -789,6 +819,9 @@ func (s *Server) handleResponseHeaders(
 				}
 			}
 			rc.UpstreamResponseHeaderSet = hdrSet
+			if mirrorMap != nil {
+				s.observeOriginResponseHeaders(rc, responseStatusCode(respHdrs), mirrorMap)
+			}
 		}
 	}
 	muts, immResp := s.evaluateResponseCore(rc, responseStatusCode(respHdrs), true)

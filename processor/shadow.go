@@ -33,6 +33,7 @@ type shadowRouteConfig struct {
 	allowedGraphQLFields map[string]struct{}
 	defaultGet           map[string]any
 	allowGetReadback     bool
+	childIDReadback      bool
 	headersOnly          bool
 	writeMethods         map[string]struct{}
 	allowHeader          string
@@ -55,23 +56,55 @@ type stagedEntry struct {
 	VoidReason  string `json:"void_reason,omitempty"`
 }
 
+var staticShadowNotFoundJSON = []byte(`{"error":"not_found","message":"Resource not found."}`)
+
+func isSafeShadowChildID(seg string) bool {
+	if len(seg) == 0 || len(seg) > 64 || seg == "." || seg == ".." {
+		return false
+	}
+	for i := range len(seg) {
+		c := seg[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_' || c == '.'
+		if !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// lookupShadowPath resolves exact shadowPaths entries first, and falls back to single-segment
+// child resource paths (<collection>/<id>) for stateful_shadow_crud decoys with child_id_readback.
+func (s *Server) lookupShadowPath(path string) (cfg shadowRouteConfig, matched bool, parentPath string, childID string) {
+	if c, ok := s.shadowPaths[path]; ok {
+		return c, true, path, ""
+	}
+	if idx := strings.LastIndexByte(path, '/'); idx > 0 && idx < len(path)-1 {
+		parent := path[:idx]
+		cid := path[idx+1:]
+		if pCfg, ok := s.shadowPaths[parent]; ok && pCfg.childIDReadback && isSafeShadowChildID(cid) {
+			return pCfg, true, parent, cid
+		}
+	}
+	return shadowRouteConfig{}, false, "", ""
+}
+
 func (s *Server) isShadowableRoute(path string, isProtected bool) bool {
 	if isProtected {
 		return true
 	}
-	_, ok := s.shadowPaths[path]
+	_, ok, _, _ := s.lookupShadowPath(path)
 	return ok
 }
 
 func (s *Server) allowsShadowGetReadback(path string) bool {
-	if cfg, ok := s.shadowPaths[path]; ok {
+	if cfg, ok, _, _ := s.lookupShadowPath(path); ok {
 		return cfg.allowGetReadback
 	}
 	return true
 }
 
 func (s *Server) isHeadersOnlyShadowRoute(path string) bool {
-	if cfg, ok := s.shadowPaths[path]; ok {
+	if cfg, ok, _, _ := s.lookupShadowPath(path); ok {
 		return cfg.headersOnly
 	}
 	return false
@@ -80,8 +113,19 @@ func (s *Server) isHeadersOnlyShadowRoute(path string) bool {
 // shadowWriteMethodRejected reports whether path explicitly restricts shadowed write methods via
 // write_methods and rejects method with 405 Method Not Allowed (returning the Allow header value).
 func (s *Server) shadowWriteMethodRejected(path, method string) (string, bool) {
-	cfg, ok := s.shadowPaths[path]
-	if !ok || len(cfg.writeMethods) == 0 {
+	cfg, ok, _, childID := s.lookupShadowPath(path)
+	if !ok {
+		return "", false
+	}
+	if childID != "" {
+		switch method {
+		case http.MethodPut, http.MethodPatch, http.MethodDelete:
+			return "", false
+		default:
+			return "GET, HEAD, PUT, PATCH, DELETE", true
+		}
+	}
+	if len(cfg.writeMethods) == 0 {
 		return "", false
 	}
 	if _, allowed := cfg.writeMethods[method]; allowed {
@@ -692,7 +736,7 @@ func (s *Server) shadowRouteAllowsForm(path string) bool {
 	if s == nil {
 		return false
 	}
-	cfg, ok := s.shadowPaths[path]
+	cfg, ok, _, _ := s.lookupShadowPath(path)
 	if !ok || cfg.responseFormat == "graphql" || len(cfg.allowedContentTypes) == 0 {
 		return false
 	}
@@ -718,7 +762,7 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 			dbgHdrs,
 		)
 	}
-	cfg, hasCfg := s.shadowPaths[path]
+	cfg, hasCfg, parentPath, childID := s.lookupShadowPath(path)
 	prefix := cmp.Or(cfg.confirmationPrefix, "PROD-")
 	statusCode := cfg.successStatus
 	if statusCode == 0 {
@@ -790,6 +834,94 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 		}
 	}
 
+	accountScope := shadowAccountScope(headers, cfg.requiredHeaders)
+
+	// Handle child DELETE after auth/cookie checks so collection-level required_fields never reject
+	// DELETE /items/<id>, while still enforcing allowed_content_types when a request carries a body.
+	if childID != "" && cfg.childIDReadback && method == http.MethodDelete {
+		if len(rawBody) > 0 && hasCfg && len(cfg.allowedContentTypes) > 0 {
+			mt := "application/json"
+			if !isShadowHeaderStripped(connHeaders, "content-type") {
+				if isShadowHeaderDuplicate(dupHeaders, "content-type") {
+					if dbgHdrs != nil {
+						dbgHdrs["x-defense-action"] = "shadow_duplicate_header"
+					}
+					return s.immediateResponse(typev3.StatusCode_BadRequest, "application/json; charset=utf-8", shadowDuplicateHeaderBody("content-type"), nil, dbgHdrs)
+				}
+				if rawCT := shadowHeaderValue(headers, "content-type"); rawCT != "" {
+					mediaType, _, _ := strings.Cut(rawCT, ";")
+					mt = strings.ToLower(strings.Trim(mediaType, " \t"))
+				}
+			}
+			if _, allowed := cfg.allowedContentTypes[mt]; !allowed {
+				if dbgHdrs != nil {
+					dbgHdrs["x-defense-action"] = "shadow_unsupported_media_type"
+				}
+				return s.immediateResponse(typev3.StatusCode_UnsupportedMediaType, "application/json; charset=utf-8", staticShadowUnsupportedMedia, nil, dbgHdrs)
+			}
+		}
+		childKey := s.shadowChildStateKey(sessionHash, accountScope, parentPath, childID, cfg)
+		delIdemKey := headerIdemKey
+		if (hasCfg && cfg.headersOnly) || (sessionHash == "" && accountScope == "") {
+			delIdemKey = ""
+		}
+		if delIdemKey != "" && s.shadowIdempotency != nil {
+			delCacheKey := s.hmacTag("shadow_idem_key", encodeShadowTuple(sessionHash, accountScope, method, path, delIdemKey))
+			delDigest := shadowBodyDigest(nil, rawBody)
+			delRawDigest := shadowRawBytesDigest(BodyFormatNone, nil, rawBody)
+			var (
+				conflict   bool
+				respStatus typev3.StatusCode
+				respBody   []byte
+				didDelete  bool
+			)
+			s.shadowIdempotency.Update(delCacheKey, func(prev shadowIdempotencyEntry, exists bool, _ int64) (shadowIdempotencyEntry, bool) {
+				if exists {
+					if prev.bodyDigest != delDigest && prev.rawDigest != delRawDigest {
+						conflict = true
+						return prev, false
+					}
+					respStatus = prev.statusCode
+					respBody = prev.body
+					return prev, false
+				}
+				if sessionHash == "" {
+					respStatus = typev3.StatusCode_NotFound
+					respBody = staticShadowNotFoundJSON
+					return shadowIdempotencyEntry{bodyDigest: delDigest, rawDigest: delRawDigest, statusCode: respStatus, body: respBody}, true
+				}
+				if _, existed := s.shadowState.Take(childKey); !existed {
+					respStatus = typev3.StatusCode_NotFound
+					respBody = staticShadowNotFoundJSON
+					return shadowIdempotencyEntry{bodyDigest: delDigest, rawDigest: delRawDigest, statusCode: respStatus, body: respBody}, true
+				}
+				didDelete = true
+				respStatus = typev3.StatusCode_OK
+				respBody, _ = json.Marshal(map[string]any{"id": childID, "status": "deleted"})
+				return shadowIdempotencyEntry{bodyDigest: delDigest, rawDigest: delRawDigest, statusCode: respStatus, body: respBody}, true
+			})
+			if conflict {
+				if dbgHdrs != nil {
+					dbgHdrs["x-defense-action"] = "shadow_idempotency_conflict"
+				}
+				return s.immediateResponse(typev3.StatusCode_Conflict, "application/json; charset=utf-8", staticIdempotencyConflictJSON, nil, dbgHdrs)
+			}
+			if didDelete {
+				s.incShadowWrite()
+			}
+			return s.immediateResponse(respStatus, "application/json; charset=utf-8", respBody, nil, dbgHdrs)
+		}
+		if sessionHash == "" {
+			return s.immediateResponse(typev3.StatusCode_NotFound, "application/json; charset=utf-8", staticShadowNotFoundJSON, nil, dbgHdrs)
+		}
+		if _, exists := s.shadowState.Take(childKey); !exists {
+			return s.immediateResponse(typev3.StatusCode_NotFound, "application/json; charset=utf-8", staticShadowNotFoundJSON, nil, dbgHdrs)
+		}
+		s.incShadowWrite()
+		delBody, _ := json.Marshal(map[string]any{"id": childID, "status": "deleted"})
+		return s.immediateResponse(typev3.StatusCode_OK, "application/json; charset=utf-8", delBody, nil, dbgHdrs)
+	}
+
 	var (
 		reqMediaType      string
 		hadRawContentType bool
@@ -840,7 +972,6 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 		}
 	}
 
-	accountScope := shadowAccountScope(headers, cfg.requiredHeaders)
 	respContentType := "application/json"
 	if isGraphQL {
 		respContentType = "application/json; charset=utf-8"
@@ -1135,7 +1266,7 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 		respObj["status"] = "saved"
 		respObj["confirmation_id"] = confID
 		saved["confirmation_id"] = confID
-		if statusCode == typev3.StatusCode_Created {
+		if statusCode == typev3.StatusCode_Created || (cfg.childIDReadback && childID == "" && method == http.MethodPost) {
 			respObj["id"] = confID
 			saved["id"] = confID
 		}
@@ -1151,6 +1282,104 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 			saved = nil
 		}
 		return statusCode, body, saved
+	}
+
+	if childID != "" && cfg.childIDReadback && (method == http.MethodPut || method == http.MethodPatch) {
+		childKey := s.shadowChildStateKey(sessionHash, accountScope, parentPath, childID, cfg)
+		applyChildUpdate := func() (typev3.StatusCode, []byte, bool) {
+			if sessionHash == "" {
+				return typev3.StatusCode_NotFound, staticShadowNotFoundJSON, false
+			}
+			var (
+				found   bool
+				updBody []byte
+			)
+			s.shadowState.Update(childKey, func(existing map[string]any, exists bool, _ int64) (map[string]any, bool) {
+				if !exists {
+					return nil, false
+				}
+				found = true
+				updated := maps.Clone(existing)
+				for _, f := range fields {
+					switch f {
+					case "status", "confirmation_id", "id", "message":
+						continue
+					}
+					if val, ok := submitted[f]; ok {
+						if cleanVal, valid := sanitizeShadowValue(val); valid {
+							updated[f] = cleanVal
+						}
+					}
+				}
+				updated["id"] = childID
+				updated["status"] = "updated"
+				updBody, _ = json.Marshal(updated)
+				return updated, true
+			})
+			if !found {
+				return typev3.StatusCode_NotFound, staticShadowNotFoundJSON, false
+			}
+			return typev3.StatusCode_OK, updBody, true
+		}
+
+		if idempotencyKey != "" && s.shadowIdempotency != nil {
+			bodyDigest := shadowBodyDigest(submitted, rawBody)
+			var (
+				conflict   bool
+				respStatus typev3.StatusCode
+				respBody   []byte
+				didUpdate  bool
+			)
+			s.shadowIdempotency.Update(idemCacheKey, func(prev shadowIdempotencyEntry, exists bool, _ int64) (shadowIdempotencyEntry, bool) {
+				if exists {
+					if prev.bodyDigest != bodyDigest && prev.rawDigest != rawDigest {
+						conflict = true
+						return prev, false
+					}
+					respStatus = prev.statusCode
+					respBody = prev.body
+					return prev, false
+				}
+				respStatus, respBody, didUpdate = applyChildUpdate()
+				storedBody := respBody
+				if len(storedBody) > maxShadowIdempotencyBodyBytes {
+					// Preserve a compact deterministic receipt when merged child payloads exceed
+					// the cache cap so idempotent retries never replay an empty 200 OK body.
+					storedBody, _ = json.Marshal(map[string]any{"id": childID, "status": "updated"})
+				}
+				return shadowIdempotencyEntry{
+					bodyDigest: bodyDigest,
+					rawDigest:  rawDigest,
+					statusCode: respStatus,
+					body:       storedBody,
+				}, true
+			})
+			if conflict {
+				if dbgHdrs != nil {
+					dbgHdrs["x-defense-action"] = "shadow_idempotency_conflict"
+				}
+				return s.immediateResponse(typev3.StatusCode_Conflict, "application/json; charset=utf-8", staticIdempotencyConflictJSON, nil, dbgHdrs)
+			}
+			if didUpdate {
+				s.incShadowWrite()
+			}
+			return s.immediateResponse(respStatus, "application/json; charset=utf-8", respBody, nil, dbgHdrs)
+		}
+
+		respStatus, respBody, didUpdate := applyChildUpdate()
+		if didUpdate {
+			s.incShadowWrite()
+		}
+		return s.immediateResponse(respStatus, "application/json; charset=utf-8", respBody, nil, dbgHdrs)
+	}
+
+	persistChild := func(saved map[string]any) {
+		if saved == nil || !cfg.childIDReadback || childID != "" || method != http.MethodPost || sessionHash == "" {
+			return
+		}
+		if idStr, ok := saved["id"].(string); ok && isSafeShadowChildID(idStr) {
+			s.shadowState.Add(s.shadowChildStateKey(sessionHash, accountScope, parentPath, idStr, cfg), maps.Clone(saved))
+		}
 	}
 
 	stateKey := s.shadowStateKey(sessionHash, accountScope, path, cfg)
@@ -1188,6 +1417,7 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 			// retry that observes this cached receipt immediately sees the persisted readback state.
 			if builtSaved != nil {
 				s.shadowState.Add(stateKey, builtSaved)
+				persistChild(builtSaved)
 			}
 			var storedBody []byte
 			if len(builtBody) <= maxShadowIdempotencyBodyBytes {
@@ -1218,6 +1448,7 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 	builtStatus, builtBody, builtSaved := buildWritePayload("")
 	if builtSaved != nil {
 		s.shadowState.Add(stateKey, builtSaved)
+		persistChild(builtSaved)
 	}
 	if isShadowWriteMethod(method) {
 		s.incShadowWrite()
@@ -1230,6 +1461,11 @@ func (s *Server) shadowStateKey(sessionHash, accountScope, path string, cfg shad
 	// Fixed-length domain-separated HMAC prevents unbounded memory retention or plaintext
 	// credential storage in LRU cache keys when headers like Authorization or long X-User-Id are present.
 	return s.hmacTag("shadow_state_key", encodeShadowTuple(sessionHash, accountScope, group))
+}
+
+func (s *Server) shadowChildStateKey(sessionHash, accountScope, parentPath, childID string, cfg shadowRouteConfig) string {
+	group := cmp.Or(cfg.decoyID, parentPath)
+	return s.hmacTag("shadow_child_key", encodeShadowTuple(sessionHash, accountScope, group, childID))
 }
 
 func (s *Server) shadowReadResponse(sessionHash, path string, v ActorVerdict) *extprocv3.ProcessingResponse {
@@ -1251,7 +1487,7 @@ func (s *Server) shadowHeadResponseForRequest(rc *RequestContext) *extprocv3.Pro
 }
 
 func (s *Server) shadowReadResponseCore(sessionHash, path string, headers map[string]string, dupHeaders, connHeaders map[string]struct{}, v ActorVerdict, headOnly bool) *extprocv3.ProcessingResponse {
-	cfg, hasCfg := s.shadowPaths[path]
+	cfg, hasCfg, parentPath, childID := s.lookupShadowPath(path)
 	var dbgHdrs map[string]string
 	if s.debugHeaders {
 		dbgHdrs = map[string]string{
@@ -1329,6 +1565,31 @@ func (s *Server) shadowReadResponseCore(sessionHash, path string, headers map[st
 	}
 
 	accountScope := shadowAccountScope(headers, cfg.requiredHeaders)
+	if childID != "" && cfg.childIDReadback {
+		var existing map[string]any
+		if sessionHash != "" {
+			if found, ok := s.shadowState.Peek(s.shadowChildStateKey(sessionHash, accountScope, parentPath, childID, cfg)); ok && len(found) > 0 {
+				existing = maps.Clone(found)
+			}
+		}
+		if len(existing) == 0 {
+			var nfBody []byte
+			if !headOnly {
+				nfBody = staticShadowNotFoundJSON
+			}
+			return s.immediateResponse(typev3.StatusCode_NotFound, "application/json; charset=utf-8", nfBody, nil, dbgHdrs)
+		}
+		var body []byte
+		if !headOnly {
+			var err error
+			body, err = json.Marshal(existing)
+			if err != nil {
+				s.logger.Error("marshal shadow child read response failed", "session", sessionHash, "err", err)
+				body = []byte(`{}`)
+			}
+		}
+		return s.immediateResponse(typev3.StatusCode_OK, "application/json; charset=utf-8", body, nil, dbgHdrs)
+	}
 	var body []byte
 	if !headOnly {
 		var saved map[string]any
