@@ -708,7 +708,6 @@ type Server struct {
 	deceptionRequestIDHeader         string
 	deceptionServerHeader            string
 	deceptionSyntheticFileValidators bool
-	startedAt                        time.Time
 	originHeaderMirror               *originHeaderMirror
 	breadcrumbs                      []compiledBreadcrumb
 	breadcrumbMarkersByPath          map[string][]string
@@ -807,7 +806,6 @@ func NewServer(pol *PolicySubset, logger *slog.Logger, opts ...Options) *Server 
 		deceptionRequestIDHeader:         deceptionReqIDHdr,
 		deceptionServerHeader:            deceptionSrvHdr,
 		deceptionSyntheticFileValidators: pol.DeceptionHeaders.SyntheticFileValidators,
-		startedAt:                        time.Now().UTC(),
 		originHeaderMirror:               origMirror,
 		breadcrumbs:                      breadcrumbs,
 		hasHTMLBreadcrumbs:               hasHTMLBreadcrumbs,

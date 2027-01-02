@@ -658,9 +658,6 @@ func (s *CanaryShibbolethStage) OnRequestHeaders(rc *RequestContext) Decision {
 		return Decision{Kind: DecisionContinue}
 	}
 	rc.DeceptionResponse = true
-	if isReadOnly && !isNotFound && !probeHit && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) && isStaticValidatorEligibleTemplate(s.srv.canaryTemplates[idx]) {
-		rc.StaticFileDecoy = true
-	}
 	s.srv.incShadowResponse()
 	return Decision{
 		Kind:              DecisionImmediate,
@@ -713,6 +710,9 @@ func (s *CanaryShibbolethStage) buildCanaryResponseWithProbe(decoyIdx int, rc *R
 	isNotFound := d.StatusCode != nil && *d.StatusCode == http.StatusNotFound
 	isReadOnly := d.ReadOnly != nil && *d.ReadOnly
 	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	if isReadOnly && !isNotFound && !probeHit && (wireMethod == http.MethodGet || wireMethod == http.MethodHead) && isStaticValidatorEligibleTemplate(s.srv.canaryTemplates[decoyIdx]) {
+		rc.StaticFileDecoy = true
+	}
 	if isReadOnly && !isNotFound {
 		switch wireMethod {
 		case http.MethodGet, http.MethodHead:

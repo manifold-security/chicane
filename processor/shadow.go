@@ -1320,9 +1320,11 @@ func (s *Server) shadowWriteResponseCore(sessionHash, method, path string, heade
 					return prev, false
 				}
 				respStatus, respBody, didUpdate = applyChildUpdate()
-				var storedBody []byte
-				if len(respBody) <= maxShadowIdempotencyBodyBytes {
-					storedBody = respBody
+				storedBody := respBody
+				if len(storedBody) > maxShadowIdempotencyBodyBytes {
+					// Preserve a compact deterministic receipt when merged child payloads exceed
+					// the cache cap so idempotent retries never replay an empty 200 OK body.
+					storedBody, _ = json.Marshal(map[string]any{"id": childID, "status": "updated"})
 				}
 				return shadowIdempotencyEntry{
 					bodyDigest: bodyDigest,

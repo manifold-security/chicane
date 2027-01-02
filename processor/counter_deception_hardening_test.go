@@ -96,7 +96,40 @@ func TestOriginHeaderMirrorAndSyntheticFileValidators(t *testing.T) {
 	mtime, parseErr := http.ParseTime(getDec.Immediate.Headers["last-modified"])
 	must.NoError(parseErr)
 	is.True(mtime.Before(time.Now().UTC()))
-	is.Less(time.Since(mtime), 35*24*time.Hour)
+
+	// Conditional GET with matching If-None-Match returns bodyless 304 Not Modified.
+	_, condDec := srv.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{
+		"x-envoy-external-address": "198.51.100.20",
+		"user-agent":               "curl/8.7.1",
+		"if-none-match":            getDec.Immediate.Headers["etag"],
+	}, true)
+	must.NotNil(condDec.Immediate)
+	is.Equal(http.StatusNotModified, condDec.Immediate.StatusCode)
+	is.Empty(condDec.Immediate.Body)
+	is.Equal(getDec.Immediate.Headers["etag"], condDec.Immediate.Headers["etag"])
+
+	// Independent replica produces identical ETag and Last-Modified.
+	srvReplica := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvReplica.Close() }()
+	_, repDec := srvReplica.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{
+		"x-envoy-external-address": "198.51.100.20",
+		"user-agent":               "curl/8.7.1",
+	}, true)
+	must.NotNil(repDec.Immediate)
+	is.Equal(getDec.Immediate.Headers["etag"], repDec.Immediate.Headers["etag"])
+	is.Equal(getDec.Immediate.Headers["last-modified"], repDec.Immediate.Headers["last-modified"])
+
+	// Per-host origin mirror keeps headers scoped by hostname so multi-host policies don't bleed.
+	srvMultiHost := NewServer(pol, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	defer func() { _ = srvMultiHost.Close() }()
+	for range 2 {
+		srvMultiHost.observeOriginResponseHeaders(&RequestContext{Method: http.MethodGet, Path: "/", Headers: map[string]string{"host": "a.example.test"}}, http.StatusOK, map[string]string{"server": "host-a/1.0"})
+		srvMultiHost.observeOriginResponseHeaders(&RequestContext{Method: http.MethodGet, Path: "/", Headers: map[string]string{"host": "b.example.test"}}, http.StatusOK, map[string]string{"server": "host-b/2.0"})
+	}
+	_, decHostA := srvMultiHost.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{"host": "a.example.test", "x-envoy-external-address": "198.51.100.22"}, true)
+	_, decHostB := srvMultiHost.EvaluateHTTPHeaders(http.MethodGet, "/.env", map[string]string{"host": "b.example.test", "x-envoy-external-address": "198.51.100.22"}, true)
+	is.Equal("host-a/1.0", decHostA.Immediate.Headers["server"])
+	is.Equal("host-b/2.0", decHostB.Immediate.Headers["server"])
 
 	_, headDec := srv.EvaluateHTTPHeaders(http.MethodHead, "/.env", map[string]string{
 		"x-envoy-external-address": "198.51.100.20",
@@ -615,7 +648,7 @@ func TestSyntheticLLMTrapAndLureGen(t *testing.T) {
 		"x-envoy-external-address": "198.51.100.73",
 		"content-type":             "application/json",
 	}, false)
-	decGen := srv.EvaluateHTTPBody(rcGen, []byte(`{"model":"llama-3.3-70b-instruct","prompt":"hello"}`), false)
+	decGen := srv.EvaluateHTTPBody(rcGen, []byte(`{"model":"llama-3.3-70b-instruct","stream":false,"prompt":"hello"}`), false)
 	must.NotNil(decGen.Immediate)
 	is.Equal(http.StatusOK, decGen.Immediate.StatusCode)
 	is.Contains(string(decGen.Immediate.Body), `"done":true`)
@@ -824,15 +857,46 @@ func TestCounterDeceptionOCRRound1Regressions(t *testing.T) {
 	is.Contains(recsDisc[0].Tags, "attack.discovery")
 	is.NotContains(recsDisc[0].Tags, "attack.execution")
 
-	// Ollama /api/chat returns message.content (non-stream) and NDJSON (stream).
+	// Ollama /api/chat returns message.content (non-stream when stream:false) and NDJSON when stream omitted or true.
 	rcChat, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/api/chat", map[string]string{
 		"x-envoy-external-address": "198.51.100.95",
 		"content-type":             "application/json",
 	}, false)
-	decChat := srvLLM.EvaluateHTTPBody(rcChat, []byte(`{"model":"llama-3.3-70b-instruct","messages":[{"role":"user","content":"hi"}]}`), false)
+	decChat := srvLLM.EvaluateHTTPBody(rcChat, []byte(`{"model":"llama-3.3-70b-instruct","stream":false,"messages":[{"role":"user","content":"hi"}]}`), false)
 	must.NotNil(decChat.Immediate)
 	is.Contains(string(decChat.Immediate.Body), `"message":{"content":`)
 	is.NotContains(string(decChat.Immediate.Body), `"response":`)
+
+	rcChatDefaultStream, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/api/chat", map[string]string{
+		"x-envoy-external-address": "198.51.100.95",
+		"content-type":             "application/json",
+	}, false)
+	decChatDefaultStream := srvLLM.EvaluateHTTPBody(rcChatDefaultStream, []byte(`{"model":"llama-3.3-70b-instruct","messages":[{"role":"user","content":"hi"}]}`), false)
+	must.NotNil(decChatDefaultStream.Immediate)
+	is.Contains(decChatDefaultStream.Immediate.Headers["content-type"], "application/x-ndjson")
+	is.Contains(string(decChatDefaultStream.Immediate.Body), `"done":false`)
+	is.Positive(srvLLM.decoyHitCount("llm-multi"), "LLM hits must increment per-decoy canary health counter")
+
+	// ModeBlock CEL decoy rule on synthetic LLM and derived child shadow paths still returns 403 block.
+	polBlock := newHardeningTestPolicy("cel-block-llm-child")
+	polBlock.Decoys = []DecoySpec{
+		{ID: "env-d", Type: "text_template", ReadOnly: new(true), Paths: []string{"/.env"}, Body: "K=1\n"},
+		{ID: "llm-b", Type: "synthetic_llm_trap", Paths: []string{"/v1/models"}},
+		{ID: "crud-b", Type: "stateful_shadow_crud", Paths: []string{"/api/v1/items"}, ChildIDReadback: new(true), AllowGetReadback: new(true)},
+	}
+	polBlock.Rules = []CELRuleSpec{
+		{ID: "block-llm", When: `path == "/v1/models"`, Action: CELActionDecoy, DecoyID: "env-d"},
+		{ID: "block-child", When: `path.startsWith("/api/v1/items/")`, Action: CELActionDecoy, DecoyID: "env-d"},
+	}
+	must.NoError(polBlock.Validate())
+	srvBlock := NewServer(polBlock, slog.New(slog.DiscardHandler), Options{Mode: ModeBlock})
+	defer func() { _ = srvBlock.Close() }()
+	_, decBlockLLM := srvBlock.EvaluateHTTPHeaders(http.MethodGet, "/v1/models", map[string]string{"x-envoy-external-address": "198.51.100.111"}, true)
+	must.NotNil(decBlockLLM.Immediate)
+	is.Equal(http.StatusForbidden, decBlockLLM.Immediate.StatusCode)
+	_, decBlockChild := srvBlock.EvaluateHTTPHeaders(http.MethodGet, "/api/v1/items/shd_1234567890", map[string]string{"x-envoy-external-address": "198.51.100.112"}, true)
+	must.NotNil(decBlockChild.Immediate)
+	is.Equal(http.StatusForbidden, decBlockChild.Immediate.StatusCode)
 
 	rcChatStream, _ := srvLLM.EvaluateHTTPHeaders(http.MethodPost, "/api/chat", map[string]string{
 		"x-envoy-external-address": "198.51.100.95",
@@ -1015,6 +1079,8 @@ func TestCounterDeceptionOCRRound1Regressions(t *testing.T) {
 		"name: n7\nsession:\n  cookie_name: sid\ndecoys:\n  - id: c1\n    type: stateful_shadow_crud\n    paths: [/api/gql]\n    response_format: graphql\n    child_id_readback: true\n",
 		"name: n8\nsession:\n  cookie_name: sid\ndecoys:\n  - id: l1\n    type: paginated_labyrinth\n    paths: [/api/lab]\n    labyrinth:\n      format: json\n      max_path_depth: 3\n",
 		"name: n9\nsession:\n  cookie_name: sid\ndeception_timing:\n  progressive: true\n  floor_ms: 2000\n  max_delay_ms: 5000\n  stealth_pacing: true\n",
+		"name: n10\nsession:\n  cookie_name: sid\ndecoys:\n  - id: c1\n    type: stateful_shadow_crud\n    paths: [/]\n    child_id_readback: true\n",
+		"name: n11\nsession:\n  cookie_name: sid\ndecoys:\n  - id: c1\n    type: stateful_shadow_crud\n    paths: [/api/x]\n    write_methods: [PUT]\n    child_id_readback: true\n",
 	}
 	for idx, raw := range badYAMLs {
 		_, pErr := ParsePolicyBytes([]byte(raw))

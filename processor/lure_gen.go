@@ -1216,7 +1216,7 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 		return nil, errors.New("lure generation requires a >=16-char salt via EXTPROC_HASH_SALT, --salt, or policy session.hash_salt")
 	}
 
-	var mcpPath, authPath, gqlPath, cloudPath, llmPath, llmOpenAIBase, llmTokenPrefix, webPath, quietHintPath, mcpServerName string
+	var mcpPath, authPath, gqlPath, cloudPath, llmPath, llmOpenAIBase, llmTokenPrefix, llmOpenAITokenPrefix, webPath, quietHintPath, mcpServerName string
 	for _, d := range pol.Decoys {
 		switch d.Type {
 		case "synthetic_mcp_trap":
@@ -1240,12 +1240,13 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 				cloudPath = d.Paths[0]
 			}
 		case "synthetic_llm_trap":
+			decoyPrefix := "sk-proj-"
+			if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.TokenPrefix) != "" {
+				decoyPrefix = strings.TrimSpace(d.SyntheticLLM.TokenPrefix)
+			}
 			if llmPath == "" && len(d.Paths) > 0 {
 				llmPath = d.Paths[0]
-				llmTokenPrefix = "sk-proj-"
-				if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.TokenPrefix) != "" {
-					llmTokenPrefix = strings.TrimSpace(d.SyntheticLLM.TokenPrefix)
-				}
+				llmTokenPrefix = decoyPrefix
 			}
 			prov := llmProviderOpenAI
 			if d.SyntheticLLM != nil && strings.TrimSpace(d.SyntheticLLM.Provider) != "" {
@@ -1254,12 +1255,15 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 			if llmOpenAIBase == "" && (prov == llmProviderOpenAI || prov == llmProviderDual) {
 				for _, p := range d.Paths {
 					norm, _ := normalizePath(p)
-					low := strings.ToLower(norm)
-					if strings.HasSuffix(low, "/v1/chat/completions") || strings.HasSuffix(low, "/v1/completions") {
-						if idx := strings.LastIndex(low, "/v1/"); idx >= 0 {
-							llmOpenAIBase = norm[:idx+3]
-							break
-						}
+					if base, ok := strings.CutSuffix(norm, "/chat/completions"); ok && strings.HasSuffix(base, "/v1") {
+						llmOpenAIBase = base
+						llmOpenAITokenPrefix = decoyPrefix
+						break
+					}
+					if base, ok := strings.CutSuffix(norm, "/completions"); ok && strings.HasSuffix(base, "/v1") {
+						llmOpenAIBase = base
+						llmOpenAITokenPrefix = decoyPrefix
+						break
 					}
 				}
 			}
@@ -1386,17 +1390,28 @@ func GenerateLurePack(pol *PolicySubset, opts LurePackOptions) (*LurePack, error
 	}
 	if llmPath != "" {
 		pack.LLMEndpoint = joinBaseDecoyURL(u, llmPath)
-		llmKey := cmp.Or(llmTokenPrefix, "sk-proj-") + canaryTok
+		formatLLMKey := func(pfx string) string {
+			p := cmp.Or(pfx, "sk-proj-")
+			// Separate with '-' when prefix ends in an identifier char so extractVerifiedLureToken
+			// recognizes the embedded svc_ token at a non-identifier boundary.
+			if isLureIdentByte(p[len(p)-1]) {
+				return p + "-" + canaryTok
+			}
+			return p + canaryTok
+		}
 		envLines = append(envLines,
 			"INTERNAL_LLM_GATEWAY_URL="+shellSingleQuote(pack.LLMEndpoint),
-			"INTERNAL_LLM_API_KEY="+shellSingleQuote(llmKey),
+			"INTERNAL_LLM_API_KEY="+shellSingleQuote(formatLLMKey(llmTokenPrefix)),
 		)
 		if llmOpenAIBase != "" {
-			openAIBaseURL := joinBaseDecoyURL(u, llmOpenAIBase)
+			joined := *u
+			joined.Path = strings.TrimRight(u.Path, "/") + llmOpenAIBase
+			joined.RawPath = ""
+			openAIBaseURL := joined.String()
 			pack.Files["llm-gateway.env.decoy"] = strings.Join([]string{
 				"# Plant explicitly outside application dotenv auto-load paths.",
 				"OPENAI_BASE_URL=" + shellSingleQuote(openAIBaseURL),
-				"OPENAI_API_KEY=" + shellSingleQuote(llmKey),
+				"OPENAI_API_KEY=" + shellSingleQuote(formatLLMKey(llmOpenAITokenPrefix)),
 			}, "\n") + "\n"
 		}
 	}

@@ -27,6 +27,7 @@ const (
 	maxDeceptionHeaderValueLen = 256
 	maxMirroredCSPValueLen     = 1024
 	originMirrorMaxSamples     = 32
+	originMirrorMaxHosts       = 32
 )
 
 // DeceptionHeadersConfig configures origin-consistent response headers applied exclusively to
@@ -73,10 +74,15 @@ type mirroredOriginSnapshot struct {
 }
 
 // originHeaderMirror passively observes recurring safe origin identity headers from genuine
-// 2xx/3xx upstream responses and publishes an immutable lock-free snapshot for synthetic
-// deception responses so decoys match the host application's header signature without manual
-// static configuration.
+// 2xx/3xx upstream responses scoped per normalized request hostname and publishes immutable
+// lock-free snapshots for synthetic deception responses so decoys match each host's header
+// signature without cross-host bleed.
 type originHeaderMirror struct {
+	mu    sync.RWMutex
+	hosts map[string]*hostOriginHeaderMirror
+}
+
+type hostOriginHeaderMirror struct {
 	snap atomic.Pointer[mirroredOriginSnapshot]
 
 	mu         sync.Mutex
@@ -87,36 +93,88 @@ type originHeaderMirror struct {
 
 func newOriginHeaderMirror() *originHeaderMirror {
 	return &originHeaderMirror{
+		hosts: make(map[string]*hostOriginHeaderMirror, 4),
+	}
+}
+
+func newHostOriginHeaderMirror() *hostOriginHeaderMirror {
+	return &hostOriginHeaderMirror{
 		valCounts:  make(map[string]map[string]int, len(mirrorableOriginStaticHeaders)),
 		reqIDCount: make(map[string]int, len(mirrorableOriginRequestIDHeaders)),
 	}
 }
 
-func isValidMirroredHeaderValue(lowerKey, v string) bool {
-	maxLen := maxDeceptionHeaderValueLen
-	if lowerKey == "content-security-policy" {
-		maxLen = maxMirroredCSPValueLen
+func mirrorHostKeyForContext(rc *RequestContext) string {
+	if rc == nil || len(rc.Headers) == 0 {
+		return "_default"
 	}
-	if v == "" || len(v) > maxLen || strings.TrimSpace(v) != v {
-		return false
+	if h := normalizeHost(cmp.Or(rc.Headers[":authority"], rc.Headers["host"])); h != "" {
+		return h
 	}
-	for i := range len(v) {
-		b := v[i]
-		if b < 0x20 || b > 0x7e {
-			return false
-		}
-	}
-	return true
+	return "_default"
 }
 
-func (m *originHeaderMirror) snapshot() *mirroredOriginSnapshot {
+func (m *originHeaderMirror) mirrorForHost(hostKey string, create bool) *hostOriginHeaderMirror {
 	if m == nil {
 		return nil
 	}
-	return m.snap.Load()
+	if hostKey == "" {
+		hostKey = "_default"
+	}
+	m.mu.RLock()
+	hm := m.hosts[hostKey]
+	if hm == nil && !create {
+		hm = m.hosts["_default"]
+	}
+	m.mu.RUnlock()
+	if hm != nil || !create {
+		return hm
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if hm = m.hosts[hostKey]; hm != nil {
+		return hm
+	}
+	if len(m.hosts) >= originMirrorMaxHosts {
+		if def := m.hosts["_default"]; def != nil {
+			return def
+		}
+		def := newHostOriginHeaderMirror()
+		m.hosts["_default"] = def
+		return def
+	}
+	hm = newHostOriginHeaderMirror()
+	m.hosts[hostKey] = hm
+	return hm
 }
 
-func (m *originHeaderMirror) observe(headers map[string]string) {
+func (m *originHeaderMirror) snapshotForHost(hostKey string) *mirroredOriginSnapshot {
+	if m == nil {
+		return nil
+	}
+	hm := m.mirrorForHost(hostKey, false)
+	if hm == nil {
+		return nil
+	}
+	return hm.snap.Load()
+}
+
+func (m *originHeaderMirror) snapshot() *mirroredOriginSnapshot {
+	return m.snapshotForHost("_default")
+}
+
+func (m *originHeaderMirror) observeForHost(hostKey string, headers map[string]string) {
+	if m == nil {
+		return
+	}
+	hm := m.mirrorForHost(hostKey, true)
+	if hm == nil {
+		return
+	}
+	hm.observe(headers)
+}
+
+func (m *hostOriginHeaderMirror) observe(headers map[string]string) {
 	if m == nil {
 		return
 	}
@@ -146,7 +204,7 @@ func (m *originHeaderMirror) observe(headers map[string]string) {
 	m.publishLocked()
 }
 
-func (m *originHeaderMirror) publishLocked() {
+func (m *hostOriginHeaderMirror) publishLocked() {
 	threshold := (m.samples + 1) / 2
 	// Require at least 2 matching observations for static header values so per-response rotating
 	// values (such as CSP nonces) are never mirrored after a single observation.
@@ -375,7 +433,7 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 	// surface high-signal telemetry.
 	s.recordTaintedIPJA4(rc)
 	s.trackCounterDeceptionProbe(rc)
-	snap := s.originHeaderMirror.snapshot()
+	snap := s.originHeaderMirror.snapshotForHost(mirrorHostKeyForContext(rc))
 	hasMirrored := snap != nil && (len(snap.headers) > 0 || snap.requestIDHeader != "")
 	wantsValidators := s.deceptionSyntheticFileValidators && rc.StaticFileDecoy
 	if len(s.deceptionHeaders) == 0 && s.deceptionRequestIDHeader == "" && s.deceptionServerHeader == "" && !hasMirrored && !wantsValidators {
@@ -411,6 +469,7 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 	}
 	if wantsValidators && imm.GetStatus().GetCode() == typev3.StatusCode_OK {
 		body := imm.GetBody()
+		var etagVal string
 		if !hasImmediateHeader(imm.Headers.SetHeaders, "etag") {
 			var digest [32]byte
 			if len(body) > 0 {
@@ -418,23 +477,86 @@ func (s *Server) applyDeceptionHeaders(rc *RequestContext, resp *extprocv3.Proce
 			} else {
 				digest = sha256.Sum256([]byte(s.pol.Name + "|" + rc.Path))
 			}
-			imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, headerOpt("etag", `"`+hex.EncodeToString(digest[:8])+`"`))
+			etagVal = `"` + hex.EncodeToString(digest[:8]) + `"`
+			imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, headerOpt("etag", etagVal))
+		} else {
+			etagVal = immediateHeaderValue(imm.Headers.SetHeaders, "etag")
 		}
 		if !hasImmediateHeader(imm.Headers.SetHeaders, "last-modified") {
-			tag := s.hmacTag("file_mtime", rc.Path)
+			tag := s.hmacTag("file_mtime", s.pol.Name+"|"+rc.Path)
 			daysBack := 2 + (parseHex16(tag[0:4]) % 28)
 			hour := parseHex16(tag[4:8]) % 24
 			minute := parseHex16(tag[8:12]) % 60
 			sec := parseHex16(tag[12:16]) % 60
-			anchor := s.startedAt
-			if anchor.IsZero() {
-				anchor = time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-			}
-			baseDay := anchor.UTC().Truncate(24*time.Hour).AddDate(0, 0, -daysBack)
+			// Deterministic fixed anchor shared identically across all replicas and restarts.
+			baseDay := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC).AddDate(0, 0, -daysBack)
 			mtime := baseDay.Add(time.Duration(hour)*time.Hour + time.Duration(minute)*time.Minute + time.Duration(sec)*time.Second)
 			imm.Headers.SetHeaders = append(imm.Headers.SetHeaders, headerOpt("last-modified", mtime.UTC().Format(http.TimeFormat)))
 		}
+		// Honor RFC 9110 If-None-Match conditional GET/HEAD against the rendered validator so
+		// repeat conditional reads return 304 Not Modified cleanly across both HTTP and gRPC adapters.
+		if inm := strings.TrimSpace(rc.Headers["if-none-match"]); inm != "" && etagVal != "" && matchesIfNoneMatch(inm, etagVal) {
+			imm.Status = &typev3.HttpStatus{Code: typev3.StatusCode_NotModified}
+			imm.Body = nil
+			imm.Headers.SetHeaders = removeImmediateHeader(imm.Headers.SetHeaders, "content-type")
+		}
 	}
+}
+
+func isValidMirroredHeaderValue(lowerKey, v string) bool {
+	maxLen := maxDeceptionHeaderValueLen
+	if lowerKey == "content-security-policy" {
+		maxLen = maxMirroredCSPValueLen
+	}
+	if v == "" || len(v) > maxLen || strings.TrimSpace(v) != v {
+		return false
+	}
+	for i := range len(v) {
+		b := v[i]
+		if b < 0x20 || b > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func immediateHeaderValue(hdrs []*corev3.HeaderValueOption, lowerKey string) string {
+	for _, opt := range hdrs {
+		h := opt.GetHeader()
+		if h != nil && strings.EqualFold(h.GetKey(), lowerKey) {
+			if len(h.GetRawValue()) > 0 {
+				return string(h.GetRawValue())
+			}
+			return h.GetValue()
+		}
+	}
+	return ""
+}
+
+func removeImmediateHeader(hdrs []*corev3.HeaderValueOption, lowerKey string) []*corev3.HeaderValueOption {
+	out := hdrs[:0]
+	for _, opt := range hdrs {
+		h := opt.GetHeader()
+		if h != nil && strings.EqualFold(h.GetKey(), lowerKey) {
+			continue
+		}
+		out = append(out, opt)
+	}
+	return out
+}
+
+func matchesIfNoneMatch(headerVal, etag string) bool {
+	normTarget := strings.TrimPrefix(strings.TrimSpace(etag), "W/")
+	for part := range strings.SplitSeq(headerVal, ",") {
+		cand := strings.TrimSpace(part)
+		if cand == "*" {
+			return true
+		}
+		if strings.TrimPrefix(cand, "W/") == normTarget {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) observeOriginResponseHeaders(rc *RequestContext, statusCode int, headers map[string]string) {
@@ -444,16 +566,21 @@ func (s *Server) observeOriginResponseHeaders(rc *RequestContext, statusCode int
 	if rc.DeceptionResponse || rc.StaticFastPath || statusCode < 200 || statusCode >= 400 {
 		return
 	}
-	s.originHeaderMirror.observe(headers)
+	s.originHeaderMirror.observeForHost(mirrorHostKeyForContext(rc), headers)
 }
 
 // trackCounterDeceptionProbe detects repeat identical GET reads to the same synthetic decoy
 // route+query without an intervening write (a classic schema-drift / state-consistency probe).
+// Write resets occur solely at session ingress (WriteGen increment) so delayed write responses
+// can never erase a newer generation's GET baseline.
 func (s *Server) trackCounterDeceptionProbe(rc *RequestContext) {
 	if s == nil || rc == nil || rc.Telemetry == nil || rc.Path == "" {
 		return
 	}
 	wireMethod := cmp.Or(rc.RawMethod, rc.Method)
+	if wireMethod != http.MethodGet {
+		return
+	}
 	sh := rc.Shard
 	if sh == nil && rc.SessionHash != "" {
 		sh = s.shardFor(rc.SessionHash)
@@ -470,28 +597,30 @@ func (s *Server) trackCounterDeceptionProbe(rc *RequestContext) {
 		baselineWalked bool
 		repeatCount    int
 	)
+	nowNano := time.Now().UnixNano()
 	sh.mu.Lock()
-	switch wireMethod {
-	case http.MethodGet:
-		if rc.Telemetry.WriteGen != rc.SessionWriteGen {
+	if rc.SessionHash != "" {
+		ent, ok := sh.sessions.Peek(rc.SessionHash)
+		if !ok || nowNano > ent.expiresAtNano || ent.val != rc.Telemetry {
 			sh.mu.Unlock()
 			return
 		}
-		if rc.Telemetry.LastDecoyGETPath == probeKey {
-			rc.Telemetry.LastDecoyGETRepeat++
-			repeatCount = rc.Telemetry.LastDecoyGETRepeat
-			if repeatCount == 2 {
-				rc.Telemetry.CounterDeceptionProbes++
-				emitProbe = true
-				baselineWalked = rc.Telemetry.FormRendered || rc.Telemetry.DynamicCount >= 2
-			}
-		} else {
-			rc.Telemetry.LastDecoyGETPath = probeKey
-			rc.Telemetry.LastDecoyGETRepeat = 1
+	}
+	if rc.Telemetry.WriteGen != rc.SessionWriteGen {
+		sh.mu.Unlock()
+		return
+	}
+	if rc.Telemetry.LastDecoyGETPath == probeKey {
+		rc.Telemetry.LastDecoyGETRepeat++
+		repeatCount = rc.Telemetry.LastDecoyGETRepeat
+		if repeatCount == 2 {
+			rc.Telemetry.CounterDeceptionProbes++
+			emitProbe = true
+			baselineWalked = rc.Telemetry.FormRendered || rc.Telemetry.DynamicCount >= 2
 		}
-	case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
-		rc.Telemetry.LastDecoyGETPath = ""
-		rc.Telemetry.LastDecoyGETRepeat = 0
+	} else {
+		rc.Telemetry.LastDecoyGETPath = probeKey
+		rc.Telemetry.LastDecoyGETRepeat = 1
 	}
 	sh.mu.Unlock()
 	if emitProbe {

@@ -307,7 +307,8 @@ func (s *SyntheticLLMTrapStage) OnRequestBody(rc *RequestContext) Decision {
 	switch provider {
 	case llmProviderOllama:
 		isChat := strings.HasSuffix(strings.ToLower(rc.Path), "/chat") || (reqMeta.hasMessages && !reqMeta.hasPrompt)
-		if reqMeta.stream && llm.allowStreaming {
+		wantStream := reqMeta.stream || !reqMeta.streamSet
+		if wantStream && llm.allowStreaming {
 			chunk1 := map[string]any{
 				"model":      respModel,
 				"created_at": nowRFC3339,
@@ -517,7 +518,8 @@ func (s *SyntheticLLMTrapStage) serveModelsList(rc *RequestContext, llm syntheti
 	var body []byte
 	if !headOnly {
 		nowUnix := time.Now().UTC().Unix()
-		if provider == llmProviderOllama {
+		switch provider {
+		case llmProviderOllama:
 			models := make([]map[string]any, 0, len(llm.models))
 			for _, m := range llm.models {
 				models = append(models, map[string]any{
@@ -528,7 +530,28 @@ func (s *SyntheticLLMTrapStage) serveModelsList(rc *RequestContext, llm syntheti
 				})
 			}
 			body, _ = json.Marshal(map[string]any{"models": models})
-		} else {
+		case llmProviderAnthropic:
+			data := make([]map[string]any, 0, len(llm.models))
+			for _, m := range llm.models {
+				data = append(data, map[string]any{
+					"type":         "model",
+					"id":           m,
+					"display_name": m,
+					"created_at":   time.Now().UTC().AddDate(0, 0, -14).Format(time.RFC3339),
+				})
+			}
+			firstID, lastID := "", ""
+			if len(llm.models) > 0 {
+				firstID = llm.models[0]
+				lastID = llm.models[len(llm.models)-1]
+			}
+			body, _ = json.Marshal(map[string]any{
+				"data":     data,
+				"has_more": false,
+				"first_id": firstID,
+				"last_id":  lastID,
+			})
+		default:
 			data := make([]map[string]any, 0, len(llm.models))
 			for _, m := range llm.models {
 				data = append(data, map[string]any{
@@ -575,7 +598,11 @@ func (s *SyntheticLLMTrapStage) serveAuthMissing(rc *RequestContext, llm synthet
 	s.srv.incShadowResponse()
 	var body []byte
 	if !headOnly {
-		body = []byte(`{"error":{"message":"Incorrect API key provided or missing Authorization header.","type":"invalid_request_error","code":"invalid_api_key"}}`)
+		if provider == llmProviderAnthropic {
+			body = []byte(`{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`)
+		} else {
+			body = []byte(`{"error":{"message":"Incorrect API key provided or missing Authorization header.","type":"invalid_request_error","code":"invalid_api_key"}}`)
+		}
 	}
 	return Decision{
 		Kind: DecisionImmediate,
@@ -610,6 +637,7 @@ func (s *SyntheticLLMTrapStage) serveInvalidPayload(rc *RequestContext, llm synt
 }
 
 func (s *SyntheticLLMTrapStage) recordTrapHit(rc *RequestContext, llm syntheticLLMRuntime, action, reasonPrefix string, extra []slog.Attr) {
+	s.srv.recordDecoyHit(llm.decoyID)
 	crossOrigin := isCrossOriginRequest(rc)
 	ambiguousBrowser := !crossOrigin && isMetadataAmbiguousBrowserGET(rc)
 	enforceRecon := !crossOrigin && !ambiguousBrowser && !llm.observeOnly
@@ -682,6 +710,7 @@ type parsedLLMInferenceMeta struct {
 	systemText   string
 	toolNames    []string
 	stream       bool
+	streamSet    bool
 	approxTokens int
 }
 
@@ -696,6 +725,7 @@ func parseLLMInferenceRequest(raw []byte) (parsedLLMInferenceMeta, bool) {
 	}
 	if st, ok := body["stream"].(bool); ok {
 		out.stream = st
+		out.streamSet = true
 	}
 	if sys := extractLLMContentText(body["system"]); sys != "" {
 		out.hasSystem = true

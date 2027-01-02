@@ -1077,6 +1077,23 @@ func (p *PolicySubset) Validate() error {
 				if d.ResponseFormat == "graphql" {
 					return fmt.Errorf("decoys[%d] (%q) child_id_readback is not valid with response_format \"graphql\"", i, d.ID)
 				}
+				if len(d.WriteMethods) > 0 {
+					hasPost := false
+					for _, wm := range d.WriteMethods {
+						if strings.EqualFold(strings.TrimSpace(wm), http.MethodPost) {
+							hasPost = true
+							break
+						}
+					}
+					if !hasPost {
+						return fmt.Errorf("decoys[%d] (%q) child_id_readback requires POST in write_methods when write_methods is specified", i, d.ID)
+					}
+				}
+				for j, dp := range d.Paths {
+					if norm, _ := normalizePath(dp); norm == "/" {
+						return fmt.Errorf("decoys[%d] (%q) paths[%d] must not be root '/' when child_id_readback is enabled", i, d.ID, j)
+					}
+				}
 				pfx := cmp.Or(d.ConfirmationPrefix, "shd_")
 				if !isSafeShadowChildID(pfx + "0123456789") {
 					return fmt.Errorf("decoys[%d] (%q) confirmation_prefix %q cannot form a valid <=64-char path-safe child ID when child_id_readback is enabled", i, d.ID, pfx)

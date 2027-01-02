@@ -639,6 +639,10 @@ func auditOWASPASI(pol *PolicySubset) []OWASPASIStatus {
 				add("ASI03", d.ID)
 				addLayer("credential_privilege", d.ID)
 			}
+		case "synthetic_llm_trap":
+			add("ASI02", d.ID)
+			add("ASI03", d.ID)
+			addLayer("mcp_tool", d.ID)
 		}
 		if d.ParamProbe != nil && d.ParamProbe.PoCArithmeticEcho {
 			add("ASI05", d.ID)

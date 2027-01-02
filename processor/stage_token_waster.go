@@ -593,28 +593,31 @@ func (s *TokenWasterStage) serveHTMLAutoindex(rc *RequestContext, prof *labyrint
 					}
 				}
 				queryCursor = sanitizeLogValue(strings.TrimSpace(q.Get("cursor")), 32)
-				if fStr := strings.TrimSpace(q.Get("file")); fStr != "" && !strings.ContainsAny(fStr, "/\\") && isAutoindexLeafFile(matchedRoot, strings.TrimRight(rc.Path, "/")+"/"+fStr, false) {
-					queryFile = sanitizeLogValue(fStr, 64)
+				if fStr := strings.TrimSpace(q.Get("file")); fStr != "" && len(fStr) <= 64 && sanitizeLogValue(fStr, 64) == fStr && !strings.ContainsAny(fStr, "/\\") && isAutoindexLeafFile(matchedRoot, strings.TrimRight(rc.Path, "/")+"/"+fStr, false) {
+					queryFile = fStr
 				}
 			}
 		}
 	}
-	effectiveDepth := rawDepth + (queryPage - 1)
+	effectiveDepth := rawDepth
+	if !isLeaf {
+		effectiveDepth = rawDepth + (queryPage - 1)
+	}
 	depth := min(effectiveDepth, maxAutoindexDepth)
 	s.recordLabyrinthIntel(rc, prof.decoyID, depth, enforceRecon)
 	rc.TarpitDelay = s.effectiveLabyrinthDelay(prof, depth, rc.JA4Mutations)
 	rc.DripBytesPerSec, rc.DripMaxDuration = dripRateForRequest(prof, rc.JA4Mutations)
 	sessionSeed := s.srv.callerPersonaSeed(rc)
-	if !isLeaf && queryFile == "" && ((prof.deadEndPage > 0 && effectiveDepth >= prof.deadEndPage) || effectiveDepth > maxAutoindexDepth) {
+	if (prof.deadEndPage > 0 && effectiveDepth >= prof.deadEndPage) || effectiveDepth > maxAutoindexDepth {
 		return s.serveAutoindexDeadEnd(rc, prof, depth, reason)
 	}
 
 	if isLeaf {
-		return s.serveAutoindexLeaf(rc, prof, sessionSeed, rc.Path, depth, reason, dbgHdrs)
+		return s.serveAutoindexLeaf(rc, prof, sessionSeed, rc.Path, depth, 1, reason, dbgHdrs)
 	}
 	if queryFile != "" {
 		virtualLeafPath := strings.TrimRight(rc.Path, "/") + "/" + queryFile
-		return s.serveAutoindexLeaf(rc, prof, sessionSeed, virtualLeafPath, depth, reason, dbgHdrs)
+		return s.serveAutoindexLeaf(rc, prof, sessionSeed, virtualLeafPath, depth, queryPage, reason, dbgHdrs)
 	}
 
 	body := s.buildHTMLAutoindexBodyWithPage(prof, sessionSeed, matchedRoot, rc.Path, depth, queryPage, queryCursor)
@@ -655,6 +658,7 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 	sessionSeed string,
 	leafPath string,
 	depth int,
+	queryPage int,
 	reason string,
 	dbgHdrs map[string]string,
 ) Decision {
@@ -665,7 +669,7 @@ func (s *TokenWasterStage) serveAutoindexLeaf(
 	if prof.maxPathDepth > 0 && len(splitPathSegments(parentDir)) >= prof.maxPathDepth {
 		nextSub = (&url.URL{
 			Path:     parentDir + "/",
-			RawQuery: "page=" + strconv.Itoa(max(depth+1, 2)) + "&cursor=" + nextTag[:10],
+			RawQuery: "page=" + strconv.Itoa(max(queryPage+1, 2)) + "&cursor=" + nextTag[:10],
 		}).RequestURI()
 	} else {
 		nextSub = (&url.URL{Path: parentDir + "/shard-" + persona.Shard + "-" + nextTag[:8] + "/"}).EscapedPath()
@@ -1135,7 +1139,16 @@ func (s *TokenWasterStage) buildHTMLAutoindexBodyWithPage(prof *labyrinthProfile
 	displayPath := html.EscapeString(sanitizeAutoindexDisplayPath(normPath, true))
 	baseClean := strings.TrimRight(normPath, "/")
 	parentPath := "../"
-	if normPath != matchedRoot {
+	if page > 1 {
+		if page == 2 {
+			parentPath = (&url.URL{Path: baseClean + "/"}).EscapedPath()
+		} else {
+			parentPath = (&url.URL{
+				Path:     baseClean + "/",
+				RawQuery: "page=" + strconv.Itoa(page-1),
+			}).RequestURI()
+		}
+	} else if normPath != matchedRoot {
 		if idx := strings.LastIndexByte(baseClean, '/'); idx > 0 {
 			parentPath = (&url.URL{Path: baseClean[:idx] + "/"}).EscapedPath()
 		}
@@ -1190,7 +1203,7 @@ func (s *TokenWasterStage) buildHTMLAutoindexBodyWithPage(prof *labyrinthProfile
 		if flattenDirs {
 			href = (&url.URL{
 				Path:     baseClean + "/",
-				RawQuery: "page=" + strconv.Itoa(page+1+i) + "&cursor=" + tag[16:26],
+				RawQuery: "page=" + strconv.Itoa(page+1) + "&cursor=" + tag[16:26],
 			}).RequestURI()
 		} else {
 			href = (&url.URL{Path: baseClean + "/" + name}).EscapedPath()
@@ -1216,7 +1229,7 @@ func (s *TokenWasterStage) buildHTMLAutoindexBodyWithPage(prof *labyrinthProfile
 		if flattenDirs {
 			href = (&url.URL{
 				Path:     baseClean + "/",
-				RawQuery: "file=" + name + "&cursor=" + tag[20:28],
+				RawQuery: "file=" + name + "&page=" + strconv.Itoa(page) + "&cursor=" + tag[20:28],
 			}).RequestURI()
 		} else {
 			href = (&url.URL{Path: baseClean + "/" + name}).EscapedPath()

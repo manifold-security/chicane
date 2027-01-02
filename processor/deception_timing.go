@@ -435,10 +435,24 @@ func (s *Server) WriteDrippedBody(
 	}
 
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	singleChunkWait := time.Duration(0)
 	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
 		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), bytesPerSec, effDur)
+		if len(body) <= chunkSize {
+			singleChunkWait = effDur
+		}
 	}
 	deadline := time.Now().Add(effDur)
+	if singleChunkWait > 0 {
+		t1 := time.NewTimer(singleChunkWait)
+		select {
+		case <-t1.C:
+		case <-ctx.Done():
+			t1.Stop()
+			return ctx.Err()
+		}
+		t1.Stop()
+	}
 	timer := time.NewTimer(interval)
 	defer timer.Stop()
 
@@ -490,15 +504,17 @@ func (s *Server) WriteDrippedBody(
 }
 
 type drippedReadCloser struct {
-	ctx       context.Context
-	body      []byte
-	pos       int
-	chunkSize int
-	interval  time.Duration
-	deadline  time.Time
-	firstRead bool
-	sem       chan struct{}
-	closeOnce sync.Once
+	ctx             context.Context
+	body            []byte
+	pos             int
+	chunkSize       int
+	chunkRem        int
+	singleChunkWait time.Duration
+	interval        time.Duration
+	deadline        time.Time
+	firstRead       bool
+	sem             chan struct{}
+	closeOnce       sync.Once
 }
 
 // NewDrippedReader returns an io.ReadCloser that paces reads of body at bytesPerSec up to
@@ -528,18 +544,24 @@ func (s *Server) NewDrippedReader(
 		}
 	}
 	chunkSize, interval := dripChunkSchedule(bytesPerSec)
+	singleChunkWait := time.Duration(0)
 	if s.pol != nil && s.pol.DeceptionTiming.DripDecorrelateSize {
 		chunkSize, interval, effDur = decorrelatedDripSchedule(len(body), bytesPerSec, effDur)
+		if len(body) <= chunkSize {
+			singleChunkWait = effDur
+		}
 	}
 	deadline := time.Now().Add(effDur)
 	return &drippedReadCloser{
-		ctx:       ctx,
-		body:      body,
-		chunkSize: chunkSize,
-		interval:  interval,
-		deadline:  deadline,
-		firstRead: true,
-		sem:       sem,
+		ctx:             ctx,
+		body:            body,
+		chunkSize:       chunkSize,
+		chunkRem:        chunkSize,
+		singleChunkWait: singleChunkWait,
+		interval:        interval,
+		deadline:        deadline,
+		firstRead:       true,
+		sem:             sem,
 	}, true
 }
 
@@ -604,7 +626,20 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 		d.release()
 		return 0, err
 	}
-	if !d.firstRead {
+	if d.firstRead {
+		d.firstRead = false
+		if d.singleChunkWait > 0 {
+			timer := time.NewTimer(d.singleChunkWait)
+			select {
+			case <-timer.C:
+				timer.Stop()
+			case <-d.ctx.Done():
+				timer.Stop()
+				d.release()
+				return 0, d.ctx.Err()
+			}
+		}
+	} else if d.chunkRem <= 0 {
 		rem := time.Until(d.deadline)
 		if rem <= 0 {
 			// Release the bounded drip slot before delivering the unpaced remainder.
@@ -622,9 +657,9 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 			d.release()
 			return 0, d.ctx.Err()
 		}
+		d.chunkRem = d.chunkSize
 	}
-	d.firstRead = false
-	limit := d.chunkSize
+	limit := d.chunkRem
 	if time.Now().After(d.deadline) {
 		d.release()
 		limit = len(d.body) - d.pos
@@ -632,6 +667,7 @@ func (d *drippedReadCloser) Read(p []byte) (int, error) {
 	end := min(d.pos+limit, len(d.body))
 	n := copy(p, d.body[d.pos:end])
 	d.pos += n
+	d.chunkRem -= n
 	// Keep the drip slot held through the final paced chunk's downstream write+flush;
 	// the subsequent EOF Read or Close() releases it.
 	return n, nil

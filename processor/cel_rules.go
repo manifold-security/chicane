@@ -734,10 +734,10 @@ func (s *CELRuleStage) decoyEligible(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isSyntheticLLMPath(rc.Path) || (rc.Mode != ModeBlock && (s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isSyntheticLLMPath(rc.Path) || s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
 		return false
 	}
-	if _, isShadowRoute, _, _ := s.srv.lookupShadowPath(rc.Path); isShadowRoute {
+	if _, isShadowRoute, _, childID := s.srv.lookupShadowPath(rc.Path); isShadowRoute && (childID == "" || rc.Mode != ModeBlock) {
 		return false
 	}
 	if s.srv.cdnProof.enabled && rc.Path == s.srv.cdnProof.mintPath {
@@ -1065,7 +1065,7 @@ func (s *CELRuleStage) allowPermitted(rc *RequestContext) bool {
 	if s.srv.isCanaryPath(rc.Path) {
 		return false
 	}
-	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || s.srv.isSyntheticLLMPath(rc.Path) || (rc.Mode != ModeBlock && (s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
+	if _, isGate := s.srv.nearMissGateByPath[rc.Path]; isGate || s.srv.isSyntheticAuthPath(rc.Path) || s.srv.handlesSyntheticGraphQL(rc) || s.srv.handlesSyntheticMCP(rc) || s.srv.handlesSyntheticCloud(rc) || (rc.Mode != ModeBlock && (s.srv.isSyntheticLLMPath(rc.Path) || s.srv.isShibbolethTripwirePath(rc.Path) || s.srv.isCryptoPuzzlePath(rc.Path))) {
 		return false
 	}
 	if s.waster != nil {

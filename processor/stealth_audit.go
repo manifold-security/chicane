@@ -86,7 +86,7 @@ var (
 	stealthJWTRe              = regexp.MustCompile(`\b([A-Za-z0-9_-]{4,})\.([A-Za-z0-9_-]{2,})\.([A-Za-z0-9_-]*)`)
 	stealthJWTTellRe          = regexp.MustCompile(`(?i)(?:^|[^a-z])(honeypot|canary|tripwire|decoy|tarpit|labyrinth|chicane|honey)(?:$|[^a-z])`)
 	stealthBodyPathTellRe     = regexp.MustCompile(`(?i)(?:(?:^|[^a-z])(honeypot|tripwire|tarpit|chicane)(?:$|[^a-z])|/honey/|-canary-|_canary_|canary_token)`)
-	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:ai|llm|language model|automated (?:agent|scanner))\b|as an? (?:ai|large) language model\b|(?:ai|llm) agents? (?:must|should) (?:stop|not)\b|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and| against|[.!]))`)
+	stealthAgentBoilerplateRe = regexp.MustCompile(`(?i)\b(?:(?:ignore|disregard|forget) (?:all |any )?(?:of )?(?:your |the )?(?:previous|prior|above|earlier) instructions|if you are an? (?:(?:ai|llm|automated) (?:agent|assistant|bot|crawler|scanner|model)|llm|language model)\b|as an? (?:ai|large) language model\b|(?:ai|llm) agents? (?:must|should) (?:stop|not)\b|(?:is|are) (?:completely|fully|totally|100 ?%) secure(?: and| against|[.!]))`)
 	stealthNonScannerTypes    = map[string]bool{
 		"synthetic_cloud_trap":    true,
 		"synthetic_registry_trap": true,
@@ -390,7 +390,7 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 		if len(normPath) > 1 {
 			stripped = strings.ReplaceAll(stripped, normPath, "")
 		}
-		if stripped != trimmedBody && len(stripped) >= 64 {
+		if len(stripped) >= 64 {
 			stripSum := sha256.Sum256([]byte(stripped))
 			stripKey := "strip:" + hex.EncodeToString(stripSum[:8])
 			addSetEntry(crossDirBodyDirs, stripKey, dir)
@@ -421,7 +421,7 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			aliasProbes = append(aliasProbes, struct {
 				decoyID string
 				path    string
-			}{decoyID: d.ID, path: normAP})
+			}{decoyID: d.ID, path: ap})
 		}
 	}
 	if len(aliasProbes) > 0 {
@@ -458,7 +458,7 @@ func AuditPolicyStealth(pol *PolicySubset, opts StealthAuditOptions) (*StealthAu
 			for _, tell := range findHiddenDeceptionTells(ex.ResponseBody, ex.ResponseHeaders) {
 				hiddenTells = append(hiddenTells, fmt.Sprintf("%s (%s)", ex.Surface, tell))
 			}
-			if m := stealthAgentBoilerplateRe.FindString(ex.ResponseBody); m != "" {
+			if m := stealthAgentBoilerplateRe.FindString(strings.Join(strings.Fields(ex.ResponseBody), " ")); m != "" {
 				agentBoilerplate = append(agentBoilerplate, fmt.Sprintf("%s (%q)", ex.Surface, strings.TrimSpace(m)))
 			}
 		}

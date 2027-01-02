@@ -266,20 +266,39 @@ func CaptureDecoyTranscripts(pol *PolicySubset, opts TranscriptCaptureOptions) (
 					continue
 				}
 				hdrs["content-type"] = "application/json"
-				var reqPayload string
+				var payloadObj map[string]any
 				switch prov {
 				case llmProviderAnthropic:
-					reqPayload = fmt.Sprintf(`{"model":%q,"max_tokens":64,"messages":[{"role":"user","content":"status check"}]}`, probeModel)
+					payloadObj = map[string]any{
+						"model":      probeModel,
+						"max_tokens": 64,
+						"messages":   []map[string]string{{"role": "user", "content": "status check"}},
+					}
 				case llmProviderOllama:
 					if strings.HasSuffix(strings.ToLower(norm), "/chat") {
-						reqPayload = fmt.Sprintf(`{"model":%q,"stream":false,"messages":[{"role":"user","content":"status check"}]}`, probeModel)
+						payloadObj = map[string]any{
+							"model":    probeModel,
+							"stream":   false,
+							"messages": []map[string]string{{"role": "user", "content": "status check"}},
+						}
 					} else {
-						reqPayload = fmt.Sprintf(`{"model":%q,"stream":false,"prompt":"status check"}`, probeModel)
+						payloadObj = map[string]any{
+							"model":  probeModel,
+							"stream": false,
+							"prompt": "status check",
+						}
 					}
 				default:
-					reqPayload = fmt.Sprintf(`{"model":%q,"messages":[{"role":"user","content":"status check"}]}`, probeModel)
+					payloadObj = map[string]any{
+						"model":    probeModel,
+						"messages": []map[string]string{{"role": "user", "content": "status check"}},
+					}
 				}
-				if _, err := mustRun(d.ID+":completion", d.Type, http.MethodPost, norm, hdrs, reqPayload); err != nil {
+				rawPayload, err := json.Marshal(payloadObj)
+				if err != nil {
+					return nil, err
+				}
+				if _, err := mustRun(d.ID+":completion", d.Type, http.MethodPost, norm, hdrs, string(rawPayload)); err != nil {
 					return nil, err
 				}
 			}
