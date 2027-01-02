@@ -84,6 +84,7 @@ type queuedClusterSnapshot struct {
 	credentialHash string // internal-only HMAC pseudonym; never serialized into ClusterSnapshot sent to external evaluators
 	host           string // internal-only normalized request host for SIEM telemetry; never sent to external evaluators
 	advisoryOnly   bool   // review only, never shadow or void
+	mode           Mode   // when the request came in. An operator may change it before the verdict
 }
 
 // AsyncDecisionStage submits elevated non-human sessions asynchronously to an AsyncEvaluator
@@ -508,6 +509,7 @@ func (s *AsyncDecisionStage) enqueue(rc *RequestContext, bucketKey string, advis
 			credentialHash: rc.CredentialHash,
 			host:           sanitizeLogValue(host, 128),
 			advisoryOnly:   advisoryOnly,
+			mode:           rc.Mode,
 			snap: ClusterSnapshot{
 				Trajectory:                 rc.Trajectory,
 				ClusterKey:                 rc.SessionHash,
@@ -831,7 +833,7 @@ func (s *AsyncDecisionStage) processItem(eval AsyncEvaluator, item queuedCluster
 				slog.Int("defense.swarm_sessions", snap.SwarmSessions),
 				slog.String("defense.swarm_scope", snap.SwarmScope),
 			)
-		case s.srv.mode.keepsFromOrigin():
+		case item.mode.keepsFromOrigin() && s.srv.modeFor(snap.ClusterKey).keepsFromOrigin():
 			enforced = true
 			s.srv.incAsyncEvalEnforced()
 			actorType := actorClassFromArchetype(verdict.Archetype)

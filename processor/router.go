@@ -229,6 +229,9 @@ func NewRouter(policies []*PolicySubset, logger *slog.Logger, opts Options) (*Ro
 		if i > 0 {
 			srvOpts.PolicyNamespace = true
 		}
+		if i > 0 {
+			srvOpts.sharedOverrides = servers[0].overrides
+		}
 		srv := NewServer(pol, logger, srvOpts)
 		servers = append(servers, srv)
 		for _, rawHost := range pol.Hosts {
@@ -468,7 +471,7 @@ func (r *Router) StatsSnapshot() map[string]any {
 	}
 	return map[string]any{
 		"default_policy": r.defaultSrv.pol.Name,
-		"mode":           string(r.defaultSrv.mode),
+		"mode":           string(r.defaultSrv.currentMode()),
 		"redis_enabled":  r.RedisEnabled(),
 		"host_routes":    r.HostRoutes(),
 		"host_fallbacks": r.hostFallbacks.Load(),

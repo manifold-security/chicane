@@ -36,6 +36,12 @@ func (b *syncBuffer) String() string {
 	return b.buf.String()
 }
 
+func (b *syncBuffer) Reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.buf.Reset()
+}
+
 func TestSwarmBreadthIPJA4TrackingNATSafetyAndSpoofResistance(t *testing.T) {
 	t.Parallel()
 	must := require.New(t)

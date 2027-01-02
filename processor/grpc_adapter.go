@@ -163,6 +163,7 @@ func (s *Server) handleRequestHeaders(
 		rc.VerifiedClientIP = strings.TrimSpace(rc.Headers["x-envoy-external-address"])
 	}
 	rc.SessionHash, rc.SessionCookieBound = s.sessionHashFromCookieOrIP(rc.Headers, "", false)
+	rc.Mode = s.modeFor(rc.SessionHash)
 	// Only GET requests are eligible for form-render proof, and the proof itself is recorded in
 	// handleResponseHeaders only after upstream returns a 2xx response (preventing HEAD/404 bypasses).
 	rc.IsFormRoute = rc.Method == http.MethodGet && s.isFormRenderPath(rc.Path)

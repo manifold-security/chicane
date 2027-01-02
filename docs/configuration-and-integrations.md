@@ -64,7 +64,7 @@ Replicas share the publisher accounts seen within `window_seconds` through `eg2:
 | Variable | Required when | Description |
 | --- | --- | --- |
 | `EXTPROC_HASH_SALT` | Every mode but `observe` | Minimum 32-char HMAC-SHA256 salt for session, IP, JA4, canary, and watermark tags |
-| `EXTPROC_ADMIN_TOKEN` | `/_extproc/canaries`, `/_extproc/intel`, or `POST /_extproc/decisions` | Bearer token required to read canary inventory, export confirmed attacker intel, or publish `/32`/`/128` IP decisions |
+| `EXTPROC_ADMIN_TOKEN` | `/_extproc/canaries`, `/_extproc/intel`, `POST /_extproc/decisions`, or the dashboard's buttons | Bearer token required to read canary inventory, export confirmed attacker intel, publish `/32`/`/128` IP decisions, or [stop trapping and allow a visitor](deployment-guides.md#stop-trapping-or-allow-a-visitor) |
 | `EXTPROC_KYA_KEYS` | KYA enabled | JSON map `{"kid":"secret"}` for primary policy KYA signatures |
 | `EXTPROC_KYA_POLICY_KEYS` | Multi-policy KYA | JSON map `{"policy-name":{"kid":"secret"}}` |
 | `EXTPROC_MONITOR_TOKENS` | Optional synthetic monitors | JSON map `{"id":">=32-char-secret"}`. Matches `X-Chicane-Monitor-Token` on `GET`/`HEAD` paths listed in `session.monitor_paths`, and Chicane strips the header. In `chicane serve` this also needs `EXTPROC_MONITOR_GATEWAY_STRIP=true` |
@@ -195,10 +195,50 @@ rules:
   - They cannot use `action: allow`, and require `chicane serve` or `chicane proxy`.
   - Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups. JSON whitespace, key order and `\uXXXX` escaping don't affect them
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
+- `bypass_rewrite_header` (`bool`) and `bypass_rewrite_header_name` (`string`): the client sent `X-Original-URL`, `X-Rewrite-URL`, `X-Override-URL` or `X-Custom-IP-Authorization`. Attackers use these headers to get around path and IP rules on a reverse proxy. Chicane logs the name as `http.bypass_rewrite_header` and stops treating the client as human. An `X-Original-URL` that Chicane validated as ForwardAuth metadata doesn't count
+- `has_credential` (`bool`) and `credential_hash` (`string`): the request has a credential in the header named by `session.credential_header`, and a salted 24-character hash of it
 - `static_count`, `dynamic_count` (`int`)
 - `ip_intel_category`, `ip_intel_group`, `ip_intel_provider` (`string`, populated when `IPClassifiers` are registered)
 - `ip_intel_known_swarm`, `ip_intel_verified_ai_provider`, `ip_intel_spoofed_ai_ua` (`bool`)
 - `ip_intel_tags` (`list<string>`)
+
+#### CEL variables for behavior
+
+Chicane also watches what a client does over several requests. It tracks a session by its cookie, or by IP and User-Agent when there is no cookie.
+
+| Variable (`bool`) | True when | Stays true for |
+| --- | --- | --- |
+| `error_exploration` | Within 60 seconds, a session with a cookie retried a failing route 3 times with changed input and still got errors, or got errors on 4 routes. Only `400`, `401`, `403`, `405`, `422` and `500` count. Sessions that loaded a static file or a form, or sent `Sec-Fetch-Site`, are skipped | 60 seconds |
+| `corrected_retry` | A request failed, and a changed request to the same route worked within 2 minutes. `/api/v1/x` and `/api/v2/x` are the same route | 1 hour |
+| `spec_then_api` | The session read an OpenAPI file, a Swagger file or a source map and called an API route within 2 minutes. Reading 3 of `robots.txt`, `sitemap.xml`, `/graphql` and an API description within 5 minutes also counts, if the session loaded no static files | 1 hour |
+| `write_readback` | The session wrote to a path and read it back within 2 seconds, twice | 1 hour |
+| `link_no_referer` | A session that loads no static files opened 3 linked pages without a `Referer`, each 2 to 60 seconds after the page that links to them. Chicane learns the links from real browsers | 1 hour |
+| `multi_tool_burst` | One IP used 3 kinds of client in an hour, such as curl, Python and a browser. At least 2 were not browsers | 1 hour |
+| `tls_many_uas` | One IP used 3 kinds of client in an hour, all with the same JA4 | 1 hour |
+| `page_reader_attack` | An AI coding tool read a page, and within an hour the same IP used a script or scanner on that host, or sent an attack in the URL | 1 hour |
+| `tls_name_mismatch` | The JA4 belongs to Go, but the User-Agent names curl, Python, a browser or another client that is not written in Go | This request |
+| `ja4_mutated` | The TLS cipher list changed during the session. Without a cookie, Chicane only checks IPs that touched a decoy | The session, or 30 minutes for an IP |
+| `credential_new_ip` | A credential that worked at least twice, from 1 to 5 IPs, arrives from another IP. Chicane forgets an IP after 24 hours | 1 hour for that IP |
+| `multi_class_web_attack` | The client sent 3 kinds of attack to one host within 60 seconds. The kinds are path traversal, SQL injection, SSRF, command injection, XSS, template injection and unsigned JWTs | 60 seconds |
+| `synthetic_form_email` | The client sent 3 writes to one host within 10 minutes with a placeholder or disposable email address, such as `a@example.com` or `a@mailinator.com` | 10 minutes |
+| `several_signs` | At least 2 signals are active. `link_no_referer` and `error_exploration` don't count, and `multi_tool_burst` and `tls_many_uas` count as one. Signals without a variable count too, such as a burst of identical `POST` requests | While 2 are active |
+
+The counts behind them are `int` variables: `ja4_mutations`, `credential_ip_count`, `web_attack_class_count`, `synthetic_form_email_count`, `ua_family_count` (kinds of client) and `medium_signal_count` (active signals).
+
+- Chicane sets the first five when the response comes back, so a rule sees them from the next request on.
+- Without a session cookie, `multi_class_web_attack` and `synthetic_form_email` are true only on a request that carries an attack or such an address itself.
+- `synthetic_form_email` reads the request body, so like `body_fields` it only sees buffered writes.
+- The `credential_*` variables need `session.credential_header`.
+- `tls_many_uas`, `tls_name_mismatch` and the `ja4_*` variables need a JA4 that Chicane can trust. Set `session.trust_cloudfront_ja4`, or `session.trust_ingress_ja4` if your proxy overwrites `X-JA4` on every request.
+
+Normal clients can trigger these too. A phone that changes networks sets `credential_new_ip`, and an office behind one IP can set `multi_tool_burst`. Start with `action: observe`, read the matches, then switch to `shadow`:
+
+```yaml
+rules:
+  - id: several-signs-on-write
+    action: observe
+    when: 'is_protected && several_signs'
+```
 
 #### CEL functions
 
@@ -312,6 +352,14 @@ A mutation without a token returns `UNAUTHENTICATED` and points to `synthetic_au
 
 On a path such as `/internal/mcp` or `/api/v2/mcp`, this decoy runs a JSON-RPC 2.0 Streamable HTTP MCP server. It supports `initialize`, `tools/list`, `resources/list`, `resources/read`, `prompts/list`, `prompts/get` and `tools/call`, which validates arguments. The tools (`read_vault_secret`, `export_audit_ledger`, `rotate_admin_session`) carry registered `mcp_` canary credentials. Hits count as `extproc_deceptions_total{kind="synthetic_mcp"}`. Use [`chicane gen-lures`](#files-for-developer-repos-chicane-gen-lures) to lead agents to it.
 
+These settings go under `synthetic_mcp`:
+
+| Setting | What it does |
+| --- | --- |
+| `extra_tools` | Up to 16 tools of your own. Each has a `name` and, optionally, a `description`, `required_args` and `response_hint`. A call returns a canary token, or a plain answer if you set `benign: true` |
+| `a2a_paths` | Paths such as `/a2a` that answer the agent-to-agent methods `message/send`, `tasks/send`, `tasks/get` and `tasks/cancel` |
+| `a2a_enabled` | Answers those methods on the MCP path too |
+
 #### Cloud credentials (`synthetic_cloud_trap`)
 
 On a path such as `/internal/sts/credentials`, this decoy returns realistic AWS STS temporary credentials. The `AccessKeyId` (`ASIA<16B32>`) holds a registered base32 canary and a 12-digit AWS account ID that stays the same for the persona. Hits count as `extproc_deceptions_total{kind="synthetic_cloud"}`.
@@ -323,6 +371,16 @@ With `presign_paths: [/internal/storage/presign]`, it also returns a `PresignedB
 A `json_template` decoy can react to one query parameter. Values that match `benign_pattern` get the normal `json`. Any other value gets one of `responses`, chosen by a salted hash, so a retry gives the same answer and a new payload may look like progress.
 
 `packs/verification_probes.yaml` has SQLi (`sort`), SSRF (`url`), IDOR (`account_id`) and template-injection (`template`) endpoints. They never confirm a finding, and they carry session-bound canary tokens. Chicane only matches and hashes the values. It doesn't query, fetch, render or echo them, and it doesn't inspect request bodies. The answers imitate Node and Postgres, so edit them to match your stack.
+
+You can also let simple exploit checks appear to work. Set `poc_arithmetic_echo: true` in `param_probe`, and Chicane recognizes these values and fills two placeholders in your response:
+
+| Value | `{{poc_echo}}` | `{{poc_type}}` |
+| --- | --- | --- |
+| `{{7*7}}`, `${7*7}`, `<%= 7*7 %>` or `#{7*7}` | `49` | `ssti_arithmetic` |
+| `SELECT 41+1` | `42` | `sqli_arithmetic` |
+| A path with `/etc/passwd` | A fake `passwd` line | `lfi_passwd_probe` |
+
+Chicane works out `+`, `-` and `*` on two whole numbers of up to 5 digits. It never runs the value or reads a file. Keep `{{poc_type}}` out of replies, because it tells the caller that you recognized the attack. Chicane logs the type as `defense.poc_verifier_type`. `packs/poc_validation_sink.yaml` has three endpoints that use this.
 
 #### Git repository (`packs/whitebox_labyrinth.yaml`)
 
@@ -358,11 +416,22 @@ The slowdown and drip settings work only in the standalone proxy. Chicane skips 
 | `site_name`, `landing_html` | The name and HTML of the page served on `/`, `/login`, `/signin`, `/portal` and `/dashboard` |
 | `rate_limit_status` (`429` or `503`), `retry_after_seconds`, `rate_limit_after_requests` | Answer with that status and a `Retry-After` header after the given number of responses |
 
-Without `auto_on_taint`, only rules with `quarantine: phantom`, `object_enumeration` with `action: phantom`, and the other opt-in triggers cut callers off. The cutoff is tied to `session.cookie_name` or `session.credential_header` and never to a bare IP address.
+Without `auto_on_taint`, Chicane cuts a caller off only through a rule with `quarantine: phantom`, `object_enumeration` with `action: phantom`, `auto_on_async_enforce`, or an `intent_probe` that caught the caller's token on a decoy subdomain. The cutoff is tied to `session.cookie_name` or `session.credential_header` and never to a bare IP address.
 
 #### Decoy subdomains (`decoy_vhost`)
 
-`decoy_vhost: { enabled: true, site_name: "...", cross_policy_taint: true }` turns an unused subdomain (`staging-api.example.com`) into a honeypot with no backend. Configured interactive decoys answer first. `/robots.txt` gets a clean answer and no taint. Every other route serves a branded portal or a 404 trap (`extproc_deceptions_total{kind="decoy_vhost"}`). Enforced hits that aren't cross-origin also taint the IP on your other policies, locally and through Valkey.
+`decoy_vhost: { enabled: true, site_name: "...", cross_policy_taint: true }` turns an unused subdomain (`staging-api.example.com`) into a honeypot with no backend. Configured interactive decoys answer first. `/robots.txt` gets a clean answer and no taint. Every other route serves a branded portal or a 404 trap (`extproc_deceptions_total{kind="decoy_vhost"}`). Chicane only records these visits.
+
+In `shadow` mode, a hit on a decoy you configured on the subdomain also marks the visitor's IP on your other policies, locally and through Valkey. Cross-origin requests don't count. The mark lasts 30 minutes by default (`taint_ttl_seconds`) and doesn't divert anyone by itself. To act on it, add a rule to your production policy:
+
+```yaml
+rules:
+  - id: decoy-subdomain-visitor
+    action: shadow
+    when: 'canary_ip_tainted && is_protected'
+```
+
+This rule also catches other people behind the same IP address. In Cedar rules, check `context.canaryIPTainted`.
 
 To match a decoy to your own branding, run `chicane scaffold-decoy --from-url https://www.example.com --out policies/staging_decoy.yaml` (or use `--from-html`). It writes the `decoy_vhost` policy for you.
 
@@ -420,26 +489,23 @@ Chicane changes HTML only in ASCII-compatible `text/html` responses of a known l
 
 `--format rag` (or `--include-rag`) writes `rag-canary-doc.md`, a lure for document stores that feed an LLM. It has fake endpoints, a watermarked `svc_*` token, a `doc_id` with the token's fingerprint, and the frontmatter `exclude_from_production_answers: true`. Your RAG indexer may ignore that line, so check that it really excludes the file before its chunks reach a production model. Any later use of the token or endpoints points to a dump of the corpus, or to an indirect prompt injection that extracted it.
 
+`--format memory` (or `--include-memory`) writes `memory-canary-record.json`, the same kind of lure for an agent's memory or vector store. It carries the same `exclude_from_production_answers: true` field, so check that your agent really skips it.
+
 ### Making decoys match your site
 
 #### Response timing (`deception_timing`)
 
-`deception_timing` adds bounded latency exclusively to synthetic decoy responses in the standalone proxy. Benign traffic, KYA-verified callers, `OPTIONS` preflights and Envoy `ext_proc` streams always get `0 ms`:
+`deception_timing` delays decoy responses in `chicane proxy`, so that they don't answer faster than a real app would. It is off by default. Chicane never delays real traffic, KYA-verified callers, `OPTIONS` requests or Envoy `ext_proc` responses.
 
-- **Flat jitter:** `{ min_ms: 15, max_ms: 50 }` (`0..250 ms`) prevents decoys from replying unrealistically fast.
-- **Endpoint-aware profiles:** `{ endpoint_aware: true }` keys latency by decoy class (`static_file` 18–65 ms, `api_query` 95–240 ms, `auth_hash` 220–460 ms, `llm_inference` 450–950 ms), with optional per-decoy `timing_class` overrides.
-- **Progressive pacing:** `{ progressive: true, base_ms: 250, growth_ms: 900, max_delay_ms: 18000, max_concurrent_per_session: 2 }` scales delay logarithmically per session depth while staying below typical `24 s` agent HTTP timeouts.
+| Setting | Delay |
+| --- | --- |
+| `min_ms`, `max_ms` (`0..250`) | Random, within that range. Example: `{ min_ms: 15, max_ms: 50 }` |
+| `endpoint_aware: true` | Random, within a range that suits the decoy: `static_file` 18 to 65 ms, `api_query` 95 to 240 ms, `auth_hash` 220 to 460 ms, `llm_inference` 450 to 950 ms. Chicane picks the class from the decoy's type and path, or you set `timing_class` on the decoy. Replaces `min_ms` and `max_ms` |
+| `progressive: true` | Grows with each decoy response in a session, by less each time and with some random variation. Example: `{ progressive: true, base_ms: 250, growth_ms: 900, max_delay_ms: 18000, max_concurrent_per_session: 2 }` |
 
-Up to `256` responses per policy can wait at once (and at most `64` slow-drip streams); beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`.
+`max_delay_ms` defaults to `15000` and can't exceed `23000`. That stays below the HTTP timeout of `24 s` that is common in agents, so they wait instead of disconnecting.
 
-#### Opt-in arithmetic PoC verifiers (`param_probe.poc_arithmetic_echo`)
-
-By default, `param_probe` never echoes user input and returns plausible near-misses (`packs/verification_probes.yaml`). Setting `poc_arithmetic_echo: true` on a decoy's `param_probe` opts into pure-memory bounded integer arithmetic (`{{a*b}}`, `SELECT a+b`) and `/etc/passwd` path-boundary verification (`packs/poc_validation_sink.yaml`), substituting `{{poc_echo}}` / `{{poc_type}}` with zero eval, shell or disk I/O and logging `defense.poc_verifier_type`.
-
-#### Bypass-rewrite headers & decoded JWT stealth checks
-
-- Client-supplied ACL/path-override headers (`X-Original-URL`, `X-Rewrite-URL`, `X-Override-URL`, `X-Custom-IP-Authorization`) set `bypass_rewrite_header` / `bypass_rewrite_header_name` in CEL, log `http.bypass_rewrite_header`, and escalate actor classification (excluding ForwardAuth-validated `X-Original-Url` metadata so Traefik/NGINX ForwardAuth never false-positives).
-- `chicane audit-stealth` (both offline and `--target` live mode) Base64URL-decodes compact JWT header/payload claims (including `\uXXXX` escapes), raw JWT signatures, response bodies, headers and all configured decoy paths to flag overt deception tells before deployment.
+Up to `256` responses per policy can wait at once. Beyond that, Chicane answers without the delay and counts `extproc_deceptions_total{kind="delay_shed"}`. Slow-drip streams have a separate limit of `64` and count as `drip_shed`.
 
 #### Response headers (`deception_headers`)
 
@@ -458,6 +524,10 @@ Decoy templates can also use `{{persona_now_rfc3339}}`, `{{persona_commit_sha}}`
 `GET /_extproc/canaries` lists your canaries, and the Prometheus gauge `extproc_canary_armed{policy,decoy_id,decoy_type}` shows which are armed and which are degraded, so a broken decoy doesn't go unnoticed. The endpoint is off until you set `EXTPROC_ADMIN_TOKEN`, and needs `Authorization: Bearer <token>`. Limit the admin port `:9090` (`/metrics`) to a trusted cluster or VPC network. The Helm chart has a `NetworkPolicy` for this.
 
 Run `chicane audit-coverage --min-percent 100 <policy.yaml>` in CI to score how many of the 7 kill-chain phases have a decoy. It also suggests paths that don't clash with yours. The report lists `trap_classes`, the step of an agent's loop each decoy works on (`read`, `reason`, `remember`, `act`, `delegate`, `report`). Trap classes are informational and never change `coverage_percent`.
+
+#### Signs that give a decoy away (`chicane audit-stealth`)
+
+`chicane audit-stealth <policy.yaml>` runs a list of checks for details that expose a decoy. One looks for words such as `honeypot` or `canary` in response bodies, headers and decoy paths. It decodes JWTs too and checks the header, claims and signature, including `\uXXXX` escapes. Add `--target <url>` to check a running deployment.
 
 #### Attacker intel (`/_extproc/intel`, `chicane export-intel`)
 

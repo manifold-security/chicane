@@ -317,7 +317,7 @@ func isServed(status int) bool {
 
 func isWrite(method string) bool {
 	switch method {
-	case http.MethodGet, http.MethodHead, http.MethodOptions:
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
 		return false
 	default:
 		return true

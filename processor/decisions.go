@@ -603,7 +603,7 @@ func (s *DecisionBusStage) OnRequestHeaders(rc *RequestContext) Decision {
 		s.srv.checkJA4SecondToolCascade(rc, swarmJA4Hash, ipHash, now)
 	}
 	if !ok && s.srv.ja4Campaign != nil && swarmJA4Hash != "" && ipHash != "" && rc.KYABodySHA256 == "" {
-		campDec, exemptReg, campOK := s.srv.ja4Campaign.LookupActive(swarmJA4Hash, ipHash, s.srv.mode, now)
+		campDec, exemptReg, campOK := s.srv.ja4Campaign.LookupActive(swarmJA4Hash, ipHash, rc.Mode, now)
 		if campOK {
 			if exemptReg || s.srv.isMonitorBypassEligible(rc) || s.srv.isAuthorizedScanner(rc) {
 				s.srv.incJA4CampaignRegularExemption()
