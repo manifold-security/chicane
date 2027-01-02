@@ -297,10 +297,13 @@ func TestLiveActivityKeepsFlaggedVisitorsThroughOrdinaryTraffic(t *testing.T) {
 	require.Len(t, snap.Sessions, maxLiveSessions+2)
 	assert.Equal(t, maxLiveSessions+2, snap.Summary.TrackedSessions)
 	assert.Equal(t, 1, snap.Summary.TaintedSessions)
-	assert.Equal(t, []string{"attacker", "prober"}, liveSessionNames(snap)[:2])
+	names := liveSessionNames(snap)
+	assert.Equal(t, "attacker", names[0])
 	assert.True(t, snap.Sessions[0].Tainted)
 	assert.Equal(t, int64(3), snap.Sessions[0].Requests, "history from before the visitor was flagged is kept")
-	assert.False(t, snap.Sessions[1].Tainted)
+	i := slices.Index(names, "prober")
+	require.Positive(t, i)
+	assert.False(t, snap.Sessions[i].Tainted)
 
 	require.Len(t, snap.Events, maxLiveEvents+2)
 	assert.Equal(t, []string{"ssrf_probe_detected", "canary_hit"}, liveEventActions(snap)[maxLiveEvents:])
@@ -358,7 +361,10 @@ func TestRouterLiveActivityKeepsFlaggedVisitorsAcrossPolicies(t *testing.T) {
 
 	snap := router.LiveActivitySnapshot()
 	require.Len(t, snap.Sessions, maxLiveSessions+2)
-	assert.Equal(t, []string{"attacker", "prober"}, liveSessionNames(snap)[:2])
+	names := liveSessionNames(snap)
+	assert.Equal(t, "attacker", names[0])
+	assert.Contains(t, names, "prober")
+	assert.NotEqual(t, "prober", names[1], "newer ordinary visitors come before an older suspicious one")
 	require.Len(t, snap.Events, maxLiveEvents+2)
 	assert.Equal(t, []string{"ssrf_probe_detected", "canary_hit"}, liveEventActions(snap)[maxLiveEvents:])
 }

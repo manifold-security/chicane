@@ -725,9 +725,6 @@ func sortLiveSessions(sessions []LiveSessionSummary) {
 			}
 			return 1
 		}
-		if a.tier != b.tier {
-			return cmp.Compare(b.tier, a.tier)
-		}
 		if a.EstTokensBurned != b.EstTokensBurned {
 			return cmp.Compare(b.EstTokensBurned, a.EstTokensBurned)
 		}
