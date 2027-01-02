@@ -600,7 +600,7 @@
       function trapRows(snap) {
         const s = snap.summary || {};
         const pathsOf = (category) => [...new Set((snap.events || []).filter((e) => e.category === category && (isWatching(snap) || e.mode !== "observe")).map((e) => e.path))];
-        const links = (snap.replay_edges || []).length;
+        const links = (snap.replay_edges || []).filter((e) => isWatching(snap) || e.trapped).length;
         // Under "Trapped by Chicane", leave out what it only recorded and passed on.
         const held = (count, passed) => isWatching(snap) ? count : Math.max(0, Number(count || 0) - Number(passed || 0));
         const rows = [
@@ -748,7 +748,7 @@
 
           if (dim === 1 && now - new Date(sess.last_seen).getTime() < ACTIVE_MS) {
             const routes = swerves
-              ? rows.filter((row) => Number(sess[row.key] || 0) > 0).map((row) => toBend + " " + bend + " C " + (exitX + 44) + " " + outY + " " + (boxX - 44) + " " + row.mid + " " + boxX + " " + row.mid)
+              ? rows.filter((row) => row.count > 0 && Number(sess[row.key] || 0) > 0).map((row) => toBend + " " + bend + " C " + (exitX + 44) + " " + outY + " " + (boxX - 44) + " " + row.mid + " " + boxX + " " + row.mid)
               : [toApp, toApp];
             addDots(svg, routes, color);
           }
@@ -907,8 +907,7 @@
             return false;
           }
         }
-        // In observe mode everything reaches the app, so "Decoy, recorded only" already says it.
-        if (activeFilter === "all") return !(ev.repeat && ev.mode === "observe" && ev.category === "origin_pass");
+        if (activeFilter === "all") return true;
         if (activeFilter === "deception") return ev.category !== "origin_pass";
         return ev.category === activeFilter;
       }
@@ -919,7 +918,12 @@
         const list = el("event-list");
         while (list.firstChild) list.removeChild(list.firstChild);
 
-        const shown = (snap.events || []).filter(matchesFilter).slice(0, 120);
+        // In observe mode everything reaches the app, so a listed "Decoy, recorded only" already says it.
+        const seqKey = (policy, seq) => policy + "|" + seq;
+        const listed = new Set((snap.events || []).map((e) => seqKey(e.policy, e.seq)));
+        const alreadySaid = (ev) => activeFilter === "all" && ev.mode === "observe" && ev.category === "origin_pass" && listed.has(seqKey(ev.policy, ev.repeat_of));
+
+        const shown = (snap.events || []).filter((ev) => matchesFilter(ev) && !alreadySaid(ev)).slice(0, 120);
         if (shown.length === 0) {
           const empty = document.createElement("p");
           empty.className = "muted";
