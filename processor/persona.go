@@ -19,7 +19,9 @@ import (
 	"golang.org/x/net/publicsuffix"
 )
 
-const defaultPersonaDomain = "coreplatform.io"
+// defaultPersonaDomain is used when a policy has no public host. It sits under the reserved
+// .internal TLD so that decoys never point at a domain someone else can register.
+const defaultPersonaDomain = "corp.internal"
 
 var (
 	personaPlaceholderPrefix       = []byte("{{persona_")

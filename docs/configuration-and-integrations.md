@@ -449,6 +449,8 @@ Chicane rejects hop-by-hop, framing, caching and CORS headers, `Clear-Site-Data`
 
 Decoy templates can also use `{{persona_now_rfc3339}}`, `{{persona_commit_sha}}`, `{{persona_parent_sha}}`, `{{persona_request_id}}`, `{{persona_uptime_sec}}` and `{{persona_req_count}}`.
 
+`{{persona_domain}}` is the registrable domain of the first public hostname under `hosts`. If the policy has no public hostname, Chicane uses `corp.internal` and logs a warning at startup. `.internal` is reserved for private use, so the fallback never points at a domain that someone else owns.
+
 ### Checking, exporting and logging
 
 #### Canary inventory and coverage (`/_extproc/canaries`, `chicane audit-coverage`)

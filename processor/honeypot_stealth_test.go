@@ -2252,7 +2252,11 @@ func TestABIPreFreezeStealthGateAcrossPoliciesLuresScaffolderAndTraps(t *testing
 					_, decDisc := srv.EvaluateHTTPHeaders(http.MethodGet, authPath, hdrs, true)
 					pmust.Equal(HTTPActionImmediate, decDisc.Action)
 					checkBody(t, base, d.ID+":discovery", string(decDisc.Immediate.Body))
-					pis.NotContains(strings.ToLower(string(decDisc.Immediate.Body)), ".internal\"", "auth issuer must not use synthetic .internal TLD")
+					if _, fallback := extractPersonaDomainDetailed(pol.Hosts); fallback {
+						pis.Contains(string(decDisc.Immediate.Body), defaultSyntheticAuthIssuer, "auth issuer must fall back to the reserved domain")
+					} else {
+						pis.NotContains(strings.ToLower(string(decDisc.Immediate.Body)), ".internal\"", "auth issuer must not use synthetic .internal TLD")
+					}
 
 				case "synthetic_graphql_trap":
 					gqlPath := d.Paths[0]
@@ -2295,12 +2299,16 @@ func TestABIPreFreezeStealthGateAcrossPoliciesLuresScaffolderAndTraps(t *testing
 	is.NotContains(lowScaf, "-auth.internal")
 	is.NotContains(lowScaf, ".internal.local")
 
-	// Public-suffix, wildcard host, IDNA Unicode, owned fallback, and 128-byte issuer cap regressions.
+	// Public-suffix, wildcard host, IDNA Unicode, reserved fallback, and 128-byte issuer cap regressions.
 	is.Equal("acme.co.uk", extractPersonaDomain([]string{"portal.acme.co.uk"}))
 	is.Equal("acme.io", extractPersonaDomain([]string{"*.acme.io"}))
 	is.Equal("acme.io", extractPersonaDomain([]string{"*.acme.io:443"}))
 	is.Equal("xn--bcher-kva.de", extractPersonaDomain([]string{"www.bücher.de"}))
-	is.Equal("coreplatform.io", extractPersonaDomain(nil))
+	is.Equal("corp.internal", extractPersonaDomain(nil))
+	fallbackDomain, usedFallback := extractPersonaDomainDetailed([]string{"localhost", "127.0.0.1", "app.example.com"})
+	is.True(usedFallback)
+	is.True(strings.HasSuffix(fallbackDomain, ".internal"), "fallback domain must use a TLD nobody can register")
+	is.Equal("https://auth.corp.internal", defaultAuthIssuerForDomain(fallbackDomain))
 	longDomain := strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + ".com"
 	is.Equal(defaultSyntheticAuthIssuer, defaultAuthIssuerForDomain(longDomain))
 

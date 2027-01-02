@@ -121,7 +121,7 @@ decoys:
 
 ### Name your host and session cookie
 
-Put your public hostname under `hosts`. Chicane builds the domains inside some decoys from it. With a single policy, requests for other hostnames still use that policy.
+Put your public hostname under `hosts`. Chicane builds the domains inside some decoys from it. Without a public hostname, those decoys use `corp.internal`. With a single policy, requests for other hostnames still use that policy.
 
 `session.cookie_name` is how Chicane tells visitors apart. Find it in your browser's developer tools under cookies, for example `sessionid` in Django, `connect.sid` in Express or `JSESSIONID` in Java. If the name is wrong, Chicane falls back to the IP address and browser type. It then either loses track of a flagged visitor or treats several visitors as one.
 
@@ -331,4 +331,4 @@ The [deployment guides](deployment-guides.md#1-standalone-http-reverse-proxy-chi
 | Real users get `422` with `idempotency_key_required` | A protected route is missing `require_form_render: false` |
 | Uploads fail with `413` | Remove that route from `protected_writes` |
 | A rule on `body_fields` never matches | The route isn't in `protected_writes`, the body is compressed, or it isn't JSON or a form |
-| Startup warns about a fallback domain | Add your public hostname under `hosts` |
+| Startup warns about a fallback domain | Add your public hostname under `hosts`. Until then, decoys use `corp.internal` |
