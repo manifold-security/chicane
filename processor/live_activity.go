@@ -47,6 +47,7 @@ type LiveActivityEvent struct {
 	OriginProtected bool   `json:"origin_protected,omitempty"`
 	Stage           int    `json:"stage"`
 	StageLabel      string `json:"stage_label,omitempty"`
+	Repeat          bool   `json:"repeat,omitempty"` // an earlier event already covers this request
 
 	tier liveTier
 }
@@ -125,6 +126,11 @@ type LiveActivitySummary struct {
 	EstimatedAttackerUSD     float64 `json:"estimated_attacker_usd"`
 	DefenderLLMUSD           float64 `json:"defender_llm_usd"`
 	TokenRateUSDPerMillion   float64 `json:"token_rate_usd_per_million"`
+
+	// The part of the two counts above whose requests still reached the app, because Chicane
+	// only recorded them: in observe mode, or for an allowed visitor.
+	DecoyHitsPassed     int64 `json:"decoy_hits_passed"`
+	CanaryReplaysPassed int64 `json:"canary_replays_passed"`
 }
 
 // LiveActivitySnapshot is the JSON payload served by GET /_extproc/activity.
@@ -158,6 +164,8 @@ type liveActivityTracker struct {
 	originMutationsPrevented atomic.Int64
 	decoyHitsTotal           atomic.Int64
 	extraTokensBurned        atomic.Int64
+	decoyHitsPassed          atomic.Int64
+	canaryReplaysPassed      atomic.Int64
 
 	events   [liveTierCount]liveEventRing
 	sessions [liveTierCount]map[string]*liveSessionRecord
@@ -188,6 +196,23 @@ func newLiveActivityTracker() *liveActivityTracker {
 		t.sessions[tier] = make(map[string]*liveSessionRecord, 16)
 	}
 	return t
+}
+
+// liveTally is what the dashboard has counted for one request so far. Observe mode gives
+// GET /.env two events, a decoy hit and an origin pass, and it is still one request.
+type liveTally struct {
+	events        int
+	decoyHits     int64
+	canaryReplays int64
+	reachedApp    bool
+}
+
+// countHit adds a decoy hit or replay to the request, and to passed if the app already has the request.
+func (l *liveTally) countHit(hits *int64, passed *atomic.Int64) {
+	*hits++
+	if l.reachedApp {
+		passed.Add(1)
+	}
 }
 
 // liveTierForSignal classifies a "signal" event. Signals that record routine success or an
@@ -332,6 +357,9 @@ func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 		return
 	}
 	s.liveActivity.originPassTotal.Add(1)
+	s.liveActivity.decoyHitsPassed.Add(rc.live.decoyHits)
+	s.liveActivity.canaryReplaysPassed.Add(rc.live.canaryReplays)
+	rc.live.reachedApp = true
 	if rc.IsStatic {
 		return
 	}
@@ -347,7 +375,9 @@ func (s *Server) recordLiveOriginPass(rc *RequestContext) {
 		Category:   "origin_pass",
 		Action:     "origin_pass",
 		ActorClass: cmp.Or(string(rc.Actor.Class), string(ActorUnknown)),
+		Repeat:     rc.live.events > 0,
 	}
+	rc.live.events++
 	s.liveActivity.record(ev, now, "", "")
 }
 
@@ -379,6 +409,7 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 	category := classifyLiveCategory(action, isDecoy)
 	if category == "decoy" || category == "probe" {
 		s.liveActivity.decoyHitsTotal.Add(1)
+		rc.live.countHit(&rc.live.decoyHits, &s.liveActivity.decoyHitsPassed)
 	}
 	var (
 		depth         int
@@ -429,7 +460,9 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 		SourceSession:   issuerSession,
 		CrossSession:    crossSession,
 		OriginProtected: rc.ShadowRouted || rc.DeceptionResponse || rc.BlockRouted || rc.PhantomRouted || (rc.Mode != ModeObserve && (category == "decoy" || category == "labyrinth" || category == "shadow" || category == "vhost" || category == "block")),
+		Repeat:          rc.live.events > 0,
 	}
+	rc.live.events++
 	if category == "signal" {
 		ev.tier = liveTierForSignal(action, extra)
 	}
@@ -467,7 +500,9 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 		rec.summary.LastPath = ev.Path
 	}
 	rec.summary.ActorClass = preferStrongerActorClass(rec.summary.ActorClass, ev.ActorClass)
-	rec.summary.Requests++
+	if !ev.Repeat || rec.summary.Requests == 0 { // zero when the record was evicted in between
+		rec.summary.Requests++
+	}
 	if ev.EstTokens > 0 {
 		rec.summary.EstTokensBurned += ev.EstTokens
 	}
@@ -728,6 +763,8 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 		EstimatedAttackerUSD:     estUSD,
 		DefenderLLMUSD:           0,
 		TokenRateUSDPerMillion:   defaultTokenUSDPerMillion,
+		DecoyHitsPassed:          t.decoyHitsPassed.Load(),
+		CanaryReplaysPassed:      t.canaryReplaysPassed.Load(),
 	}
 	snap.Sessions = sessions
 	snap.ReplayEdges = edges
@@ -799,6 +836,8 @@ func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 		out.Summary.OriginMutationsPrevented += sub.Summary.OriginMutationsPrevented
 		out.Summary.DecoyHits += sub.Summary.DecoyHits
 		out.Summary.CanaryReplays += sub.Summary.CanaryReplays
+		out.Summary.DecoyHitsPassed += sub.Summary.DecoyHitsPassed
+		out.Summary.CanaryReplaysPassed += sub.Summary.CanaryReplaysPassed
 		out.Summary.ShadowWrites += sub.Summary.ShadowWrites
 		out.Summary.LabyrinthHops += sub.Summary.LabyrinthHops
 		out.Summary.DecoyVHostHits += sub.Summary.DecoyVHostHits

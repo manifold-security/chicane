@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -328,6 +329,48 @@ func TestLateVerdictSparesWatchedRequests(t *testing.T) {
 	assert.False(t, srv.isShadowed(rc.SessionHash))
 }
 
+// A request that Chicane records and passes on is a decoy hit and an origin pass, but one request.
+func TestPassedOnRequestsCountOnce(t *testing.T) {
+	r := newOverrideRouter(t, ModeShadow)
+	id := visitorID(r, "customer")
+	_, _, trapped := r.EvaluateHTTPHeaders("app.example.test", http.MethodGet, "/.env", visitorHeaders("customer"), true)
+	require.Equal(t, HTTPActionImmediate, trapped.Action)
+
+	_, _, err := r.AllowVisitor(overridePolicy, id)
+	require.NoError(t, err)
+	require.False(t, readDecoy(r, "customer"))
+	replay := visitorHeaders("customer")
+	replay["authorization"] = "Bearer " + strings.TrimSpace(strings.TrimPrefix(string(trapped.Immediate.Body), "API_KEY="))
+	_, _, dec := r.EvaluateHTTPHeaders("app.example.test", http.MethodGet, "/account", replay, true)
+	require.NotEqual(t, HTTPActionImmediate, dec.Action)
+
+	snap := r.LiveActivitySnapshot()
+	assert.EqualValues(t, 4, snap.Summary.StreamsProcessed)
+	assert.EqualValues(t, 4, findVisitor(t, r, id).Requests)
+	assert.EqualValues(t, 1, snap.Summary.ContainedLocal)
+	assert.EqualValues(t, 2, snap.Summary.DecoyHits)
+	assert.EqualValues(t, 1, snap.Summary.DecoyHitsPassed)
+	assert.EqualValues(t, 1, snap.Summary.CanaryReplays)
+	assert.EqualValues(t, 1, snap.Summary.CanaryReplaysPassed)
+
+	repeats := []string{}
+	for _, ev := range snap.Events {
+		if ev.Repeat {
+			repeats = append(repeats, ev.Category+" "+ev.Path)
+		}
+	}
+	assert.Equal(t, []string{"origin_pass /*", "origin_pass /.env"}, repeats)
+}
+
+func TestObserveModeCountsRequestsOnce(t *testing.T) {
+	r := newOverrideRouter(t, ModeObserve)
+	require.False(t, readDecoy(r, "visitor"))
+	id := visitorID(r, "visitor")
+
+	assert.EqualValues(t, 2, findVisitor(t, r, id).Requests)
+	assert.EqualValues(t, 1, r.LiveActivitySnapshot().Summary.DecoyHitsPassed)
+}
+
 func TestWatchOnlyMetric(t *testing.T) {
 	app := newOverridePolicy(t, "app", "app.example.test")
 	decoy := newOverridePolicy(t, "decoy", "staging.example.test")
@@ -349,4 +392,16 @@ func TestWatchOnlyMetric(t *testing.T) {
 	_, err = r.StopWatchOnly()
 	require.NoError(t, err)
 	assertGauge("0")
+}
+
+// Envoy can stream a body after the headers went to the app, so a replay may turn up late.
+func TestReplayFoundAfterThePassCounts(t *testing.T) {
+	srv := newLiveRetentionServer(t)
+	rc := liveTestContext("visitor")
+	srv.recordLiveOriginPass(rc)
+	srv.incCanaryTokenReplay(rc)
+
+	summary := srv.LiveActivitySnapshot().Summary
+	assert.EqualValues(t, 1, summary.CanaryReplays)
+	assert.EqualValues(t, 1, summary.CanaryReplaysPassed)
 }

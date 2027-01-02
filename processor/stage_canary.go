@@ -460,7 +460,7 @@ func (s *CanaryReplayStage) evaluateReplay(rc *RequestContext, includeHeadersQue
 	}
 	if !rc.CanaryReplayObserved {
 		rc.CanaryReplayObserved = true
-		s.srv.incCanaryTokenReplay()
+		s.srv.incCanaryTokenReplay(rc)
 	}
 
 	if enforceSession {

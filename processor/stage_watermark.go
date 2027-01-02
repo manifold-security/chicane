@@ -110,7 +110,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 		return s.rejectMalformedForm(rc)
 	}
 	if res.paddingFlood {
-		s.srv.incWatermarkCollision()
+		s.srv.incWatermarkCollision(rc)
 		if rc.Mode.enforcesRoutes() && rc.SessionHash != "" {
 			sh := rc.Shard
 			if sh == nil {
@@ -178,7 +178,7 @@ func (s *WatermarkStage) OnRequestBody(rc *RequestContext) Decision {
 			}
 			return Decision{Kind: DecisionContinue}
 		}
-		s.srv.incWatermarkCollision()
+		s.srv.incWatermarkCollision(rc)
 		if rc.Mode.enforcesRoutes() {
 			sh := rc.Shard
 			if sh == nil {
