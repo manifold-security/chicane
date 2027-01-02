@@ -385,7 +385,7 @@ func TestLearnEndToEnd(t *testing.T) {
 		code, _, page := doReq(t, "GET", live+d.Paths[0], "connect.sid=probe-"+d.ID, "")
 		assert.Equal(t, 200, code, d.ID)
 		assert.NotContains(t, page, "{{", d.ID)
-		assert.NotContains(t, page, "coreplatform", d.ID)
+		assert.NotContains(t, page, "corp.internal", d.ID)
 		assert.Regexp(t, canary, page, d.ID)
 		assert.Contains(t, page, "/api/v2/internal/export", d.ID)
 	}

@@ -754,12 +754,12 @@ func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool
 	return s.evalFirstMatchRules(rc, s.rules, nil, s.usesDecodedQuery, reserve)
 }
 
-func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64) (compiledCELRule, bool) {
+func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...bodyReading) (compiledCELRule, bool) {
 	if s == nil || len(rules) == 0 || rc == nil {
 		return compiledCELRule{}, false
 	}
 	current := rc.Actor.Class
-	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery, reserveForBody)
+	matches := s.matchReadings(rc, rules, bodyFields, decodeQuery, reserveForBody, otherBodies...)
 	baseIdx, best := matches[0], s.strictest(rules, matches, current)
 
 	if best == len(rules) {
@@ -774,7 +774,7 @@ func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledC
 // matchReadings returns the index of the first rule that matches each reading of the request,
 // the adapters' reading first. len(rules) stands for no match, also for a reading the budget
 // does not reach: a lenient verdict that could not be confirmed on every reading does not stand.
-func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64) []int {
+func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...bodyReading) []int {
 	vars := s.buildVarsWithBody(rc, bodyFields, decodeQuery)
 	headerReadings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
 	readings := headerReadings
@@ -785,6 +785,34 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 			alt := maps.Clone(hr)
 			alt[celVarBodyFields] = lastBody
 			readings = append(readings, alt)
+		}
+	}
+	// Other bodies are read with the adapters' headers, and with the other header readings
+	// only when a rule looks at both, to spare the shared budget.
+	otherHeaders := headerReadings[:1]
+	if len(otherBodies) > 0 && len(headerReadings) > 1 && slices.ContainsFunc(rules, func(r compiledCELRule) bool {
+		return r.usesBodyFields && len(r.headerVars) > 0
+	}) {
+		otherHeaders = headerReadings
+	}
+	for _, other := range otherBodies {
+		bases := otherHeaders
+		if other.contentType != "" && len(otherHeaders) > 1 {
+			if h, _ := otherHeaders[1][celVarHeaders].(map[string]string); h["content-type"] != other.contentType {
+				own := maps.Clone(rc.Headers)
+				own["content-type"] = other.contentType
+				bases = append(slices.Clone(otherHeaders), withHeaders(vars, own, detectBypassRewriteHeaderWithOptions(own, nil, rc.TrustedOriginalURLMetadata)))
+			}
+		}
+		for _, body := range []map[string]any{other.fields, repeatedBodyFieldsLast(other.fields)} {
+			if body == nil {
+				continue
+			}
+			for _, hr := range bases {
+				alt := maps.Clone(hr)
+				alt[celVarBodyFields] = body
+				readings = append(readings, alt)
+			}
 		}
 	}
 	current, noMatch := rc.Actor.Class, len(rules)
@@ -1150,7 +1178,7 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if len(candidates) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
-	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0)
+	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0, rc.bodyReadings...)
 	if !matched || r.spec.ID == rc.MatchedCELRuleID {
 		return Decision{Kind: DecisionContinue}
 	}

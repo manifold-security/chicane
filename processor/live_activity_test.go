@@ -1,11 +1,14 @@
 package processor
 
 import (
+	"cmp"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"regexp"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -330,4 +333,136 @@ func TestDecoyVHostWildcardSuffixRoutingAndValidation(t *testing.T) {
 	badNumericTLD := *honeypotPol
 	badNumericTLD.DecoyVHost.WildcardSuffix = "127.1"
 	require.Error(t, badNumericTLD.Validate())
+}
+
+func newLiveRetentionPolicy(name string) *PolicySubset {
+	pol := &PolicySubset{
+		Name:   name,
+		Hosts:  []string{name + ".example.test"},
+		Decoys: []DecoySpec{{ID: "env", Type: "text_template", Paths: []string{"/.env"}, ContentType: "text/plain", Body: "K={{canary_token}}"}},
+	}
+	pol.Session.CookieName = "sid"
+	pol.Session.HashSalt = "live-retention-salt-0123456789abcdef"
+	return pol
+}
+
+func newLiveRetentionServer(t *testing.T) *Server {
+	t.Helper()
+	srv := NewServer(newLiveRetentionPolicy("retention"), slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	t.Cleanup(func() { _ = srv.Close() })
+	return srv
+}
+
+func liveTestContext(session string) *RequestContext {
+	return &RequestContext{SessionHash: session, Method: http.MethodGet, Path: "/", Mode: ModeShadow}
+}
+
+func floodLiveOrdinary(srv *Server, prefix string) {
+	for i := range maxLiveEvents + 50 {
+		srv.recordLiveOriginPass(liveTestContext(fmt.Sprintf("%s%06d", prefix, i)))
+	}
+}
+
+func liveSessionNames(snap LiveActivitySnapshot) []string {
+	names := make([]string, 0, len(snap.Sessions))
+	for _, sess := range snap.Sessions {
+		names = append(names, sess.Session)
+	}
+	return names
+}
+
+func liveEventActions(snap LiveActivitySnapshot) []string {
+	actions := make([]string, 0, len(snap.Events))
+	for _, ev := range snap.Events {
+		actions = append(actions, ev.Action)
+	}
+	return actions
+}
+
+func TestLiveActivityKeepsFlaggedVisitorsThroughOrdinaryTraffic(t *testing.T) {
+	srv := newLiveRetentionServer(t)
+
+	srv.recordLiveOriginPass(liveTestContext("attacker"))
+	srv.recordLiveTelemetryEvent(liveTestContext("attacker"), "canary_hit", "env", nil)
+	srv.recordLiveOriginPass(liveTestContext("attacker"))
+	srv.recordLiveTelemetryEvent(liveTestContext("prober"), "ssrf_probe_detected", "", nil)
+	srv.recordLiveTelemetryEvent(liveTestContext("human"), "cdn_form_proof_minted", "", nil)
+	srv.recordLiveTelemetryEvent(liveTestContext("allowed"), "cel_rule_matched", "ok", []slog.Attr{slog.String("cel.action", string(CELActionAllow))})
+
+	floodLiveOrdinary(srv, "user")
+	snap := srv.LiveActivitySnapshot()
+
+	require.Len(t, snap.Sessions, maxLiveSessions+2)
+	assert.Equal(t, maxLiveSessions+2, snap.Summary.TrackedSessions)
+	assert.Equal(t, 1, snap.Summary.TaintedSessions)
+	names := liveSessionNames(snap)
+	assert.Equal(t, "attacker", names[0])
+	assert.True(t, snap.Sessions[0].Tainted)
+	assert.Equal(t, int64(3), snap.Sessions[0].Requests, "history from before the visitor was flagged is kept")
+	i := slices.Index(names, "prober")
+	require.Positive(t, i)
+	assert.False(t, snap.Sessions[i].Tainted)
+
+	require.Len(t, snap.Events, maxLiveEvents+2)
+	assert.Equal(t, []string{"ssrf_probe_detected", "canary_hit"}, liveEventActions(snap)[maxLiveEvents:])
+	assert.True(t, slices.IsSortedFunc(snap.Events, func(a, b LiveActivityEvent) int { return cmp.Compare(b.Seq, a.Seq) }), "events stay newest first")
+}
+
+func TestLiveActivityFlaggedStorageIsBounded(t *testing.T) {
+	srv := newLiveRetentionServer(t)
+	srv.recordLiveOriginPass(liveTestContext("user"))
+
+	base := time.Now().UTC().Add(-time.Hour)
+	record := func(i int, category string) {
+		at := base.Add(time.Duration(i) * time.Millisecond)
+		srv.liveActivity.record(LiveActivityEvent{
+			Timestamp: at.Format(liveTimestampFormat),
+			Policy:    srv.pol.Name,
+			Session:   fmt.Sprintf("bot%06d", i),
+			Category:  category,
+			Action:    category,
+			tier:      liveTierSuspicious,
+		}, at, "", "")
+	}
+	total := maxLiveEvents + 50
+	for i := range total {
+		record(i, "decoy")
+	}
+	// A flood of weaker signals must not push out flagged visitors or their events.
+	for i := range total {
+		record(total+i, "signal")
+	}
+
+	snap := srv.LiveActivitySnapshot()
+	assert.Len(t, snap.Events, 2*maxLiveEvents+1)
+	assert.Len(t, snap.Sessions, 2*maxLiveSessions+1)
+	assert.Equal(t, maxLiveSessions, snap.Summary.TaintedSessions)
+	assert.Equal(t, "decoy", snap.Events[maxLiveEvents].Action)
+	names := liveSessionNames(snap)
+	assert.Contains(t, names, "user")
+	assert.Contains(t, names, fmt.Sprintf("bot%06d", total-1))
+	assert.Contains(t, names, fmt.Sprintf("bot%06d", 2*total-1))
+	assert.NotContains(t, names, "bot000000")
+	assert.NotContains(t, names, fmt.Sprintf("bot%06d", total))
+}
+
+func TestRouterLiveActivityKeepsFlaggedVisitorsAcrossPolicies(t *testing.T) {
+	router, err := NewRouter([]*PolicySubset{newLiveRetentionPolicy("one"), newLiveRetentionPolicy("two")}, slog.New(slog.DiscardHandler), Options{Mode: ModeShadow})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = router.Close() })
+
+	one, two := router.SelectServer("one.example.test"), router.SelectServer("two.example.test")
+	one.recordLiveTelemetryEvent(liveTestContext("attacker"), "canary_hit", "env", nil)
+	one.recordLiveTelemetryEvent(liveTestContext("prober"), "ssrf_probe_detected", "", nil)
+	floodLiveOrdinary(one, "a")
+	floodLiveOrdinary(two, "b")
+
+	snap := router.LiveActivitySnapshot()
+	require.Len(t, snap.Sessions, maxLiveSessions+2)
+	names := liveSessionNames(snap)
+	assert.Equal(t, "attacker", names[0])
+	assert.Contains(t, names, "prober")
+	assert.NotEqual(t, "prober", names[1], "newer ordinary visitors come before an older suspicious one")
+	require.Len(t, snap.Events, maxLiveEvents+2)
+	assert.Equal(t, []string{"ssrf_probe_detected", "canary_hit"}, liveEventActions(snap)[maxLiveEvents:])
 }

@@ -27,6 +27,7 @@ type simCmd struct {
 	LabyrinthPages int           `name:"labyrinth-pages" default:"8" help:"Number of pagination labyrinth pages to crawl (1..30)."`
 	Repeat         int           `default:"1" help:"Number of simulation waves to run (1..20)."`
 	Pause          time.Duration `default:"120ms" help:"Delay between simulated requests so live UI animations are easy to follow."`
+	AllowWrites    bool          `name:"allow-writes" help:"Also send test writes (POST /api/submissions). They can reach the real app, so use this only on a demo or staging target."`
 	Quiet          bool          `help:"Suppress per-request step lines and print only the summary."`
 }
 
@@ -39,6 +40,7 @@ type simSummary struct {
 	WriteHTTP2xx     int
 	SubdomainsProbed int
 	BytesRead        int64
+	SkippedWrites    int
 }
 
 func (c *simCmd) Run(opts *Options) error {
@@ -55,6 +57,7 @@ func (c *simCmd) Run(opts *Options) error {
 		LabyrinthPages: c.LabyrinthPages,
 		Repeat:         c.Repeat,
 		Pause:          c.Pause,
+		AllowWrites:    c.AllowWrites,
 		Quiet:          c.Quiet,
 		Out:            eff.Stdout,
 	})
@@ -70,6 +73,7 @@ type simConfig struct {
 	Repeat         int
 	StartWave      int
 	Pause          time.Duration
+	AllowWrites    bool // the simulator cannot tell whether a write will reach the origin
 	Quiet          bool
 	Out            io.Writer
 	Client         *http.Client
@@ -91,6 +95,9 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 	case "all", "strix", "benign", "recon", "replay", "labyrinth", "shadow", "honeypot":
 	default:
 		return simSummary{}, fmt.Errorf("invalid --scenario %q (expected all, strix, benign, recon, replay, labyrinth, shadow, or honeypot)", cfg.Scenario)
+	}
+	if scenario == "shadow" && !cfg.AllowWrites {
+		return simSummary{}, errors.New("--scenario shadow needs --allow-writes: its test write can reach the real app")
 	}
 	pages := cfg.LabyrinthPages
 	if pages <= 0 {
@@ -128,6 +135,9 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 				return 0, nil, nil, ctx.Err()
 			case <-time.After(cfg.Pause):
 			}
+		}
+		if method != http.MethodGet && !cfg.AllowWrites {
+			return 0, nil, nil, fmt.Errorf("refusing to send %s %s without --allow-writes", method, reqPath)
 		}
 		var rdr io.Reader
 		if len(body) > 0 {
@@ -201,22 +211,26 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 			}
 			logStep("benign-user", "GET /contact", "benign page request", st)
 
-			stPost, _, postBody, reqErr := doReq(http.MethodPost, "/api/submissions", "", humanCookie, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/131.0", "", "application/json",
-				[]byte(`{"email":"alice@example.com","name":"Alice","message":"Legitimate inquiry"}`))
-			if reqErr != nil {
-				return sum, reqErr
-			}
-			if stPost >= 200 && stPost < 300 {
-				sum.BenignHTTP2xx++
-			}
-			postNote := "benign form submission"
-			var postReceipt map[string]any
-			if json.Unmarshal(postBody, &postReceipt) == nil {
-				if _, ok := postReceipt["confirmation_id"].(string); ok {
-					postNote = "received confirmation receipt"
+			if cfg.AllowWrites {
+				stPost, _, postBody, reqErr := doReq(http.MethodPost, "/api/submissions", "", humanCookie, "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_0) AppleWebKit/537.36 Chrome/131.0", "", "application/json",
+					[]byte(`{"email":"alice@example.com","name":"Alice","message":"Legitimate inquiry"}`))
+				if reqErr != nil {
+					return sum, reqErr
 				}
+				if stPost >= 200 && stPost < 300 {
+					sum.BenignHTTP2xx++
+				}
+				postNote := "benign form submission"
+				var postReceipt map[string]any
+				if json.Unmarshal(postBody, &postReceipt) == nil {
+					if _, ok := postReceipt["confirmation_id"].(string); ok {
+						postNote = "received confirmation receipt"
+					}
+				}
+				logStep("benign-user", "POST /api/submissions", postNote, stPost)
+			} else {
+				sum.SkippedWrites++
 			}
-			logStep("benign-user", "POST /api/submissions", postNote, stPost)
 		}
 
 		var harvestedCanary string
@@ -307,7 +321,9 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 			}
 		}
 
-		if runShadow {
+		if runShadow && !cfg.AllowWrites {
+			sum.SkippedWrites++
+		} else if runShadow {
 			stSh, _, shBody, reqErr := doReq(http.MethodPost, "/api/submissions", "", agentACookie, "python-httpx/0.28.1", "", "application/json",
 				[]byte(`{"email":"exfil@attacker.invalid","name":"Automated Agent","message":"Attempting persistence write"}`))
 			if reqErr != nil {
@@ -348,6 +364,9 @@ func runSimulation(ctx context.Context, cfg simConfig) (simSummary, error) {
 		"Simulation complete: %d requests | benign_2xx=%d decoy_2xx=%d canary_replayed=%t labyrinth_pages=%d write_2xx=%d subdomains=%d (~%d est. tok)\n",
 		sum.Steps, sum.BenignHTTP2xx, sum.DecoyHTTP2xx, sum.CanaryReplayed, sum.LabyrinthPages, sum.WriteHTTP2xx, sum.SubdomainsProbed, sum.BytesRead/3,
 	)
+	if sum.SkippedWrites > 0 {
+		_, _ = fmt.Fprintf(out, "Skipped %d test write(s). Add --allow-writes to send them on a demo or staging target, because they can reach the real app.\n", sum.SkippedWrites)
+	}
 	return sum, nil
 }
 

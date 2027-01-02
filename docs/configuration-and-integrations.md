@@ -191,6 +191,7 @@ rules:
 - `headers` (`map<string, string>`, lowercase keys). For a header sent on several lines see [Repeated headers](#repeated-headers)
 - `body_fields` (`map<string, dyn>`): parsed JSON or `application/x-www-form-urlencoded` fields of a buffered write (`protected_writes` and shadow-pending writes). Read-only queries on `graphql_mutations_only` routes skip the write stages before these rules run.
   - Rules that use `body_fields` run after the header rules (`cel.phase="body"`) and share the same `50,000` cost budget. For a repeated form field they check the first and the last value.
+  - Rules also read bodies that tolerant parsers accept: JSON with a byte order mark, in UTF-16 or UTF-32, with `NaN` or `Infinity`, with raw control characters in strings, or followed by other data. They also read JSON sent as a form, the text fields of `multipart/form-data`, and any other `name=value` body sent under another content type. With duplicate JSON keys they check the first and the last value. These readings come on top of the standard parse and the strictest result applies, so they can add a match but never remove one. A rule that fires on a missing field therefore still fires on such bodies. Other features use only the standard parse.
   - They cannot use `action: allow`, and require `chicane serve` or `chicane proxy`.
   - Use `bodyField(body_fields, "a.b")` and `hasBodyField(body_fields, "a.b")` for dot-path lookups. JSON whitespace, key order and `\uXXXX` escaping don't affect them
 - `is_protected`, `form_rendered`, `session_cookie_bound`, `canary_tripped`, `canary_ip_tainted` (`bool`; `canary_ip_tainted` is true only for enforced IP taint, excluding `observe_only` decoys and cross-origin/ambiguous browser requests)
@@ -513,6 +514,8 @@ Up to `256` responses per policy can wait at once. Beyond that, Chicane answers 
 Chicane rejects hop-by-hop, framing, caching and CORS headers, `Clear-Site-Data`, `Strict-Transport-Security`, `Refresh`, and internal `x-defense-*` and `x-decoy-*` headers. Benign, KYA-verified, `OPTIONS`, `/robots.txt` and CDN proof responses are left as they are.
 
 Decoy templates can also use `{{persona_now_rfc3339}}`, `{{persona_commit_sha}}`, `{{persona_parent_sha}}`, `{{persona_request_id}}`, `{{persona_uptime_sec}}` and `{{persona_req_count}}`.
+
+`{{persona_domain}}` is the registrable domain of the first public hostname under `hosts`. If the policy has no public hostname, Chicane uses `corp.internal` and logs a warning at startup. `.internal` is reserved for private use, so the fallback never points at a domain that someone else owns.
 
 ### Checking, exporting and logging
 

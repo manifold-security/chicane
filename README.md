@@ -146,7 +146,7 @@ To set it up on a small Linux server with HTTPS, follow the [VPS guide](deploy/v
 | Subcommand | What it does |
 | --- | --- |
 | `chicane demo` | Start a sample app, the proxy and the dashboard (`:9090/ui`), then attack the app. Does not need Docker |
-| `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance |
+| `chicane sim` | Send normal traffic and multi-step attacks to a running Chicane instance. Sends only `GET` requests unless you add `--allow-writes` |
 | `chicane proxy` | Run as an HTTP reverse proxy in front of `--upstream`, with the dashboard on `:9090/ui`. `--learn FILE` drafts a policy from your traffic |
 | `chicane check-log access.log` | Show who asked for a decoy in an NGINX, Apache or Cloudflare log, and what they did next. Runs offline |
 | `chicane honeypot` | Run as a fake company with no app behind it. Can also answer for every `*.<domain>` |

@@ -121,7 +121,7 @@ decoys:
 
 ### Name your host and session cookie
 
-Put your public hostname under `hosts`. Chicane builds the domains inside some decoys from it. With a single policy, requests for other hostnames still use that policy.
+Put your public hostname under `hosts`. Chicane builds the domains inside some decoys from it. Without a public hostname, those decoys use `corp.internal`. With a single policy, requests for other hostnames still use that policy.
 
 `session.cookie_name` is how Chicane tells visitors apart. Find it in your browser's developer tools under cookies, for example `sessionid` in Django, `connect.sid` in Express or `JSESSIONID` in Java. If the name is wrong, Chicane falls back to the IP address and browser type. It then either loses track of a flagged visitor or treats several visitors as one.
 
@@ -168,7 +168,7 @@ Without `quarantine`, a rule affects only the matching request, and the attacker
 
 When you write rules:
 
-- `body_fields` works on protected routes and reads JSON and URL-encoded forms. A rule only helps when Chicane and your app read the body the same way, so have your app reject content types and encodings it doesn't expect. Keep enforcing permissions in the app itself.
+- `body_fields` works on protected routes and reads JSON, URL-encoded forms and multipart form fields. It also reads [common variations](configuration-and-integrations.md#4-policies-rules-and-decoys) such as UTF-16 JSON or form data sent as `text/plain`. It doesn't unpack compressed bodies. Have your app reject content types and encodings it doesn't expect. Keep enforcing permissions in the app itself.
 - Match query values with `decoded_query`.
 - A `shadow` rule on a `GET` route needs a fake answer for that route, as `fake-export` provides above. Without one, and without the route in `protected_writes`, the request goes through to your app.
 - Start a new rule with `action: observe` to see how often it matches before it does anything. Remove `quarantine` while it's in that state.
@@ -246,7 +246,7 @@ curl -si -b 'sessionid=test-attacker-1' \
   http://127.0.0.1:8080/api/orders
 ```
 
-Then use the app normally in a browser and confirm that your changes are saved. Avoid opening decoy paths in that browser. `chicane sim` sends its own test writes, some of which can reach your app, so keep it for the demo and staging.
+Then use the app normally in a browser and confirm that your changes are saved. Avoid opening decoy paths in that browser. `chicane sim` sends only `GET` requests by default. They still open decoy paths and can set off your alerts. Add `--allow-writes` to include its test writes. Some of those can reach your app, so use that flag only for the demo and staging.
 
 Chicane reads the policy at startup. Restart it after each change. To roll back, restart without `--mode shadow`.
 
@@ -331,5 +331,5 @@ The [deployment guides](deployment-guides.md#1-standalone-http-reverse-proxy-chi
 | A real user was trapped | They opened a decoy path. [Allow them from the dashboard](deployment-guides.md#stop-trapping-or-allow-a-visitor), then remove that path from the policy |
 | Real users get `422` with `idempotency_key_required` | A protected route is missing `require_form_render: false` |
 | Uploads fail with `413` | Remove that route from `protected_writes` |
-| A rule on `body_fields` never matches | The route isn't in `protected_writes`, or the body isn't JSON or a URL-encoded form |
-| Startup warns about a fallback domain | Add your public hostname under `hosts` |
+| A rule on `body_fields` never matches | The route isn't in `protected_writes`, the body is compressed, or it isn't JSON or a form |
+| Startup warns about a fallback domain | Add your public hostname under `hosts`. Until then, decoys use `corp.internal` |

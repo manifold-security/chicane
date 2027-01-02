@@ -92,6 +92,7 @@ type RequestContext struct {
 	BodyDuplicateKey              bool
 	BodyTooDeep                   bool
 	BodyMalformedForm             bool
+	bodyReadings                  bodyReadings
 	BodyEvaluated                 bool
 	UploadFilenames               []string
 	UploadSuspicious              bool

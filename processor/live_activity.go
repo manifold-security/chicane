@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	// maxLiveEvents and maxLiveSessions apply to each liveTier separately.
 	maxLiveEvents             = 250
 	maxLiveSessions           = 128
 	maxLiveReplayEdges        = 64
@@ -46,6 +47,8 @@ type LiveActivityEvent struct {
 	OriginProtected bool   `json:"origin_protected,omitempty"`
 	Stage           int    `json:"stage"`
 	StageLabel      string `json:"stage_label,omitempty"`
+
+	tier liveTier
 }
 
 // LiveSessionSummary aggregates zero-PII live activity metrics for one hashed caller session.
@@ -75,7 +78,20 @@ type LiveSessionSummary struct {
 
 	Steps        []VisitorStep `json:"steps,omitempty"`
 	AllowedUntil string        `json:"allowed_until,omitempty"` // an operator lets this visitor through
+
+	tier liveTier
 }
+
+// liveTier separates storage for ordinary, suspicious and flagged traffic, so a burst in one
+// tier cannot evict entries in another.
+type liveTier int
+
+const (
+	liveTierOrdinary liveTier = iota
+	liveTierSuspicious
+	liveTierFlagged
+	liveTierCount
+)
 
 // LiveReplayEdge captures a cross-session canary or watermark correlation link between the
 // session that harvested a minted credential and the session that replayed it.
@@ -143,20 +159,51 @@ type liveActivityTracker struct {
 	decoyHitsTotal           atomic.Int64
 	extraTokensBurned        atomic.Int64
 
-	events     [maxLiveEvents]LiveActivityEvent
-	eventHead  int
-	eventCount int
+	events   [liveTierCount]liveEventRing
+	sessions [liveTierCount]map[string]*liveSessionRecord
 
-	sessions    map[string]*liveSessionRecord
 	replayEdges map[string]*liveReplayRecord
 	maxDepth    int
 }
 
+type liveEventRing struct {
+	events [maxLiveEvents]LiveActivityEvent
+	head   int
+	count  int
+}
+
+func (r *liveEventRing) add(ev LiveActivityEvent) {
+	r.events[r.head] = ev
+	r.head = (r.head + 1) % maxLiveEvents
+	if r.count < maxLiveEvents {
+		r.count++
+	}
+}
+
 func newLiveActivityTracker() *liveActivityTracker {
-	return &liveActivityTracker{
-		sessions:    make(map[string]*liveSessionRecord, 32),
+	t := &liveActivityTracker{
 		replayEdges: make(map[string]*liveReplayRecord, 16),
 	}
+	for tier := range t.sessions {
+		t.sessions[tier] = make(map[string]*liveSessionRecord, 16)
+	}
+	return t
+}
+
+// liveTierForSignal classifies a "signal" event. Signals that record routine success or an
+// exemption count as ordinary traffic.
+func liveTierForSignal(action string, extra []slog.Attr) liveTier {
+	switch action {
+	case "cdn_form_proof_minted", "cdn_form_proof_verified", "kya_delegated_verified", "authorized_scanner_bypass", "ja4_campaign_regular_exempted":
+		return liveTierOrdinary
+	case "cel_rule_matched":
+		for _, a := range extra {
+			if a.Key == "cel.action" && a.Value.String() == string(CELActionAllow) {
+				return liveTierOrdinary
+			}
+		}
+	}
+	return liveTierSuspicious
 }
 
 func shortSessionHash(raw string) string {
@@ -383,46 +430,32 @@ func (s *Server) recordLiveTelemetryEvent(rc *RequestContext, action, ruleID str
 		CrossSession:    crossSession,
 		OriginProtected: rc.ShadowRouted || rc.DeceptionResponse || rc.BlockRouted || rc.PhantomRouted || (rc.Mode != ModeObserve && (category == "decoy" || category == "labyrinth" || category == "shadow" || category == "vhost" || category == "block")),
 	}
+	if category == "signal" {
+		ev.tier = liveTierForSignal(action, extra)
+	}
 	s.liveActivity.record(ev, now, issuerSession, originPath)
 }
 
 func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuerSession, originPath string) {
-	ev.Seq = t.seq.Add(1)
 	evStage := killChainStageForLiveEvent(ev)
 	ev.Stage = evStage
 	ev.StageLabel = killChainStageLabel(evStage)
+	// Every category with a stage above zero taints its session.
+	if evStage > 0 {
+		ev.tier = liveTierFlagged
+	}
 
 	t.mu.Lock()
 	defer t.mu.Unlock()
 
-	t.events[t.eventHead] = ev
-	t.eventHead = (t.eventHead + 1) % maxLiveEvents
-	if t.eventCount < maxLiveEvents {
-		t.eventCount++
-	}
+	// Assign Seq under the lock so it matches insertion order across tiers.
+	ev.Seq = t.seq.Add(1)
+	t.events[ev.tier].add(ev)
 	if ev.Depth > t.maxDepth {
 		t.maxDepth = ev.Depth
 	}
 
-	sessKey := ev.Policy + "|" + ev.Session
-	rec, ok := t.sessions[sessKey]
-	if !ok {
-		if len(t.sessions) >= maxLiveSessions {
-			t.evictOldestSessionLocked()
-		}
-		rec = &liveSessionRecord{
-			summary: LiveSessionSummary{
-				Session:    ev.Session,
-				Policy:     ev.Policy,
-				ActorClass: ev.ActorClass,
-				Stage:      0,
-				StageLabel: killChainStageLabel(0),
-				FirstSeen:  ev.Timestamp,
-			},
-			firstSeen: now,
-		}
-		t.sessions[sessKey] = rec
-	}
+	rec := t.sessionLocked(&ev, now)
 	if evStage > rec.summary.Stage {
 		rec.summary.Stage = evStage
 		rec.summary.StageLabel = killChainStageLabel(evStage)
@@ -514,17 +547,55 @@ func (t *liveActivityTracker) record(ev LiveActivityEvent, now time.Time, issuer
 	}
 }
 
-func (t *liveActivityTracker) evictOldestSessionLocked() {
+// sessionLocked finds or creates the record for ev's session and moves it up to ev's tier.
+func (t *liveActivityTracker) sessionLocked(ev *LiveActivityEvent, now time.Time) *liveSessionRecord {
+	key := ev.Policy + "|" + ev.Session
+	var rec *liveSessionRecord
+	for _, store := range t.sessions {
+		found, ok := store[key]
+		if !ok {
+			continue
+		}
+		if ev.tier <= found.summary.tier {
+			return found
+		}
+		delete(store, key)
+		rec = found
+		break
+	}
+	if rec == nil {
+		rec = &liveSessionRecord{
+			summary: LiveSessionSummary{
+				Session:    ev.Session,
+				Policy:     ev.Policy,
+				ActorClass: ev.ActorClass,
+				Stage:      0,
+				StageLabel: killChainStageLabel(0),
+				FirstSeen:  ev.Timestamp,
+			},
+			firstSeen: now,
+		}
+	}
+	rec.summary.tier = ev.tier
+	store := t.sessions[ev.tier]
+	if len(store) >= maxLiveSessions {
+		evictOldestSession(store)
+	}
+	store[key] = rec
+	return rec
+}
+
+func evictOldestSession(sessions map[string]*liveSessionRecord) {
 	var oldestKey string
 	var oldestTime time.Time
-	for k, rec := range t.sessions {
+	for k, rec := range sessions {
 		if oldestKey == "" || rec.lastSeen.Before(oldestTime) {
 			oldestKey = k
 			oldestTime = rec.lastSeen
 		}
 	}
 	if oldestKey != "" {
-		delete(t.sessions, oldestKey)
+		delete(sessions, oldestKey)
 	}
 }
 
@@ -584,26 +655,31 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 
 	t := s.liveActivity
 	t.mu.Lock()
-	events := make([]LiveActivityEvent, 0, t.eventCount)
-	for i := range t.eventCount {
-		idx := (t.eventHead - 1 - i + maxLiveEvents) % maxLiveEvents
-		events = append(events, t.events[idx])
+	eventCount, sessionCount := 0, 0
+	for tier := range t.events {
+		eventCount += t.events[tier].count
+		sessionCount += len(t.sessions[tier])
 	}
-	sessions := make([]LiveSessionSummary, 0, len(t.sessions))
+	events := make([]LiveActivityEvent, 0, eventCount)
+	sessions := make([]LiveSessionSummary, 0, sessionCount)
 	taintedCount := 0
 	allowed := s.allowedVisitors(now)
-	for _, rec := range t.sessions {
-		sum := rec.summary
-		sum.DecoysHit = slices.Clone(sum.DecoysHit)
-		sum.Hosts = slices.Clone(sum.Hosts)
-		sum.VHostHosts = slices.Clone(sum.VHostHosts)
-		sum.Steps = slices.Clone(sum.Steps)
-		sum.AllowedUntil = allowed[sum.Session]
-		delete(allowed, sum.Session)
-		if sum.Tainted {
-			taintedCount++
+	for tier := range t.events {
+		ring := &t.events[tier]
+		events = append(events, ring.events[:ring.count]...)
+		for _, rec := range t.sessions[tier] {
+			sum := rec.summary
+			sum.DecoysHit = slices.Clone(sum.DecoysHit)
+			sum.Hosts = slices.Clone(sum.Hosts)
+			sum.VHostHosts = slices.Clone(sum.VHostHosts)
+			sum.Steps = slices.Clone(sum.Steps)
+			sum.AllowedUntil = allowed[sum.Session]
+			delete(allowed, sum.Session)
+			if sum.Tainted {
+				taintedCount++
+			}
+			sessions = append(sessions, sum)
 		}
-		sessions = append(sessions, sum)
 	}
 	edges := make([]LiveReplayEdge, 0, len(t.replayEdges))
 	for _, rec := range t.replayEdges {
@@ -612,6 +688,8 @@ func (s *Server) LiveActivitySnapshot() LiveActivitySnapshot {
 	maxDepth := t.maxDepth
 	t.mu.Unlock()
 
+	// check-log relies on the newest event coming first.
+	slices.SortFunc(events, func(a, b LiveActivityEvent) int { return cmp.Compare(b.Seq, a.Seq) })
 	tracked := len(sessions)
 	// Keep quiet allowed visitors listed, so an operator can still stop allowing them.
 	for visitor, until := range allowed {
@@ -678,6 +756,23 @@ func sortLiveSessions(sessions []LiveSessionSummary) {
 	})
 }
 
+// capLiveTiers keeps the first limit entries of each tier, preserving order.
+func capLiveTiers[T any](entries []T, limit int, tierOf func(*T) liveTier) []T {
+	if len(entries) <= limit {
+		return entries
+	}
+	var kept [liveTierCount]int
+	out := entries[:0]
+	for i := range entries {
+		tier := tierOf(&entries[i])
+		if kept[tier] < limit {
+			kept[tier]++
+			out = append(out, entries[i])
+		}
+	}
+	return out
+}
+
 // LiveActivitySnapshot aggregates bounded, zero-PII live activity across all policies in the Router.
 func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 	if len(r.servers) == 1 {
@@ -721,18 +816,14 @@ func (r *Router) LiveActivitySnapshot() LiveActivitySnapshot {
 	}
 	out.Summary.EstimatedAttackerUSD = roundUSD((float64(out.Summary.EstimatedTokensBurned) / 1_000_000.0) * defaultTokenUSDPerMillion)
 	sortLiveSessions(out.Sessions)
-	if len(out.Sessions) > maxLiveSessions {
-		out.Sessions = out.Sessions[:maxLiveSessions]
-	}
+	out.Sessions = capLiveTiers(out.Sessions, maxLiveSessions, func(s *LiveSessionSummary) liveTier { return s.tier })
 	slices.SortFunc(out.Events, func(a, b LiveActivityEvent) int {
 		if a.Timestamp != b.Timestamp {
 			return cmp.Compare(b.Timestamp, a.Timestamp)
 		}
 		return cmp.Compare(b.Seq, a.Seq)
 	})
-	if len(out.Events) > maxLiveEvents {
-		out.Events = out.Events[:maxLiveEvents]
-	}
+	out.Events = capLiveTiers(out.Events, maxLiveEvents, func(e *LiveActivityEvent) liveTier { return e.tier })
 	slices.SortFunc(out.ReplayEdges, func(a, b LiveReplayEdge) int {
 		if a.LastSeen != b.LastSeen {
 			return cmp.Compare(b.LastSeen, a.LastSeen)

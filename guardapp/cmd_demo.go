@@ -226,6 +226,7 @@ func (c *demoCmd) Run(opts *Options) error {
 								Repeat:         1,
 								StartWave:      wave,
 								Pause:          80 * time.Millisecond,
+								AllowWrites:    true, // the only upstream is the in-process sample app
 								Out:            eff.Stdout,
 							})
 							if simErr != nil && !errors.Is(simErr, context.Canceled) {
