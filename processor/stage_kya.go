@@ -124,7 +124,7 @@ func (s *KYAStage) OnRequestBody(rc *RequestContext) Decision {
 	// Delegated KYA protected writes (carrying X-KYA-Principal or X-KYA-Scope) bypass deception
 	// stages while remaining subject to deterministic Cedar entity_graph scope/hold policies.
 	// Legacy undelegated KYA writes preserve existing full bypass semantics.
-	isReadOnlyGraphQL := rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly
+	isReadOnlyGraphQL := rc.isReadOnlyGraphQL()
 	if isReadOnlyGraphQL {
 		rc.IsProtected = false
 		rc.EntityRoute = nil

@@ -2,13 +2,15 @@ package processor
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime"
-	"mime/multipart"
+	"mime/quotedprintable"
 	"slices"
 	"strings"
 	"unicode"
@@ -16,89 +18,147 @@ import (
 	"unicode/utf8"
 )
 
-// bodyReadings holds the ways an origin may read a body besides the strict parse in
-// parseInspectableBody. Only body rules see them, so every other stage keeps the strict parse.
-type bodyReadings struct {
-	// primary replaces an empty strict parse.
-	primary map[string]any
-	// others are checked as well, and the strictest verdict wins.
-	others []map[string]any
+// bodyReading is another way an origin may read a body besides the strict parse in
+// parseInspectableBody. Only body rules see these, so every other stage keeps the strict parse.
+type bodyReading struct {
+	fields map[string]any
+	// contentType is the earlier Content-Type line this reading depends on, if any.
+	contentType string
 }
 
-func bodyMediaType(contentType string) (string, map[string]string) {
+type bodyReadings []bodyReading
+
+const (
+	formMediaType        = "application/x-www-form-urlencoded"
+	multipartMediaType   = "multipart/form-data"
+	maxBodyTypeLines     = 8
+	maxMultipartAttempts = 4
+)
+
+// splitParams splits a header such as `form-data; name="a;b"` into its lowercased leading
+// value and its parameters. Unlike mime.ParseMediaType it keeps whatever it can read, as
+// tolerant origins do, and keeps every value of a repeated parameter.
+func splitParams(h string) (string, map[string][]string) {
+	var parts []string
+	start, quoted := 0, false
+	for i := 0; i < len(h); i++ {
+		switch h[i] {
+		case '\\':
+			if quoted {
+				i++
+			}
+		case '"':
+			quoted = !quoted
+		case ';':
+			if !quoted {
+				parts = append(parts, h[start:i])
+				start = i + 1
+			}
+		}
+	}
+	parts = append(parts, h[start:])
+	params := map[string][]string{}
+	for _, p := range parts[1:] {
+		k, v, ok := strings.Cut(p, "=")
+		if !ok {
+			continue
+		}
+		k, v = strings.ToLower(strings.TrimSpace(k)), strings.TrimSpace(v)
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = strings.NewReplacer(`\"`, `"`, `\\`, `\`).Replace(v[1 : len(v)-1])
+		}
+		params[k] = append(params[k], v)
+	}
+	return strings.ToLower(strings.TrimSpace(parts[0])), params
+}
+
+func bodyMediaType(contentType string) (string, []string) {
 	ct := strings.TrimSpace(contentType)
 	if ct == "" {
 		return "", nil
 	}
-	if mt, params, err := mime.ParseMediaType(ct); err == nil {
-		return mt, params
+	mt, params, err := mime.ParseMediaType(ct)
+	if err == nil {
+		if b := params["boundary"]; b != "" {
+			return mt, []string{b}
+		}
+		return mt, nil
 	}
-	mt, _, _ := strings.Cut(ct, ";")
-	return strings.ToLower(strings.TrimSpace(mt)), nil
+	mt, all := splitParams(ct)
+	mt, _, _ = strings.Cut(mt, ",")
+	return strings.TrimSpace(mt), all["boundary"]
 }
-
-const formMediaType = "application/x-www-form-urlencoded"
 
 // otherBodyReadings returns the readings of raw that the strict parse missed. types holds
 // every Content-Type line when the request carried several.
 func otherBodyReadings(contentType string, types []string, raw []byte, strict parsedBodyResult) bodyReadings {
-	var out bodyReadings
 	if len(raw) == 0 {
-		return out
+		return nil
 	}
-	add := func(m map[string]any) {
-		if len(m) == 0 {
-			return
+	var out bodyReadings
+	add := func(m map[string]any, from string) {
+		if len(m) > 0 {
+			out = append(out, bodyReading{fields: m, contentType: from})
 		}
-		if out.primary == nil && !strict.parsed {
-			out.primary = m
-			return
-		}
-		out.others = append(out.others, m)
 	}
 
-	mediaType, params := bodyMediaType(contentType)
+	mediaType, boundaries := bodyMediaType(contentType)
 	strictForm := mediaType == formMediaType
 	strictJSON := strict.parsed && strict.format == BodyFormatJSON
 
-	var docs []map[string]any
+	complete := strictJSON
 	if !strictJSON {
-		docs = lenientJSONReadings(raw)
+		var docs []map[string]any
+		docs, complete = lenientJSONReadings(raw)
+		for _, d := range docs {
+			add(d, "")
+		}
 	}
-	for _, d := range docs {
-		add(d)
-	}
-	isJSON := strictJSON || len(docs) > 0
 
 	formDone, multiDone := false, false
-	read := func(mt string, params map[string]string) {
-		switch {
-		case mt == formMediaType && !formDone:
+	var tried []string
+	read := func(mt string, boundaries []string, from string) {
+		switch mt {
+		case formMediaType:
+			if formDone {
+				return
+			}
 			formDone = true
 			if !strictForm || !strict.parsed {
-				add(lenientForm(string(raw), "&"))
+				add(lenientForm(string(raw), "&"), from)
 				if bytes.IndexByte(raw, ';') >= 0 {
-					add(lenientForm(string(raw), "&;"))
+					add(lenientForm(string(raw), "&;"), from)
 				}
 			}
-		case mt == "multipart/form-data" && !multiDone:
-			if fields, decoded, ok := multipartFields(params["boundary"], raw); ok {
-				multiDone = true
-				add(fields)
-				add(decoded)
+		case multipartMediaType:
+			for _, b := range boundaries {
+				if b == "" || len(tried) == maxMultipartAttempts || slices.Contains(tried, b) || !bytes.Contains(raw, []byte("--"+b)) {
+					continue
+				}
+				tried = append(tried, b)
+				fields, decoded, ok := multipartFields(b, raw)
+				multiDone = multiDone || ok
+				add(fields, from)
+				add(decoded, from)
 			}
 		}
 	}
-	read(mediaType, params)
+	read(mediaType, boundaries, "")
+	seen := []string{contentType}
 	for _, t := range types {
-		if formDone && multiDone {
+		if len(seen) > maxBodyTypeLines {
 			break
 		}
-		read(bodyMediaType(t))
+		if !slices.Contains(seen, t) {
+			seen = append(seen, t)
+			mt, bs := bodyMediaType(t)
+			read(mt, bs, t)
+		}
 	}
-	// Some origins read every body as a form, whatever its label.
-	if !isJSON && !formDone && !multiDone && bytes.IndexByte(raw, '=') >= 0 {
-		add(lenientForm(string(raw), "&"))
+	// Some origins read every body as a form, whatever its label. A body that is one whole
+	// JSON object or a multipart form is left to that reading.
+	if !complete && !formDone && !multiDone && bytes.IndexByte(raw, '=') >= 0 {
+		add(lenientForm(string(raw), "&"), "")
 	}
 	return out
 }
@@ -129,33 +189,71 @@ func formFields(vals map[string][]string) map[string]any {
 	return out
 }
 
-// multipartFields returns the plain fields of a multipart form. decoded holds them with
-// quoted-printable undone when that differs. ok reports that the body had parts.
+// multipartFields returns the plain fields of a multipart form, read as tolerantly as common
+// origins read them. decoded holds them with quoted-printable undone when that differs. ok
+// reports that the body had parts.
 func multipartFields(boundary string, raw []byte) (fields, decoded map[string]any, ok bool) {
-	if boundary == "" {
+	delim := []byte("--" + boundary)
+	_, rest, found := bytes.Cut(raw, delim)
+	if !found {
 		return nil, nil, false
 	}
-	collect := func(next func() (*multipart.Part, error)) map[string][]string {
-		vals := map[string][]string{}
-		for {
-			part, err := next()
-			if err != nil {
-				return vals
-			}
-			ok = true
-			name := part.FormName()
-			if name == "" || part.FileName() != "" {
+	plain, plainQP := map[string][]string{}, map[string][]string{}
+	anyQP := false
+	sep := append([]byte("\n"), delim...)
+	for !bytes.HasPrefix(rest, []byte("--")) {
+		end := bytes.Index(rest, sep)
+		if end < 0 {
+			break // a part without its closing boundary is incomplete
+		}
+		part := bytes.TrimSuffix(rest[:end], []byte("\r"))
+		rest = rest[end+len(sep):]
+		_, part, found := bytes.Cut(part, []byte("\n"))
+		if !found {
+			continue
+		}
+		head, body, found := bytes.Cut(part, []byte("\r\n\r\n"))
+		if !found {
+			if head, body, found = bytes.Cut(part, []byte("\n\n")); !found {
 				continue
 			}
-			v, _ := io.ReadAll(io.LimitReader(part, maxInspectBodyBytes))
-			vals[name] = append(vals[name], string(v))
+		}
+		ok = true
+		var names []string
+		file, qp := false, false
+		for line := range strings.Lines(string(head)) {
+			k, v, _ := strings.Cut(strings.TrimSpace(line), ":")
+			switch strings.ToLower(strings.TrimSpace(k)) {
+			case "content-disposition":
+				_, params := splitParams(v)
+				names = append(names, params["name"]...)
+				// filename* is ignored: several origins still treat that part as a field.
+				file = file || len(params["filename"]) > 0 && params["filename"][0] != ""
+			case "content-transfer-encoding":
+				qp = strings.EqualFold(strings.TrimSpace(v), "quoted-printable")
+			}
+		}
+		if file || len(names) == 0 {
+			continue
+		}
+		val, dec := string(body), string(body)
+		if qp {
+			if d, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(body))); err == nil {
+				dec, anyQP = string(d), true
+			}
+		}
+		slices.Sort(names)
+		for _, n := range slices.Compact(names) {
+			if n != "" {
+				plain[n] = append(plain[n], val)
+				plainQP[n] = append(plainQP[n], dec)
+			}
 		}
 	}
-	fields = formFields(collect(multipart.NewReader(bytes.NewReader(raw), boundary).NextRawPart))
-	if bytes.Contains(bytes.ToLower(raw), []byte("quoted-printable")) {
-		decoded = formFields(collect(multipart.NewReader(bytes.NewReader(raw), boundary).NextPart))
+	if anyQP {
+		decoded = formFields(plainQP)
 	}
-	return fields, decoded, ok
+	return formFields(plain), decoded, ok
 }
 
 // jsonAsUTF8 converts JSON in UTF-16 or UTF-32 to UTF-8 and drops a byte order mark. The
@@ -203,9 +301,13 @@ func jsonAsUTF8(b []byte) []byte {
 	return []byte(string(utf16.Decode(units)))
 }
 
+// nonFiniteMark prefixes the placeholder strings that stand for NaN and Infinity while
+// decoding. It is random, so a body cannot spell it.
+var nonFiniteMark = "\x00" + rand.Text() + ":"
+
 // relaxJSON rewrites extensions that lenient parsers accept into strict JSON: NaN and
-// Infinity become strings, and raw control characters inside strings are escaped.
-func relaxJSON(b []byte) []byte {
+// Infinity become marked strings, and raw control characters inside strings are escaped.
+func relaxJSON(b []byte, mark string) []byte {
 	if !bytes.Contains(b, []byte("NaN")) && !bytes.Contains(b, []byte("Infinity")) &&
 		!slices.ContainsFunc(b, func(c byte) bool { return c < 0x20 }) {
 		return b
@@ -232,7 +334,8 @@ func relaxJSON(b []byte) []byte {
 		if c == '"' {
 			inString = true
 		} else if lit := nonFiniteLiteral(b[i:]); lit != "" {
-			out = append(out, '"')
+			out = append(out, `"\u0000`...)
+			out = append(out, mark[1:]...)
 			out = append(out, lit...)
 			out = append(out, '"')
 			i += len(lit) - 1
@@ -253,65 +356,81 @@ func nonFiniteLiteral(b []byte) string {
 }
 
 // lenientJSONReadings decodes the JSON object at the start of raw as tolerant parsers do.
-// Data after the object is ignored. With duplicate keys it returns two readings, first and
-// last value winning. The input is bounded, so no key limit applies.
-func lenientJSONReadings(raw []byte) []map[string]any {
+// Data after the object is ignored, and complete reports that there was none. With duplicate
+// keys it returns two readings, first and last value winning. The input is bounded, so no
+// key or depth limit applies.
+func lenientJSONReadings(raw []byte) (docs []map[string]any, complete bool) {
 	b := bytes.TrimLeftFunc(jsonAsUTF8(raw), func(r rune) bool { return unicode.IsSpace(r) || r == '\uFEFF' })
 	if len(b) == 0 || b[0] != '{' {
-		return nil
+		return nil, false
 	}
-	b = relaxJSON(b)
-	first, dup, err := decodeLenientJSON(b, false)
+	mark := nonFiniteMark
+	b = relaxJSON(b, mark)
+	d := newLenientDecoder(b, mark, false)
+	first, err := d.object()
 	if err != nil {
-		return nil
+		return nil, false
 	}
-	if !dup {
-		return []map[string]any{first}
+	complete = len(bytes.TrimSpace(b[d.dec.InputOffset():])) == 0
+	if !d.dup {
+		return []map[string]any{first}, complete
 	}
-	last, _, err := decodeLenientJSON(b, true)
+	last, err := newLenientDecoder(b, mark, true).object()
 	if err != nil {
-		return []map[string]any{first}
+		return []map[string]any{first}, complete
 	}
-	return []map[string]any{first, last}
+	return []map[string]any{first, last}, complete
 }
 
 type lenientDecoder struct {
 	dec      *json.Decoder
+	mark     string
 	lastWins bool
 	dup      bool
 }
 
-func decodeLenientJSON(b []byte, lastWins bool) (map[string]any, bool, error) {
-	d := &lenientDecoder{dec: json.NewDecoder(bytes.NewReader(b)), lastWins: lastWins}
+func newLenientDecoder(b []byte, mark string, lastWins bool) *lenientDecoder {
+	d := &lenientDecoder{dec: json.NewDecoder(bytes.NewReader(b)), mark: mark, lastWins: lastWins}
 	d.dec.UseNumber()
-	v, err := d.value(1)
+	return d
+}
+
+func (d *lenientDecoder) object() (map[string]any, error) {
+	v, err := d.value()
 	if err != nil {
-		return nil, false, err
+		return nil, err
 	}
 	m, ok := v.(map[string]any)
 	if !ok {
-		return nil, false, errors.New("expected JSON object")
+		return nil, errors.New("expected JSON object")
 	}
-	return m, d.dup, nil
+	return m, nil
 }
 
-func (d *lenientDecoder) value(depth int) (any, error) {
+func (d *lenientDecoder) value() (any, error) {
 	tok, err := d.dec.Token()
 	if err != nil {
 		return nil, err
 	}
 	delim, ok := tok.(json.Delim)
 	if !ok {
+		if s, isStr := tok.(string); isStr {
+			switch strings.TrimPrefix(s, d.mark) {
+			case s:
+			case "NaN":
+				return math.NaN(), nil
+			case "Infinity":
+				return math.Inf(1), nil
+			case "-Infinity":
+				return math.Inf(-1), nil
+			}
+		}
 		return tok, nil
-	}
-	if depth > maxInspectJSONDepth {
-		// Rules cannot look this deep.
-		return nil, d.skip()
 	}
 	if delim == '[' {
 		arr := []any{}
 		for d.dec.More() {
-			v, err := d.value(depth + 1)
+			v, err := d.value()
 			if err != nil {
 				return nil, err
 			}
@@ -327,7 +446,7 @@ func (d *lenientDecoder) value(depth int) (any, error) {
 			return nil, err
 		}
 		key, _ := keyTok.(string)
-		v, err := d.value(depth + 1)
+		v, err := d.value()
 		if err != nil {
 			return nil, err
 		}
@@ -343,28 +462,25 @@ func (d *lenientDecoder) value(depth int) (any, error) {
 	return obj, err
 }
 
-func (d *lenientDecoder) skip() error {
-	for open := 1; open > 0; {
-		tok, err := d.dec.Token()
-		if err != nil {
-			return err
-		}
-		switch tok {
-		case json.Delim('{'), json.Delim('['):
-			open++
-		case json.Delim('}'), json.Delim(']'):
-			open--
-		}
-	}
-	return nil
-}
-
-// allReadOnly reports whether every other reading that names a GraphQL query is a read.
+// allReadOnly reports whether every other reading that names a GraphQL query, in any
+// letter case, is a read.
 func (r bodyReadings) allReadOnly() bool {
-	for _, m := range append([]map[string]any{r.primary}, r.others...) {
-		if _, ok := m["query"]; ok && classifyGraphQLBody(m) != graphqlReadOnly {
-			return false
+	for _, rd := range r {
+		for k := range rd.fields {
+			if strings.EqualFold(k, "query") {
+				if classifyGraphQLBody(rd.fields) != graphqlReadOnly {
+					return false
+				}
+				break
+			}
 		}
 	}
 	return true
+}
+
+// isReadOnlyGraphQL reports whether a request on a graphql_mutations_only route is a read
+// in every reading of its body.
+func (rc *RequestContext) isReadOnlyGraphQL() bool {
+	return rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed &&
+		classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly && rc.bodyReadings.allReadOnly()
 }

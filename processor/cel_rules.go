@@ -754,7 +754,7 @@ func (s *CELRuleStage) evalFirstMatch(rc *RequestContext) (compiledCELRule, bool
 	return s.evalFirstMatchRules(rc, s.rules, nil, s.usesDecodedQuery, reserve)
 }
 
-func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...map[string]any) (compiledCELRule, bool) {
+func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...bodyReading) (compiledCELRule, bool) {
 	if s == nil || len(rules) == 0 || rc == nil {
 		return compiledCELRule{}, false
 	}
@@ -774,7 +774,7 @@ func (s *CELRuleStage) evalFirstMatchRules(rc *RequestContext, rules []compiledC
 // matchReadings returns the index of the first rule that matches each reading of the request,
 // the adapters' reading first. len(rules) stands for no match, also for a reading the budget
 // does not reach: a lenient verdict that could not be confirmed on every reading does not stand.
-func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...map[string]any) []int {
+func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule, bodyFields map[string]any, decodeQuery bool, reserveForBody uint64, otherBodies ...bodyReading) []int {
 	vars := s.buildVarsWithBody(rc, bodyFields, decodeQuery)
 	headerReadings := append([]map[string]any{vars}, repeatedHeaderVars(rc, vars)...)
 	readings := headerReadings
@@ -787,11 +787,29 @@ func (s *CELRuleStage) matchReadings(rc *RequestContext, rules []compiledCELRule
 			readings = append(readings, alt)
 		}
 	}
-	// Other bodies are read with the adapters' headers only, to spare the shared budget.
+	// Other bodies are read with the adapters' headers, and with the other header readings
+	// only when a rule looks at both, to spare the shared budget.
+	otherHeaders := headerReadings[:1]
+	if len(otherBodies) > 0 && len(headerReadings) > 1 && slices.ContainsFunc(rules, func(r compiledCELRule) bool {
+		return r.usesBodyFields && len(r.headerVars) > 0
+	}) {
+		otherHeaders = headerReadings
+	}
 	for _, other := range otherBodies {
-		for _, body := range []map[string]any{other, repeatedBodyFieldsLast(other)} {
-			if body != nil {
-				alt := maps.Clone(vars)
+		bases := otherHeaders
+		if other.contentType != "" && len(otherHeaders) > 1 {
+			if h, _ := otherHeaders[1][celVarHeaders].(map[string]string); h["content-type"] != other.contentType {
+				own := maps.Clone(rc.Headers)
+				own["content-type"] = other.contentType
+				bases = append(slices.Clone(otherHeaders), withHeaders(vars, own, detectBypassRewriteHeaderWithOptions(own, nil, rc.TrustedOriginalURLMetadata)))
+			}
+		}
+		for _, body := range []map[string]any{other.fields, repeatedBodyFieldsLast(other.fields)} {
+			if body == nil {
+				continue
+			}
+			for _, hr := range bases {
+				alt := maps.Clone(hr)
 				alt[celVarBodyFields] = body
 				readings = append(readings, alt)
 			}
@@ -1142,8 +1160,6 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	var bodyFields map[string]any
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyFields = rc.BodyMap
-	} else if !rc.BodyParsed {
-		bodyFields = rc.bodyReadings.primary
 	}
 	// Evaluate body_fields rules unconditionally; only re-evaluate dual-phase body-signal rules
 	// when the buffered body actually changed synthetic_form_email / synthetic_form_email_count.
@@ -1162,12 +1178,8 @@ func (s *CELRuleStage) OnRequestBody(rc *RequestContext) Decision {
 	if len(candidates) == 0 {
 		return Decision{Kind: DecisionContinue}
 	}
-	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0, rc.bodyReadings.others...)
+	r, matched := s.evalFirstMatchRules(rc, candidates, bodyFields, s.bodyUsesDecodedQuery, 0, rc.bodyReadings...)
 	if !matched || r.spec.ID == rc.MatchedCELRuleID {
-		return Decision{Kind: DecisionContinue}
-	}
-	// A body only a tolerant parser accepts cannot vouch for its sender.
-	if rc.bodyReadings.primary != nil && r.vouches(rc.Actor.Class) {
 		return Decision{Kind: DecisionContinue}
 	}
 	return s.applyMatch(rc, r, true)

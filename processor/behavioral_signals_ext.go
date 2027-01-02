@@ -1989,7 +1989,7 @@ func (s *WebAttackVelocityStage) evaluateBody(rc *RequestContext) {
 	prevSynth := rc.SyntheticFormEmailFlagged
 	prevSynthCount := rc.SyntheticFormEmailCount
 	isWriteMethod := rc.Method == http.MethodPost || rc.Method == http.MethodPut || rc.Method == http.MethodPatch
-	isReadOnlyGraphQL := rc.GraphQLMutationsOnly && !rc.BodyOversized && rc.BodyParsed && classifyGraphQLBody(rc.BodyMap) == graphqlReadOnly
+	isReadOnlyGraphQL := rc.isReadOnlyGraphQL()
 	if rc.BodyParsed && len(rc.BodyMap) > 0 {
 		bodyMask |= classifyWebAttackBodyMap(rc.BodyMap)
 		if !rc.syntheticFormEmailChecked && isWriteMethod && !isReadOnlyGraphQL {
